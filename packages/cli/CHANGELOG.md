@@ -1,5 +1,13 @@
 # @cogitator-ai/cli
 
+## 0.32.3
+
+### Patch Changes
+
+- [#422](https://github.com/cogitator-ai/Cogitator-AI/pull/422) [`34074b7`](https://github.com/cogitator-ai/Cogitator-AI/commit/34074b74f695d9ca991aeecaf114bb2336552fb7) - `VercelSandboxWorkspace` also accepts `@vercel/sandbox` 4, next to 3.9 and later. The CLI moves to `ora` 10.
+- Updated dependencies []:
+  - @cogitator-ai/core@0.79.1
+
 ## 0.32.2
 
 ### Patch Changes
