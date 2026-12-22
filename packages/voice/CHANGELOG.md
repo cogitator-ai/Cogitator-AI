@@ -1,5 +1,11 @@
 # @cogitator-ai/voice
 
+## 0.10.17
+
+### Patch Changes
+
+- [#421](https://github.com/cogitator-ai/Cogitator-AI/pull/421) [`36e7fe6`](https://github.com/cogitator-ai/Cogitator-AI/commit/36e7fe68b1e57dead23bee3ecc05d2f735311085) - Raise dependencies to versions without known vulnerabilities: `tar` 8 for unpacking templates in `create-cogitator-app`, `ws` 8.23 in express, koa and voice, and `papaparse` 5.7.1 for CSV files in evals and rag.
+
 ## 0.10.16
 
 ### Patch Changes
