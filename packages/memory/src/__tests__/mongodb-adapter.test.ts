@@ -1,10 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type {
   Collection,
+  CreateIndexesOptions,
   Document,
   Filter,
   FindCursor,
   FindOneAndUpdateOptions,
+  IndexSpecification,
   MongoClient as DriverClient,
   MongoClientOptions,
   WithId,
@@ -22,15 +24,9 @@ type CursorSurface = Pick<
 >;
 type CollectionSurface = Pick<
   Collection<StoredDoc>,
-  | 'createIndex'
-  | 'insertOne'
-  | 'updateOne'
-  | 'updateMany'
-  | 'deleteOne'
-  | 'deleteMany'
-  | 'bulkWrite'
-  | 'replaceOne'
+  'insertOne' | 'updateOne' | 'updateMany' | 'deleteOne' | 'deleteMany' | 'bulkWrite' | 'replaceOne'
 > & {
+  createIndex(indexSpec: IndexSpecification, options?: CreateIndexesOptions): Promise<string>;
   findOne(filter: Filter<StoredDoc>): Promise<WithId<StoredDoc> | null>;
   find(filter: Filter<StoredDoc>, options?: Document): CursorSurface;
   findOneAndUpdate(

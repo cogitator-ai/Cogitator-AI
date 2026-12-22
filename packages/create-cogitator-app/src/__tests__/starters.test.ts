@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -255,6 +256,19 @@ describe('github: templates', () => {
     expect(manifest.name).toBe('bot');
     expect(manifest.dependencies['@cogitator-ai/core']).toMatch(/^\^\d/);
     expect(prepared.rewritten).toEqual(['@cogitator-ai/core']);
+  });
+
+  it('fails on an archive that is cut short instead of keeping part of a template', async () => {
+    const body = await archive((root) => {
+      write(root, 'package.json', '{}');
+      write(root, 'data.txt', randomBytes(64 * 1024).toString('hex'));
+    });
+
+    await expect(
+      downloadTemplate({ owner: 'acme', repo: 'templates' }, join(tempRoot(), 'bot'), {
+        fetch: serve(body.subarray(0, body.length / 2)),
+      })
+    ).rejects.toThrow();
   });
 
   it('goes through the GitHub API with a token, for private repositories', () => {
