@@ -172,7 +172,8 @@ describe('sessions the host runs', () => {
         hostedAdapter({ harness: 'qwen', open: other.open }),
       ],
     });
-    const { bridge, claude } = kit;
+    const { bridge, claude, clock } = kit;
+    clock.advance(Date.now() - clock.now());
     await bridge.createJob(claude.name, { to: 'deepseek', body: 'Draft the parser' });
     await settle(kit);
     await bridge.createJob(claude.name, { to: 'deepseek@demo', body: 'Draft the printer' });
