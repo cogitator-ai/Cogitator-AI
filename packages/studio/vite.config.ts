@@ -18,25 +18,34 @@ function katexWoff2Only(): Plugin {
 export default defineConfig({
   root: 'src/ui',
   base: './',
-  esbuild: { jsx: 'automatic' },
+  oxc: { jsx: { runtime: 'automatic' } },
   plugins: [katexWoff2Only()],
   build: {
     outDir: '../../dist/ui',
     emptyOutDir: true,
     sourcemap: false,
     target: 'es2022',
-    rollupOptions: {
+    rolldownOptions: {
       onwarn: (warning, warn) => {
         if (warning.code !== 'MODULE_LEVEL_DIRECTIVE') warn(warning);
       },
       output: {
-        manualChunks: (id) => {
-          if (!id.includes('node_modules')) return undefined;
-          if (/[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return 'react';
-          if (id.includes('lucide-react')) return 'icons';
-          if (/[\\/]katex[\\/]/.test(id)) return 'math';
-          if (/[\\/](@modelcontextprotocol|zod|@standard-schema)[\\/]/.test(id)) return 'mcp-apps';
-          return 'markdown';
+        codeSplitting: {
+          groups: [
+            {
+              name: 'react',
+              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 5,
+            },
+            { name: 'icons', test: /node_modules[\\/]lucide-react[\\/]/, priority: 4 },
+            { name: 'math', test: /node_modules[\\/]katex[\\/]/, priority: 3 },
+            {
+              name: 'mcp-apps',
+              test: /node_modules[\\/](@modelcontextprotocol|zod|@standard-schema)[\\/]/,
+              priority: 2,
+            },
+            { name: 'markdown', test: /node_modules[\\/]/, priority: 1 },
+          ],
         },
       },
     },
