@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@ag-ui/client": "1.0.3",
+    "@ag-ui/client": "1.0.6",
     "@ai-sdk/provider": "^4.0.21",
     "@agentclientprotocol/sdk": "^2.0.2",
     "@cogitator-ai/a2a": "workspace:*",

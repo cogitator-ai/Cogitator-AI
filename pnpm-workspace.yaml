@@ -23,3 +23,10 @@ overrides:
   # @qdrant/js-client-rest 1.19.0 pins undici 7.29.0, which has known
   # vulnerabilities fixed in 7.29.1. Drop this once the client allows a fixed undici.
   '@qdrant/js-client-rest>undici': ^7.29.1
+  # The newest rehype-katex and micromark-extension-math ask for katex 0.16, which has a known
+  # vulnerability fixed in 0.18.2. The studio bundles all three, so they share its katex.
+  'rehype-katex>katex': ^0.18.2
+  'micromark-extension-math>katex': ^0.18.2
+  # provider-utils 3 belongs to ai 5, which only the tests of @cogitator-ai/ai-sdk use. It asks
+  # for undici 5, which gets no more fixes.
+  '@ai-sdk/provider-utils@3>undici': ^6.29.1
