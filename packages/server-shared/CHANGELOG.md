@@ -1,5 +1,11 @@
 # @cogitator-ai/server-shared
 
+## 0.17.2
+
+### Patch Changes
+
+- [#423](https://github.com/cogitator-ai/Cogitator-AI/pull/423) [`91c763e`](https://github.com/cogitator-ai/Cogitator-AI/commit/91c763e98c1d0a53d41bfa202183cf8dc1e9aa11) - Move to `@ag-ui/core` 1.0.6, which no longer brings its own zod 3, and to KaTeX 0.18 for the formulas in the studio, which fixes a known vulnerability.
+
 ## 0.17.1
 
 ### Patch Changes

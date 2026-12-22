@@ -1,5 +1,12 @@
 # @cogitator-ai/a2a
 
+## 0.12.2
+
+### Patch Changes
+
+- Updated dependencies [[`91c763e`](https://github.com/cogitator-ai/Cogitator-AI/commit/91c763e98c1d0a53d41bfa202183cf8dc1e9aa11)]:
+  - @cogitator-ai/server-shared@0.17.2
+
 ## 0.12.1
 
 ### Patch Changes

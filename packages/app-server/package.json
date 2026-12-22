@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/app-server",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Typed JSON-RPC app-server for Cogitator: threads, turns and reviews over stdio, with a generated client",
   "keywords": [
     "cogitator",
