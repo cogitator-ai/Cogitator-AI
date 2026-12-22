@@ -1,9 +1,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { x as extract } from 'tar';
+import { extract } from 'tar';
 import { CodedError } from './errors.js';
 import { LOCKFILES } from './package-manager.js';
 import { PACKAGE_MANAGERS, type PackageManager } from './spec.js';
@@ -98,27 +96,24 @@ export async function downloadTemplate(
   const files: string[] = [];
   const skipped: string[] = [];
   await mkdir(directory, { recursive: true });
-  await pipeline(
-    Readable.from(archive),
-    extract({
-      cwd: directory,
-      strip: 1 + prefix.length,
-      filter: (path, entry) => {
-        const inside = path.split('/').slice(1);
-        if (!prefix.every((segment, i) => inside[i] === segment)) return false;
-        const relative = inside.slice(prefix.length).join('/');
-        if (!relative) return false;
-        const type = 'type' in entry ? entry.type : entry.isDirectory() ? 'Directory' : 'File';
-        if (type === 'File' || type === 'OldFile' || type === 'ContiguousFile') {
-          files.push(relative);
-          return true;
-        }
-        if (type === 'Directory') return true;
-        skipped.push(relative);
-        return false;
-      },
-    })
-  );
+  await extract({
+    input: archive,
+    cwd: directory,
+    strip: 1 + prefix.length,
+    filter: (path, { type }) => {
+      const inside = path.split('/').slice(1);
+      if (!prefix.every((segment, i) => inside[i] === segment)) return false;
+      const relative = inside.slice(prefix.length).join('/');
+      if (!relative) return false;
+      if (type === 'File' || type === 'OldFile' || type === 'ContiguousFile') {
+        files.push(relative);
+        return true;
+      }
+      if (type === 'Directory') return true;
+      skipped.push(relative);
+      return false;
+    },
+  });
   if (files.length === 0) {
     throw new CodedError(
       'TEMPLATE_EMPTY',
