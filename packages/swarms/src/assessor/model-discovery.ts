@@ -1,3 +1,4 @@
+import { getModel, type ModelInfo } from '@cogitator-ai/models';
 import type {
   DiscoveredModel,
   ModelProvider,
@@ -65,143 +66,39 @@ const KNOWN_CONTEXT_WINDOWS: Record<string, number> = {
   deepseek: 64000,
 };
 
-const CLOUD_MODELS: DiscoveredModel[] = [
-  {
-    id: 'gpt-6-astra',
-    provider: 'openai',
-    displayName: 'GPT-6 Astra',
-    capabilities: {
-      supportsVision: true,
-      supportsTools: true,
-      supportsJson: true,
-      supportsStreaming: true,
-    },
-    pricing: { input: 10, output: 50 },
-    contextWindow: 1050000,
-    isLocal: false,
-    isAvailable: true,
-  },
-  {
-    id: 'gpt-6.1-sol',
-    provider: 'openai',
-    displayName: 'GPT-6.1 Sol',
-    capabilities: {
-      supportsVision: true,
-      supportsTools: true,
-      supportsJson: true,
-      supportsStreaming: true,
-    },
-    pricing: { input: 2, output: 10 },
-    contextWindow: 1050000,
-    isLocal: false,
-    isAvailable: true,
-  },
-  {
-    id: 'gpt-6-luna',
-    provider: 'openai',
-    displayName: 'GPT-6 Luna',
-    capabilities: {
-      supportsVision: true,
-      supportsTools: true,
-      supportsJson: true,
-      supportsStreaming: true,
-    },
-    pricing: { input: 0.1, output: 0.5 },
-    contextWindow: 1050000,
-    isLocal: false,
-    isAvailable: true,
-  },
-  {
-    id: 'claude-opus-5-5',
-    provider: 'anthropic',
-    displayName: 'Claude Opus 5.5',
-    capabilities: {
-      supportsVision: true,
-      supportsTools: true,
-      supportsJson: true,
-      supportsStreaming: true,
-    },
-    pricing: { input: 4, output: 20 },
-    contextWindow: 1000000,
-    isLocal: false,
-    isAvailable: true,
-  },
-  {
-    id: 'claude-sonnet-5-5',
-    provider: 'anthropic',
-    displayName: 'Claude Sonnet 5.5',
-    capabilities: {
-      supportsVision: true,
-      supportsTools: true,
-      supportsJson: true,
-      supportsStreaming: true,
-    },
-    pricing: { input: 2, output: 10 },
-    contextWindow: 1000000,
-    isLocal: false,
-    isAvailable: true,
-  },
-  {
-    id: 'claude-haiku-4-5',
-    provider: 'anthropic',
-    displayName: 'Claude Haiku 4.5',
-    capabilities: {
-      supportsVision: true,
-      supportsTools: true,
-      supportsJson: true,
-      supportsStreaming: true,
-    },
-    pricing: { input: 1, output: 5 },
-    contextWindow: 200000,
-    isLocal: false,
-    isAvailable: true,
-  },
-  {
-    id: 'gemini-3.1-pro-preview',
-    provider: 'google',
-    displayName: 'Gemini 3.1 Pro Preview',
-    capabilities: {
-      supportsVision: true,
-      supportsTools: true,
-      supportsJson: true,
-      supportsStreaming: true,
-    },
-    pricing: { input: 2, output: 12 },
-    contextWindow: 1048576,
-    isLocal: false,
-    isAvailable: true,
-  },
-  {
-    id: 'gemini-3.8-flash',
-    provider: 'google',
-    displayName: 'Gemini 3.8 Flash',
-    capabilities: {
-      supportsVision: true,
-      supportsTools: true,
-      supportsJson: true,
-      supportsStreaming: true,
-    },
-    pricing: { input: 0.75, output: 3.75 },
-    contextWindow: 1048576,
-    isLocal: false,
-    isAvailable: true,
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    provider: 'google',
-    displayName: 'Gemini 3.5 Flash-Lite',
-    capabilities: {
-      supportsVision: true,
-      supportsTools: true,
-      supportsJson: true,
-      supportsStreaming: true,
-    },
-    pricing: { input: 0.3, output: 2.5 },
-    contextWindow: 1048576,
-    isLocal: false,
-    isAvailable: true,
-  },
+/**
+ * The cloud models the assessor offers, the strongest of each provider first. Their prices,
+ * limits and capabilities come from the model registry, which also says which are retired.
+ */
+const CLOUD_MODELS: readonly Pick<DiscoveredModel, 'provider' | 'id'>[] = [
+  { provider: 'openai', id: 'gpt-6.3-astra' },
+  { provider: 'openai', id: 'gpt-6.2-sol' },
+  { provider: 'openai', id: 'gpt-6-luna' },
+  { provider: 'anthropic', id: 'claude-opus-5-6' },
+  { provider: 'anthropic', id: 'claude-sonnet-5-6' },
+  { provider: 'anthropic', id: 'claude-haiku-5-5' },
+  { provider: 'google', id: 'gemini-4-carbon' },
+  { provider: 'google', id: 'gemini-3.8-flash' },
+  { provider: 'google', id: 'gemini-3.5-flash-lite' },
 ];
+
+function toDiscoveredModel(model: ModelInfo, provider: ModelProvider): DiscoveredModel {
+  return {
+    id: model.id,
+    provider,
+    displayName: model.displayName,
+    capabilities: {
+      supportsVision: model.capabilities?.supportsVision,
+      supportsTools: model.capabilities?.supportsTools,
+      supportsJson: model.capabilities?.supportsJson,
+      supportsStreaming: model.capabilities?.supportsStreaming,
+    },
+    pricing: { input: model.pricing.input, output: model.pricing.output },
+    contextWindow: model.contextWindow,
+    isLocal: false,
+    isAvailable: true,
+  };
+}
 
 export class ModelDiscovery {
   private ollamaUrl: string;
@@ -325,9 +222,13 @@ export class ModelDiscovery {
     const providers = filterProviders
       ? new Set(filterProviders.filter((p) => this.enabledProviders.has(p)))
       : this.enabledProviders;
-    return CLOUD_MODELS.filter(
-      (model) => providers.has(model.provider) && (this.canRunModel?.(model) ?? true)
-    );
+    return CLOUD_MODELS.flatMap(({ provider, id }) => {
+      if (!providers.has(provider)) return [];
+      const known = getModel(`${provider}/${id}`);
+      if (!known || known.deprecated) return [];
+      const model = toDiscoveredModel(known, provider);
+      return (this.canRunModel?.(model) ?? true) ? [model] : [];
+    });
   }
 
   async checkOllamaAvailability(): Promise<boolean> {

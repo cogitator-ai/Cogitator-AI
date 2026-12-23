@@ -179,6 +179,9 @@ describe('ModelScorer', () => {
       'claude-sonnet-5-5',
       'claude-fable-5-1',
       'gemini-3.1-pro-preview',
+      'gpt-6.3-astra',
+      'claude-opus-5-6',
+      'gemini-4-carbon',
     ])('should treat %s as an advanced reasoning model', (id) => {
       const model = createMockModel({ id, isLocal: false });
       const result = scorer.score(model, createMockRequirements({ needsReasoning: 'advanced' }));
@@ -191,6 +194,8 @@ describe('ModelScorer', () => {
       'gemini-3.8-flash',
       'gemini-3.5-flash-lite',
       'qwen3:0.6b',
+      'claude-haiku-5-5',
+      'gemini-helium',
     ])('should treat %s as a fast model', (id) => {
       const model = createMockModel({ id, isLocal: false });
       const result = scorer.score(model, createMockRequirements({ needsSpeed: 'fast' }));

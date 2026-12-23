@@ -32,6 +32,8 @@ export {
   shutdownModels,
 } from './registry';
 
+export { modelTraits, type ModelTraits } from './traits';
+
 export { ModelPricer, type PricingOverrides } from './pricer';
 
 export { ModelCache } from './cache';

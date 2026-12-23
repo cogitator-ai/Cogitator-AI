@@ -59,4 +59,30 @@ describe('ModelSelector', () => {
     expect(recommendation?.estimatedCost).toBeGreaterThan(0);
     expect(recommendation?.fallbacks ?? []).not.toContain('mystery-model');
   });
+
+  it('knows a version of a family it has never seen for an advanced model', async () => {
+    models.push({
+      id: 'gpt-9.1-sol',
+      provider: 'openai',
+      displayName: 'GPT-9.1 Sol',
+      pricing: { input: 2, output: 10 },
+      contextWindow: 128_000,
+      capabilities: { supportsTools: true },
+    });
+    const selector = new ModelSelector({ enabled: true, autoSelectModel: true });
+
+    const recommendation = await selector.selectModel({
+      complexity: 'complex',
+      needsToolCalling: true,
+      needsVision: false,
+      needsLongContext: false,
+      needsReasoning: 'advanced',
+      needsSpeed: 'balanced',
+      costSensitivity: 'medium',
+    });
+    models.pop();
+
+    expect(recommendation.modelId).toBe('gpt-9.1-sol');
+    expect(recommendation.reasons).toContain('Strong reasoning capability');
+  });
 });

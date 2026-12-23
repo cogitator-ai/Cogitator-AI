@@ -42,7 +42,7 @@ describe('specFromArgs', () => {
       memory: 'postgres',
       features: ['harness', 'evals', 'rag'],
       provider: 'openai',
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
     });
   });
 
@@ -58,7 +58,7 @@ describe('specFromArgs', () => {
     ]);
     expect(specFromArgs(parseCliArgs(['--preset', 'voice-realtime']), context)).toMatchObject({
       provider: 'openai',
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
     });
   });
 
