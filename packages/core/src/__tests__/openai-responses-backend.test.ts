@@ -235,6 +235,26 @@ describe('OpenAIBackend (Responses API)', () => {
       }
     );
 
+    it('reports the tokens OpenAI wrote to its cache', async () => {
+      const usage = {
+        input_tokens: 2800,
+        output_tokens: 10,
+        total_tokens: 2810,
+        input_tokens_details: { cached_tokens: 0, cache_write_tokens: 2780 },
+        output_tokens_details: { reasoning_tokens: 0 },
+      };
+      mockResponsesCreate.mockResolvedValueOnce(
+        response({ output: [textMessage('Hello!')], usage })
+      );
+
+      const { usage: reported } = await backend.chat({
+        model: 'gpt-6.2-sol',
+        messages: [{ role: 'user', content: 'Hello' }],
+      });
+
+      expect(reported).toMatchObject({ inputTokens: 2800, cacheWriteTokens: 2780 });
+    });
+
     it('marks the end of the stable instructions for the cache of GPT-6.2', async () => {
       mockResponsesCreate.mockResolvedValue(response({ output: [textMessage('Hello!')] }));
       const request = {

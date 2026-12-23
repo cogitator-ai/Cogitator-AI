@@ -483,12 +483,14 @@ function toUsage(usage: ResponseUsage | null | undefined): ChatUsage {
     return { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   }
   const cached = usage.input_tokens_details?.cached_tokens;
+  const written = usage.input_tokens_details?.cache_write_tokens;
   const reasoning = usage.output_tokens_details?.reasoning_tokens;
   return {
     inputTokens: usage.input_tokens,
     outputTokens: usage.output_tokens,
     totalTokens: usage.total_tokens,
     ...(typeof cached === 'number' ? { cachedInputTokens: cached } : {}),
+    ...(written ? { cacheWriteTokens: written } : {}),
     ...(typeof reasoning === 'number' ? { reasoningTokens: reasoning } : {}),
   };
 }
