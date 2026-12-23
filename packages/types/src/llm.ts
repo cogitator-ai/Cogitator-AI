@@ -353,7 +353,7 @@ export interface AzureProviderConfig {
   apiVersion?: string;
   deployment?: string;
   /**
-   * The model the deployments serve, e.g. `gpt-5`, when their names do not say. Reasoning models
+   * The model the deployments serve, e.g. `gpt-6.2-sol`, when their names do not say. Reasoning models
    * (o-series, GPT-5 and later) get no sampling parameters and `max_completion_tokens`.
    */
   model?: string;

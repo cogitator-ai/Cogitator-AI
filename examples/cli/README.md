@@ -47,8 +47,8 @@ cogitator daemon uninstall
 # uses COGITATOR_MODEL, llm.defaultModel from cogitator.yml, or an installed Ollama model
 cogitator run "What is the capital of France?"
 
-cogitator run -m ollama/qwen3:8b "Write a haiku about TypeScript"
-OPENAI_API_KEY=sk-... cogitator run -m openai/gpt-6.1-sol "Explain monads"
+cogitator run -m ollama/qwen3.5:9b "Write a haiku about TypeScript"
+OPENAI_API_KEY=sk-... cogitator run -m openai/gpt-6.2-sol "Explain monads"
 cogitator run --no-stream "Hello"
 ```
 
@@ -88,7 +88,7 @@ cogitator down -v      # stop and delete all data
 
 ```bash
 cogitator models                        # list installed Ollama models
-cogitator models --pull qwen2.5:0.5b    # pull a model
+cogitator models --pull qwen3.5:0.8b    # pull a model
 cogitator models --url http://gpu-box:11434
 ```
 

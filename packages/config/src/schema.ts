@@ -749,7 +749,7 @@ export const DeployOllamaSchema = z.object({
   models: z
     .array(
       z.string().refine(isOllamaModelName, {
-        message: 'Expected an Ollama model name, such as llama3.2 or qwen3:8b',
+        message: 'Expected an Ollama model name, such as gemma4 or qwen3.5:9b',
       })
     )
     .optional(),

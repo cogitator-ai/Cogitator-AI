@@ -40,7 +40,7 @@ export interface CodexAdapterOptions {
   bridgeCommand?: string;
   /** The sandbox of the sessions it starts, `workspace-write` by default */
   sandbox?: CodexSandbox;
-  /** More arguments for `codex exec`, such as `['--model', 'gpt-5']` */
+  /** More arguments for `codex exec`, such as `['--model', 'gpt-6.2-sol']` */
   sessionArgs?: readonly string[];
   /**
    * Where the output of the sessions it starts goes, one file a session, `sessions` in the

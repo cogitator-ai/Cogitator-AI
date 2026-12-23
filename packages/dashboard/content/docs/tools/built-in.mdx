@@ -12,14 +12,14 @@ import { Agent, builtinTools, calculator, fileRead, httpRequest } from '@cogitat
 
 const assistant = new Agent({
   name: 'assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a helpful assistant.',
   tools: [calculator, fileRead, httpRequest],
 });
 
 const everything = new Agent({
   name: 'power-user',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a helpful assistant.',
   tools: builtinTools,
 });
@@ -410,7 +410,7 @@ import { Agent, githubApi } from '@cogitator-ai/core';
 
 const agent = new Agent({
   name: 'github-bot',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   tools: [githubApi],
   instructions: 'You help manage GitHub repositories.',
 });

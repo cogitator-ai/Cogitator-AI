@@ -49,7 +49,7 @@ export interface AgentWireAgent {
   /**
    * Model string, routed like the same agent in-process: a prefix naming a built-in provider,
    * a backend in the receiving Cogitator's `llm.backends` or a registered plugin picks that
-   * provider (e.g. 'openai/gpt-6.1-sol', 'openrouter/deepseek/deepseek-v4-pro'). An agent with an
+   * provider (e.g. 'openai/gpt-6.2-sol', 'openrouter/deepseek/deepseek-v4-pro'). An agent with an
    * explicit `provider` travels as `<provider>/<model>`, so the route stays the same
    */
   model: string;

@@ -55,7 +55,7 @@ const workspace = new LocalWorkspace({ root: './project' });
 
 const agent = new Agent({
   name: 'maintainer',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'You maintain this project.',
   tools: workspaceTools(),
   workspace,

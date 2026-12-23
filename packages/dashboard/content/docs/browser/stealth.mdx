@@ -180,14 +180,14 @@ await session.start();
 
 const agent = new Agent({
   name: 'stealth-scraper',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   tools: browserTools(session),
   instructions: 'Browse websites naturally. Extract the requested data.',
 });
 
 const cogitator = new Cogitator({
   llm: {
-    defaultModel: 'openai/gpt-6.1-sol',
+    defaultModel: 'openai/gpt-6.2-sol',
     providers: { openai: { apiKey: process.env.OPENAI_API_KEY! } },
   },
 });

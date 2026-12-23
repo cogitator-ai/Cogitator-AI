@@ -86,10 +86,10 @@ export const SCENES: StrategyScene[] = [
     description:
       'A supervisor splits the task and hands pieces to workers with the delegate_task tool. Results flow back up to it.',
     nodes: [
-      { id: 'lead', label: 'lead', tag: 'supervisor', sub: 'claude-opus-5-5', x: 50, y: 20 },
-      { id: 'frontend', label: 'frontend', tag: 'worker', sub: 'gemini-3.5-flash', x: 17, y: 76 },
-      { id: 'backend', label: 'backend', tag: 'worker', sub: 'claude-sonnet-5-5', x: 50, y: 76 },
-      { id: 'devops', label: 'devops', tag: 'worker', sub: 'llama3.2', x: 83, y: 76 },
+      { id: 'lead', label: 'lead', tag: 'supervisor', sub: 'claude-opus-5-6', x: 50, y: 20 },
+      { id: 'frontend', label: 'frontend', tag: 'worker', sub: 'gemini-3.8-flash', x: 17, y: 76 },
+      { id: 'backend', label: 'backend', tag: 'worker', sub: 'claude-sonnet-5-6', x: 50, y: 76 },
+      { id: 'devops', label: 'devops', tag: 'worker', sub: 'qwen3.5:4b', x: 83, y: 76 },
     ],
     edges: [
       ['lead', 'frontend'],
@@ -158,9 +158,9 @@ export const SCENES: StrategyScene[] = [
       'Each run goes to the next agent in the rotation. With sticky routing, a returning key lands on the agent that served it first.',
     nodes: [
       { id: 'in', label: 'desk.run()', sub: 'incoming runs', x: 50, y: 18, kind: 'hub' },
-      { id: 'ada', label: 'ada', sub: 'claude-sonnet-5-5', x: 17, y: 74 },
-      { id: 'ben', label: 'ben', sub: 'gpt-5.5', x: 50, y: 74 },
-      { id: 'cy', label: 'cy', sub: 'gemini-3.5-flash', x: 83, y: 74 },
+      { id: 'ada', label: 'ada', sub: 'claude-sonnet-5-6', x: 17, y: 74 },
+      { id: 'ben', label: 'ben', sub: 'gpt-6.2-sol', x: 50, y: 74 },
+      { id: 'cy', label: 'cy', sub: 'gemini-3.8-flash', x: 83, y: 74 },
     ],
     edges: [
       ['in', 'ada'],
@@ -218,13 +218,13 @@ export const SCENES: StrategyScene[] = [
         id: 'security',
         label: 'security',
         tag: 'weight 2',
-        sub: 'claude-opus-5-5',
+        sub: 'claude-opus-5-6',
         x: 18,
         y: 22,
         markSide: 'bottom',
       },
-      { id: 'perf', label: 'perf', sub: 'gpt-5.5', x: 82, y: 22, markSide: 'bottom' },
-      { id: 'product', label: 'product', sub: 'gemini-3.5-flash', x: 50, y: 84, markSide: 'right' },
+      { id: 'perf', label: 'perf', sub: 'gpt-6.2-sol', x: 82, y: 22, markSide: 'bottom' },
+      { id: 'product', label: 'product', sub: 'gemini-3.8-flash', x: 50, y: 84, markSide: 'right' },
       {
         id: 'board',
         label: 'blackboard',
@@ -320,12 +320,12 @@ export const SCENES: StrategyScene[] = [
         id: 'sql-expert',
         label: 'sql-expert',
         tag: 'sql, postgres',
-        sub: 'claude-sonnet-5-5',
+        sub: 'claude-sonnet-5-6',
         x: 17,
         y: 74,
       },
-      { id: 'analyst', label: 'analyst', sub: 'gpt-5.5', x: 50, y: 74 },
-      { id: 'generalist', label: 'generalist', sub: 'llama3.2', x: 83, y: 74 },
+      { id: 'analyst', label: 'analyst', sub: 'gpt-6.2-sol', x: 50, y: 74 },
+      { id: 'generalist', label: 'generalist', sub: 'qwen3.5:4b', x: 83, y: 74 },
     ],
     edges: [
       ['hub', 'sql-expert'],
@@ -399,13 +399,13 @@ export const SCENES: StrategyScene[] = [
     description:
       'Stages run in order and pass their output forward. A gate stage can send the work back to the stage before it.',
     nodes: [
-      { id: 'research', label: 'research', sub: 'gemini-3.5-flash', x: 17, y: 30 },
-      { id: 'draft', label: 'draft', sub: 'claude-sonnet-5-5', x: 50, y: 30 },
+      { id: 'research', label: 'research', sub: 'gemini-3.8-flash', x: 17, y: 30 },
+      { id: 'draft', label: 'draft', sub: 'claude-sonnet-5-6', x: 50, y: 30 },
       {
         id: 'review',
         label: 'review',
         tag: 'gate',
-        sub: 'claude-opus-5-5',
+        sub: 'claude-opus-5-6',
         x: 83,
         y: 30,
         markSide: 'bottom',
@@ -480,16 +480,16 @@ export const SCENES: StrategyScene[] = [
         id: 'advocate',
         label: 'advocate',
         tag: 'advocate',
-        sub: 'claude-sonnet-5-5',
+        sub: 'claude-sonnet-5-6',
         x: 17,
         y: 26,
       },
-      { id: 'critic', label: 'critic', tag: 'critic', sub: 'gpt-5.5', x: 83, y: 26 },
+      { id: 'critic', label: 'critic', tag: 'critic', sub: 'gpt-6.2-sol', x: 83, y: 26 },
       {
         id: 'moderator',
         label: 'moderator',
         tag: 'moderator',
-        sub: 'claude-opus-5-5',
+        sub: 'claude-opus-5-6',
         x: 50,
         y: 80,
         markSide: 'right',
@@ -544,8 +544,8 @@ export const SCENES: StrategyScene[] = [
     description:
       'Agents trade structured offers through negotiation tools while convergence is tracked, until one side accepts or the deadlock rule decides.',
     nodes: [
-      { id: 'buyer', label: 'buyer', sub: 'gpt-5.5', x: 17, y: 30 },
-      { id: 'seller', label: 'seller', sub: 'claude-sonnet-5-5', x: 83, y: 30 },
+      { id: 'buyer', label: 'buyer', sub: 'gpt-6.2-sol', x: 17, y: 30 },
+      { id: 'seller', label: 'seller', sub: 'claude-sonnet-5-6', x: 83, y: 30 },
       {
         id: 'board',
         label: 'blackboard',

@@ -23,7 +23,7 @@ const createInvoice = tool({
 
 const agent = new Agent({
   name: 'back-office',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You run the back office.',
   tools: [lookupCustomer, createInvoice, refundOrder, exportLedger],
 });

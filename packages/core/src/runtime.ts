@@ -751,7 +751,7 @@ function isEmptyAnswer(response: ChatResponse): boolean {
  *
  * const agent = new Agent({
  *   name: 'assistant',
- *   model: 'anthropic/claude-sonnet-5-5',
+ *   model: 'anthropic/claude-sonnet-5-6',
  *   instructions: 'You are a helpful assistant.',
  * });
  *
@@ -7525,9 +7525,9 @@ export class Cogitator implements ToolInvoker {
   /**
    * The model string a call to `modelString` is priced by: the provider it routes to, by the
    * name it is registered under (`llm.backends`, a plugin, a built-in provider), and the model,
-   * so a bare `llama3.3` on Ollama is `ollama/llama3.3` and a backend of your own registered as
+   * so a bare `qwen3.8` on Ollama is `ollama/qwen3.8` and a backend of your own registered as
    * `vllm` prices as `vllm/...` whatever provider name it reports. A model on an Ollama or vLLM
-   * backend registered under a name of your own (`gpu2/llama3.3`) is free like `ollama/...`.
+   * backend registered under a name of your own (`gpu2/qwen3.8`) is free like `ollama/...`.
    */
   pricedModel(modelString: string, explicitProvider?: string): string {
     const { provider, model } = this.resolveRoute(modelString, explicitProvider);

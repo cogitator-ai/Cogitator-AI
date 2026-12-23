@@ -23,7 +23,7 @@ const workspace = new E2BWorkspace({ root: 'project', template: 'base' });
 
 const coder = new Agent({
   name: 'coder',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'You work on the project in your workspace. Run the tests before you finish.',
   tools: workspaceTools(),
   workspace,

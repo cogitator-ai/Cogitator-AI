@@ -19,7 +19,7 @@ import { SelfModifyingAgent } from '@cogitator-ai/self-modifying';
 const llm = new OllamaBackend({ baseUrl: 'http://localhost:11434' });
 const agent = new Agent({
   name: 'adaptive-assistant',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'Solve problems adaptively.',
 });
 
@@ -119,8 +119,8 @@ const selfModifying = new SelfModifyingAgent({
 ```typescript
 import { GapAnalyzer, ToolGenerator } from '@cogitator-ai/self-modifying';
 
-const gapAnalyzer = new GapAnalyzer({ llm, config: toolGenConfig, model: 'llama3.2' });
-const toolGenerator = new ToolGenerator({ llm, config: toolGenConfig, model: 'llama3.2' });
+const gapAnalyzer = new GapAnalyzer({ llm, config: toolGenConfig, model: 'qwen3.5:4b' });
+const toolGenerator = new ToolGenerator({ llm, config: toolGenConfig, model: 'qwen3.5:4b' });
 
 // Analyze what's missing
 const analysis = await gapAnalyzer.analyze(
@@ -284,7 +284,7 @@ import { MetaReasoner } from '@cogitator-ai/self-modifying';
 
 const metaReasoner = new MetaReasoner({
   llm,
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   config: metaReasoningConfig,
 });
 
@@ -371,16 +371,16 @@ import { ParameterOptimizer } from '@cogitator-ai/self-modifying';
 
 const optimizer = new ParameterOptimizer({
   llm,
-  model: 'llama3.2',
+  model: 'qwen3.5:4b',
   config: evolutionConfig,
   baseConfig: {
-    model: 'llama3.2',
+    model: 'qwen3.5:4b',
     temperature: 0.7,
     maxTokens: 4096,
     toolStrategy: 'sequential',
     reflectionDepth: 0,
   },
-  availableModels: ['llama3.2', 'qwen3:8b'],
+  availableModels: ['qwen3.5:4b', 'qwen3.5:9b'],
 });
 
 // Optimize for a task
@@ -408,7 +408,7 @@ import { CapabilityAnalyzer } from '@cogitator-ai/self-modifying';
 const analyzer = new CapabilityAnalyzer({
   llm,
   enableLLMAnalysis: true,
-  model: 'llama3.2',
+  model: 'qwen3.5:4b',
 });
 
 const profile = await analyzer.analyzeTask('Build a REST API with authentication');
@@ -603,7 +603,7 @@ Adapter that normalizes LLM backend calls — uses `complete()` if available, fa
 import { llmChat } from '@cogitator-ai/self-modifying';
 
 const response = await llmChat(llm, [{ role: 'user', content: 'Analyze this data' }], {
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
 });
 ```
 
@@ -741,7 +741,7 @@ import type {
 ```typescript
 const analyst = new Agent({
   name: 'data-analyst',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'Analyze data and create visualizations.',
   tools: [readFile],
 });
@@ -780,7 +780,7 @@ console.log(
 ```typescript
 const solver = new Agent({
   name: 'problem-solver',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'Find creative solutions to complex problems.',
 });
 
@@ -815,7 +815,7 @@ console.log('Final config:', result.finalConfig); // temperature, toolStrategy, 
 ```typescript
 const coder = new Agent({
   name: 'code-generator',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'Generate safe, tested code.',
 });
 

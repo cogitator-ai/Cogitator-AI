@@ -54,7 +54,7 @@ const tools = await client.getTools();
 
 const agent = new Agent({
   name: 'File Agent',
-  model: 'ollama/llama3.1:8b',
+  model: 'ollama/qwen3.5:9b',
   instructions: 'You can read and write files.',
   tools,
 });
@@ -376,7 +376,7 @@ const { tools, client, cleanup } = await connectMCPServer({
 
 const agent = new Agent({
   name: 'files',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'You manage files.',
   tools,
 });
@@ -1293,7 +1293,7 @@ const gitTools = await wrapMCPTools(gitClient, { namePrefix: 'git_' });
 
 const agent = new Agent({
   name: 'Dev Assistant',
-  model: 'ollama/llama3.1:8b',
+  model: 'ollama/qwen3.5:9b',
   instructions: 'You can manage files and git repositories.',
   tools: [...fsTools, ...gitTools],
 });

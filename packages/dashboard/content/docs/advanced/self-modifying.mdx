@@ -23,7 +23,7 @@ const llm = createLLMBackend('openai', {
 
 const agent = new Agent({
   name: 'adaptive-assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Solve problems adaptively.',
 });
 
@@ -104,8 +104,8 @@ const selfModifying = new SelfModifyingAgent({
 ```typescript
 import { GapAnalyzer, ToolGenerator } from '@cogitator-ai/self-modifying';
 
-const gapAnalyzer = new GapAnalyzer({ llm, config: toolGenConfig, model: 'gpt-6.1-sol' });
-const toolGenerator = new ToolGenerator({ llm, config: toolGenConfig, model: 'gpt-6.1-sol' });
+const gapAnalyzer = new GapAnalyzer({ llm, config: toolGenConfig, model: 'gpt-6.2-sol' });
+const toolGenerator = new ToolGenerator({ llm, config: toolGenConfig, model: 'gpt-6.2-sol' });
 
 const analysis = await gapAnalyzer.analyze(
   'Calculate compound interest over 10 years',
@@ -191,7 +191,7 @@ Inside `SelfModifyingAgent`, meta-reasoning only intervenes when a step is incom
 ```typescript
 import { MetaReasoner } from '@cogitator-ai/self-modifying';
 
-const metaReasoner = new MetaReasoner({ llm, model: 'gpt-6.1-sol', config: metaReasoningConfig });
+const metaReasoner = new MetaReasoner({ llm, model: 'gpt-6.2-sol', config: metaReasoningConfig });
 
 const modeConfig = metaReasoner.initializeRun(runId);
 
@@ -236,16 +236,16 @@ import { ParameterOptimizer } from '@cogitator-ai/self-modifying';
 
 const optimizer = new ParameterOptimizer({
   llm,
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   config: evolutionConfig,
   baseConfig: {
-    model: 'gpt-6.1-sol',
+    model: 'gpt-6.2-sol',
     temperature: 0.7,
     maxTokens: 4096,
     toolStrategy: 'sequential',
     reflectionDepth: 0,
   },
-  availableModels: ['gpt-6.1-sol', 'gpt-6-luna'],
+  availableModels: ['gpt-6.2-sol', 'gpt-6-luna'],
 });
 
 const result = await optimizer.optimize('Complex reasoning task');
@@ -266,7 +266,7 @@ await optimizer.recordOutcome(result.candidate!.id, result.taskProfile, {
 ```typescript
 import { CapabilityAnalyzer } from '@cogitator-ai/self-modifying';
 
-const analyzer = new CapabilityAnalyzer({ llm, enableLLMAnalysis: true, model: 'gpt-6.1-sol' });
+const analyzer = new CapabilityAnalyzer({ llm, enableLLMAnalysis: true, model: 'gpt-6.2-sol' });
 
 const profile = await analyzer.analyzeTask('Build a REST API with authentication');
 
@@ -381,6 +381,6 @@ Normalizes LLM backend calls — uses `complete()` if available, falls back to `
 import { llmChat } from '@cogitator-ai/self-modifying';
 
 const response = await llmChat(llm, [{ role: 'user', content: 'Analyze this data' }], {
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
 });
 ```

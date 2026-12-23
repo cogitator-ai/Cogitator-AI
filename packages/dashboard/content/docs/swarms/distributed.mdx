@@ -35,7 +35,7 @@ The orchestrator node runs the strategy and dispatches agent jobs to a Redis que
 import { Cogitator, Agent } from '@cogitator-ai/core';
 import { swarm } from '@cogitator-ai/swarms';
 
-const model = 'ollama/llama3.2';
+const model = 'ollama/qwen3.5:4b';
 
 const team = swarm('distributed-team')
   .strategy('pipeline')
@@ -260,7 +260,7 @@ const worker = new DistributedSwarmWorker(
     keyPrefix: 'swarm', // must match distributed.redis.keyPrefix
     queue: 'swarm-agent-jobs', // must match distributed.queue
     concurrency: 4,
-    cogitator: new Cogitator({ llm: { defaultModel: 'ollama/llama3.2' } }),
+    cogitator: new Cogitator({ llm: { defaultModel: 'ollama/qwen3.5:4b' } }),
     tools: [searchTool, calculatorTool],
   },
   {

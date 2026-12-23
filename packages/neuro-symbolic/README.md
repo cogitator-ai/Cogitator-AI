@@ -460,7 +460,7 @@ nsTools.instance.loadLogicProgram(`
 
 const agent = new Agent({
   name: 'reasoning-agent',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   tools: nsTools.all,
   instructions:
     'Use query_logic for Prolog queries, solve_constraints for SAT/SMT problems and validate_plan to verify action sequences.',

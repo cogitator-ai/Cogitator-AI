@@ -56,7 +56,7 @@ function inProcessTransport(): AppServerClientTransport {
 async function main() {
   header('App-server client');
   const transport = process.argv.includes('--spawn')
-    ? spawnedTransport(process.env.COGITATOR_MODEL ?? 'ollama/qwen3:8b')
+    ? spawnedTransport(process.env.COGITATOR_MODEL ?? 'ollama/qwen3.5:9b')
     : inProcessTransport();
   const client = new AppServerClient(transport);
 

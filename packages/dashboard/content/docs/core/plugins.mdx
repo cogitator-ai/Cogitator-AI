@@ -14,7 +14,7 @@ import { Cogitator, Agent } from '@cogitator-ai/core';
 import { experimental_mcpConnector } from '@cogitator-ai/mcp';
 
 const cog = new Cogitator({
-  llm: { defaultModel: 'ollama/qwen3:8b' },
+  llm: { defaultModel: 'ollama/qwen3.5:9b' },
   experimental_plugins: {
     dirs: ['./plugins/deploy-tools'],
     mcp: experimental_mcpConnector(),

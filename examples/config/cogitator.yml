@@ -1,6 +1,6 @@
 llm:
   defaultProvider: ollama
-  defaultModel: ollama/llama3.2
+  defaultModel: ollama/qwen3.5:4b
   providers:
     ollama:
       baseUrl: http://localhost:11434

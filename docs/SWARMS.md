@@ -63,7 +63,7 @@ const devTeam = new Swarm(cog, {
 
   supervisor: new Agent({
     name: 'tech-lead',
-    model: 'openai/gpt-5.5',
+    model: 'openai/gpt-6.2-sol',
     instructions: `You are a tech lead managing a development team.
                    Break down tasks and delegate to appropriate team members.
                    Coordinate their work and ensure quality.`,
@@ -72,19 +72,19 @@ const devTeam = new Swarm(cog, {
   workers: [
     new Agent({
       name: 'frontend-dev',
-      model: 'anthropic/claude-sonnet-5-5',
+      model: 'anthropic/claude-sonnet-5-6',
       instructions: 'You are a frontend developer. Build React/Vue components.',
       tools: [fileWrite, npmRun],
     }),
     new Agent({
       name: 'backend-dev',
-      model: 'anthropic/claude-sonnet-5-5',
+      model: 'anthropic/claude-sonnet-5-6',
       instructions: 'You are a backend developer. Build APIs and services.',
       tools: [fileWrite, databaseTool],
     }),
     new Agent({
       name: 'qa-engineer',
-      model: 'openai/gpt-5.5',
+      model: 'openai/gpt-6.2-sol',
       instructions: 'You are a QA engineer. Write and run tests.',
       tools: [fileWrite, testRunner],
     }),
@@ -303,7 +303,7 @@ const debateSwarm = new Swarm(cog, {
 
   moderator: new Agent({
     name: 'moderator',
-    model: 'openai/gpt-5.5',
+    model: 'openai/gpt-6.2-sol',
     instructions: 'Synthesize arguments from both sides and make a balanced recommendation.',
   }),
 
@@ -781,7 +781,7 @@ console.log(mySwarm.getLastAssessment()?.totalEstimatedCost);
 
 `mode: 'rules'` (default) analyzes the task with keyword rules. With `'ai'` the assessor model analyzes the task; `'hybrid'` takes the model's analysis plus every hard requirement (vision, tool calling, long context) the rules detect. Both fall back to the rules with a warning in `warnings` when the model cannot run. `assessorModel` picks that model (default: the Cogitator's `llm.defaultModel`). Inside a Swarm only cloud models whose provider the Cogitator can route (its backend, e.g. API key, is configured) are offered.
 
-Other `AssessorConfig` options: `minCapabilityMatch`, `ollamaUrl`, `enabledProviders`, `cacheAssessments`, `cacheTTL`. Assigned models are provider-qualified (e.g. `ollama/llama3.2:3b`). Unlocked agents are replaced by clones running the assigned model; locked agents keep theirs. `dryRun()` throws when no assessor is configured, and `getLastAssessment()` is only set by `run()`.
+Other `AssessorConfig` options: `minCapabilityMatch`, `ollamaUrl`, `enabledProviders`, `cacheAssessments`, `cacheTTL`. Assigned models are provider-qualified (e.g. `ollama/qwen3.5:4b`). Unlocked agents are replaced by clones running the assigned model; locked agents keep theirs. `dryRun()` throws when no assessor is configured, and `getLastAssessment()` is only set by `run()`.
 
 ---
 

@@ -777,7 +777,7 @@ import { Cogitator, Agent } from '@cogitator-ai/core';
 import { unwrap } from '@cogitator-ai/memory';
 
 const cog = new Cogitator({
-  llm: { defaultModel: 'openai/gpt-5.5' },
+  llm: { defaultModel: 'openai/gpt-6.2-sol' },
   memory: {
     adapter: 'postgres',
     postgres: { connectionString: process.env.DATABASE_URL! },

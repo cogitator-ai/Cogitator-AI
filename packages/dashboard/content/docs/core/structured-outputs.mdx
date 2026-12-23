@@ -13,7 +13,7 @@ import { z } from 'zod';
 
 const agent = new Agent({
   name: 'extractor',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Extract structured data from the given text.',
   responseFormat: {
     type: 'json_schema',
@@ -39,7 +39,7 @@ The LLM is instructed to return valid JSON, but without a specific schema. Usefu
 ```typescript
 const agent = new Agent({
   name: 'json-agent',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Respond with a JSON object containing your analysis.',
   responseFormat: { type: 'json' },
 });
@@ -68,7 +68,7 @@ const sentimentSchema = z.object({
 
 const agent = new Agent({
   name: 'sentiment-analyzer',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Analyze the sentiment and extract entities from the input text.',
   responseFormat: {
     type: 'json_schema',
@@ -208,7 +208,7 @@ const classifier = new Agent({
 ```typescript
 const extractor = new Agent({
   name: 'extractor',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'Extract all contact information from the given text.',
   responseFormat: {
     type: 'json_schema',

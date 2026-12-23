@@ -317,7 +317,7 @@ const cogitator = new Cogitator({
 
 const agent = new Agent({
   name: 'my-agent',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: '...',
   maxIterations: 10, // default 10
   maxTokens: 4096, // output token limit per LLM call

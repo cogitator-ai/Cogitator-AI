@@ -50,7 +50,7 @@ const { tools: github } = await connectMCPServer({
 const triage = new Agent({
   name: 'triage',
   description: 'Labels new GitHub issues and drafts a first reply.',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'Read the issue, label it and draft a reply.',
   tools: github,
 });
@@ -115,7 +115,7 @@ const session = new BrowserSession({ headless: true, stealth: true });
 
 const scout = new Agent({
   name: 'price-scout',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Find the product page and extract its price and stock.',
   tools: browserTools(session, { modules: ['navigation', 'interaction', 'extraction'] }),
 });
@@ -133,7 +133,7 @@ const comparison = new EvalComparison({
     challenger: { agent: supportV2, cogitator: cog },
   },
   metrics: [contains(), faithfulness()],
-  judge: { model: 'openai/gpt-5.5', temperature: 0 },
+  judge: { model: 'openai/gpt-6.2-sol', temperature: 0 },
 });
 
 const { summary } = await comparison.run();

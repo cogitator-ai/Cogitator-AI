@@ -349,7 +349,7 @@ console.log('gemini-3.8-flash window:', limits.getModelContextLimit('google:gemi
       file: 'model-registry.ts',
       code: `import { getModel, getModelRegistry, getPrice, initializeModels, listModels, shutdownModels } from '@cogitator-ai/models';
 
-const claude = getModel('claude-sonnet-5-5');
+const claude = getModel('claude-sonnet-5-6');
 console.log(\`\${claude?.displayName}: \${claude?.contextWindow} tokens, $\${claude?.pricing.input}/M input\`);
 
 const price = getPrice('gpt-6-luna');
@@ -370,7 +370,7 @@ for (const model of cheapToolModels.slice(0, 5)) {
 const visionModels = listModels({ supportsVision: true, minContextWindow: 200_000, excludeDeprecated: true });
 console.log(\`Vision models with 200k+ context: \${visionModels.length}, for example\`, visionModels.slice(0, 5).map((model) => model.id).join(', '));
 
-console.log('Priced offline:', getPrice('deepseek/deepseek-chat'));
+console.log('Priced offline:', getPrice('deepseek/deepseek-flash'));
 
 await initializeModels();
 console.log('Models after initializeModels():', getModelRegistry().getModelCount());
@@ -454,7 +454,7 @@ const routeTicket = decisionTool(cog, {
 
 const support = new Agent({
   name: 'support-lead',
-  model: 'openrouter/anthropic/claude-sonnet-5.5',
+  model: 'openrouter/anthropic/claude-sonnet-5.6',
   instructions: 'Route each message with route_ticket, then say in one sentence which team takes it and why.',
   tools: [routeTicket],
 });
@@ -520,7 +520,7 @@ const readLog = tool({
 
 const agent = new Agent({
   name: 'support',
-  model: 'ollama/qwen2.5:0.5b',
+  model: 'ollama/qwen3.5:0.8b',
   instructions: 'Use your tools before you answer.',
   tools: [lookupOrder, readLog],
 });
@@ -533,7 +533,7 @@ console.log(result.output);
 
 await cog.close();`,
       install: 'pnpm add @cogitator-ai/core zod',
-      setup: 'ollama pull qwen2.5:0.5b',
+      setup: 'ollama pull qwen3.5:0.8b',
       env: [],
       run: 'npx tsx tool-results.ts',
       repoRun: 'npx tsx examples/core/18-tool-contract.ts',
@@ -573,7 +573,7 @@ const cog = new Cogitator({
 const agent = new Agent({
   name: 'support',
   model: 'ollama/retired-model:7b',
-  fallbackModels: ['ollama/qwen2.5:0.5b'],
+  fallbackModels: ['ollama/qwen3.5:0.8b'],
   instructions: 'Answer in one short sentence.',
 });
 
@@ -585,7 +585,7 @@ console.log(result.modelUsed, result.output);
 
 await cog.close();`,
       install: 'pnpm add @cogitator-ai/core',
-      setup: 'ollama pull qwen2.5:0.5b',
+      setup: 'ollama pull qwen3.5:0.8b',
       env: [],
       run: 'npx tsx model-fallback.ts',
       repoRun: 'npx tsx examples/core/19-model-fallback.ts',
@@ -633,7 +633,7 @@ const listOrders = tool({
 
 const agent = new Agent<ShopDeps>({
   name: 'shop',
-  model: 'ollama/qwen2.5:0.5b',
+  model: 'ollama/qwen3.5:0.8b',
   instructions: 'You do not know any order until you call list_orders. Call it before every answer.',
   tools: [listOrders],
 });
@@ -651,7 +651,7 @@ for (const userId of ['alice', 'bob']) {
 
 await cog.close();`,
       install: 'pnpm add @cogitator-ai/core zod',
-      setup: 'ollama pull qwen2.5:0.5b',
+      setup: 'ollama pull qwen3.5:0.8b',
       env: [],
       run: 'npx tsx tool-deps.ts',
       repoRun: 'npx tsx examples/core/20-tool-deps.ts',
@@ -686,7 +686,7 @@ await cog.close();`,
 
 const agent = new Agent({
   name: 'release-manager',
-  model: 'ollama/qwen2.5:0.5b',
+  model: 'ollama/qwen3.5:0.8b',
   instructions: 'You prepare releases. Activate the matching skill before you work on a task.',
   skills: [new SkillRegistry({ dirs: ['./skills'] })],
   todos: true,
@@ -703,7 +703,7 @@ console.log(result.output);
 console.log(result.todos);
 await cog.close();`,
       install: 'pnpm add @cogitator-ai/core',
-      setup: 'ollama pull qwen2.5:0.5b',
+      setup: 'ollama pull qwen3.5:0.8b',
       env: [],
       run: 'npx tsx agent-skills.ts',
       repoRun: 'npx tsx examples/core/23-skills-and-todos.ts',

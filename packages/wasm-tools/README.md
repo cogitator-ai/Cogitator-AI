@@ -66,7 +66,7 @@ import { Cogitator, Agent } from '@cogitator-ai/core';
 
 const agent = new Agent({
   name: 'utility-assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Use your tools for calculations and data transformations.',
   tools: [
     createCalcTool(),
@@ -123,7 +123,7 @@ const hashTool = defineWasmTool({
 
 const agent = new Agent({
   name: 'hasher',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Hash text on request.',
   tools: [hashTool],
 });
@@ -153,7 +153,7 @@ const calcTool = await manager.load('./plugins/calc.wasm');
 // Get all tools for agent
 const agent = new Agent({
   name: 'wasm-agent',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Use the loaded tools.',
   tools: manager.getTools(),
 });

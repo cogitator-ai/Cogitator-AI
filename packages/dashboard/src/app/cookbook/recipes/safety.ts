@@ -190,7 +190,7 @@ const noEmails: RunMiddleware = {
 const cog = new Cogitator({ middleware: [normalizeIds] });
 const agent = new Agent({
   name: 'orders',
-  model: 'ollama/qwen2.5:0.5b',
+  model: 'ollama/qwen3.5:0.8b',
   instructions: 'You help with orders. Answer in one sentence.',
   tools: [orderStatus],
   middleware: [refundGuard, noEmails],
@@ -210,7 +210,7 @@ try {
 
 await cog.close();`,
       install: 'pnpm add @cogitator-ai/core zod',
-      setup: 'ollama pull qwen2.5:0.5b',
+      setup: 'ollama pull qwen3.5:0.8b',
       env: [],
       run: 'npx tsx run-middleware.ts',
       repoRun: 'npx tsx examples/core/21-run-middleware.ts',
@@ -258,7 +258,7 @@ const cog = new Cogitator({
 
 const coder = new Agent({
   name: 'coder',
-  model: 'ollama/qwen2.5:7b',
+  model: 'ollama/qwen3.5:9b',
   instructions: 'You fix bugs. In plan mode, present your plan with exit_plan_mode first.',
   tools: workspaceTools(),
   workspace,
@@ -288,7 +288,7 @@ if (plan) {
 await workspace.dispose();
 await cog.close();`,
       install: 'pnpm add @cogitator-ai/core',
-      setup: 'ollama pull qwen2.5:7b',
+      setup: 'ollama pull qwen3.5:9b',
       env: [],
       run: 'npx tsx permissions.ts',
       repoRun: 'npx tsx examples/core/26-permissions.ts',
@@ -358,7 +358,7 @@ router.recordCost({
   runId: 'run-1',
 });
 router.recordCost({
-  model: 'claude-sonnet-5-5',
+  model: 'claude-sonnet-5-6',
   agentId: 'coder',
   inputTokens: 3000,
   outputTokens: 1500,

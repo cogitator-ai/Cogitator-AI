@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createCogitator, header, section } from '../_shared/setup.js';
 import { createHarnessAgent } from '@cogitator-ai/core';
 
-const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b'}`;
+const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen3.5:0.8b'}`;
 
 async function main() {
   header('29 - Harness agent: a coding agent in one call');

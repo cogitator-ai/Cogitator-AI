@@ -29,7 +29,7 @@ const cog = new Cogitator({
 });
 const coder = new Agent({
   name: 'coder',
-  model: 'ollama/qwen3:8b',
+  model: 'ollama/qwen3.5:9b',
   instructions: 'You edit the project.',
   tools: workspaceTools(),
   workspace,

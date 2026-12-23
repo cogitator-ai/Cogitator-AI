@@ -246,7 +246,7 @@ const [issues, weather] = createIssueTools();
 await weather.execute({ city: 'Tokyo', units: 'celsius' }, context); // typed parameters
 const agent = new Agent({
   name: 'ops',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: '...',
   tools: createIssueTools(),
 });
@@ -292,7 +292,7 @@ Use them directly:
 ```typescript
 const agent = new Agent({
   name: 'file-assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You help users manage files.',
   tools: [fileRead, fileWrite, fileList, fileDelete],
 });

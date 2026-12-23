@@ -11,7 +11,7 @@ import {
   workspaceTools,
 } from '@cogitator-ai/core';
 
-const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b'}`;
+const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen3.5:0.8b'}`;
 
 async function main() {
   header('26 - Permissions: rules, modes, an audit log and session budgets');

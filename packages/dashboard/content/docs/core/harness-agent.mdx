@@ -12,7 +12,7 @@ import { Cogitator, createHarnessAgent } from '@cogitator-ai/core';
 
 const harness = createHarnessAgent({ preset: 'coding', workspace: './my-app' });
 const cog = new Cogitator(
-  harness.mergeConfig({ llm: { defaultModel: 'anthropic/claude-sonnet-5-5' } })
+  harness.mergeConfig({ llm: { defaultModel: 'anthropic/claude-sonnet-5-6' } })
 );
 
 const result = await cog.run(harness.agent, {
@@ -60,7 +60,7 @@ Every row of the table is an option. `false` turns a piece off, also in the conf
 const harness = createHarnessAgent({
   preset: 'coding',
   name: 'fixer',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You fix bugs in this repository. Keep diffs small.',
   workspace: new DockerWorkspace({
     host: new LocalWorkspace({ root: './repo' }),
@@ -74,7 +74,7 @@ const harness = createHarnessAgent({
   toolResults: { maxLength: 20_000 },
   parallelToolCalls: 4,
   timeouts: { toolMs: 120_000 },
-  agent: { temperature: 0.2, fallbackModels: ['anthropic/claude-sonnet-5-5'] },
+  agent: { temperature: 0.2, fallbackModels: ['anthropic/claude-sonnet-5-6'] },
 });
 ```
 

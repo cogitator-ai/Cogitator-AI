@@ -50,7 +50,7 @@ const cogitator = new Cogitator();
 const agent = new Agent({
   name: 'researcher',
   description: 'Research agent',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a research assistant.',
 });
 
@@ -174,7 +174,7 @@ const remoteTool = client.asToolFromCard(card);
 
 const orchestrator = new Agent({
   name: 'orchestrator',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Use the researcher for information gathering.',
   tools: [remoteTool],
 });

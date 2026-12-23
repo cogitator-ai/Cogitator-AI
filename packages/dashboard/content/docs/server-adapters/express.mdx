@@ -23,7 +23,7 @@ const app = express();
 
 const cogitator = new Cogitator({
   llm: {
-    defaultModel: 'openai/gpt-6.1-sol',
+    defaultModel: 'openai/gpt-6.2-sol',
     providers: {
       openai: { apiKey: process.env.OPENAI_API_KEY! },
     },
@@ -40,7 +40,7 @@ const search = tool({
 const assistant = new Agent({
   name: 'assistant',
   description: 'Assistant with web search',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a helpful assistant with web search capabilities.',
   tools: [search],
 });

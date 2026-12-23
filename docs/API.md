@@ -480,7 +480,7 @@ interface AgentConfig<TDeps = unknown> {
   description?: string;
   instructions: string;
 
-  // 'provider/model', e.g. 'openai/gpt-5.5', 'anthropic/claude-sonnet-5-5', 'ollama/llama3.2'.
+  // 'provider/model', e.g. 'openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-6', 'ollama/qwen3.5:4b'.
   // Falls back to llm.defaultModel of the Cogitator that runs the agent.
   model?: string;
   // Explicit provider override (useful for OpenRouter and similar proxies)
@@ -1424,7 +1424,7 @@ import { createOpenAIServer } from '@cogitator-ai/openai-compat';
 const server = createOpenAIServer(cog, {
   port: 8080,
   apiKeys: [process.env.OPENAI_COMPAT_KEY ?? ''],
-  defaultModel: 'openai/gpt-5.5',
+  defaultModel: 'openai/gpt-6.2-sol',
 });
 await server.start();
 ```

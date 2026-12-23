@@ -606,7 +606,7 @@ await cogitator.close();`,
   "agent_servers": {
     "Cogitator": {
       "command": "npx",
-      "args": ["-y", "@cogitator-ai/cli", "acp", "-m", "ollama/qwen3:8b"]
+      "args": ["-y", "@cogitator-ai/cli", "acp", "-m", "ollama/qwen3.5:9b"]
     }
   }
 }`,

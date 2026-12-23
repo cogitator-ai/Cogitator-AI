@@ -394,7 +394,7 @@ import {
 
 const target: BackendConformanceTarget = {
   name: 'MyCustomBackend',
-  model: 'gpt-4o',
+  model: 'gpt-6.2-sol',
   wire: openAIChatWire,
   createBackend: (url) => new MyCustomBackend({ baseUrl: url }),
 };

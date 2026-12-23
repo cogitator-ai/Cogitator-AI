@@ -9,7 +9,7 @@ import { Agent, Cogitator, calculator } from '@cogitator-ai/core';
 
 export const cogitator = new Cogitator({
   llm: {
-    defaultModel: 'anthropic/claude-sonnet-5-5',
+    defaultModel: 'anthropic/claude-sonnet-5-6',
     providers: { anthropic: { apiKey: process.env.ANTHROPIC_API_KEY! } },
   },
   memory: { adapter: 'memory' },

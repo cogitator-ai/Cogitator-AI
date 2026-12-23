@@ -254,7 +254,7 @@ const suite = new EvalSuite({
       prompt: 'Rate how technically accurate the response is for a software engineering audience.',
     }),
   ],
-  judge: { model: 'openai/gpt-6.1-sol', temperature: 0, cogitator: cog },
+  judge: { model: 'openai/gpt-6.2-sol', temperature: 0, cogitator: cog },
 });
 ```
 
@@ -299,7 +299,7 @@ Every judge prompt keeps the untrusted values of a case (input, response, expect
 
 ```typescript
 const calibration = await calibrateJudge(correctness, labelled, {
-  judge: { model: 'openai/gpt-6.1-sol', cogitator: cog },
+  judge: { model: 'openai/gpt-6.2-sol', cogitator: cog },
 });
 console.log(calibration.spearman, calibration.kappa);
 ```
@@ -555,7 +555,7 @@ const comparison = new EvalComparison({
   dataset,
   targets: { baseline, challenger },
   metrics: [exactMatch()],
-  judge: { model: 'openai/gpt-6.1-sol', cogitator: cog },
+  judge: { model: 'openai/gpt-6.2-sol', cogitator: cog },
   pairwise: { criteria: 'Which answer is more accurate.' },
   test: 'wilcoxon',
   alpha: 0.05,
@@ -686,8 +686,8 @@ import { experimental_runPluginEvals } from '@cogitator-ai/evals';
 
 const { result, reportFile } = await experimental_runPluginEvals({
   target: './my-plugin',
-  llm: { defaultModel: 'anthropic/claude-sonnet-5-5' },
-  judgeModel: 'anthropic/claude-haiku-4-5',
+  llm: { defaultModel: 'anthropic/claude-sonnet-5-6' },
+  judgeModel: 'anthropic/claude-haiku-5-5',
   threshold: 0.8,
   maxCostUsd: 5,
 });
@@ -775,7 +775,7 @@ const suite = new EvalBuilder()
   .withTarget({ fn: async (input) => myModel(input) })
   .withMetrics([exactMatch(), contains(), faithfulness()])
   .withStatisticalMetrics([latency()])
-  .withJudge({ model: 'openai/gpt-6.1-sol', temperature: 0, cogitator: cog })
+  .withJudge({ model: 'openai/gpt-6.2-sol', temperature: 0, cogitator: cog })
   .withAssertions([threshold('exactMatch', 0.85), noRegression('./baseline.json')])
   .withConcurrency(10)
   .withTimeout(60_000)

@@ -682,7 +682,7 @@ await sessions.compact(session.id, {
   strategy: 'summary',
   threshold: 8000,
   keepRecent: 10,
-  summaryModel: 'gemini-3.5-flash',
+  summaryModel: 'gemini-3.8-flash',
   summaryPrompt: 'Keep names, decisions and open questions.',
 });
 ```
@@ -1422,10 +1422,10 @@ const similar = unwrap(
 ```typescript
 import { LLMEntityExtractor } from '@cogitator-ai/memory';
 
-const backend = cog.getLLMBackend('openai/gpt-5.5');
+const backend = cog.getLLMBackend('openai/gpt-6.2-sol');
 
 const extractor = new LLMEntityExtractor(backend, {
-  model: 'gpt-5.5', // required with an LLMBackend
+  model: 'gpt-6.2-sol', // required with an LLMBackend
   minConfidence: 0.7,
   maxEntitiesPerText: 20,
   maxRelationsPerText: 30,

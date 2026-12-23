@@ -231,7 +231,7 @@ declare const billingAgent: Agent;
 
 const config: AgentConfig = {
   name: 'research-agent',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a research assistant...',
 
   // Optional settings
@@ -313,14 +313,14 @@ type LLMBackendProvider = LLMProvider | (string & {});
 // LLM configuration
 const llmConfig: LLMConfig = {
   provider: 'openai',
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   temperature: 0.7,
   maxTokens: 4096,
 };
 
 // Chat request
 const request: ChatRequest = {
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   messages: [{ role: 'user', content: 'Hello' }],
   tools: [{ name: 'calc', description: '...', parameters: { type: 'object', properties: {} } }],
   stream: true,
@@ -389,7 +389,7 @@ import type { CogitatorConfig, RunOptions, RunResult, Span } from '@cogitator-ai
 const config: CogitatorConfig = {
   llm: {
     defaultProvider: 'openai',
-    defaultModel: 'gpt-6.1-sol',
+    defaultModel: 'gpt-6.2-sol',
     providers: {
       openai: { apiKey: process.env.OPENAI_API_KEY! },
       ollama: { baseUrl: 'http://localhost:11434' },
@@ -720,7 +720,7 @@ const optimizerConfig: OptimizerConfig = {
   maxRounds: 3,
   instructionCandidates: 3,
   metricThreshold: 0.7,
-  teacherModel: 'gpt-6.1-sol',
+  teacherModel: 'gpt-6.2-sol',
 };
 
 // Execution trace
@@ -742,7 +742,7 @@ const trace: ExecutionTrace = {
     coherence: 0.9,
   },
   score: 0.92,
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   createdAt: new Date(),
   duration: 1500,
   usage: {
@@ -970,7 +970,7 @@ const prompt: CapturedPrompt = {
   runId: 'run_456',
   agentId: 'agent-1',
   threadId: 'thread_789',
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   provider: 'openai',
   timestamp: new Date(),
   systemPrompt: 'You are a helpful assistant.',

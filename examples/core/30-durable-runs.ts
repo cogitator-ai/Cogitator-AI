@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { Agent, tool, type Cogitator } from '@cogitator-ai/core';
 import { createCogitator, header, section } from '../_shared/setup.js';
 
-const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b'}`;
+const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen3.5:0.8b'}`;
 const THREAD = 'quarterly-report';
 const READY = 'EXPORT_STARTED';
 

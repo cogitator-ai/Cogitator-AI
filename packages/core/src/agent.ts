@@ -66,7 +66,7 @@ function checkSkills(agentName: string, skills: readonly unknown[]): void {
  *
  * const agent = new Agent({
  *   name: 'researcher',
- *   model: 'anthropic/claude-sonnet-5-5',
+ *   model: 'anthropic/claude-sonnet-5-6',
  *   instructions: 'You are a research assistant.',
  *   tools: [searchTool],
  * });
@@ -89,7 +89,7 @@ export class Agent<TDeps = unknown> implements IAgent<TDeps> {
    *
    * @param config - Agent configuration
    * @param config.name - Human-readable name for the agent
-   * @param config.model - LLM model identifier (e.g., 'anthropic/claude-sonnet-5-5')
+   * @param config.model - LLM model identifier (e.g., 'anthropic/claude-sonnet-5-6')
    * @param config.instructions - System prompt defining agent behavior
    * @param config.tools - Array of tools the agent can use
    * @param config.temperature - Sampling temperature (default: 0.7)

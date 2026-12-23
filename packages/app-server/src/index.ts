@@ -8,7 +8,7 @@
  * import { SessionHost, createAppServer, serveStdio } from '@cogitator-ai/app-server';
  *
  * const cogitator = new Cogitator({ memory: { adapter: 'sqlite', sqlite: { path: 'sessions.db' } } });
- * const host = new SessionHost({ cogitator, agents: { assistant: new Agent({ name: 'assistant', model: 'ollama/qwen3:8b', instructions: 'Help.' }) } });
+ * const host = new SessionHost({ cogitator, agents: { assistant: new Agent({ name: 'assistant', model: 'ollama/qwen3.5:9b', instructions: 'Help.' }) } });
  * await serveStdio(createAppServer(host));
  * await host.close();
  * ```

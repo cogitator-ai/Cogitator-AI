@@ -220,7 +220,7 @@ function timestamp(date: Date): string {
  * ```ts
  * const { result, reportFile } = await experimental_runPluginEvals({
  *   target: './my-plugin',
- *   llm: { defaultModel: 'anthropic/claude-sonnet-5-5' },
+ *   llm: { defaultModel: 'anthropic/claude-sonnet-5-6' },
  *   threshold: 0.8,
  * });
  * console.log(result.aggregates.overallScore, reportFile);

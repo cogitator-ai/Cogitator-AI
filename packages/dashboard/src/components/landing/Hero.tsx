@@ -19,7 +19,7 @@ const refund = tool({
 
 const support = new Agent({
   name: 'support',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'Refund orders when the customer asks.',
   tools: [refund],
 });

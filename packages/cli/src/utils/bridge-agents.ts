@@ -9,7 +9,7 @@ import {
 import type { CogitatorConfig } from '@cogitator-ai/core';
 import { UsageError } from './cli.js';
 
-/** Names the agents `serve` hosts itself, when no flag does: `qwen=ollama/qwen3-coder,ds=deepseek/deepseek-chat`. */
+/** Names the agents `serve` hosts itself, when no flag does: `qwen=ollama/qwen3-coder,ds=deepseek/deepseek-flash`. */
 export const BRIDGE_AGENTS_ENV = 'COGITATOR_BRIDGE_AGENTS';
 
 /** The words that address the harnesses the command line reaches itself. */
@@ -19,7 +19,7 @@ const TAKEN: readonly string[] = ['claude', 'claude-code', 'codex', RECIPE_HARNE
 export interface BridgeAgentSpec {
   /** The word other agents hand it jobs by, such as `qwen` */
   harness: string;
-  /** The model, as the runtime names it: `ollama/qwen3-coder:30b`, `deepseek/deepseek-chat` */
+  /** The model, as the runtime names it: `ollama/qwen3-coder:30b`, `deepseek/deepseek-flash` */
   model: string;
 }
 
@@ -46,7 +46,7 @@ export function bridgeAgentOf(value: string): BridgeAgentSpec {
   }
   if (!model.includes('/')) {
     throw new UsageError(`The model "${model}" names no provider`, [
-      'Write it as provider/model, such as ollama/qwen3-coder:30b or deepseek/deepseek-chat',
+      'Write it as provider/model, such as ollama/qwen3-coder:30b or deepseek/deepseek-flash',
     ]);
   }
   return { harness: named.data, model };

@@ -36,7 +36,7 @@ cogitator dev           # Cogitator Studio: chat, traces, approvals, workflows, 
 Quick one-off chat with any model:
 
 ```bash
-cogitator run -m ollama/llama3.1:8b "What is the capital of France?"
+cogitator run -m ollama/qwen3.5:9b "What is the capital of France?"
 ```
 
 ---
@@ -225,7 +225,7 @@ Run an agent with a message, or start an interactive REPL when no message is giv
 
 ```bash
 cogitator run "Explain quantum computing in simple terms"
-cogitator run -m openai/gpt-6.1-sol "Analyze this code..."
+cogitator run -m openai/gpt-6.2-sol "Analyze this code..."
 cogitator run --no-stream "Hello"
 cogitator run            # interactive
 ```
@@ -233,14 +233,14 @@ cogitator run            # interactive
 | Option                | Default     | Description                         |
 | --------------------- | ----------- | ----------------------------------- |
 | `-c, --config <path>` | auto        | Config file (must exist when given) |
-| `-m, --model <model>` | auto-detect | Model, e.g. `ollama/qwen3:8b`       |
+| `-m, --model <model>` | auto-detect | Model, e.g. `ollama/qwen3.5:9b`     |
 | `-i, --interactive`   | `false`     | Force interactive mode              |
 | `-s, --stream`        | `true`      | Stream response tokens              |
 | `--no-stream`         | -           | Disable streaming                   |
 
 **Config resolution:** `-c` → `COGITATOR_CONFIG` → `cogitator.yml`, `cogitator.yaml`, `.cogitator.yml`, `.cogitator.yaml`, `cogitator.json`. The `.env` next to the file (or in the working directory without one) is loaded first, without overriding variables already set. The file is loaded with [`@cogitator-ai/config`](https://www.npmjs.com/package/@cogitator-ai/config), so `${ENV}` references and `COGITATOR_*` / provider environment variables apply even without a file. An assistant config from `cogitator wizard` is not a runtime config: `run` takes its `llm.provider` and `llm.model` as the model and everything else from the environment (`cogitator up` runs the assistant itself).
 
-**Model resolution:** `-m` → `COGITATOR_MODEL` → `llm.defaultModel` from the config → the model of an assistant config → first installed Ollama model (preferring qwen3:8b, qwen3.5:9b, llama3.1:8b, llama3:8b, gemma3:4b, gemma2:9b, mistral:7b). Ollama is reached at `llm.providers.ollama.baseUrl`, `OLLAMA_URL` or `OLLAMA_HOST`.
+**Model resolution:** `-m` → `COGITATOR_MODEL` → `llm.defaultModel` from the config → the model of an assistant config → first installed Ollama model (preferring qwen3.5:9b, qwen3.5:4b, gemma4:e4b, qwen3:8b, llama3.1:8b, llama3:8b, gemma3:4b, gemma2:9b, mistral:7b). Ollama is reached at `llm.providers.ollama.baseUrl`, `OLLAMA_URL` or `OLLAMA_HOST`.
 
 Interactive commands: `/model [name]`, `/clear`, `/help`, `exit` / `quit` (Ctrl+D also exits).
 
@@ -253,9 +253,9 @@ With `-p` (`--print`) `run` works without a terminal: the answer as text, JSON o
 Serves the [app-server](/docs/integrations/app-server) on stdin and stdout as NDJSON JSON-RPC, with the agent `run` would use (`-c`, `-m`, `--no-session-persistence`). `generate-ts --out <dir>` writes the typed client, `generate-json-schema --out <dir>` the JSON Schema of the protocol.
 
 ```bash
-cogitator app-server -m ollama/qwen3:8b
+cogitator app-server -m ollama/qwen3.5:9b
 cogitator app-server generate-ts --out src/generated
-cogitator app-server -m ollama/qwen3:8b --acp-agent claude
+cogitator app-server -m ollama/qwen3.5:9b --acp-agent claude
 ```
 
 `--acp-agent <spec...>` serves external ACP agents next to it: a preset (`claude`, `codex`, `gemini`), `registry:<id>` or a command line, as `name=spec` to name one. Their permission requests are decided by the permission rules and asked of the client otherwise.
@@ -267,7 +267,7 @@ cogitator app-server -m ollama/qwen3:8b --acp-agent claude
 Serves a Cogitator coding agent to the editor that launches it over the [Agent Client Protocol](/docs/integrations/acp): the `coding` harness agent on the model of `-m`, the config or a local Ollama. `--models` adds models a session may switch to, `--trust` trusts the project (its own subagents, commands, hooks and allow rules apply, and "always" answers are saved to `.cogitator/settings.local.json`).
 
 ```bash
-cogitator acp -m ollama/qwen3:8b
+cogitator acp -m ollama/qwen3.5:9b
 ```
 
 ---
@@ -509,7 +509,7 @@ A call an agent asks leave for is yours to decide when the rules of the agent th
 
 `--type <word>` on `delegate`, `build` and `race` names the kind of work (`code`, `fix`, `review`, `docs`, `research`, or a word of your own), and the bridge keeps how each kind went with each agent. `results` lists what became of the jobs that ended: who did each, its type, whether its checks, a review or the taking of its work confirmed the result, and what it took. `suggest [type]` rates the agents by the share of their checked jobs that held, with the interval that share lies in, and says who a job of that type would go to now, or that there is not enough data to tell. `delegate auto <text>` takes that choice and prints why, `auto:new` asks for a fresh session of whoever it is, and `build auto` or `--by auto` do the same inside a recipe. `delegate --review-of <job>` says the job is a review of another, so what it finds counts for the agent that did the work. See [the bridge](/docs/bridge#the-scoreboard-and-leaving-the-choice-to-the-bridge).
 
-`serve --agent <name>=<model>` (repeatable, or `COGITATOR_BRIDGE_AGENTS=qwen=ollama/qwen3-coder:30b,ds=deepseek/deepseek-chat`) hosts a coding agent of the Cogitator runtime on that model inside the dispatcher, addressed like any other agent: `delegate qwen <text>`, `build qwen <text> --by claude`. It works in the folder of its job, changes files there without asking, and asks through the bridge for anything else, so the rules of whoever handed the job over decide. The providers and their keys come from the config file `-c` names, the one of the folder `serve` runs in, or the environment. Together with `--fallback qwen` such an agent takes a job only when the agents on a subscription cannot. See [the bridge](/docs/bridge#agents-the-bridge-hosts).
+`serve --agent <name>=<model>` (repeatable, or `COGITATOR_BRIDGE_AGENTS=qwen=ollama/qwen3-coder:30b,ds=deepseek/deepseek-flash`) hosts a coding agent of the Cogitator runtime on that model inside the dispatcher, addressed like any other agent: `delegate qwen <text>`, `build qwen <text> --by claude`. It works in the folder of its job, changes files there without asking, and asks through the bridge for anything else, so the rules of whoever handed the job over decide. The providers and their keys come from the config file `-c` names, the one of the folder `serve` runs in, or the environment. Together with `--fallback qwen` such an agent takes a job only when the agents on a subscription cannot. See [the bridge](/docs/bridge#agents-the-bridge-hosts).
 
 When an agent runs into the limit of its subscription, the bridge hands it no job until the limit is over and gives the jobs it was carrying out to another agent, in the same folder. `limits` shows who is out and until when, and `limits --clear <agent>` says a limit is over before its time, which only you may say. `serve --fallback <agent>` (repeatable, or `COGITATOR_BRIDGE_FALLBACK=codex,qwen`) names agents that take a job only when no other can, such as one that costs money by the call. `limited` is what the `StopFailure` hook of a Claude Code session runs: for a turn that ended on a rate limit or a billing error it tells the bridge, for any other error it does nothing. See [the bridge](/docs/bridge#when-an-agent-runs-out-of-its-limit).
 
@@ -539,7 +539,7 @@ Local skills live in `./skills`, global ones in `~/.cogitator/skills`. Skill nam
 
 ```bash
 cogitator models                       # list installed models
-cogitator models --pull qwen2.5:0.5b   # pull with progress
+cogitator models --pull qwen3.5:0.8b   # pull with progress
 cogitator models --url http://gpu-box:11434
 cogitator models --json                # name, size and date of each model
 ```
