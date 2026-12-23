@@ -579,6 +579,49 @@ describe('AnthropicBackend', () => {
       }
     });
 
+    it('drops the tool calls of a turn that broke its schema', async () => {
+      mockCreate.mockResolvedValueOnce({
+        id: 'msg_123',
+        content: [{ type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { q: 1 } }],
+        stop_reason: 'schema_enforcement_failed',
+        usage: { input_tokens: 5, output_tokens: 2 },
+      });
+      const request = {
+        model: 'claude-sonnet-5-6',
+        messages: [{ role: 'user' as const, content: 'Test' }],
+      };
+
+      const response = await backend.chat(request);
+
+      expect(response.finishReason).toBe('error');
+      expect(response.toolCalls).toBeUndefined();
+
+      mockStream.mockReturnValueOnce(
+        (async function* () {
+          yield {
+            type: 'content_block_start',
+            content_block: { type: 'tool_use', id: 'toolu_1', name: 'lookup' },
+          };
+          yield {
+            type: 'content_block_delta',
+            delta: { type: 'input_json_delta', partial_json: '{"q":1}' },
+          };
+          yield { type: 'content_block_stop' };
+          yield {
+            type: 'message_delta',
+            delta: { stop_reason: 'schema_enforcement_failed' },
+            usage: { output_tokens: 2 },
+          };
+          yield { type: 'message_stop' };
+        })()
+      );
+      const chunks = [];
+      for await (const chunk of backend.chatStream(request)) chunks.push(chunk);
+
+      expect(chunks.at(-1)?.finishReason).toBe('error');
+      expect(chunks.some((chunk) => chunk.delta.toolCalls?.length)).toBe(false);
+    });
+
     it('handles json_object response format', async () => {
       mockCreate.mockResolvedValueOnce({
         id: 'msg_123',

@@ -124,6 +124,7 @@ describe('mapClaudeStopReason', () => {
     ['guardrail_intervened', 'content_filter'],
     ['content_filtered', 'content_filter'],
     ['malformed_tool_use', 'error'],
+    ['schema_enforcement_failed', 'error'],
     [null, 'stop'],
     [undefined, 'stop'],
   ])('maps %s to %s', (reason, expected) => {

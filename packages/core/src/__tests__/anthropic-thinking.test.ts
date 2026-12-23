@@ -46,6 +46,9 @@ describe('claudeThinkingParams', () => {
     ['claude-opus-5-5', { effort: 'high' }, { type: 'adaptive', display: 'omitted' }, 'high'],
     ['claude-opus-5-5', { effort: 'none' }, undefined, 'low'],
     ['claude-sonnet-5-5', { effort: 'none' }, { type: 'between_tools' }, undefined],
+    ['claude-sonnet-5-6', { effort: 'none' }, undefined, 'low'],
+    ['claude-opus-5-6', { effort: 'none' }, undefined, 'low'],
+    ['claude-fable-5-2', { effort: 'none' }, undefined, 'low'],
     ['claude-opus-4-8', { effort: 'none' }, { type: 'disabled' }, undefined],
     ['claude-opus-4-6', { effort: 'xhigh' }, { type: 'adaptive', display: 'omitted' }, 'high'],
     [

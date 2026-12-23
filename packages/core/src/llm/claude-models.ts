@@ -204,8 +204,8 @@ export function getClaudeEffortLevels(modelId: string): readonly ClaudeEffort[] 
 /**
  * How a Claude model with adaptive thinking turns thinking off:
  * - `disabled`: `thinking: { type: 'disabled' }` (4.6 – 4.8, Sonnet 5, Opus 5 at effort `high` or below)
- * - `between_tools`: `thinking: { type: 'between_tools' }` (Sonnet 5.5 and later)
- * - `never`: it cannot; the lowest effort is the closest (Opus 5.5+, Fable, Mythos)
+ * - `between_tools`: `thinking: { type: 'between_tools' }` (Sonnet 5.5)
+ * - `never`: it cannot; the lowest effort is the closest (Opus 5.5+, Sonnet 5.6+, Fable, Mythos)
  */
 export type ClaudeThinkingOff = 'disabled' | 'between_tools' | 'never';
 
@@ -213,8 +213,9 @@ export function getClaudeThinkingOff(modelId: string): ClaudeThinkingOff {
   const version = parseClaudeModelId(modelId);
   if (!version || ALWAYS_CURRENT_FAMILIES.has(version.family)) return 'never';
   if (version.family === 'opus' && isAtLeast(version, { major: 5, minor: 5 })) return 'never';
-  if (version.family === 'sonnet' && isAtLeast(version, { major: 5, minor: 5 })) {
-    return 'between_tools';
+  if (version.family === 'sonnet') {
+    if (isAtLeast(version, { major: 5, minor: 6 })) return 'never';
+    if (isAtLeast(version, { major: 5, minor: 5 })) return 'between_tools';
   }
   return 'disabled';
 }
@@ -257,6 +258,8 @@ export function resolveClaudeSampling(modelId: string, params: SamplingParams): 
 /**
  * Map a Claude stop reason (Messages API or Bedrock Converse) to a finish reason.
  * `pause_turn` maps to `length`: the turn is incomplete and must be continued.
+ * `schema_enforcement_failed` (models after 5.5) maps to `error`: the output broke its schema, so
+ * neither its text nor its tool calls can be used.
  */
 export function mapClaudeStopReason(
   reason: string | null | undefined
@@ -278,6 +281,7 @@ export function mapClaudeStopReason(
       return 'content_filter';
     case 'malformed_model_output':
     case 'malformed_tool_use':
+    case 'schema_enforcement_failed':
       return 'error';
     default:
       return 'stop';
