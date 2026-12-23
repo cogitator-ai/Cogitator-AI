@@ -451,7 +451,7 @@ interface ToolCall {
   name: string;
   arguments: Record<string, unknown>;
   thoughtSignature?: string; // provider reasoning signature, echoed back as-is (Gemini)
-  replay?: ToolCallReplayState; // opaque provider state replayed with the call (OpenAI Responses reasoning items)
+  replay?: ToolCallReplayState; // opaque provider state replayed with the call (OpenAI reasoning items, Claude thinking blocks and the hash of the conversation before them)
 }
 
 interface ToolCallReplayState {

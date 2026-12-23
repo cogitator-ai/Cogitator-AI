@@ -363,7 +363,9 @@ reasoning: {
 
 The reasoning comes back as `ChatResponse.reasoning` and `delta.reasoning` while streaming; agent runs collect it into `RunResult.reasoning` and stream it to `onReasoning`. Reasoning tokens are reported in `usage.reasoningTokens` and counted in `outputTokens` (Gemini bills them as output too). Summaries are best-effort on some providers: Gemini omits the thought summary from a fair share of streamed responses even when it thought (`reasoningTokens` is still set), while non-streamed responses carry it.
 
-**Reasoning across tool calls.** Claude and OpenAI reasoning models keep thinking between tool calls only if their reasoning comes back with the next request. Backends keep it with the tool calls it preceded (`ToolCall.replay`) and send it back while the agent works through a tool loop. Claude's thinking blocks are tied to the conversation that produced them, so they are replayed only after the latest user message; if history was rewritten in between (context compression), the backend retries once without them.
+**Reasoning across tool calls.** Claude and OpenAI reasoning models keep thinking between tool calls only if their reasoning comes back with the next request. Backends keep it with the tool calls it preceded (`ToolCall.replay`) and send it back while the agent works through a tool loop. Claude's thinking blocks are replayed only after the latest user message.
+
+Claude Opus, Sonnet and Haiku 5.5, Fable 5.1 and later also tie each thinking block to what came before it: once a [cleared tool output](/docs/advanced/context-management), a compressed turn, another system prompt or another tool list changes that, they reject the block with a 400. The Anthropic and Bedrock backends keep a hash of the conversation with each block (`ToolCallReplayState.prefix`) and leave out the blocks it no longer matches, so an edit costs the reasoning after it and no failed request. Thinking from before the edit still goes back, and so does what the model writes next. If the API refuses a block all the same, the request goes out once more without thinking, streamed or not.
 
 ## Prompt Caching
 
@@ -382,6 +384,8 @@ The others mark the end of each message with `cacheBreakpoint: true`. A context 
 `llm.promptCache: { ttl: '1h' }` keeps Anthropic's cache for an hour instead of five minutes, and the run's cost prices those writes at the 1-hour rate (`ChatUsage.cacheWrite1hTokens`), `llm.promptCache: false` turns marking off. A single `ChatRequest` takes the same setting as `cache`, and `cachePrefix` names the stable start of its system prompt.
 
 Claude through OpenRouter (an `OpenAIBackend` with `provider: 'openrouter'` or an `openrouter.ai` base URL, model `anthropic/...`) is marked the same way: the system message becomes text blocks with `cache_control` on the instructions, the last text of each message with `cacheBreakpoint` takes `cache_control` too (a message with no text, such as tool calls alone, stays unmarked), and the conversation end takes the top-level `cache_control`, since OpenRouter caches Claude only when asked. Its usage reports `cache_write_tokens` as `cacheWriteTokens`, and the cost OpenRouter reports already prices reads and writes. Other OpenAI-compatible servers get no marking, as they may reject fields they do not know.
+
+GPT-6.2 and later read the Responses API's top-level `instructions` after the input, where they are never cached. For these models the backend sends the system prompt as `developer` messages that open the input instead, and puts an explicit cache breakpoint at the end of the agent's instructions, so runs with different input share them. Earlier models get `instructions` as before.
 
 ## Retries
 
