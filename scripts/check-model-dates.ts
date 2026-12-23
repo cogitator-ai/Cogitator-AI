@@ -13,6 +13,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Where old models are named on purpose: a file, a folder with a trailing slash, or '' for all. */
 const EXPECTED: readonly { path: string; models?: RegExp; reason: string }[] = [
+  { path: 'scripts/check-model-dates.ts', reason: 'this list' },
   { path: 'packages/models/', reason: 'the catalogue itself, which keeps retired models priced' },
   { path: 'docs/plans/', reason: 'plans name what they replace' },
   { path: 'docs/audits/', reason: 'audits describe the past' },
