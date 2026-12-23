@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryCheckpointStore, WorkflowBuilder } from '@cogitator-ai/workflows';
 import { z } from 'zod';
+/**
+ * The scoreboard loads this package with the first job handed to `auto`, which takes seconds on a
+ * busy CI runner. Loaded here, it takes nothing from the time a test waits for that job.
+ */
+import '@cogitator-ai/evals';
 import { BridgeDispatcher } from '../dispatcher';
 import { BridgeError } from '../errors';
 import { recipeAdapter, defineRecipe, type RecipeState } from '../recipes';
