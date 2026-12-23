@@ -26,6 +26,7 @@
     "typecheck": "turbo run typecheck",
     "check:esm": "tsx scripts/check-esm-imports.ts",
     "check:packages": "tsx scripts/check-packages.ts",
+    "check:models": "tsx scripts/check-model-dates.ts",
     "clean": "turbo run clean && rm -rf node_modules",
     "prepare": "node -e \"try { if (process.env.CI !== 'true' && process.env.VERCEL !== '1') require('husky').install() } catch(e) {}\"",
     "changeset": "changeset",
