@@ -66,7 +66,7 @@ const dbTools = await dbClient.getTools();
 
 const agent = new Agent({
   name: 'file-manager',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Help users manage files and query databases.',
   tools: [...fsTools, ...dbTools],
 });
@@ -96,7 +96,7 @@ const { tools, cleanup } = await connectMCPServer({
 
 const agent = new Agent({
   name: 'github-bot',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Answer questions about GitHub repositories.',
   tools,
 });

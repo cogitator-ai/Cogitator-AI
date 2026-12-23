@@ -19,7 +19,7 @@ Create `cogitator.yml` in your project root. Without an explicit `configPath`, `
 ```yaml
 llm:
   defaultProvider: openai
-  defaultModel: gpt-6.1-sol
+  defaultModel: gpt-6.2-sol
   providers:
     openai:
       apiKey: sk-xxx
@@ -54,7 +54,7 @@ const config = loadConfig({
 // The same config as another environment sees it, such as a deployed app's
 const deployed = loadConfig({
   configPath: './cogitator.yml',
-  env: { COGITATOR_LLM_DEFAULT_MODEL: 'ollama/llama3.2', OLLAMA_HOST: 'ollama' },
+  env: { COGITATOR_LLM_DEFAULT_MODEL: 'ollama/qwen3.5:4b', OLLAMA_HOST: 'ollama' },
 });
 
 // Or define config programmatically with type safety
@@ -92,7 +92,7 @@ const cog = new Cogitator({
 ```yaml
 llm:
   defaultProvider: openai # ollama | openai | anthropic | google | azure | bedrock | vllm | mistral | groq | together | deepseek | openrouter
-  defaultModel: gpt-6.1-sol
+  defaultModel: gpt-6.2-sol
   providers:
     ollama:
       baseUrl: http://localhost:11434
@@ -117,8 +117,8 @@ llm:
       apiKey: xxx
       endpoint: https://xxx.openai.azure.com
       apiVersion: 2025-04-01-preview # optional, the default
-      deployment: gpt-6.1-sol # optional
-      model: gpt-5 # optional: the model the deployments serve, when their names do not say
+      deployment: gpt-6.2-sol # optional
+      model: gpt-6.2-sol # optional: the model the deployments serve, when their names do not say
     bedrock:
       region: us-east-1 # optional, can use AWS config chain
       accessKeyId: xxx # optional, uses AWS credentials chain
@@ -140,7 +140,7 @@ llm:
       headers: # optional, e.g. HTTP-Referer and X-Title app attribution
         X-Title: My App
   pricing: # prices of your own in USD per million tokens, by model string or its tail after any '/'
-    llama3.3:70b:
+    qwen3.8:27b:
       input: 0.6
       output: 0.6
       inputCached: 0.06 # optional, also inputCacheWrite and inputCacheWrite1h
@@ -245,7 +245,7 @@ memory:
     chapterConcurrency: 1
     chaptersPerArc: 4
     arcsPerSaga: 4
-    summaryModel: google/gemini-3.5-flash # default: the model the run ended on
+    summaryModel: google/gemini-3.8-flash # default: the model the run ended on
     summaryPrompt: Keep every price that was quoted.
 
   # Memory items extracted from a run's conversation after the run
@@ -585,7 +585,7 @@ OLLAMA_URL=http://localhost:11434   # or OLLAMA_BASE_URL / OLLAMA_HOST, see belo
 OLLAMA_API_KEY=xxx            # Ollama Cloud / authenticated Ollama
 AZURE_OPENAI_API_KEY=xxx
 AZURE_OPENAI_ENDPOINT=https://your-resource.openai.azure.com
-AZURE_OPENAI_DEPLOYMENT=gpt-6.1-sol
+AZURE_OPENAI_DEPLOYMENT=gpt-6.2-sol
 AWS_REGION=us-east-1          # Bedrock region, credentials come from the AWS SDK chain
 MISTRAL_API_KEY=xxx
 GROQ_API_KEY=xxx
@@ -732,7 +732,7 @@ sandbox:
 # cogitator.prod.yml
 llm:
   defaultProvider: openai
-  defaultModel: gpt-6.1-sol
+  defaultModel: gpt-6.2-sol
   providers:
     openai:
       apiKey: sk-prod-openai

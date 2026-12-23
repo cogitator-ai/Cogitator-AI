@@ -41,7 +41,7 @@ const telegram = telegramChannel({
 const gateway = new Gateway({
   agent: new Agent({
     name: 'assistant',
-    model: 'anthropic/claude-sonnet-5-5',
+    model: 'anthropic/claude-sonnet-5-6',
     instructions: 'You are a helpful assistant.',
   }),
   cogitator: new Cogitator({

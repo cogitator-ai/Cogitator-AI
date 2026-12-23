@@ -18,12 +18,12 @@ console.log(
   `${gptLuna?.displayName}: ${gptLuna?.contextWindow} context, $${gptLuna?.pricing.input}/M input`
 );
 
-const claude = getModel('claude-sonnet-5-5');
+const claude = getModel('claude-sonnet-5-6');
 console.log(
   `${claude?.displayName}: ${claude?.contextWindow} context, $${claude?.pricing.input}/M input`
 );
 
-const deepseek = getModel('deepseek/deepseek-chat');
+const deepseek = getModel('deepseek/deepseek-flash');
 console.log(
   `${deepseek?.id} (${deepseek?.provider}): $${deepseek?.pricing.input}/M input, from the LiteLLM copy of ${LITELLM_SNAPSHOT.fetchedAt}`
 );

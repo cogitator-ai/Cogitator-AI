@@ -40,7 +40,7 @@ Deployment settings live in the `deploy:` section of `cogitator.yml`. The rest o
 
 ```yaml
 llm:
-  defaultModel: openai/gpt-6.1-sol
+  defaultModel: openai/gpt-6.2-sol
 
 memory:
   adapter: redis
@@ -427,7 +427,7 @@ On the Docker target, listing `REDIS_URL` or `DATABASE_URL` while the matching b
 
 ## Ollama Cloud
 
-By default, Ollama models (`ollama/llama3.2`, `ollama/qwen3.5`, etc.) require a local Ollama server. Fly.io deployments don't include one, and neither does the Docker target's Compose stack.
+By default, Ollama models (`ollama/qwen3.5:4b`, `ollama/gemma4`, etc.) require a local Ollama server. Fly.io deployments don't include one, and neither does the Docker target's Compose stack.
 
 ### Options for Cloud Deployment
 
@@ -435,7 +435,7 @@ By default, Ollama models (`ollama/llama3.2`, `ollama/qwen3.5`, etc.) require a 
 
 ```yaml
 llm:
-  defaultModel: openai/gpt-6.1-sol # or anthropic/claude-sonnet-5-5
+  defaultModel: openai/gpt-6.2-sol # or anthropic/claude-sonnet-5-6
 ```
 
 **2. Use Ollama Cloud with the `:cloud` suffix:**
@@ -469,7 +469,7 @@ If you deploy a local Ollama model to Fly.io, the plan shows a warning (the depl
 
 ```
   Warnings:
-    ! Model "ollama/llama3.2:3b" requires local Ollama server. Cloud targets don't include
+    ! Model "ollama/qwen3.5:4b" requires local Ollama server. Cloud targets don't include
       Ollama. Use a cloud model (e.g. qwen3.5:cloud with OLLAMA_API_KEY), switch to a cloud
       LLM provider, or set OLLAMA_HOST to an external Ollama URL.
 ```

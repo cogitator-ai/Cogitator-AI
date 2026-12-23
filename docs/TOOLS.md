@@ -233,7 +233,7 @@ import { Agent, Cogitator } from '@cogitator-ai/core';
 const cog = new Cogitator();
 const agent = new Agent({
   name: 'ops',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You operate the build server.',
   tools: [shellExecute],
 });
@@ -274,7 +274,7 @@ import { Agent, fileRead, fileWrite, fileDelete, fileList, fileExists } from '@c
 
 const agent = new Agent({
   name: 'file-agent',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You manage files in the workspace.',
   tools: [fileRead, fileWrite, fileList, fileExists, fileDelete],
 });
@@ -287,7 +287,7 @@ import { webSearch, webScrape } from '@cogitator-ai/core';
 
 const agent = new Agent({
   name: 'researcher',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You research topics on the web.',
   tools: [webSearch, webScrape],
 });
@@ -302,7 +302,7 @@ import { httpRequest, exec, sqlQuery } from '@cogitator-ai/core';
 
 const agent = new Agent({
   name: 'ops',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You call APIs, run commands and query the database.',
   tools: [httpRequest, exec, sqlQuery],
 });
@@ -317,7 +317,7 @@ import { Agent, builtinTools } from '@cogitator-ai/core';
 
 const agent = new Agent({
   name: 'generalist',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a helpful assistant.',
   tools: builtinTools,
 });
@@ -344,7 +344,7 @@ const { tools, cleanup } = await connectMCPServer({
 
 const agent = new Agent({
   name: 'fs-agent',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You work with files through MCP.',
   tools,
 });
@@ -375,7 +375,7 @@ const remoteTools = await remote.getTools();
 
 const agent = new Agent({
   name: 'mcp-agent',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You use local files and remote MCP tools.',
   tools: [...fsTools, ...remoteTools],
 });
@@ -540,7 +540,7 @@ import {
 
 const agent = new Agent({
   name: 'wasm-agent',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You process data with sandboxed tools.',
   tools: [createCalcTool(), createHashTool(), createBase64Tool(), createCsvTool()],
 });

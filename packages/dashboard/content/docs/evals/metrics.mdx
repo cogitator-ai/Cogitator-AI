@@ -206,7 +206,7 @@ const suite = new EvalSuite({
   target: { fn },
   metrics: [faithfulness(), relevance(), coherence(), helpfulness()],
   judge: {
-    model: 'openai/gpt-6.1-sol',
+    model: 'openai/gpt-6.2-sol',
     temperature: 0,
     cogitator, // runs the judge; defaults to the target's cogitator for agent targets
   },
@@ -215,7 +215,7 @@ const suite = new EvalSuite({
 
 | Judge option  | Description                                                                                                                         |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `model`       | Judge model, e.g. `'openai/gpt-6.1-sol'`                                                                                            |
+| `model`       | Judge model, e.g. `'openai/gpt-6.2-sol'`                                                                                            |
 | `temperature` | Judge temperature, optional, defaults to `0` for repeatable scores                                                                  |
 | `maxTokens`   | Optional cap on the judge's reply                                                                                                   |
 | `cogitator`   | Runtime that runs the judge; defaults to the agent target's `cogitator`                                                             |
@@ -251,7 +251,7 @@ The tags changed how the judge is asked, so verdicts cached by an earlier versio
 `judge.samples` asks the judge several times per case and metric and scores the mean of the verdicts it could read. Use a `temperature` above 0, since a judge at 0 tends to repeat itself. Each sample is cached under its own key, so a cache never collapses them into one verdict.
 
 ```typescript
-judge: { model: 'openai/gpt-6.1-sol', temperature: 0.7, samples: 5, cogitator },
+judge: { model: 'openai/gpt-6.2-sol', temperature: 0.7, samples: 5, cogitator },
 ```
 
 With several samples the score's `details` give the spread (`mean of 5 verdicts, spread 0.6..0.9`), `metadata.samples` lists each verdict (`{ score, reasoning }`, or `{ error }` for one that failed), and `usage` sums what they cost. A sample that fails is left out of the mean, and the score is an error only when every sample failed.
@@ -284,7 +284,7 @@ const suite = new EvalSuite({
   dataset,
   target: { fn },
   metrics: [tone],
-  judge: { model: 'openai/gpt-6.1-sol', temperature: 0, cogitator },
+  judge: { model: 'openai/gpt-6.2-sol', temperature: 0, cogitator },
 });
 ```
 
@@ -349,7 +349,7 @@ const calibration = await calibrateJudge(
     { input: 'Legs of a spider?', output: 'Eight, like all arachnids', label: 1 },
     // ...
   ],
-  { judge: { model: 'openai/gpt-6.1-sol', cogitator }, threshold: 0.5 }
+  { judge: { model: 'openai/gpt-6.2-sol', cogitator }, threshold: 0.5 }
 );
 // { n, errors, pearson, spearman, mae, kappa, perCase }
 ```
@@ -486,7 +486,7 @@ const suite = new EvalSuite({
   target: { fn },
   metrics: [exactMatch(), contains(), faithfulness(), wordCount],
   statisticalMetrics: [latency(), cost()],
-  judge: { model: 'openai/gpt-6.1-sol', temperature: 0, cogitator },
+  judge: { model: 'openai/gpt-6.2-sol', temperature: 0, cogitator },
 });
 ```
 

@@ -93,7 +93,7 @@ Set `GOOGLE_API_KEY` in your `.env` ([get one free here](https://aistudio.google
 npx tsx examples/core/01-basic-agent.ts
 ```
 
-> **Works with any LLM**: swap `google/gemini-3.8-flash` for `openai/gpt-6.1-sol`, `anthropic/claude-sonnet-5-5`, `ollama/llama3.3`, or any other of the [12 built-in providers](https://cogitator.app/docs/core/llm-backends).
+> **Works with any LLM**: swap `google/gemini-3.8-flash` for `openai/gpt-6.2-sol`, `anthropic/claude-sonnet-5-6`, `ollama/qwen3.8:27b`, or any other of the [12 built-in providers](https://cogitator.app/docs/core/llm-backends).
 
 ---
 
@@ -271,7 +271,7 @@ cogitator daemon install        # user service with restart on crash (systemd/la
 | -------------------- | --------------------------------------- |
 | `/status`            | Uptime, model, sessions, messages today |
 | `/sessions`          | Recent conversations                    |
-| `/model gpt-6.1-sol` | Switch model on the fly (or per user)   |
+| `/model gpt-6.2-sol` | Switch model on the fly (or per user)   |
 | `/pair ABC123`       | Approve a new user                      |
 | `/users`             | Owners and approved users               |
 | `/compact`           | Compress conversation history           |

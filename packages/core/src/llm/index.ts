@@ -235,7 +235,7 @@ export function createLLMBackend(
 
 /**
  * Parse model string to extract provider and model name
- * e.g., "ollama/llama3.3:latest" -> { provider: "ollama", model: "llama3.3:latest" }
+ * e.g., "ollama/qwen3.8:27b" -> { provider: "ollama", model: "qwen3.8:27b" }
  */
 export function parseModel(modelString: string): {
   provider: LLMProvider | null;

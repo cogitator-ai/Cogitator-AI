@@ -9,7 +9,7 @@ import {
 } from '@cogitator-ai/core';
 import { createCogitator, header, section } from '../_shared/setup.js';
 
-const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b'}`;
+const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen3.5:0.8b'}`;
 
 /** Writes `files` under `dir`, each path relative to it */
 function write(dir: string, files: Record<string, string>): void {

@@ -99,7 +99,7 @@ const routeTicket = decisionTool(cog, {
 
 const support = new Agent({
   name: 'support-lead',
-  model: 'openrouter/anthropic/claude-sonnet-5.5',
+  model: 'openrouter/anthropic/claude-sonnet-5.6',
   instructions: 'Route each message to a team with route_ticket, then explain why.',
   tools: [routeTicket],
 });

@@ -126,7 +126,7 @@ const cogitator = new Cogitator();
 const agentTarget: EvalTarget = {
   agent: new Agent({
     name: 'support',
-    model: 'openai/gpt-5.5',
+    model: 'openai/gpt-6.2-sol',
     instructions: 'Answer support questions briefly.',
   }),
   cogitator,
@@ -220,7 +220,7 @@ const [runEval] = evalTools(suite);
 
 const qaAgent = new Agent({
   name: 'qa',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Run the eval suite and report regressions.',
   tools: [tool(runEval)],
 });

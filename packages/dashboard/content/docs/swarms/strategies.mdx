@@ -11,7 +11,7 @@ All strategies extend `BaseStrategy` and implement a single `execute(options)` m
 
 Consensus, auction, pipeline, debate and negotiation need their configuration block (`.consensus({...})`, ...) — building the swarm without it throws. Hierarchical and round-robin fall back to defaults.
 
-The snippets below assume a `cogitator` instance and a `model` string such as `'openai/gpt-5.5'`.
+The snippets below assume a `cogitator` instance and a `model` string such as `'openai/gpt-6.2-sol'`.
 
 ## Hierarchical
 
@@ -26,7 +26,7 @@ const team = swarm('dev-team')
   .supervisor(
     new Agent({
       name: 'tech-lead',
-      model: 'openai/gpt-5.5',
+      model: 'openai/gpt-6.2-sol',
       instructions: 'Break down tasks and delegate to your team members.',
     })
   )
@@ -135,12 +135,12 @@ const expertPool = swarm('expert-pool')
   .agents([
     new Agent({
       name: 'python-expert',
-      model: 'ollama/llama3.2',
+      model: 'ollama/qwen3.5:4b',
       instructions: 'Python and data science specialist.',
     }),
     new Agent({
       name: 'typescript-expert',
-      model: 'ollama/llama3.2',
+      model: 'ollama/qwen3.5:4b',
       instructions: 'TypeScript and Node.js specialist.',
     }),
   ])
@@ -238,14 +238,14 @@ Agents argue positions across multiple rounds. An optional moderator synthesizes
 const debateTeam = swarm('risk-assessment')
   .strategy('debate')
   .agents([
-    new Agent({ name: 'advocate', model: 'ollama/llama3.2', instructions: 'Argue IN FAVOR.' }),
-    new Agent({ name: 'critic', model: 'ollama/llama3.2', instructions: 'Argue AGAINST.' }),
+    new Agent({ name: 'advocate', model: 'ollama/qwen3.5:4b', instructions: 'Argue IN FAVOR.' }),
+    new Agent({ name: 'critic', model: 'ollama/qwen3.5:4b', instructions: 'Argue AGAINST.' }),
   ])
   .agentMetadata({ advocate: { role: 'advocate' }, critic: { role: 'critic' } })
   .moderator(
     new Agent({
       name: 'moderator',
-      model: 'openai/gpt-5.5',
+      model: 'openai/gpt-6.2-sol',
       instructions: 'Synthesize both sides into a balanced recommendation.',
     })
   )
@@ -283,13 +283,13 @@ const dealTeam = swarm('contract-negotiation')
   .agents([
     new Agent({
       name: 'buyer',
-      model: 'openai/gpt-5.5',
+      model: 'openai/gpt-6.2-sol',
       instructions: 'Get the best deal for the buyer.',
       maxIterations: 8,
     }),
     new Agent({
       name: 'seller',
-      model: 'openai/gpt-5.5',
+      model: 'openai/gpt-6.2-sol',
       instructions: 'Get the best deal for the seller.',
       maxIterations: 8,
     }),

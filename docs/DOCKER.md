@@ -32,7 +32,7 @@ docker compose logs -f ollama-init
 
 # Or pull them yourself
 docker compose exec ollama ollama pull nomic-embed-text-v2-moe
-docker compose exec ollama ollama pull llama3.2:3b
+docker compose exec ollama ollama pull qwen3.5:4b
 
 # Install dependencies and build
 pnpm install
@@ -74,7 +74,7 @@ The setup includes:
 | Model                     | Purpose               | Size |
 | ------------------------- | --------------------- | ---- |
 | `nomic-embed-text-v2-moe` | Embeddings for memory | ~1GB |
-| `llama3.2:3b`             | Default chat model    | ~2GB |
+| `qwen3.5:4b`              | Default chat model    | ~4GB |
 
 ## Commands Reference
 
@@ -169,7 +169,7 @@ await memory.connect();
     │                      │
     │  Models:             │
     │  • nomic-embed-text  │
-    │  • llama3.2:3b       │
+    │  • qwen3.5:4b        │
     └──────────────────────┘
 ```
 
@@ -221,7 +221,7 @@ docker compose up -d postgres redis
 
 # Pull models
 ollama pull nomic-embed-text-v2-moe
-ollama pull llama3.2:3b
+ollama pull qwen3.5:4b
 ```
 
 ## Troubleshooting
@@ -246,7 +246,7 @@ docker compose restart postgres
 docker compose logs ollama
 
 # Try pulling manually
-docker compose exec ollama ollama pull llama3.2:3b
+docker compose exec ollama ollama pull qwen3.5:4b
 ```
 
 ### Sandboxed tools run on the host
@@ -255,11 +255,11 @@ Docker-sandboxed tools need a reachable Docker daemon. Without `sandbox.docker.s
 
 ### Out of memory
 
-For systems with limited RAM, use a smaller model instead of the default `llama3.2:3b`:
+For systems with limited RAM, use a smaller model instead of the default `qwen3.5:4b`:
 
 ```bash
-docker compose exec ollama ollama pull llama3.2:1b   # ~1.3GB
-docker compose exec ollama ollama pull phi3:mini      # ~2.3GB
+docker compose exec ollama ollama pull qwen3.5:0.8b   # ~1.3GB
+docker compose exec ollama ollama pull qwen3.5:2b     # ~2.7GB
 ```
 
 ### Reset everything

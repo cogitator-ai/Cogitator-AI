@@ -10,7 +10,7 @@ personality: |
 
 llm:
   provider: google
-  model: google/gemini-2.5-flash
+  model: google/gemini-3.8-flash
 
 # Messaging platform channels.
 # Each requires tokens in .env (TG_TOKEN, DISCORD_TOKEN, SLACK_BOT_TOKEN + SLACK_SIGNING_SECRET + SLACK_APP_TOKEN, etc.)

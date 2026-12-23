@@ -22,7 +22,7 @@ Point the editor's custom agent at the CLI. In Zed's `settings.json`:
   "agent_servers": {
     "Cogitator": {
       "command": "npx",
-      "args": ["-y", "@cogitator-ai/cli", "acp", "-m", "ollama/qwen3:8b"]
+      "args": ["-y", "@cogitator-ai/cli", "acp", "-m", "ollama/qwen3.5:9b"]
     }
   }
 }
@@ -43,7 +43,7 @@ const cogitator = new Cogitator({
 });
 const coder = new Agent({
   name: 'coder',
-  model: 'ollama/qwen3:8b',
+  model: 'ollama/qwen3.5:9b',
   instructions: 'You are a careful coding agent.',
   tools: workspaceTools(),
   todos: true,
@@ -54,7 +54,7 @@ const acp = createAcpAgent({
   host,
   cogitator,
   agentInfo: { name: 'my-agent', version: '1.0.0' },
-  models: ['ollama/qwen3:8b', 'anthropic/claude-sonnet-5-5'],
+  models: ['ollama/qwen3.5:9b', 'anthropic/claude-sonnet-5-6'],
 });
 await serveAcpStdio(acp);
 await host.close();
@@ -111,7 +111,7 @@ const claude = new AcpAgentProvider({
 const host = new SessionHost({
   cogitator: new Cogitator({ memory: { adapter: 'sqlite', sqlite: { path: './sessions.db' } } }),
   agents: {
-    assistant: new Agent({ name: 'assistant', model: 'ollama/qwen3:8b', instructions: 'Help.' }),
+    assistant: new Agent({ name: 'assistant', model: 'ollama/qwen3.5:9b', instructions: 'Help.' }),
   },
   providers: { claude },
 });
@@ -120,7 +120,7 @@ await host.close();
 await claude.close();
 ```
 
-From the CLI: `cogitator app-server -m ollama/qwen3:8b --acp-agent claude --acp-agent mine=./my-agent`.
+From the CLI: `cogitator app-server -m ollama/qwen3.5:9b --acp-agent claude --acp-agent mine=./my-agent`.
 
 - **Agents**: `resolveAcpAgent()` takes a preset (`claude`, `codex`, `gemini`, launched with `npx`), `registry:<id>` for an agent of the [ACP registry](https://agentclientprotocol.com/registry) (`npx` and `uvx` distributions), or a command line. `{ app }` runs an `AgentApp` in this process instead.
 - **Sessions**: each thread of the provider is a session of the agent, its id kept in the thread's metadata (`acp.agentSessionId`), resumed or loaded when the agent was launched again. The host keeps the user and assistant messages, so `thread/resume` shows them.

@@ -20,8 +20,8 @@ A team is the `team` strategy of a swarm. The lead is the swarm's `supervisor` a
 import { Agent, Cogitator } from '@cogitator-ai/core';
 import { swarm } from '@cogitator-ai/swarms';
 
-const cogitator = new Cogitator({ llm: { defaultModel: 'openai/gpt-5.5' } });
-const model = 'openai/gpt-5.5';
+const cogitator = new Cogitator({ llm: { defaultModel: 'openai/gpt-6.2-sol' } });
+const model = 'openai/gpt-6.2-sol';
 
 const newsroom = swarm('newsroom')
   .strategy('team')

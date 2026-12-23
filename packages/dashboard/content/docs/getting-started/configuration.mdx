@@ -10,7 +10,7 @@ Create a `cogitator.yml` in your project root:
 ```yaml
 llm:
   defaultProvider: ollama
-  defaultModel: ollama/llama3.2
+  defaultModel: ollama/qwen3.5:4b
   providers:
     ollama:
       baseUrl: http://localhost:11434
@@ -127,7 +127,7 @@ const memory = new SQLiteAdapter({ provider: 'sqlite', path: './data/memory.db' 
 const connected = await memory.connect();
 if (!connected.success) throw new Error(connected.error);
 
-const cogitator = new Cogitator({ llm: { defaultModel: 'ollama/llama3.2' } });
+const cogitator = new Cogitator({ llm: { defaultModel: 'ollama/qwen3.5:4b' } });
 cogitator.memory = memory;
 ```
 
@@ -277,7 +277,7 @@ import { defineConfig } from '@cogitator-ai/config';
 
 const config = defineConfig({
   llm: {
-    defaultModel: 'openai/gpt-6.1-sol',
+    defaultModel: 'openai/gpt-6.2-sol',
     providers: {
       openai: {
         apiKey: process.env.OPENAI_API_KEY!,
@@ -379,8 +379,8 @@ llm:
       apiKey: xxx
       endpoint: https://your-resource.openai.azure.com
       apiVersion: '2025-04-01-preview' # optional, the default
-      deployment: gpt-6.1-sol # optional
-      model: gpt-5 # optional: the model the deployments serve, when their names do not say
+      deployment: gpt-6.2-sol # optional
+      model: gpt-6.2-sol # optional: the model the deployments serve, when their names do not say
 ```
 
 ### AWS Bedrock
@@ -467,11 +467,11 @@ Prices of your own, in USD per million tokens, by model, for calls whose provide
 ```yaml
 llm:
   pricing:
-    openai/gpt-4o: # this model string and those ending in it
+    openai/gpt-6.2-sol: # this model string and those ending in it
       input: 2.5
       output: 10
       inputCached: 1.25 # optional, also inputCacheWrite and inputCacheWrite1h
-    llama3.3:70b: # at every provider that serves it under that name
+    qwen3.8:27b: # at every provider that serves it under that name
       input: 0.6
       output: 0.6
 ```

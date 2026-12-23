@@ -35,7 +35,7 @@ export class CallPricer {
     this.pricer = new ModelPricer(overrides);
   }
 
-  /** The price of `model`, the full model string a run uses (`openai/gpt-4o`, `openrouter/vendor/model`). */
+  /** The price of `model`, the full model string a run uses (`openai/gpt-6.2-sol`, `openrouter/vendor/model`). */
   pricing(model: string): ModelPricing | null {
     const own = this.pricer.override(model);
     if (own) return own;

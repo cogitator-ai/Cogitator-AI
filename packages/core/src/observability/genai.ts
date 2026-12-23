@@ -306,7 +306,7 @@ export function chatResponseAttributes(response: ChatResponse): Record<string, u
 }
 
 /**
- * The name the convention gives a span, `{gen_ai.operation.name} {target}` (`chat gpt-5`,
+ * The name the convention gives a span, `{gen_ai.operation.name} {target}` (`chat gpt-6.2-sol`,
  * `execute_tool search`, `invoke_agent researcher`), or `undefined` for a span that is not a
  * GenAI operation.
  */

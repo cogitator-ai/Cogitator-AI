@@ -42,10 +42,10 @@ type ReportState = {
   analysis?: string;
 };
 
-const cogitator = new Cogitator({ llm: { defaultModel: 'ollama/llama3.2' } });
+const cogitator = new Cogitator({ llm: { defaultModel: 'ollama/qwen3.5:4b' } });
 const analyst = new Agent({
   name: 'analyst',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'Analyze topics concisely.',
 });
 

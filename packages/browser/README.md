@@ -32,7 +32,7 @@ await session.start();
 
 const agent = new Agent({
   name: 'web-researcher',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You browse the web and extract information.',
   tools: browserTools(session),
 });

@@ -10,7 +10,7 @@ A run's `timeout` bounds the whole run. That is often too coarse: a model call t
 ```typescript
 const agent = new Agent({
   name: 'researcher',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Research the question and answer with sources.',
   tools: [webSearch, fetchPage],
   timeouts: { totalMs: 300_000, stepMs: 60_000, toolMs: 20_000 },

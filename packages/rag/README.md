@@ -382,7 +382,7 @@ const [ragSearch, ragIngest] = ragTools(pipeline, { allowedRoots: ['./knowledge-
 
 const agent = new Agent({
   name: 'docs-assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Use rag_search to find information before answering.',
   tools: [tool(ragSearch), tool(ragIngest)],
 });

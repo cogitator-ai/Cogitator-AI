@@ -327,7 +327,7 @@ const SKILL_TOOL_COUNT = 2;
  * @example
  * ```ts
  * const harness = createHarnessAgent({ preset: 'coding', workspace: './my-app' });
- * const cogitator = new Cogitator(harness.mergeConfig({ llm: { defaultModel: 'anthropic/claude-sonnet-5-5' } }));
+ * const cogitator = new Cogitator(harness.mergeConfig({ llm: { defaultModel: 'anthropic/claude-sonnet-5-6' } }));
  * const result = await cogitator.run(harness.agent, {
  *   input: 'Fix the failing test',
  *   ...harness.runOptions,

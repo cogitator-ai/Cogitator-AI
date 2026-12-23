@@ -120,7 +120,7 @@ import { cogitatorApp } from '@cogitator-ai/hono';
 const cogitator = new Cogitator();
 const assistant = new Agent({
   name: 'assistant',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'You are a helpful assistant.',
 });
 
@@ -163,7 +163,7 @@ const client = new OpenAI({
 });
 
 const assistant = await client.beta.assistants.create({
-  model: 'ollama/llama3.2', // any Cogitator model string
+  model: 'ollama/qwen3.5:4b', // any Cogitator model string
   instructions: 'You are a helpful assistant.',
 });
 
@@ -205,7 +205,7 @@ const queue = new JobQueue({
 
 const serializedAgent: SerializedAgent = {
   name: 'analyst',
-  model: 'llama3.2',
+  model: 'qwen3.5:4b',
   provider: 'ollama',
   instructions: 'You analyze data.',
   tools: [webSearch.toJSON()], // tool schemas only
@@ -618,7 +618,7 @@ const azure = new AzureOpenAIBackend({
   endpoint: 'https://my-resource.openai.azure.com',
   apiKey: process.env.AZURE_API_KEY!,
   apiVersion: '2024-08-01-preview', // the default
-  deployment: 'gpt-6.1-sol',
+  deployment: 'gpt-6.2-sol',
 });
 
 const bedrock = new BedrockBackend({
@@ -655,7 +655,7 @@ Your own backends go into `llm.backends` (by provider name) or are registered as
 ```typescript
 const cog = new Cogitator({
   llm: {
-    defaultModel: 'anthropic/claude-sonnet-5-5',
+    defaultModel: 'anthropic/claude-sonnet-5-6',
     providers: {
       anthropic: { apiKey: process.env.ANTHROPIC_API_KEY! },
       openai: { apiKey: process.env.OPENAI_API_KEY! },

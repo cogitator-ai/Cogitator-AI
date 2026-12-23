@@ -258,7 +258,7 @@ export function HeroRun() {
       </div>
 
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-l-accent/10 px-4 py-2.5 text-[11.5px] text-l-accent/50">
-        <span>claude-sonnet-5-5</span>
+        <span>claude-sonnet-5-6</span>
         <span>{step >= 7 ? '1,184' : step >= 2 ? '612' : '208'} tokens</span>
         <span>{step >= 7 ? '$0.0041' : '$0.0019'}</span>
         <span className="ml-auto">trace · 6 spans</span>

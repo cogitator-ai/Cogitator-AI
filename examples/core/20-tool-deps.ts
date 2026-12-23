@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { Agent, Cogitator, tool, type ToolContext } from '@cogitator-ai/core';
 
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://localhost:11434';
-const MODEL = process.env.OLLAMA_MODEL || 'qwen2.5:0.5b';
+const MODEL = process.env.OLLAMA_MODEL || 'qwen3.5:0.8b';
 
 async function ollamaIsUp(): Promise<boolean> {
   try {

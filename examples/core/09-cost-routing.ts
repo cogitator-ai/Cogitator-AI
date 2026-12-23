@@ -118,7 +118,7 @@ async function main() {
       runId: 'run-2',
     },
     {
-      model: 'gpt-6.1-sol',
+      model: 'gpt-6.2-sol',
       agentId: 'analyst',
       inputTokens: 5000,
       outputTokens: 2000,
@@ -126,7 +126,7 @@ async function main() {
       runId: 'run-3',
     },
     {
-      model: 'claude-sonnet-5-5',
+      model: 'claude-sonnet-5-6',
       agentId: 'coder',
       inputTokens: 3000,
       outputTokens: 1500,

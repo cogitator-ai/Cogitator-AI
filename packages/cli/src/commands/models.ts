@@ -84,8 +84,8 @@ async function listModels(
   if (models.length === 0) {
     log.warn('No models installed');
     console.log();
-    log.dim('Pull a model with: cogitator models --pull qwen3:8b');
-    log.dim('Or directly: ollama pull qwen3:8b');
+    log.dim('Pull a model with: cogitator models --pull qwen3.5:9b');
+    log.dim('Or directly: ollama pull qwen3.5:9b');
     return;
   }
 

@@ -231,8 +231,8 @@ When every case passed and the command still exits 1, a line on stderr names the
 cogitator plugin eval . \
   --json results.json \
   --threshold 0.8 \
-  --model anthropic/claude-sonnet-5-5 \
-  --judge-model anthropic/claude-haiku-4-5 \
+  --model anthropic/claude-sonnet-5-6 \
+  --judge-model anthropic/claude-haiku-5-5 \
   --max-cost-usd 20
 ```
 
@@ -245,7 +245,7 @@ import { experimental_runPluginEvals } from '@cogitator-ai/evals';
 
 const { result, reportFile } = await experimental_runPluginEvals({
   target: './my-plugin',
-  llm: { defaultModel: 'anthropic/claude-sonnet-5-5' },
+  llm: { defaultModel: 'anthropic/claude-sonnet-5-6' },
   threshold: 0.8,
   onProgress: (event) => {
     if (event.type === 'run') console.log(event.case, event.run.arm, event.run.score);

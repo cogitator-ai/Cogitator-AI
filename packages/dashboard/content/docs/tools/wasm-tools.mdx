@@ -18,7 +18,7 @@ import { createCalcTool, createHashTool, createCsvTool } from '@cogitator-ai/was
 
 const agent = new Agent({
   name: 'data-processor',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You process and verify data.',
   tools: [createCalcTool(), createHashTool(), createCsvTool()],
 });
@@ -146,7 +146,7 @@ const tool = await manager.load('./plugins/calc.wasm');
 
 const agent = new Agent({
   name: 'dynamic-agent',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Use the loaded plugins.',
   tools: manager.getTools(),
 });

@@ -24,7 +24,7 @@ pnpm add @cogitator-ai/app-server @cogitator-ai/core
 From the CLI, with the agent of `cogitator run`:
 
 ```bash
-cogitator app-server -m ollama/qwen3:8b
+cogitator app-server -m ollama/qwen3.5:9b
 ```
 
 Or from code, with your own agents:
@@ -40,7 +40,7 @@ const cogitator = new Cogitator({
 const host = new SessionHost({
   cogitator,
   agents: {
-    assistant: new Agent({ name: 'assistant', model: 'ollama/qwen3:8b', instructions: 'Help.' }),
+    assistant: new Agent({ name: 'assistant', model: 'ollama/qwen3.5:9b', instructions: 'Help.' }),
   },
 });
 

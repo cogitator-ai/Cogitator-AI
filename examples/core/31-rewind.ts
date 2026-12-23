@@ -11,7 +11,7 @@ import {
 import type { MemoryEntry } from '@cogitator-ai/types';
 import { createCogitator, header, section } from '../_shared/setup.js';
 
-const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b'}`;
+const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen3.5:0.8b'}`;
 const THREAD = 'release-notes';
 
 /** The files of a workspace with what they hold, the way the model left them */

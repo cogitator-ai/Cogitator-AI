@@ -12,15 +12,15 @@ import { initializeModels, getModel, getPrice, listModels } from '@cogitator-ai/
 
 await initializeModels();
 
-const model = getModel('gpt-6.1-sol');
+const model = getModel('gpt-6.2-sol');
 console.log(model?.contextWindow); // 1050000
 console.log(model?.capabilities?.supportsVision); // true
 
-const price = getPrice('claude-sonnet-5-5');
+const price = getPrice('claude-sonnet-5-6');
 console.log(`$${price?.input}/M input, $${price?.output}/M output`);
 ```
 
-Model ids are matched case-insensitively and `aliases` resolve too (`claude-sonnet-5.5` → `claude-sonnet-5-5`). Lookups return `null` for unknown models.
+Model ids are matched case-insensitively and `aliases` resolve too (`claude-sonnet-5.6` → `claude-sonnet-5-6`). Lookups return `null` for unknown models.
 
 ### Provider-qualified ids
 
@@ -40,7 +40,7 @@ getModel('google/gemini-3.8-flash')?.id; // 'gemini-3.8-flash' (also found as ge
 
 A lookup resolves in this order:
 
-1. A provider-qualified id finds that provider's entry. Both Cogitator model strings (`openai/gpt-6.1-sol`, `google/gemini-3.8-flash`, `openrouter/deepseek/deepseek-v4-pro`) and LiteLLM keys (`gemini/...`, `azure_ai/...`) work. `openrouter/*` models are priced from OpenRouter's own model list, as OpenRouter bills them, not at the vendor's direct price, and OpenRouter's vendor names `z-ai` and `x-ai` are read as the providers `zai` and `xai`.
+1. A provider-qualified id finds that provider's entry. Both Cogitator model strings (`openai/gpt-6.2-sol`, `google/gemini-3.8-flash`, `openrouter/deepseek/deepseek-v4-pro`) and LiteLLM keys (`gemini/...`, `azure_ai/...`) work. `openrouter/*` models are priced from OpenRouter's own model list, as OpenRouter bills them, not at the vendor's direct price, and OpenRouter's vendor names `z-ai` and `x-ai` are read as the providers `zai` and `xai`.
 2. When that provider does not list the model, the prefix is dropped and the rest is looked up, so `openai/deepseek/deepseek-v4-pro` (an OpenAI-compatible server) is priced as `deepseek/deepseek-v4-pro`.
 3. A bare name (`deepseek-v4-pro`) picks one listing by fixed rules, never by catalogue order: active models before deprecated ones, the vendor's own listing (a built-in model or an unprefixed LiteLLM key) before resellers, then the providers in `BUILTIN_PROVIDERS` order, then the shorter id, then alphabetically.
 
@@ -53,10 +53,10 @@ Prices are USD per million tokens. `getPrice()` returns only `input` and `output
 ```typescript
 import { getPricing, calculateCost } from '@cogitator-ai/models';
 
-getPricing('claude-sonnet-5-5');
+getPricing('claude-sonnet-5-6');
 // { input: 2, output: 10, inputCached: 0.2, inputCacheWrite: 2.5, inputCacheWrite1h: 4 }
 
-const cost = calculateCost('claude-sonnet-5-5', {
+const cost = calculateCost('claude-sonnet-5-6', {
   inputTokens: 10_000,
   outputTokens: 1_000,
   cachedInputTokens: 8_000, // part of inputTokens read from the cache
@@ -74,13 +74,13 @@ Without the network the registry still knows the built-in models, every model of
 ```typescript
 import { getPricing, LITELLM_SNAPSHOT } from '@cogitator-ai/models';
 
-getPricing('deepseek/deepseek-chat'); // priced offline from the bundled copy
+getPricing('deepseek/deepseek-flash'); // priced offline from the bundled copy
 LITELLM_SNAPSHOT.fetchedAt; // 'YYYY-MM-DD'
 ```
 
 ### ModelPricer
 
-`ModelPricer` prices model calls from prices of your own first and the registry second, the way the runtime does with `llm.pricing`. A key matches the full model string or its tail after any `/`, the longest match first, case-insensitively: `openai/gpt-4o` prices only that model at OpenAI, `gpt-4o` prices it at every provider that serves it under that name.
+`ModelPricer` prices model calls from prices of your own first and the registry second, the way the runtime does with `llm.pricing`. A key matches the full model string or its tail after any `/`, the longest match first, case-insensitively: `openai/gpt-6.2-sol` prices only that model at OpenAI, `gpt-6.2-sol` prices it at every provider that serves it under that name.
 
 ```typescript
 import { ModelPricer, costOf, getPricing } from '@cogitator-ai/models';
@@ -89,9 +89,9 @@ const pricer = new ModelPricer({ 'my-finetune': { input: 0.3, output: 1.2 } });
 
 pricer.pricing('openai/my-finetune'); // { input: 0.3, output: 1.2 }
 pricer.cost('openai/my-finetune', { inputTokens: 10_000, outputTokens: 500 }); // 0.0036, null when unknown
-pricer.hasOverride('gpt-4o'); // false, priced from the registry
+pricer.hasOverride('gpt-6.2-sol'); // false, priced from the registry
 
-costOf(getPricing('claude-sonnet-5-5')!, { inputTokens: 1000, outputTokens: 100 }); // USD at a given price
+costOf(getPricing('claude-sonnet-5-6')!, { inputTokens: 1000, outputTokens: 100 }); // USD at a given price
 ```
 
 `PricingOverrides` is the type of the prices it takes, `Record<string, ModelPricing>`.
@@ -133,9 +133,9 @@ await registry.initialize();
 `initialize()` loads a fresh cache if there is one (and refreshes it in the background), otherwise fetches LiteLLM data and OpenRouter's model list, on failure it falls back to a stale cache, then to the offline catalogue (or throws when `fallbackToBuiltin` is `false`). When only OpenRouter cannot be fetched, its bundled copy takes its place, over LiteLLM as offline, with a warning, and the catalogue stays fresh in the cache for 15 minutes instead of the whole `ttl`, so the next load asks OpenRouter again. Lookups before `initialize()` use the offline catalogue without counting as initialization, so a later `initialize()` still loads the full catalogue. Overlapping `initialize()` calls share one load.
 
 ```typescript
-registry.getModel('gpt-6.1-sol');
-registry.getPrice('gpt-6.1-sol');
-registry.getPricing('gpt-6.1-sol');
+registry.getModel('gpt-6.2-sol');
+registry.getPrice('gpt-6.2-sol');
+registry.getPricing('gpt-6.2-sol');
 registry.listModels({ provider: 'openai', supportsTools: true });
 registry.listProviders();
 registry.getProvider('anthropic');
@@ -184,11 +184,22 @@ OpenAI (`openai`), Anthropic (`anthropic`), Google (`google`), Ollama (`ollama`)
 
 Built-in model data covers OpenAI, Anthropic, Google and the decision models of OpenRouter. Models of the other providers, and additional providers, come from LiteLLM data and, for `openrouter`, from OpenRouter's model list, the bundled copies until the catalogues are fetched. `getProvider(id).models` lists the model ids loaded for a provider.
 
+## Model Traits
+
+`modelTraits(id)` tells from the name alone whether a model is `advanced` (for hard reasoning), `fast` or strong at `code`. The rules name families and sizes, not versions, so the next Sol, Opus or Flash is placed right the day it comes out. [Cost routing](/docs/advanced/cost-routing) and the [swarm assessor](/docs/swarms/assessment) choose models by it. A model of an unknown family has no traits.
+
+```typescript
+import { modelTraits } from '@cogitator-ai/models';
+
+modelTraits('openai/gpt-6.2-sol'); // { advanced: true, fast: false, code: true }
+modelTraits('ollama/qwen3.5:4b'); // { advanced: false, fast: true, code: false }
+```
+
 ## Built-in Models
 
-Built-in fallbacks cover current model families for major providers, including OpenAI GPT-6 (`gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-luna`) and GPT-5.6/5.5, Anthropic Claude Opus 5.5 / Sonnet 5.5 / Fable 5.1 / Haiku 4.5, and Google Gemini 3.8 Flash / Gemini 3.5 Flash-Lite / Gemini 3.1 Pro Preview.
+Built-in fallbacks cover current model families for major providers, including OpenAI GPT-6 (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`), Anthropic Claude Fable 5.2 / Opus 5.6 / Sonnet 5.6 / Haiku 5.5, and Google Gemini 4 Carbon, Neon and Hydrogen / Gemini Helium / Gemini 3.8 Flash / Gemini 3.5 Flash-Lite.
 
-Retired or retiring models stay in the registry with `deprecated: true` so lookups and pricing keep working for existing configs — among them `o3`, `o3-mini`, `o3-pro`, `o4-mini`, `gpt-4.1-nano`, `gpt-5.4-nano`, `gpt-4`, `gpt-4-turbo`, `claude-sonnet-4`, `claude-opus-4`, `claude-opus-4-1`, the Claude 3.x models, and Gemini 2.5 / 2.0 / 1.5. Use `excludeDeprecated: true` (or filter on `model.deprecated`) to skip them.
+Retired or retiring models stay in the registry with `deprecated: true` so lookups and pricing keep working for existing configs — among them `o3`, `o3-mini`, `o3-pro`, `o4-mini`, `gpt-4.1-nano`, `gpt-5.4-nano`, `gpt-4`, `gpt-4-turbo`, `claude-sonnet-4-5`, `claude-sonnet-4`, `claude-opus-4`, `claude-opus-4-1`, the Claude 3.x models, `gemini-3.5-flash`, and Gemini 2.5 / 2.0 / 1.5. Use `excludeDeprecated: true` (or filter on `model.deprecated`) to skip them.
 
 ```typescript
 import {
@@ -292,8 +303,8 @@ import {
 
 await initializeModels();
 
-getModel('gpt-6.1-sol');
-getPrice('claude-sonnet-5-5');
+getModel('gpt-6.2-sol');
+getPrice('claude-sonnet-5-6');
 listModels({ provider: 'google' });
 
 shutdownModels();

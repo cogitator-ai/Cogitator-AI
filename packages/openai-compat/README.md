@@ -189,7 +189,7 @@ const openai = new OpenAI({
 const assistant = await openai.beta.assistants.create({
   name: 'Math Tutor',
   instructions: 'You help with math problems',
-  model: 'ollama/llama3.2:latest',
+  model: 'ollama/qwen3.5:4b',
 });
 
 const thread = await openai.beta.threads.create();
@@ -213,7 +213,7 @@ const stream = openai.beta.threads.runs
 await stream.finalRun();
 ```
 
-The Assistants API runs assistants the client creates, not the registered agents. Assistant `model` values are Cogitator model strings (`openai/gpt-6.1-sol`, `ollama/llama3.2:latest`, ...). The `cogitator` model listed by `GET /v1/models` maps to the server's `defaultModel`, and runs that use it fail when no `defaultModel` is configured. Server-side `tools` are available to every run.
+The Assistants API runs assistants the client creates, not the registered agents. Assistant `model` values are Cogitator model strings (`openai/gpt-6.2-sol`, `ollama/qwen3.5:4b`, ...). The `cogitator` model listed by `GET /v1/models` maps to the server's `defaultModel`, and runs that use it fail when no `defaultModel` is configured. Server-side `tools` are available to every run.
 
 ---
 
@@ -329,7 +329,7 @@ const adapter = createOpenAIAdapter(cogitator, {
 
 ```typescript
 const assistant = await adapter.createAssistant({
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   name: 'Code Helper',
   description: 'Writes TypeScript',
   instructions: 'You help write code',
@@ -385,7 +385,7 @@ Message `content` is a string or an array of parts: `{ type: 'text', text }`, `{
 ```typescript
 const run = await adapter.createRun(thread.id, {
   assistant_id: assistant.id,
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Be concise',
   temperature: 0.5,
   additional_messages: [{ role: 'user', content: 'Extra context' }],
@@ -496,7 +496,7 @@ interface StoredAssistant {
 }
 
 const assistant = await manager.createAssistant({
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   name: 'Helper',
   instructions: 'Be helpful',
 });
@@ -667,7 +667,7 @@ import { Cogitator } from '@cogitator-ai/core';
 const storage = new RedisThreadStorage({ host: 'localhost' });
 await storage.connect();
 
-const cogitator = new Cogitator({ llm: { defaultModel: 'openai/gpt-6.1-sol' } });
+const cogitator = new Cogitator({ llm: { defaultModel: 'openai/gpt-6.2-sol' } });
 
 // In-process adapter backed by Redis
 const adapter = new OpenAIAdapter(cogitator, { tools: [], storage });
@@ -1223,7 +1223,7 @@ import { Cogitator } from '@cogitator-ai/core';
 import OpenAI from 'openai';
 
 const cogitator = new Cogitator({
-  llm: { defaultModel: 'ollama/llama3.2:latest' },
+  llm: { defaultModel: 'ollama/qwen3.5:4b' },
 });
 
 const server = createOpenAIServer(cogitator, { port: 8080 });
@@ -1237,7 +1237,7 @@ const openai = new OpenAI({
 const assistant = await openai.beta.assistants.create({
   name: 'Chat Bot',
   instructions: 'You are a friendly chat bot. Remember previous messages.',
-  model: 'ollama/llama3.2:latest',
+  model: 'ollama/qwen3.5:4b',
 });
 
 const thread = await openai.beta.threads.create();
@@ -1284,7 +1284,7 @@ const lookupOrder = tool({
 });
 
 const cogitator = new Cogitator({
-  llm: { defaultModel: 'openai/gpt-6.1-sol' },
+  llm: { defaultModel: 'openai/gpt-6.2-sol' },
 });
 
 const server = createOpenAIServer(cogitator, {
@@ -1302,7 +1302,7 @@ const openai = new OpenAI({
 const assistant = await openai.beta.assistants.create({
   name: 'Support Bot',
   instructions: 'Use lookup_order to answer questions about orders.',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
 });
 // Server-side tools (`tools` on the server) are available to every run without
 // being declared on the assistant. Declare `function` tools only for functions
@@ -1313,7 +1313,7 @@ const assistant = await openai.beta.assistants.create({
 
 ```typescript
 const assistant = await openai.beta.assistants.create({
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   tools: [
     {
       type: 'function',
@@ -1374,7 +1374,7 @@ await openai.files.delete(file.id);
 
 ```typescript
 const cogitator = new Cogitator({
-  llm: { defaultModel: 'ollama/llama3.2:latest' },
+  llm: { defaultModel: 'ollama/qwen3.5:4b' },
 });
 
 const server = createOpenAIServer(cogitator, { port: 8080 });
@@ -1387,13 +1387,13 @@ const openai = new OpenAI({
 
 const localAssistant = await openai.beta.assistants.create({
   name: 'Local Assistant',
-  model: 'ollama/llama3.2:latest',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'Fast local responses',
 });
 
 const cloudAssistant = await openai.beta.assistants.create({
   name: 'Cloud Assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Complex reasoning tasks',
 });
 ```

@@ -172,11 +172,11 @@ Errors use OpenAI's shape, `{ "error": { "message", "type", "param", "code" } }`
 
 ## Assistants API (deprecated)
 
-The assistants, threads, messages, runs and files endpoints keep working for existing integrations. They run assistants the client creates, not the registered agents: assistant `model` values are Cogitator model strings (`gpt-6.1-sol` uses the default provider, `ollama/llama3.2` selects one explicitly), and the `cogitator` id maps to the server's `defaultModel`.
+The assistants, threads, messages, runs and files endpoints keep working for existing integrations. They run assistants the client creates, not the registered agents: assistant `model` values are Cogitator model strings (`gpt-6.2-sol` uses the default provider, `ollama/qwen3.5:4b` selects one explicitly), and the `cogitator` id maps to the server's `defaultModel`.
 
 ```typescript
 const assistant = await openai.beta.assistants.create({
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   name: 'My Assistant',
   instructions: 'You are a helpful assistant with access to tools.',
 });
@@ -228,7 +228,7 @@ import { createOpenAIAdapter } from '@cogitator-ai/openai-compat';
 const adapter = createOpenAIAdapter(cog, { tools: [calculator] });
 
 const assistant = await adapter.createAssistant({
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   name: 'Math Helper',
   instructions: 'Help with math problems.',
 });
@@ -314,7 +314,7 @@ const storage = new RedisThreadStorage({
 });
 await storage.connect();
 
-const server = createOpenAIServer(cog, { storage, defaultModel: 'openai/gpt-6.1-sol' });
+const server = createOpenAIServer(cog, { storage, defaultModel: 'openai/gpt-6.2-sol' });
 // or in-process: createOpenAIAdapter(cog, { storage })
 ```
 

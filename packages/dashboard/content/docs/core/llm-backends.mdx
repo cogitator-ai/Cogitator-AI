@@ -25,24 +25,24 @@ const cog = new Cogitator({
 Model strings follow the `provider/model-name` format:
 
 ```typescript
-'openai/gpt-6.1-sol'; // routes to OpenAI
-'anthropic/claude-sonnet-5-5'; // routes to Anthropic
-'ollama/llama3.3:latest'; // routes to Ollama
+'openai/gpt-6.2-sol'; // routes to OpenAI
+'anthropic/claude-sonnet-5-6'; // routes to Anthropic
+'ollama/qwen3.8:27b'; // routes to Ollama
 'google/gemini-3.8-flash'; // routes to Google
 ```
 
-If the model string has no prefix, or its prefix is not a built-in provider, a backend in `llm.backends` or a registered plugin, the whole string goes to `defaultProvider` (or `ollama` if unset). That is how `meta-llama/llama-3.3-70b` reaches an OpenAI-compatible default provider unchanged. An agent's `provider` field skips the prefix check and sends the model string as it is.
+If the model string has no prefix, or its prefix is not a built-in provider, a backend in `llm.backends` or a registered plugin, the whole string goes to `defaultProvider` (or `ollama` if unset). That is how `qwen/qwen3.8-27b` reaches an OpenAI-compatible default provider unchanged. An agent's `provider` field skips the prefix check and sends the model string as it is.
 
 The `parseModel()` utility handles this splitting:
 
 ```typescript
 import { parseModel } from '@cogitator-ai/core';
 
-parseModel('openai/gpt-6.1-sol');
-// { provider: 'openai', model: 'gpt-6.1-sol' }
+parseModel('openai/gpt-6.2-sol');
+// { provider: 'openai', model: 'gpt-6.2-sol' }
 
-parseModel('llama3.3:latest');
-// { provider: null, model: 'llama3.3:latest' }
+parseModel('qwen3.8:27b');
+// { provider: null, model: 'qwen3.8:27b' }
 ```
 
 ## Supported Providers
@@ -64,7 +64,7 @@ providers: {
 `llm.providers.ollama.headers` are sent with backend chat requests, streaming and non-streaming, for example when Ollama runs behind an authentication proxy. The CLI sends the same headers with model discovery, pulls, `run` model detection, `doctor` and `status` probes. Memory embeddings do not use them: set `memory.embedding.headers` separately for `/api/embed`. `Content-Type` stays `application/json`. If `apiKey` is set, its `Authorization: Bearer ...` replaces any custom authorization header, regardless of header-name casing. Without `apiKey`, a custom authorization header is preserved. Invalid HTTP headers are rejected when the backend is constructed. Trailing slashes on `baseUrl` are removed before adding `/api/chat`.
 
 ```typescript
-model: 'ollama/llama3.3:latest';
+model: 'ollama/qwen3.8:27b';
 model: 'ollama/codellama:34b';
 model: 'ollama/mistral:7b-instruct';
 ```
@@ -86,7 +86,7 @@ providers: {
 ```typescript
 model: 'openai/gpt-6.1-sol'; // default when no model is given
 model: 'openai/gpt-6-luna';
-model: 'openai/gpt-6-astra';
+model: 'openai/gpt-6.3-astra';
 ```
 
 The official OpenAI backend talks to the **Responses API**. GPT-6 models only support tool calling there, and GPT-5.x/GPT-6 reject non-default sampling parameters on Chat Completions. Requests are stateless (`store: false`); encrypted reasoning items are kept on `ToolCall.replay` and sent back with the call on the next turn, so reasoning models keep their chain of thought across tool calls (also after a memory round-trip).
@@ -118,18 +118,18 @@ providers: {
 
 ```typescript
 model: 'anthropic/claude-sonnet-5-5'; // default when no model is given
-model: 'anthropic/claude-opus-5-5';
-model: 'anthropic/claude-haiku-4-5';
+model: 'anthropic/claude-opus-5-6';
+model: 'anthropic/claude-haiku-5-5';
 ```
 
 The backend adapts each request to what the target Claude model accepts (model ids from the Anthropic API, Vertex AI and Bedrock, including inference-profile prefixes and ARNs, are recognised):
 
-| Model family                       | Behaviour                                                                                                                                                      |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude 4.7+, 5.x, Fable            | `temperature` / `top_p` are omitted (these models reject non-default sampling params), including the agent default `0.7`                                       |
-| Claude 4.0 – 4.6                   | At most one of `temperature` / `top_p` is sent; `temperature` wins when both are set                                                                           |
-| Claude 4.5+, Fable                 | `json_schema` response format uses native structured outputs (`output_config`) instead of a forced tool                                                        |
-| Claude Opus 5.5, Sonnet 5.5, Fable | Forced tool choice (`'required'` or a named function) falls back to `auto` with a system-prompt instruction naming the tool, plus a one-time warning per model |
+| Model family                              | Behaviour                                                                                                                                                      |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude 4.7+, 5.x, Fable                   | `temperature` / `top_p` are omitted (these models reject non-default sampling params), including the agent default `0.7`                                       |
+| Claude 4.0 – 4.6                          | At most one of `temperature` / `top_p` is sent; `temperature` wins when both are set                                                                           |
+| Claude 4.5+, Fable                        | `json_schema` response format uses native structured outputs (`output_config`) instead of a forced tool                                                        |
+| Claude Opus 5.5+, Sonnet 5.5+, Fable 5.1+ | Forced tool choice (`'required'` or a named function) falls back to `auto` with a system-prompt instruction naming the tool, plus a one-time warning per model |
 
 The stop reasons `model_context_window_exceeded` and `pause_turn` are reported as `finishReason: 'length'`, and `refusal` as `'refusal'`.
 
@@ -149,7 +149,7 @@ providers: {
 
 ```typescript
 model: 'google/gemini-3.8-flash';
-model: 'google/gemini-3.1-pro-preview';
+model: 'google/gemini-4-carbon';
 model: 'google/gemini-3.5-flash-lite';
 ```
 
@@ -164,12 +164,12 @@ providers: {
     apiKey: process.env.AZURE_OPENAI_API_KEY!,
     apiVersion: '2025-04-01-preview', // optional, the default
     deployment: 'prod-chat', // optional default deployment
-    model: 'gpt-5', // optional: the model the deployments serve, when their names do not say
+    model: 'gpt-6.2-sol', // optional: the model the deployments serve, when their names do not say
   },
 }
 ```
 
-A deployment that serves a reasoning model (o-series, GPT-5 and later) gets no `temperature` / `top_p` and its token limit as `max_completion_tokens`, as Azure requires. The backend tells by the deployment name (`azure/gpt-5`) or, when the name is your own, by `model`. Other deployments keep sampling parameters and `max_tokens`.
+A deployment that serves a reasoning model (o-series, GPT-5 and later) gets no `temperature` / `top_p` and its token limit as `max_completion_tokens`, as Azure requires. The backend tells by the deployment name (`azure/gpt-6.2-sol`) or, when the name is your own, by `model`. Other deployments keep sampling parameters and `max_tokens`.
 
 ### AWS Bedrock
 
@@ -187,8 +187,8 @@ providers: {
 Bedrock needs the optional `@aws-sdk/client-bedrock-runtime` package. `endpoint` sends requests to a VPC endpoint or a proxy instead of the region's own. Without explicit credentials it uses the AWS credential chain (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`, SSO, instance roles). Temporary credentials passed explicitly need their `sessionToken` too, and `profile` picks a named profile from the shared AWS config files.
 
 ```typescript
-model: 'bedrock/global.anthropic.claude-sonnet-5-5';
-model: 'bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0';
+model: 'bedrock/global.anthropic.claude-sonnet-5-6';
+model: 'bedrock/global.anthropic.claude-haiku-5-5';
 ```
 
 Claude models on Bedrock follow the same sampling-parameter and forced-tool-choice rules as the Anthropic backend. `json_object` and `json_schema` response formats are supported. `json_object` is requested through a system-prompt instruction; `json_schema` is enforced with Converse `outputConfig.textFormat` on Claude 4.5 – 4.6 (the only Claude versions Bedrock serves structured outputs for) and otherwise sent as a system-prompt instruction that includes the schema.
@@ -210,10 +210,10 @@ providers: {
 
 ```typescript
 model: 'mistral/mistral-large-latest';
-model: 'groq/llama-3.3-70b-versatile';
-model: 'together/meta-llama/Llama-3.3-70B-Instruct-Turbo';
-model: 'deepseek/deepseek-chat';
-model: 'openrouter/anthropic/claude-sonnet-5.5';
+model: 'groq/qwen/qwen3.8-27b';
+model: 'together/deepseek-ai/DeepSeek-V4.1-Flash';
+model: 'deepseek/deepseek-flash';
+model: 'openrouter/anthropic/claude-sonnet-5.6';
 model: 'vllm/mistral-7b';
 ```
 
@@ -353,13 +353,13 @@ reasoning: {
 }
 ```
 
-| Provider           | What `reasoning` becomes                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Anthropic, Bedrock | Claude 4.6+ / 5.x / Fable: `thinking: { type: 'adaptive' }` and the closest `output_config.effort` the model accepts; `none` turns thinking off where the model allows it (`disabled`, or `between_tools` on Sonnet 5.5) and asks for the lowest effort where it does not (Opus 5.5+, Sonnet 5.6+, Fable). Claude 3.7 – 4.5: a thinking budget (`budgetTokens`, or derived from the effort) added on top of `maxTokens`. |
-| OpenAI (Responses) | `reasoning.effort` and, with `summary`, `reasoning.summary: 'auto'` — reasoning models only                                                                                                                                                                                                                                                                                                                              |
-| OpenAI-compatible  | `reasoning_effort`; reasoning text comes from `reasoning_content` / `reasoning` (DeepSeek, vLLM, Groq, OpenRouter)                                                                                                                                                                                                                                                                                                       |
-| Google             | Gemini 3+ and Helium: `thinkingConfig.thinkingLevel`, the closest level the model takes (`none` is `low` where `minimal` is an error, as on 3.8 Flash and Gemini 4); Gemini 2.5: `thinkingBudget` (Pro never below 128); `summary` → `includeThoughts`                                                                                                                                                                   |
-| Ollama             | `think`: a level for gpt-oss, on or off for other thinking models                                                                                                                                                                                                                                                                                                                                                        |
+| Provider           | What `reasoning` becomes                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Anthropic, Bedrock | Claude 4.6+ / 5.x / Fable: `thinking: { type: 'adaptive' }` and the closest `output_config.effort` the model accepts; `none` turns thinking off where the model allows it (`disabled`, as on Haiku 5.5, or `between_tools` on Sonnet 5.5) and asks for the lowest effort where it does not (Opus 5.5+, Sonnet 5.6+, Fable). Claude 3.7 – 4.5: a thinking budget (`budgetTokens`, or derived from the effort) added on top of `maxTokens`. |
+| OpenAI (Responses) | `reasoning.effort` and, with `summary`, `reasoning.summary: 'auto'` — reasoning models only                                                                                                                                                                                                                                                                                                                                               |
+| OpenAI-compatible  | `reasoning_effort`; reasoning text comes from `reasoning_content` / `reasoning` (DeepSeek, vLLM, Groq, OpenRouter)                                                                                                                                                                                                                                                                                                                        |
+| Google             | Gemini 3+ and Helium: `thinkingConfig.thinkingLevel`, the closest level the model takes (`none` is `low` where `minimal` is an error, as on 3.8 Flash and Gemini 4); Gemini 2.5: `thinkingBudget` (Pro never below 128); `summary` → `includeThoughts`                                                                                                                                                                                    |
+| Ollama             | `think`: a level for gpt-oss, on or off for other thinking models                                                                                                                                                                                                                                                                                                                                                                         |
 
 The reasoning comes back as `ChatResponse.reasoning` and `delta.reasoning` while streaming; agent runs collect it into `RunResult.reasoning` and stream it to `onReasoning`. Reasoning tokens are reported in `usage.reasoningTokens` and counted in `outputTokens` (Gemini bills them as output too). Summaries are best-effort on some providers: Gemini omits the thought summary from a fair share of streamed responses even when it thought (`reasoningTokens` is still set), while non-streamed responses carry it.
 
@@ -390,7 +390,7 @@ The runtime retries LLM calls that fail with a retryable error: rate limits (429
 ```typescript
 const cog = new Cogitator({
   llm: {
-    defaultModel: 'anthropic/claude-sonnet-5-5',
+    defaultModel: 'anthropic/claude-sonnet-5-6',
     retry: {
       maxRetries: 3, // attempts after the first one (default 2)
       baseDelay: 1000, // first backoff, doubled on each retry (default 1000 ms)
@@ -419,9 +419,9 @@ Retries keep a turn on the same model. When that model cannot answer at all, an 
 ```typescript
 const agent = new Agent({
   name: 'support',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   fallbackModels: [
-    'openai/gpt-6.1-sol',
+    'openai/gpt-6.2-sol',
     { model: 'deepseek/deepseek-v4-pro', provider: 'openrouter' },
   ],
   instructions: 'Answer support questions.',
@@ -432,7 +432,7 @@ const result = await cog.run(agent, {
   onModelFallback: ({ from, to, error }) =>
     console.warn(`${from} failed (${error.message}), using ${to}`),
 });
-result.modelUsed; // 'openai/gpt-6.1-sol' when the final answer came from a fallback
+result.modelUsed; // 'openai/gpt-6.2-sol' when the final answer came from a fallback
 ```
 
 Whether a failure moves the turn follows the [error kind](#error-kinds):

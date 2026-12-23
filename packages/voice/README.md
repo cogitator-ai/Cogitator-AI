@@ -716,7 +716,7 @@ const [transcribe, speak] = voiceTools({
 
 const agent = new Agent({
   name: 'voice-assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You can transcribe audio and generate speech.',
   tools: [tool(transcribe), tool(speak)],
 });

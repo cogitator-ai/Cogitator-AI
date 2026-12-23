@@ -27,12 +27,12 @@ const openai = new OpenAIBackend({ apiKey: process.env.OPENAI_API_KEY! });
 
 const analyzeImage = createAnalyzeImageTool({
   llm: openai,
-  defaultModel: 'gpt-6.1-sol',
+  defaultModel: 'gpt-6.2-sol',
 });
 
 const agent = new Agent({
   name: 'vision-assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You can analyze images. Use the analyzeImage tool when given an image URL.',
   tools: [analyzeImage],
 });
@@ -77,7 +77,7 @@ const generateImage = createGenerateImageTool({
 
 const agent = new Agent({
   name: 'artist',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You create images based on user descriptions. Use the generateImage tool.',
   tools: [generateImage],
 });
@@ -131,7 +131,7 @@ const transcribe = createTranscribeAudioTool({
 
 const agent = new Agent({
   name: 'transcriber',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Transcribe audio files. Use the transcribeAudio tool.',
   tools: [transcribe],
 });
@@ -188,7 +188,7 @@ const speak = createGenerateSpeechTool({
 
 const agent = new Agent({
   name: 'narrator',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Read text aloud using the generateSpeech tool.',
   tools: [speak],
 });

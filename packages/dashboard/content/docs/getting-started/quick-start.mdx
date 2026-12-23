@@ -20,7 +20,7 @@ const cogitator = new Cogitator({
 
 const assistant = new Agent({
   name: 'assistant',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'You are a helpful assistant. Be concise and friendly.',
 });
 
@@ -32,7 +32,7 @@ console.log('Tokens:', result.usage.totalTokens);
 await cogitator.close();
 ```
 
-Run it (with Ollama running and `ollama pull llama3.2` done):
+Run it (with Ollama running and `ollama pull qwen3.5:4b` done):
 
 ```bash
 npx tsx src/agent.ts
@@ -64,7 +64,7 @@ const getWeather = tool({
 
 const weatherBot = new Agent({
   name: 'weather-bot',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'You are a weather assistant. Use the get_weather tool to answer questions.',
   tools: [getWeather],
 });
@@ -115,7 +115,7 @@ Configure several LLM providers and route each agent to the model it needs:
 ```typescript
 const cogitator = new Cogitator({
   llm: {
-    defaultModel: 'ollama/llama3.2',
+    defaultModel: 'ollama/qwen3.5:4b',
     providers: {
       ollama: { baseUrl: 'http://localhost:11434' },
       openai: { apiKey: process.env.OPENAI_API_KEY! },
@@ -128,18 +128,18 @@ const cogitator = new Cogitator({
 const localAgent = new Agent({ name: 'local', instructions: '...' });
 
 // per-agent models
-const smartAgent = new Agent({ name: 'smart', instructions: '...', model: 'openai/gpt-6.1-sol' });
+const smartAgent = new Agent({ name: 'smart', instructions: '...', model: 'openai/gpt-6.2-sol' });
 const creativeAgent = new Agent({
   name: 'creative',
   instructions: '...',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
 });
 ```
 
 Model strings:
 
-- `provider/model-name` — routes to that provider (`openai/gpt-6.1-sol`, `google/gemini-3.5-flash-lite`)
-- `model-name` — runs on `llm.defaultProvider` (Ollama when unset); so does a string whose prefix is not a known provider, such as `meta-llama/llama-3.3-70b`
+- `provider/model-name` — routes to that provider (`openai/gpt-6.2-sol`, `google/gemini-3.5-flash-lite`)
+- `model-name` — runs on `llm.defaultProvider` (Ollama when unset); so does a string whose prefix is not a known provider, such as `qwen/qwen3.8-27b`
 - no `model` on the agent — uses `llm.defaultModel`; a run fails with `CONFIGURATION_ERROR` when neither is set
 
 ## A Coding Agent in One Call

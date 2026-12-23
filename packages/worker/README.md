@@ -41,7 +41,7 @@ const queue = new JobQueue({
 const agentConfig = {
   name: 'Assistant',
   instructions: 'You are a helpful assistant.',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   provider: 'openai' as const,
   tools: [],
 };
@@ -163,7 +163,7 @@ Or write the serialized form by hand:
 const agentConfig: SerializedAgent = {
   name: 'Researcher',
   instructions: 'Research and summarize topics.',
-  model: 'openai/gpt-6.1-sol', // or 'gpt-6.1-sol' - the provider is prepended when missing
+  model: 'openai/gpt-6.2-sol', // or 'gpt-6.2-sol' - the provider is prepended when missing
   provider: 'openai',
   temperature: 0.7,
   maxTokens: 2048,
@@ -479,7 +479,7 @@ const worker = new DistributedSwarmWorker(
     keyPrefix: 'swarm', // must match the swarm's distributed.redis.keyPrefix
     queue: 'swarm-agent-jobs', // must match distributed.queue
     concurrency: 4,
-    cogitator: new Cogitator({ llm: { defaultModel: 'ollama/llama3.2' } }),
+    cogitator: new Cogitator({ llm: { defaultModel: 'ollama/qwen3.5:4b' } }),
     tools: [searchTool],
   },
   {
@@ -830,7 +830,7 @@ async function main() {
   const agentConfig = {
     name: 'Summarizer',
     instructions: 'Summarize the given text concisely.',
-    model: 'openai/gpt-6.1-sol',
+    model: 'openai/gpt-6.2-sol',
     provider: 'openai' as const,
     tools: [],
   };

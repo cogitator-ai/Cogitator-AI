@@ -544,7 +544,7 @@ const cog = new Cogitator({
 
 const agent = new Agent({
   name: 'assistant',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a helpful assistant.',
 });
 
@@ -632,7 +632,7 @@ const result = await compaction.compact(session.id, {
   strategy: 'summary',
   threshold: 8000,
   keepRecent: 10,
-  summaryModel: 'gemini-3.5-flash',
+  summaryModel: 'gemini-3.8-flash',
   summaryPrompt: 'Keep names, decisions and open questions.',
 });
 // { sessionId, originalMessages, compactedMessages, summaryTokens }
@@ -735,7 +735,7 @@ import { anthropicCompactionSummarizer } from '@cogitator-ai/core';
 
 const anthropicCompaction = new CompactionService({
   adapter: memory,
-  summarize: anthropicCompactionSummarizer({ model: 'claude-sonnet-5-5' }), // ANTHROPIC_API_KEY
+  summarize: anthropicCompactionSummarizer({ model: 'claude-sonnet-5-6' }), // ANTHROPIC_API_KEY
 });
 ```
 
@@ -751,7 +751,7 @@ const cog = new Cogitator({
     compaction: {
       at: 0.8, // share of the model's context window (default)
       keepRecentTokens: 20_000, // default: the less of 20000 and a quarter of the window
-      summaryModel: 'google/gemini-3.5-flash', // default: the model the run ended on
+      summaryModel: 'google/gemini-3.8-flash', // default: the model the run ended on
       beforeCompact: async ({ threadId, tokens, threshold }) => {
         await notes.flush(threadId);
         return { instructions: 'Keep every price that was quoted.' };
@@ -1049,7 +1049,7 @@ const cog = new Cogitator({
 
 const agent = new Agent({
   name: 'concierge',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions:
     'Answer from memory. Cite what you rely on as [turn:<id>] or [item:<id>], and say so when you do not remember.',
   tools: await cog.memorySearchTools('concierge'),
@@ -1111,7 +1111,7 @@ const cog = new Cogitator({
 
 const agent = new Agent({
   name: 'concierge',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'Keep what you learn about the user in your memory directory.',
 });
 

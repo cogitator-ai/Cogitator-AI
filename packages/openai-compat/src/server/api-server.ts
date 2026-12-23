@@ -77,7 +77,7 @@ export interface OpenAIServerConfig {
 
   /**
    * Cogitator model used for assistants/runs that request the advertised
-   * `cogitator` model id (e.g. 'openai/gpt-6.1-sol', 'ollama/qwen3:8b')
+   * `cogitator` model id (e.g. 'openai/gpt-6.2-sol', 'ollama/qwen3.5:9b')
    */
   defaultModel?: string;
 

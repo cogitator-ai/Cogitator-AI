@@ -70,7 +70,7 @@ function turnsOf(messages: readonly Message[]): Turn[] {
  * summary on every model.
  *
  * ```ts
- * new CompactionService({ adapter, summarize: anthropicCompactionSummarizer({ model: 'claude-sonnet-5-5' }) });
+ * new CompactionService({ adapter, summarize: anthropicCompactionSummarizer({ model: 'claude-sonnet-5-6' }) });
  * ```
  */
 export function anthropicCompactionSummarizer(options: AnthropicCompactionOptions): SummarizeFn {

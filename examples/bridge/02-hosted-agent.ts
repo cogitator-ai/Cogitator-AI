@@ -12,7 +12,7 @@ import {
 import { Agent } from '@cogitator-ai/core';
 import { createCogitator, header } from '../_shared/setup.js';
 
-const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b'}`;
+const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen3.5:0.8b'}`;
 
 /**
  * An agent of the runtime takes jobs through the bridge. The bridge hosts it: a job addressed to

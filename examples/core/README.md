@@ -9,7 +9,7 @@ pnpm install && pnpm build
 cp .env.example .env  # add GOOGLE_API_KEY at minimum
 ```
 
-`17-provider-surface.ts` to `23-skills-and-todos.ts` need no API key: they run on a local Ollama (`OLLAMA_URL`, model `OLLAMA_MODEL`, default `qwen2.5:0.5b`). `18-tool-contract.ts` runs its sandboxed command in Docker when Docker is up, on the host otherwise.
+`17-provider-surface.ts` to `23-skills-and-todos.ts` need no API key: they run on a local Ollama (`OLLAMA_URL`, model `OLLAMA_MODEL`, default `qwen3.5:0.8b`). `18-tool-contract.ts` runs its sandboxed command in Docker when Docker is up, on the host otherwise.
 
 ## Examples
 

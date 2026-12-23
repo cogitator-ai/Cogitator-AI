@@ -52,7 +52,7 @@ export const acpCommand = new Command('acp')
     'Serve a Cogitator coding agent to an editor over the Agent Client Protocol (stdio): Zed, JetBrains, Neovim, VS Code'
   )
   .option('-c, --config <path>', 'Config file path (default: ./cogitator.yml)')
-  .option('-m, --model <model>', 'Model of the agent (e.g. ollama/qwen3:8b)')
+  .option('-m, --model <model>', 'Model of the agent (e.g. ollama/qwen3.5:9b)')
   .option('--models <models...>', 'More models a session may switch to')
   .option(
     '--trust',
@@ -62,8 +62,8 @@ export const acpCommand = new Command('acp')
   .addHelpText(
     'after',
     examplesHelp([
-      ['cogitator acp -m ollama/qwen3:8b', 'what an editor launches'],
-      ['cogitator acp -m anthropic/claude-sonnet-5-5 --trust', 'a trusted project'],
+      ['cogitator acp -m ollama/qwen3.5:9b', 'what an editor launches'],
+      ['cogitator acp -m anthropic/claude-sonnet-5-6 --trust', 'a trusted project'],
     ])
   )
   .action(async (options: AcpFlags) => {

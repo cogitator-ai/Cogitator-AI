@@ -145,7 +145,7 @@ export interface DeployStatus {
 }
 
 /**
- * Whether `name` can be handed to `ollama pull`: a model such as `llama3.2`, `qwen3:8b`
+ * Whether `name` can be handed to `ollama pull`: a model such as `gemma4`, `qwen3.5:9b`
  * or `hf.co/user/repo:Q4_K_M`, starting with a letter or digit, so it never reads as a flag.
  */
 export function isOllamaModelName(name: string): boolean {

@@ -365,7 +365,7 @@ export function createOrderTools(api: OrdersApi) {
 const tools = createOrderTools(api);
 const agent = new Agent({
   name: 'support',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You help customers with their orders.',
   tools,
 });

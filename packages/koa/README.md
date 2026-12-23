@@ -20,7 +20,7 @@ const cogitator = new Cogitator({
 });
 const chatAgent = new Agent({
   name: 'chat',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a helpful assistant.',
 });
 

@@ -645,7 +645,7 @@ export class ProjectAnalyzer {
         name: 'Ollama models',
         passed: false,
         message: `${ollama.invalidModels.map((name) => `"${name}"`).join(', ')} cannot be pulled: an Ollama model name starts with a letter or digit and has no spaces`,
-        fix: 'Fix the model names in cogitator.yml, such as ollama/qwen3:8b',
+        fix: 'Fix the model names in cogitator.yml, such as ollama/qwen3.5:9b',
       });
     }
 

@@ -8,7 +8,7 @@ The agent bridge of `@cogitator-ai/bridge` (experimental): sessions of different
 pnpm install && pnpm build
 ```
 
-Every example but the second needs no model and no API key: they show the protocol between the sessions, the tools agents call it with, how leave for a call is decided, how a job is done in a worktree of its own, what a job is handed over with, how a recipe has a job done, reviewed and fixed, how agents debate a question, and how the bridge keeps what became of jobs and chooses an agent by it, and play every side themselves. The second runs an agent on a model: Ollama with `qwen2.5:0.5b` by default (`ollama pull qwen2.5:0.5b`), or any model named in `EXAMPLE_MODEL`.
+Every example but the second needs no model and no API key: they show the protocol between the sessions, the tools agents call it with, how leave for a call is decided, how a job is done in a worktree of its own, what a job is handed over with, how a recipe has a job done, reviewed and fixed, how agents debate a question, and how the bridge keeps what became of jobs and chooses an agent by it, and play every side themselves. The second runs an agent on a model: Ollama with `qwen3.5:0.8b` by default (`ollama pull qwen3.5:0.8b`), or any model named in `EXAMPLE_MODEL`.
 
 ## Examples
 

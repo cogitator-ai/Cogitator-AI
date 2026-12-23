@@ -56,7 +56,7 @@ const comparison = new EvalComparison({
       fn: async (input) => callModel('gpt-6-luna', input),
     },
     challenger: {
-      fn: async (input) => callModel('gpt-6.1-sol', input),
+      fn: async (input) => callModel('gpt-6.2-sol', input),
     },
   },
   metrics: [exactMatch(), contains()],
@@ -145,7 +145,7 @@ const comparison = new EvalComparison({
     baseline: { agent: currentAgent, cogitator },
     challenger: { agent: newAgent, cogitator },
   },
-  judge: { model: 'openai/gpt-6.1-sol', temperature: 0, cogitator },
+  judge: { model: 'openai/gpt-6.2-sol', temperature: 0, cogitator },
   pairwise: { criteria: 'Which answer is more accurate and more useful.' },
 });
 
@@ -275,7 +275,7 @@ const comparison = new EvalComparison({
       fn: async (input) => {
         const res = await fetch('http://localhost:3000/v1/chat', {
           method: 'POST',
-          body: JSON.stringify({ model: 'gpt-6.1-sol', input }),
+          body: JSON.stringify({ model: 'gpt-6.2-sol', input }),
         });
         const json = (await res.json()) as { output: string };
         return json.output;
@@ -284,7 +284,7 @@ const comparison = new EvalComparison({
   },
   metrics: [exactMatch(), contains(), faithfulness()],
   statisticalMetrics: [latency()],
-  judge: { model: 'openai/gpt-6.1-sol', temperature: 0, cogitator },
+  judge: { model: 'openai/gpt-6.2-sol', temperature: 0, cogitator },
   concurrency: 10,
   timeout: 30000,
   onProgress: ({ target, completed, total }) => {

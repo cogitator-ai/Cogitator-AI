@@ -26,7 +26,7 @@ import { Cogitator, Agent, workspaceTools, LocalWorkspace } from '@cogitator-ai/
 const workspace = new LocalWorkspace({ root: '/srv/repo' });
 
 const cog = new Cogitator({
-  llm: { modelAliases: { sonnet: 'anthropic/claude-sonnet-5' } },
+  llm: { modelAliases: { sonnet: 'anthropic/claude-sonnet-5-6' } },
   subagents: {
     files: { root: '/srv/repo', trusted: true },
     agents: {
@@ -37,7 +37,7 @@ const cog = new Cogitator({
 
 const lead = new Agent({
   name: 'lead',
-  model: 'anthropic/claude-sonnet-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'You lead the work and delegate reviews.',
   tools: workspaceTools(),
   workspace,

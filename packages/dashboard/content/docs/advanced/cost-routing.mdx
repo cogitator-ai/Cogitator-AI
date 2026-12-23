@@ -51,7 +51,7 @@ const cog = new Cogitator({
   llm: {
     pricing: {
       'openai/ft:gpt-4o-mini:acme': { input: 0.3, output: 1.2 },
-      'llama3.3:70b': { input: 0.6, output: 0.6, inputCached: 0.06 },
+      'qwen3.8:27b': { input: 0.6, output: 0.6, inputCached: 0.06 },
     },
   },
 });
@@ -60,12 +60,12 @@ const cog = new Cogitator({
 ```yaml title="cogitator.yml"
 llm:
   pricing:
-    llama3.3:70b:
+    qwen3.8:27b:
       input: 0.6
       output: 0.6
 ```
 
-- **Keys.** A key matches the model string a run uses or its tail after any `/`, case-insensitively: `openai/gpt-4o` prices that model string and the ones that end in it, such as `openrouter/openai/gpt-4o`, `gpt-4o` the model at every provider that serves it under that name, `llama3.3:70b` on Ollama and vLLM alike.
+- **Keys.** A key matches the model string a run uses or its tail after any `/`, case-insensitively: `openai/gpt-6.2-sol` prices that model string and the ones that end in it, such as `openrouter/openai/gpt-6.2-sol`, `gpt-6.2-sol` the model at every provider that serves it under that name, `qwen3.8:27b` on Ollama and vLLM alike.
 - **Fields.** `input` and `output`, and optionally `inputCached`, `inputCacheWrite` and `inputCacheWrite1h` for prompt-cache reads and writes, which default to the input price.
 - **Precedence.** A price in `llm.pricing` wins over the registry. A cost the provider reports, as OpenRouter does, wins over both.
 - **Where it counts.** Run cost (`result.usage.cost`), the budgets and cost records of cost routing, [Tree of Thoughts](/docs/advanced/reasoning), [`cog.decide()`](/docs/core/decisions) and `cog.estimateCost()`, which also prices a local model you set a price for.
@@ -74,7 +74,7 @@ A call with no reported cost and no known price counts as $0, so the runtime log
 
 ```typescript
 cog.pricer.pricing('openai/ft:gpt-4o-mini:acme'); // { input: 0.3, output: 1.2 }
-cog.pricer.cost('openai/gpt-4o', { inputTokens: 10_000, outputTokens: 500 }); // USD, 0 when unknown
+cog.pricer.cost('openai/gpt-6.2-sol', { inputTokens: 10_000, outputTokens: 500 }); // USD, 0 when unknown
 ```
 
 `cog.estimateCost()` predicts a run's cost before you start it (see [Cost Estimation](#cost-estimation)):
@@ -165,7 +165,7 @@ Every model in the registry that is not deprecated and supports what the task ne
 - **Local models** — +15, since they have no API cost
 - **Cost efficiency** — cheap models gain and expensive ones lose when `costSensitivity` is high
 - **Speed** — fast models (gpt-6-luna, claude-haiku, gemini-flash) score higher for urgent tasks
-- **Reasoning** — advanced models (gpt-6.1-sol, claude-sonnet, o3) score higher for advanced reasoning and complex tasks
+- **Reasoning** — advanced models (GPT Astra and Sol, Claude Opus, Sonnet and Fable, Gemini Pro and Carbon, large open models) score higher for advanced reasoning and complex tasks
 - **Domain fit** — code-specialized models score higher for programming tasks
 
 Models below `minCapabilityMatch × 100` (default 30) are dropped. With `preferLocal`, the best local model wins when it scores at least 80% of the best overall. With no candidate left, it recommends `openai/gpt-6-luna`. `recommendModelForRequirements(requirements)` skips the analysis step.
@@ -282,7 +282,7 @@ The `CostTracker` records actual spending and provides real-time aggregations:
 router.recordCost({
   runId: 'run_abc',
   agentId: 'research-agent',
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   inputTokens: 2500,
   outputTokens: 800,
   cost: 0.035,

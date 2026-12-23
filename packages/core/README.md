@@ -43,7 +43,7 @@ const calculator = tool({
 const agent = new Agent({
   name: 'math-assistant',
   instructions: 'You are a helpful math assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   tools: [calculator],
 });
 
@@ -103,7 +103,7 @@ import { Cogitator, createHarnessAgent } from '@cogitator-ai/core';
 
 const harness = createHarnessAgent({ preset: 'coding', workspace: './my-app' });
 const cog = new Cogitator(
-  harness.mergeConfig({ llm: { defaultModel: 'anthropic/claude-sonnet-5-5' } })
+  harness.mergeConfig({ llm: { defaultModel: 'anthropic/claude-sonnet-5-6' } })
 );
 
 const result = await cog.run(harness.agent, {
@@ -148,11 +148,11 @@ const agent = new Agent({
   instructions: 'You are helpful.',
 
   // Ollama (local, default backend when no provider prefix is present)
-  model: 'ollama/llama3.1:8b',
+  model: 'ollama/qwen3.5:9b',
 
   // Cloud providers use the same provider/model format:
-  // model: 'openai/gpt-6.1-sol'
-  // model: 'anthropic/claude-sonnet-5-5'
+  // model: 'openai/gpt-6.2-sol'
+  // model: 'anthropic/claude-sonnet-5-6'
   // model: 'google/gemini-3.8-flash'
   // model: 'openrouter/deepseek/deepseek-v4-pro'
   // model: 'vllm/mistral-7b'
@@ -198,7 +198,7 @@ See [LLM Backends](https://cogitator.app/docs/core/llm-backends) for every provi
 ### Provider Notes
 
 - **OpenAI** - the official backend uses the Responses API and defaults to `gpt-6.1-sol`. Requests are stateless (`store: false`), reasoning items are round-tripped between tool-call turns via `ToolCall.replay`. Reasoning models (o-series, GPT-5+) get no `temperature` / `top_p` and, on Chat Completions, `max_completion_tokens`. Requests with stop sequences fall back to Chat Completions (the Responses API has no stop parameter). OpenAI-compatible providers (Azure, Mistral, Groq, Together, DeepSeek, vLLM, custom `baseUrl`) stay on Chat Completions. Force either path with `providers.openai.api: 'responses' | 'chat-completions'`. Usage includes `cachedInputTokens` and `reasoningTokens` when reported.
-- **Azure** - a deployment serving a reasoning model gets no `temperature` / `top_p` and `max_completion_tokens`, told by its name (`azure/gpt-5`) or by `providers.azure.model` when the name is your own. `apiVersion` defaults to `2025-04-01-preview`.
+- **Azure** - a deployment serving a reasoning model gets no `temperature` / `top_p` and `max_completion_tokens`, told by its name (`azure/gpt-6.2-sol`) or by `providers.azure.model` when the name is your own. `apiVersion` defaults to `2025-04-01-preview`.
 - **Anthropic** — defaults to `claude-sonnet-5-5`. Sampling params are omitted for Claude 4.7+, 5.x and Fable (they reject non-default values); Claude 4.0 – 4.6 get at most one of `temperature` / `top_p` (`temperature` wins). `json_schema` uses native structured outputs on Claude 4.5+. Forced tool choice falls back to `auto` with a system-prompt instruction and a one-time warning on Opus/Sonnet 5.5 and Fable.
 - **Bedrock** — Claude models follow the same sampling and tool-choice rules; `json_object` and `json_schema` response formats are supported (schema enforced via `outputConfig.textFormat` on Claude 4.5 – 4.6, system-prompt instruction otherwise).
 - **Google** - Gemini has no `null` schema type, so `.nullable()` fields in response schemas and tool parameters are sent as `nullable: true`. A prompt Gemini blocks fails with `LLM_CONTENT_FILTERED`.
@@ -220,12 +220,12 @@ const cog = new Cogitator({
   llm: {
     pricing: {
       'openai/ft:gpt-4o-mini:acme': { input: 0.3, output: 1.2 }, // this model string and those ending in it
-      'llama3.3:70b': { input: 0.6, output: 0.6, inputCached: 0.06 }, // at any provider
+      'qwen3.8:27b': { input: 0.6, output: 0.6, inputCached: 0.06 }, // at any provider
     },
   },
 });
 
-cog.pricer.pricing('vllm/llama3.3:70b'); // { input: 0.6, output: 0.6, inputCached: 0.06 }
+cog.pricer.pricing('vllm/qwen3.8:27b'); // { input: 0.6, output: 0.6, inputCached: 0.06 }
 ```
 
 A key matches the model string or its tail after any `/`, case-insensitively. A call with no reported cost and no known price counts as $0, and the runtime warns once per such model, naming the `llm.pricing` key to set. Ollama and vLLM calls are free unless `llm.pricing` prices them, even when a reseller lists a model of the same name, and never warn. `cog.pricer` is a `CallPricer`.
@@ -235,7 +235,7 @@ A key matches the model string or its tail after any `/`, case-insensitively. A 
 ```typescript
 import { createLLMBackend, parseModel } from '@cogitator-ai/core';
 
-const { provider, model } = parseModel('openai/gpt-6.1-sol'); // { provider: 'openai', model: 'gpt-6.1-sol' }
+const { provider, model } = parseModel('openai/gpt-6.2-sol'); // { provider: 'openai', model: 'gpt-6.2-sol' }
 
 const backend = createLLMBackend(provider ?? 'ollama', {
   providers: { openai: { apiKey: process.env.OPENAI_API_KEY! } },
@@ -324,9 +324,9 @@ An agent with `fallbackModels` keeps answering when its model cannot. A turn mov
 ```typescript
 const agent = new Agent({
   name: 'support',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   fallbackModels: [
-    'openai/gpt-6.1-sol',
+    'openai/gpt-6.2-sol',
     { model: 'deepseek/deepseek-v4-pro', provider: 'openrouter' },
   ],
   instructions: 'Answer support questions.',
@@ -336,7 +336,7 @@ const result = await cog.run(agent, {
   input,
   onModelFallback: ({ from, to, error }) => console.warn(`${from} -> ${to}: ${error.message}`),
 });
-result.modelUsed; // 'openai/gpt-6.1-sol' when a fallback gave the final answer
+result.modelUsed; // 'openai/gpt-6.2-sol' when a fallback gave the final answer
 ```
 
 Every turn starts from `model` again. Each model has a circuit breaker shared by the runtime's runs (`llm.modelCircuitBreaker`, default 5 failures in a row, 30 s), which opens at once on a lasting failure such as an exhausted quota. A stream moves only before its first token, unless the run has `onStepReset`: then a model that fails mid-answer moves too, and the run tells the callback to take back what the step streamed (`{ reason: 'fallback', model }`, servers send it as `reset-step`). A fallback turn is priced at the model that answered it and leaves an `llm.fallback` span, and when every model fails the run ends with `LLM_UNAVAILABLE` (or the error code every model failed with), the failures in `details.attempts`. Agents without `fallbackModels` behave as before.
@@ -354,8 +354,8 @@ const agent = new Agent({
   id: 'custom-id',
   name: 'research-assistant',
   instructions: 'You research topics thoroughly',
-  model: 'openai/gpt-6.1-sol',
-  fallbackModels: ['anthropic/claude-sonnet-5-5'], // see Fallback Models
+  model: 'openai/gpt-6.2-sol',
+  fallbackModels: ['anthropic/claude-sonnet-5-6'], // see Fallback Models
   tools: [webSearch, calculator],
 
   temperature: 0.7,
@@ -394,7 +394,7 @@ const apiSkill = defineSkill({
 
 const agent = new Agent({
   name: 'integrator',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Answer with data from the API.',
   skills: [apiSkill],
 });
@@ -418,7 +418,7 @@ import { Agent, SkillRegistry } from '@cogitator-ai/core';
 
 const agent = new Agent({
   name: 'maintainer',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'You maintain this project.',
   skills: [new SkillRegistry({ project: process.cwd(), user: true })],
 });
@@ -435,7 +435,7 @@ A tool marked `deferred: true` keeps its schema out of the requests. The run off
 ```typescript
 const agent = new Agent({
   name: 'back-office',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You run the back office. Plan multi-step work with write_todos.',
   tools: [lookupCustomer, tool({ ...invoiceConfig, deferred: true })],
   todos: true,
@@ -456,7 +456,7 @@ const Weather = z.object({ city: z.string(), celsius: z.number() });
 
 const extractor = new Agent({
   name: 'extractor',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Extract the weather report.',
   responseFormat: { type: 'json_schema', schema: Weather }, // or { type: 'json' } for any JSON
 });
@@ -477,7 +477,7 @@ When the final answer does not fit the schema, the run asks the model once more 
 ```typescript
 const analyst = new Agent({
   name: 'analyst',
-  model: 'anthropic/claude-opus-5-5',
+  model: 'anthropic/claude-opus-5-6',
   instructions: 'Explain the numbers.',
   reasoning: { effort: 'high', summary: true }, // none | minimal | low | medium | high | xhigh | max
 });
@@ -600,7 +600,7 @@ See [Tools](https://cogitator.app/docs/core/tools) and [Custom Tools](https://co
 ```typescript
 const triage = new Agent({
   name: 'triage',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Hand the customer to the right specialist.',
   handoffs: [billing, techSupport],
 });
@@ -754,7 +754,7 @@ You are a senior reviewer. Report concrete problems with file and line.
 
 ```typescript
 const cog = new Cogitator({
-  llm: { modelAliases: { sonnet: 'anthropic/claude-sonnet-5' } },
+  llm: { modelAliases: { sonnet: 'anthropic/claude-sonnet-5-6' } },
   subagents: {
     files: { root: '/srv/repo', trusted: true }, // .agents/agents, .cogitator/agents, .claude/agents
     agents: { researcher: { description: 'Researches a topic', prompt: 'You research.' } },
@@ -817,7 +817,7 @@ See [Plugins](https://cogitator.app/docs/core/plugins).
 ```typescript
 import { Agent, Cogitator, experimental_fileTriggerStores } from '@cogitator-ai/core';
 
-const assistant = new Agent({ name: 'assistant', model: 'ollama/qwen2.5:7b', instructions: '...' });
+const assistant = new Agent({ name: 'assistant', model: 'ollama/qwen3.5:9b', instructions: '...' });
 
 const cog = new Cogitator({
   durable: true, // a firing's run survives a restart
@@ -1007,7 +1007,7 @@ import { Agent, LocalWorkspace, workspaceTools } from '@cogitator-ai/core';
 const workspace = new LocalWorkspace({ root: './project' });
 const coder = new Agent({
   name: 'coder',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'Fix the failing test.',
   tools: workspaceTools(),
   workspace,
@@ -1160,7 +1160,7 @@ import { Agent, builtinTools } from '@cogitator-ai/core';
 const agent = new Agent({
   name: 'utility-agent',
   instructions: 'Use your tools to help users',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   tools: builtinTools, // Tool[]
 });
 ```
@@ -1188,7 +1188,7 @@ import { Agent, webSearch } from '@cogitator-ai/core';
 const agent = new Agent({
   name: 'assistant',
   instructions: 'Use your tools to help users',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   tools: [webSearch],
 });
 
@@ -1206,7 +1206,7 @@ import { Agent, webScrape } from '@cogitator-ai/core';
 const agent = new Agent({
   name: 'assistant',
   instructions: 'Use your tools to help users',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   tools: [webScrape],
 });
 
@@ -1223,7 +1223,7 @@ import { Agent, sqlQuery } from '@cogitator-ai/core';
 const agent = new Agent({
   name: 'assistant',
   instructions: 'Use your tools to help users',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   tools: [sqlQuery],
 });
 
@@ -1246,7 +1246,7 @@ import { Agent, vectorSearch } from '@cogitator-ai/core';
 const agent = new Agent({
   name: 'assistant',
   instructions: 'Use your tools to help users',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   tools: [vectorSearch],
 });
 
@@ -1267,7 +1267,7 @@ import { Agent, sendEmail } from '@cogitator-ai/core';
 const agent = new Agent({
   name: 'assistant',
   instructions: 'Use your tools to help users',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   tools: [sendEmail],
 });
 
@@ -1288,7 +1288,7 @@ import { Agent, githubApi } from '@cogitator-ai/core';
 const agent = new Agent({
   name: 'assistant',
   instructions: 'Use your tools to help users',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   tools: [githubApi],
 });
 
@@ -1311,7 +1311,7 @@ const cog = new Cogitator({
 const agent = new Agent({
   name: 'analyst',
   instructions: 'Analyze data.',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
 });
 const controller = new AbortController();
 
@@ -1809,8 +1809,8 @@ import { AgentOptimizer, InMemoryTraceStore } from '@cogitator-ai/core';
 
 const traceStore = new InMemoryTraceStore();
 const optimizer = new AgentOptimizer({
-  llm: cog.getLLMBackend('openai/gpt-6.1-sol'),
-  model: 'gpt-6.1-sol',
+  llm: cog.getLLMBackend('openai/gpt-6.2-sol'),
+  model: 'gpt-6.2-sol',
   traceStore,
   cogitator: cog,
 });
@@ -2310,9 +2310,9 @@ const degraded = await withGracefulDegradation(() => fullFeatureCall(), {
 const executeWithFallback = createLLMFallbackExecutor(
   {
     providers: [
-      { provider: 'openai', model: 'gpt-6.1-sol' },
-      { provider: 'anthropic', model: 'claude-sonnet-5-5' },
-      { provider: 'ollama', model: 'llama3.3:70b' },
+      { provider: 'openai', model: 'gpt-6.2-sol' },
+      { provider: 'anthropic', model: 'claude-sonnet-5-6' },
+      { provider: 'ollama', model: 'qwen3.8:27b' },
     ],
   },
   new CircuitBreakerRegistry()
@@ -2831,7 +2831,7 @@ import { Cogitator, Agent, agentAsTool } from '@cogitator-ai/core';
 const researcher = new Agent({
   name: 'researcher',
   instructions: 'Research topics thoroughly',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   tools: [webSearch],
 });
 
@@ -2847,7 +2847,7 @@ const researchTool = agentAsTool(cog, researcher, {
 const manager = new Agent({
   name: 'manager',
   instructions: 'Coordinate tasks and delegate research',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   tools: [researchTool],
 });
 ```
@@ -3048,7 +3048,7 @@ const cog = new Cogitator({
 const researcher = new Agent({
   name: 'researcher',
   instructions: 'Research topics thoroughly using web search',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   tools: [webSearch],
 });
 

@@ -21,7 +21,7 @@ const cog = new Cogitator({
 
 const agent = new Agent({
   name: 'assistant',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a helpful assistant.',
 });
 
@@ -106,7 +106,7 @@ const cog = new Cogitator({
 });
 ```
 
-Backends are created lazily -- Cogitator only instantiates a provider's client the first time an agent requests it. The provider is determined by the model string prefix (`openai/gpt-6.1-sol` routes to OpenAI, `anthropic/claude-sonnet-5-5` routes to Anthropic). `cog.route(model)` returns the backend and model name a run would use, and `cog.getLLMBackend(model)` just the backend, already wrapped with retries and PII masking.
+Backends are created lazily -- Cogitator only instantiates a provider's client the first time an agent requests it. The provider is determined by the model string prefix (`openai/gpt-6.2-sol` routes to OpenAI, `anthropic/claude-sonnet-5-6` routes to Anthropic). `cog.route(model)` returns the backend and model name a run would use, and `cog.getLLMBackend(model)` just the backend, already wrapped with retries and PII masking.
 
 ## Running Agents
 

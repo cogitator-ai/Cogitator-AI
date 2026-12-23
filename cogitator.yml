@@ -4,7 +4,7 @@ personality:
   Remember important things about El.'
 llm:
   provider: google
-  model: gemini-2.5-flash
+  model: gemini-3.8-flash
 channels:
   telegram:
     ownerIds:

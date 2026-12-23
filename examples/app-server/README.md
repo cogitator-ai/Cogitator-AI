@@ -19,6 +19,6 @@ cp .env.example .env  # add GOOGLE_API_KEY, or use Ollama with --spawn
 
 ```bash
 npx tsx examples/app-server/01-client.ts
-COGITATOR_MODEL=ollama/qwen3:8b COGITATOR_CLI=packages/cli/dist/index.js \
+COGITATOR_MODEL=ollama/qwen3.5:9b COGITATOR_CLI=packages/cli/dist/index.js \
   npx tsx examples/app-server/01-client.ts --spawn
 ```

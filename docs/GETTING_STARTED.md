@@ -78,7 +78,7 @@ const cog = new Cogitator({
 
 const assistant = new Agent({
   name: 'assistant',
-  model: 'ollama/llama3.2', // or 'openai/gpt-6.1-sol', 'anthropic/claude-sonnet-5-5'
+  model: 'ollama/qwen3.5:4b', // or 'openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-6'
   instructions: 'You are a helpful assistant. Be concise and friendly.',
 });
 
@@ -92,7 +92,7 @@ console.log('Tokens:', result.usage.totalTokens);
 await cog.close();
 ```
 
-Run it (with Ollama running and `ollama pull llama3.2` done):
+Run it (with Ollama running and `ollama pull qwen3.5:4b` done):
 
 ```bash
 npx tsx src/agent.ts
@@ -129,7 +129,7 @@ const getWeather = tool({
 
 const weatherBot = new Agent({
   name: 'weather-bot',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions:
     'You are a weather assistant. Use the get_weather tool to answer questions about weather.',
   tools: [getWeather],
@@ -198,14 +198,14 @@ import {
 
 const agent = new Agent({
   name: 'power-user',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a powerful assistant with many tools.',
   tools: [calculator, datetime, fileRead, httpRequest],
 });
 
 const superAgent = new Agent({
   name: 'super-agent',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You have access to all tools.',
   tools: [...builtinTools],
 });
@@ -232,7 +232,7 @@ const cog = new Cogitator({
 
 const assistant = new Agent({
   name: 'memory-assistant',
-  model: 'ollama/llama3.2',
+  model: 'ollama/qwen3.5:4b',
   instructions: 'You are a helpful assistant. Remember what the user tells you.',
 });
 
@@ -327,7 +327,7 @@ const cog = new Cogitator({
 
 const agent = new Agent({
   name: 'local',
-  model: 'llama3.2', // or 'qwen3:8b', 'mistral:7b'
+  model: 'qwen3.5:4b', // or 'qwen3.5:9b', 'mistral:7b'
   instructions: 'You are a helpful assistant.',
 });
 ```
@@ -346,7 +346,7 @@ const cog = new Cogitator({
 
 const agent = new Agent({
   name: 'gpt',
-  model: 'gpt-6.1-sol', // or 'gpt-5.5', 'o3'
+  model: 'gpt-6.2-sol', // or 'gpt-6.3-astra', 'gpt-6-luna'
   instructions: 'You are a helpful assistant.',
 });
 ```
@@ -365,7 +365,7 @@ const cog = new Cogitator({
 
 const agent = new Agent({
   name: 'claude',
-  model: 'claude-sonnet-5-5', // or 'claude-opus-5-5'
+  model: 'claude-sonnet-5-6', // or 'claude-opus-5-6'
   instructions: 'You are a helpful assistant.',
 });
 ```
@@ -388,27 +388,27 @@ const cog = new Cogitator({
 
 const localAgent = new Agent({
   name: 'local',
-  model: 'llama3.2', // default provider (Ollama)
+  model: 'qwen3.5:4b', // default provider (Ollama)
   instructions: 'You answer quick questions.',
 });
 
 const smartAgent = new Agent({
   name: 'smart',
-  model: 'openai/gpt-6.1-sol', // provider prefix overrides the default
+  model: 'openai/gpt-6.2-sol', // provider prefix overrides the default
   instructions: 'You solve hard problems.',
 });
 
 const creativeAgent = new Agent({
   name: 'creative',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'You write stories.',
 });
 ```
 
 **Model name format:**
 
-- `model-name` — runs on `llm.defaultProvider` (Ollama when unset), e.g. `gpt-6.1-sol`, `llama3.2`
-- `provider/model-name` — explicit provider, e.g. `openai/gpt-6.1-sol`, `anthropic/claude-sonnet-5-5`
+- `model-name` — runs on `llm.defaultProvider` (Ollama when unset), e.g. `gpt-6.2-sol`, `qwen3.5:4b`
+- `provider/model-name` — explicit provider, e.g. `openai/gpt-6.2-sol`, `anthropic/claude-sonnet-5-6`
 - no `model` at all — the agent uses `llm.defaultModel`
 
 ---
@@ -464,7 +464,7 @@ The repository's compose file starts:
 
 - **Redis** (port 6379) — Short-term memory
 - **Postgres + pgvector** (port 5432) — Long-term memory with semantic search
-- **Ollama** (port 11434) — Local LLM inference; an init container pulls `llama3.2:3b` and `nomic-embed-text-v2-moe`
+- **Ollama** (port 11434) — Local LLM inference; an init container pulls `qwen3.5:4b` and `nomic-embed-text-v2-moe`
 
 Use `docker-compose.cpu.yml` on machines without an NVIDIA GPU. See [DOCKER.md](./DOCKER.md).
 
@@ -526,13 +526,13 @@ ollama serve
 ### Model Not Found
 
 ```
-Error: model 'llama3.2' not found
+Error: model 'qwen3.5:4b' not found
 ```
 
 Pull the model first:
 
 ```bash
-ollama pull llama3.2
+ollama pull qwen3.5:4b
 ```
 
 ### Docker Services Not Starting

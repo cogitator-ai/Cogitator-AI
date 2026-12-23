@@ -90,7 +90,7 @@ import { Agent, LocalWorkspace, toolResultPath, workspaceTools } from '@cogitato
 const workspace = new LocalWorkspace({ root: './project' });
 const agent = new Agent({
   name: 'investigator',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Find the failing step in the build log.',
   tools: [buildLog, ...workspaceTools()], // buildLog: your tool that returns a long log
   workspace,
@@ -139,7 +139,7 @@ const manager = new ContextManager({
   compressionThreshold: 0.8,
 });
 
-manager.getModelContextLimit('anthropic/claude-sonnet-5-5'); // 1000000
+manager.getModelContextLimit('anthropic/claude-sonnet-5-6'); // 1000000
 manager.getModelContextLimit('ollama/my-finetune'); // 8192
 ```
 
@@ -148,7 +148,7 @@ manager.getModelContextLimit('ollama/my-finetune'); // 8192
 Before compressing, you can inspect the current state:
 
 ```typescript
-const state = manager.checkState(messages, 'openai/gpt-6.1-sol');
+const state = manager.checkState(messages, 'openai/gpt-6.2-sol');
 
 console.log(state.currentTokens); // estimated tokens used
 console.log(state.maxTokens); // effective limit (minus output reserve)
@@ -231,7 +231,7 @@ This is the recommended default -- it adapts to the situation without manual tun
 Every compression call returns detailed metrics:
 
 ```typescript
-const result = await manager.compress(messages, 'openai/gpt-6.1-sol');
+const result = await manager.compress(messages, 'openai/gpt-6.2-sol');
 
 console.log(result.messages); // compressed message array
 console.log(result.originalTokens); // tokens before compression
@@ -258,8 +258,8 @@ const manager = new ContextManager(
   { route: (model) => cog.route(model) }
 );
 
-if (manager.shouldCompress(messages, 'openai/gpt-6.1-sol')) {
-  const { messages: compressed } = await manager.compress(messages, 'openai/gpt-6.1-sol');
+if (manager.shouldCompress(messages, 'openai/gpt-6.2-sol')) {
+  const { messages: compressed } = await manager.compress(messages, 'openai/gpt-6.2-sol');
   messages = compressed;
 }
 ```

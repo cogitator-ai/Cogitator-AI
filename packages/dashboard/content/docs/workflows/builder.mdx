@@ -218,12 +218,12 @@ type PipelineState = {
 
 const fetcher = new Agent({
   name: 'fetcher',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Fetch and return data from URLs.',
 });
 const analyst = new Agent({
   name: 'analyst',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Analyze structured data.',
 });
 

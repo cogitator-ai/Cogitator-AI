@@ -113,7 +113,7 @@ const generateJsonSchemaCommand = new Command('generate-json-schema')
 export const appServerCommand = new Command('app-server')
   .description('Serve the JSON-RPC app-server on stdio (NDJSON): threads, turns, reviews')
   .option('-c, --config <path>', 'Config file path (default: ./cogitator.yml)')
-  .option('-m, --model <model>', 'Model of the agent (e.g. ollama/qwen3:8b)')
+  .option('-m, --model <model>', 'Model of the agent (e.g. ollama/qwen3.5:9b)')
   .option(
     '--acp-agent <spec...>',
     'External ACP agents to serve next to the agent: claude, codex, gemini, registry:<id> or a command, as name=spec to name one'
@@ -124,8 +124,8 @@ export const appServerCommand = new Command('app-server')
   .addHelpText(
     'after',
     examplesHelp([
-      ['cogitator app-server -m ollama/qwen3:8b', 'serve a client on stdin and stdout'],
-      ['cogitator app-server -m ollama/qwen3:8b --acp-agent claude', 'Claude Code next to it'],
+      ['cogitator app-server -m ollama/qwen3.5:9b', 'serve a client on stdin and stdout'],
+      ['cogitator app-server -m ollama/qwen3.5:9b --acp-agent claude', 'Claude Code next to it'],
       ['cogitator app-server generate-ts --out src/gen', 'write the typed client'],
       ['cogitator app-server generate-json-schema --out schema', 'write the JSON Schema'],
     ])

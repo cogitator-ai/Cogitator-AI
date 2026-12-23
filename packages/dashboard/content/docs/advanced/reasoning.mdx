@@ -33,7 +33,7 @@ const executor = new ThoughtTreeExecutor(cogitator, {
 const agent = new Agent({
   name: 'problem-solver',
   instructions: 'You solve complex problems by exploring multiple approaches.',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
 });
 
 const result = await executor.explore(agent, 'Design a caching strategy for a real-time dashboard');
@@ -108,7 +108,7 @@ The `BranchGenerator` can be used on its own. It takes a backend and the model n
 ```typescript
 import { BranchGenerator } from '@cogitator-ai/core';
 
-const generator = new BranchGenerator(llmBackend, 'gpt-6.1-sol');
+const generator = new BranchGenerator(llmBackend, 'gpt-6.2-sol');
 
 const branches = await generator.generate(
   currentNode, // null for the root
@@ -134,7 +134,7 @@ import { BranchEvaluator } from '@cogitator-ai/core';
 
 const evaluator = new BranchEvaluator({
   llm: llmBackend,
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   reflectionEngine, // optional
   confidenceWeight: 0.5,
   progressWeight: 0.3,

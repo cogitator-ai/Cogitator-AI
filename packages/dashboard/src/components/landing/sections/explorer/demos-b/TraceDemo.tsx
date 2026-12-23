@@ -124,7 +124,7 @@ export function TraceDemo() {
               step >= 1 ? 'text-l-faint line-through' : 'text-l-muted'
             )}
           >
-            claude-sonnet-5-5
+            claude-sonnet-5-6
           </span>
           <Reveal show={step >= 1} className="flex flex-wrap items-center gap-1.5">
             <ArrowRight className="size-3 text-l-faint" />

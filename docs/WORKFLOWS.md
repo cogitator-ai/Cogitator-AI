@@ -65,21 +65,21 @@ interface ResearchState extends WorkflowState {
   summary?: string;
 }
 
-const cog = new Cogitator({ llm: { defaultModel: 'openai/gpt-5.5' } });
+const cog = new Cogitator({ llm: { defaultModel: 'openai/gpt-6.2-sol' } });
 
 const researcherAgent = new Agent({
   name: 'researcher',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Find facts.',
 });
 const analyzerAgent = new Agent({
   name: 'analyzer',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Analyze findings.',
 });
 const writerAgent = new Agent({
   name: 'writer',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Write concise summaries.',
 });
 

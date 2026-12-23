@@ -33,7 +33,7 @@ const job = await queue.addAgentJob(
   {
     name: 'researcher',
     instructions: 'You are a research assistant.',
-    model: 'gpt-5.5',
+    model: 'gpt-6.2-sol',
     provider: 'openai', // prepended when `model` names no provider the worker routes to
     tools: [],
   },
@@ -44,7 +44,7 @@ const job = await queue.addAgentJob(
 console.log('State:', await queue.getJobState(job.id!));
 ```
 
-The worker routes `model` like the same agent in-process: a prefix naming a built-in provider, a backend in the worker Cogitator's `llm.backends` or a registered plugin picks that provider, so `openrouter/deepseek/deepseek-v4-pro` runs on an `openrouter` backend whatever `provider` says. The optional `provider` (any provider the worker routes to, custom backends and plugins included) is prepended only to a model whose prefix names none, such as `meta-llama/llama-4-scout` with `provider: 'openrouter'`. Without it such a model runs on the worker's `llm.defaultProvider`, and a `provider` the worker cannot route to fails the job. `serializeAgent` sends an agent with an explicit `provider` as `<provider>/<model>`, so `{ model: 'openai/gpt-5', provider: 'openrouter' }` runs on `openrouter` on the worker as it does in-process.
+The worker routes `model` like the same agent in-process: a prefix naming a built-in provider, a backend in the worker Cogitator's `llm.backends` or a registered plugin picks that provider, so `openrouter/deepseek/deepseek-v4-pro` runs on an `openrouter` backend whatever `provider` says. The optional `provider` (any provider the worker routes to, custom backends and plugins included) is prepended only to a model whose prefix names none, such as `meta-llama/llama-4-scout` with `provider: 'openrouter'`. Without it such a model runs on the worker's `llm.defaultProvider`, and a `provider` the worker cannot route to fails the job. `serializeAgent` sends an agent with an explicit `provider` as `<provider>/<model>`, so `{ model: 'openai/gpt-6.2-sol', provider: 'openrouter' }` runs on `openrouter` on the worker as it does in-process.
 
 ### Queueing an agent you already have
 

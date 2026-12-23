@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createCogitator, header, section } from '../_shared/setup.js';
 import { Agent, LocalWorkspace, workspaceTools } from '@cogitator-ai/core';
 
-const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b'}`;
+const MODEL = process.env.EXAMPLE_MODEL ?? `ollama/${process.env.OLLAMA_MODEL ?? 'qwen3.5:0.8b'}`;
 
 const GUARD = `const fs = require('node:fs');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));

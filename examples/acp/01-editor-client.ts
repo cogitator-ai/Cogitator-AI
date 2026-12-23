@@ -39,7 +39,7 @@ function connect(app: ReturnType<typeof createClientApp>): ClientConnection {
   }
   const script = process.env.COGITATOR_CLI;
   const [command, ...args] = script ? [process.execPath, script] : ['cogitator'];
-  const model = process.env.COGITATOR_MODEL ?? 'ollama/qwen3:8b';
+  const model = process.env.COGITATOR_MODEL ?? 'ollama/qwen3.5:9b';
   const child = spawn(command!, [...args, 'acp', '-m', model], {
     stdio: ['pipe', 'pipe', 'inherit'],
   });

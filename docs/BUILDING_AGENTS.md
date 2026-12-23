@@ -19,7 +19,7 @@ interface AgentConfig<TDeps = unknown> {
   description?: string; // Describes the agent to agents that can hand off to it
 
   provider?: string; // Explicit provider override (e.g., 'openai' for OpenRouter)
-  model?: string; // 'ollama/llama3.3', 'openai/gpt-6.1-sol'; default: llm.defaultModel
+  model?: string; // 'ollama/qwen3.8:27b', 'openai/gpt-6.2-sol'; default: llm.defaultModel
   fallbackModels?: Array<string | { model: string; provider?: string }>; // tried when model fails
   temperature?: number; // default 0.7
   topP?: number;
@@ -52,7 +52,7 @@ import { Agent } from '@cogitator-ai/core';
 
 const assistant = new Agent({
   name: 'assistant',
-  model: 'ollama/llama3.3',
+  model: 'ollama/qwen3.8:27b',
   instructions: `You are a helpful assistant. Answer questions clearly and concisely.
                  If you don't know something, say so.`,
 });
@@ -91,7 +91,7 @@ const readUrl = tool({
 
 const researcher = new Agent({
   name: 'researcher',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: `You are a research assistant. Use your tools to find accurate,
                  up-to-date information. Always cite your sources.`,
   tools: [searchWeb, readUrl],
@@ -103,7 +103,7 @@ const researcher = new Agent({
 ```typescript
 const analyzer = new Agent({
   name: 'analyzer',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'Analyze the given text and extract structured information.',
   responseFormat: {
     type: 'json_schema',
@@ -136,7 +136,7 @@ import { Cogitator, Agent } from '@cogitator-ai/core';
 
 const cog = new Cogitator({
   llm: {
-    defaultModel: 'openai/gpt-6.1-sol',
+    defaultModel: 'openai/gpt-6.2-sol',
   },
   memory: {
     adapter: 'postgres', // 'memory' | 'redis' | 'postgres'
@@ -180,7 +180,7 @@ Breaks down complex tasks into subtasks.
 ```typescript
 const planner = new Agent({
   name: 'planner',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   temperature: 0.2,
   instructions: `You are a task planning agent. When given a complex task:
                  1. Analyze the requirements
@@ -213,7 +213,7 @@ import { fileRead, fileWrite, exec, webSearch } from '@cogitator-ai/core';
 
 const executor = new Agent({
   name: 'executor',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: `You are a task execution agent. Execute the given task precisely.
                  Use tools when needed. Report success or failure clearly.`,
   tools: [fileRead, fileWrite, exec, webSearch],
@@ -228,7 +228,7 @@ Reviews and validates work.
 ```typescript
 const critic = new Agent({
   name: 'critic',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   temperature: 0.1,
   instructions: `You are a code review agent. Review code for:
                  - Bugs and logic errors
@@ -263,14 +263,14 @@ Hands the conversation to a specialist. Each entry in `handoffs` becomes a `tran
 const coder = new Agent({
   name: 'coder',
   description: 'Writing and modifying code',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'You write and fix code.',
 });
 
 const researcher = new Agent({
   name: 'researcher',
   description: 'Finding information',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You research questions and cite sources.',
 });
 
@@ -300,7 +300,7 @@ Self-improves through reflection.
 ```typescript
 const reflectiveAgent = new Agent({
   name: 'reflective-coder',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: `You are a thoughtful coder. For each task:
 
                  1. THINK: Analyze the requirements
@@ -325,21 +325,21 @@ The runtime can also reflect for you: `new Cogitator({ reflection: { enabled: tr
 Models use the `provider/model` format:
 
 ```text
-ollama/llama3.3              Local models via Ollama
-ollama/qwen2.5-coder:32b
+ollama/qwen3.8:27b           Local models via Ollama
+ollama/qwen3-coder:30b
 
-openai/gpt-6.1-sol           OpenAI
+openai/gpt-6.2-sol           OpenAI
 openai/gpt-6-luna
-openai/gpt-6-astra
+openai/gpt-6.3-astra
 
-anthropic/claude-opus-5-5    Anthropic
-anthropic/claude-sonnet-5-5
+anthropic/claude-opus-5-6    Anthropic
+anthropic/claude-sonnet-5-6
 
 google/gemini-3.8-flash      Google Gemini
-google/gemini-3.1-pro-preview
+google/gemini-4-carbon
 
 azure/my-deployment-name     Azure OpenAI
-bedrock/global.anthropic.claude-sonnet-5-5   AWS Bedrock
+bedrock/global.anthropic.claude-sonnet-5-6   AWS Bedrock
 ```
 
 Other built-in providers: `vllm`, `mistral`, `groq`, `together`, `deepseek`. A prefix that is not a known provider runs the whole string on `llm.defaultProvider` (Ollama when unset). Provider credentials go in `llm.providers`; your own `LLMBackend`s go in `llm.backends` (an agent with model `name/model` runs on the backend registered as `name`). An agent without `model` uses `llm.defaultModel`; a run with neither fails with `CONFIGURATION_ERROR`.
@@ -351,8 +351,8 @@ Other built-in providers: `vllm`, `mistral`, `groq`, `together`, `deepseek`. A p
 ```typescript
 const agent = new Agent({
   name: 'support',
-  model: 'anthropic/claude-sonnet-5-5',
-  fallbackModels: ['openai/gpt-6.1-sol', 'ollama/llama3.3'],
+  model: 'anthropic/claude-sonnet-5-6',
+  fallbackModels: ['openai/gpt-6.2-sol', 'ollama/qwen3.8:27b'],
   instructions: 'Answer support questions.',
 });
 
@@ -372,7 +372,7 @@ Reasoning models think before they answer. `reasoning` sets how hard, in one voc
 ```typescript
 const analyst = new Agent({
   name: 'analyst',
-  model: 'anthropic/claude-opus-5-5',
+  model: 'anthropic/claude-opus-5-6',
   instructions: 'Answer questions about the quarterly numbers.',
   reasoning: { effort: 'high', summary: true }, // effort: 'none' ... 'max'
 });
@@ -430,7 +430,7 @@ import {
 
 const agent = new Agent({
   name: 'worker',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a helpful worker.',
   tools: [fileRead, fileWrite, exec],
 });
@@ -530,7 +530,7 @@ const client = await MCPClient.connect({
 
 const agent = new Agent({
   name: 'file-worker',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You can read and write files.',
   tools: await client.getTools(),
 });
@@ -555,7 +555,7 @@ const { tools, cleanup } = await connectMCPServer({
 
 const agent = new Agent({
   name: 'file-worker',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You can read and write files.',
   tools,
 });
@@ -576,7 +576,7 @@ Agents are run via the `Cogitator` runtime:
 import { Cogitator, Agent } from '@cogitator-ai/core';
 
 const cog = new Cogitator({
-  llm: { defaultModel: 'openai/gpt-6.1-sol' },
+  llm: { defaultModel: 'openai/gpt-6.2-sol' },
 });
 
 const agent = new Agent({
@@ -678,12 +678,12 @@ Create variants of an agent with configuration overrides (the clone gets a new i
 ```typescript
 const baseAgent = new Agent({
   name: 'coder',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'You write clean TypeScript code.',
 });
 
 const creativeAgent = baseAgent.clone({ temperature: 0.9 });
-const fastAgent = baseAgent.clone({ model: 'anthropic/claude-haiku-4-5' });
+const fastAgent = baseAgent.clone({ model: 'anthropic/claude-haiku-5-5' });
 ```
 
 ### Serialization
@@ -765,7 +765,7 @@ describe('Agent Integration', () => {
 
   beforeAll(() => {
     cog = new Cogitator({
-      llm: { defaultModel: 'ollama/llama3.3' },
+      llm: { defaultModel: 'ollama/qwen3.8:27b' },
     });
   });
 
@@ -851,7 +851,7 @@ const classifier = new Agent({
 // Use powerful models for complex reasoning
 const architect = new Agent({
   name: 'architect',
-  model: 'anthropic/claude-opus-5-5',
+  model: 'anthropic/claude-opus-5-6',
   instructions: 'Design system architecture.',
 });
 ```
@@ -889,7 +889,7 @@ tool({
 ```typescript
 const agent = new Agent({
   name: 'worker',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a task execution agent.',
   maxIterations: 20,
   timeout: 300_000,
@@ -915,7 +915,7 @@ When conversations exceed the model's context window, Cogitator can automaticall
 
 ```typescript
 const cog = new Cogitator({
-  llm: { defaultModel: 'openai/gpt-6.1-sol' },
+  llm: { defaultModel: 'openai/gpt-6.2-sol' },
   context: {
     strategy: 'hybrid', // 'truncate' | 'sliding-window' | 'summarize' | 'hybrid'
     compressionThreshold: 0.8, // Compress when 80% of context used
@@ -946,7 +946,7 @@ Agent runs retry failed LLM calls themselves: errors flagged `retryable` (429, 5
 ```typescript
 const cog = new Cogitator({
   llm: {
-    defaultModel: 'openai/gpt-6.1-sol',
+    defaultModel: 'openai/gpt-6.2-sol',
     retry: {
       maxRetries: 4,
       baseDelay: 1000,

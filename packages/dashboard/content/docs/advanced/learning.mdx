@@ -20,11 +20,11 @@ const cogitator = new Cogitator({
   llm: { providers: { openai: { apiKey: process.env.OPENAI_API_KEY! } } },
 });
 
-const { backend, model } = cogitator.route('openai/gpt-6.1-sol');
+const { backend, model } = cogitator.route('openai/gpt-6.2-sol');
 
 const optimizer = new AgentOptimizer({
   llm: backend,
-  model, // 'gpt-6.1-sol': sent to the backend as is
+  model, // 'gpt-6.2-sol': sent to the backend as is
   cogitator, // runs the trainset of compile(); optional
   config: {
     maxDemosPerAgent: 5,
@@ -307,7 +307,7 @@ const cogitator = new Cogitator({
 const agent = new Agent({
   id: 'support-agent',
   name: 'support',
-  model: 'openai/gpt-5.5',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are a helpful support agent.',
 });
 await cogitator.prompts.deploy(agent, agent.instructions);

@@ -6,7 +6,7 @@ A typed JSON-RPC 2.0 app-server for Cogitator: threads, turns, steering, approva
 pnpm add @cogitator-ai/app-server @cogitator-ai/core
 ```
 
-Or run it with no code at all: `cogitator app-server -m ollama/qwen3:8b` serves the agent of the CLI on stdin and stdout.
+Or run it with no code at all: `cogitator app-server -m ollama/qwen3.5:9b` serves the agent of the CLI on stdin and stdout.
 
 ## Features
 
@@ -36,7 +36,7 @@ const cogitator = new Cogitator({
 });
 const assistant = new Agent({
   name: 'assistant',
-  model: 'ollama/qwen3:8b',
+  model: 'ollama/qwen3.5:9b',
   instructions: 'You are a helpful assistant.',
 });
 
@@ -54,7 +54,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { APP_SERVER_PROTOCOL_VERSION, AppServerClient } from '@cogitator-ai/app-server/client';
 
-const child = spawn('cogitator', ['app-server', '-m', 'ollama/qwen3:8b']);
+const child = spawn('cogitator', ['app-server', '-m', 'ollama/qwen3.5:9b']);
 const lines = createInterface({ input: child.stdout });
 const client = new AppServerClient({
   send: (line) => child.stdin.write(`${line}\n`),

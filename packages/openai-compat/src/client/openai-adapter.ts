@@ -310,7 +310,7 @@ function toFunctionCall(request: ToolApprovalRequest): ToolCall {
  * @example
  * ```typescript
  * const adapter = createOpenAIAdapter(cogitator, { tools: [calculator] });
- * const assistant = await adapter.createAssistant({ model: 'openai/gpt-6.1-sol' });
+ * const assistant = await adapter.createAssistant({ model: 'openai/gpt-6.2-sol' });
  * ```
  */
 export class OpenAIAdapter {

@@ -55,7 +55,7 @@ const cog = new Cogitator({
 
 const agent = new Agent({
   name: 'researcher',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'You are an expert researcher. Always cite sources.',
   tools: [webSearch, readUrl],
 });
@@ -271,7 +271,7 @@ import { toAISDKTool, convertToolsToAISDK } from '@cogitator-ai/ai-sdk';
 const aiTool = toAISDKTool(calculator);
 
 const { text } = await generateText({
-  model: openai('gpt-6.1-sol'),
+  model: openai('gpt-6.2-sol'),
   tools: convertToolsToAISDK([calculator, webSearch]),
   stopWhen: stepCountIs(5),
   prompt: 'What is 42 * 17?',
@@ -331,7 +331,7 @@ const cogWeather = fromAISDKTool(weatherTool, 'get_weather');
 
 const agent = new Agent({
   name: 'weather-bot',
-  model: 'openai/gpt-6.1-sol',
+  model: 'openai/gpt-6.2-sol',
   instructions: 'Help users check the weather.',
   tools: [cogWeather],
 });
@@ -362,7 +362,7 @@ const cog = new Cogitator({
 
 const agent = new Agent({
   name: 'assistant',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'You are a helpful coding assistant.',
   tools: [
     tool({

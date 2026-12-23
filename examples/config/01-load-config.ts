@@ -20,7 +20,7 @@ console.log(`  Model:    ${fileConfig.llm?.defaultModel}`);
 section('2. Override file value via environment variable');
 
 // Environment variables with COGITATOR_* take precedence over YAML values
-process.env.COGITATOR_LLM_DEFAULT_MODEL = 'ollama/qwen3:8b';
+process.env.COGITATOR_LLM_DEFAULT_MODEL = 'ollama/qwen3.5:9b';
 
 const overriddenConfig = loadConfig({ configPath });
 console.log('Loaded with COGITATOR_LLM_DEFAULT_MODEL in environment:');

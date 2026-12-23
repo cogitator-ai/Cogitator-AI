@@ -16,12 +16,12 @@ cogitator down    # `docker compose down`; add -v to delete the volumes
 
 `cogitator up` starts an assistant when the current directory has an assistant `cogitator.yml` (a [runtime config](/docs/cli#cogitator-up--down) such as the one create-cogitator-app generates does not count); otherwise it looks for `docker-compose.yml` / `compose.yml` in the current directory and up to five parents and starts those services (`--pull` pulls images first, `--no-detach` runs in the foreground).
 
-| Service     | Image                    | Port  | Purpose                                                     |
-| ----------- | ------------------------ | ----- | ----------------------------------------------------------- |
-| PostgreSQL  | `pgvector/pgvector:pg16` | 5432  | Vector memory, agent state                                  |
-| Redis       | `redis:7-alpine`         | 6379  | Cache, events, job queues                                   |
-| Ollama      | `ollama/ollama:latest`   | 11434 | Local LLM runtime                                           |
-| ollama-init | `ollama/ollama:latest`   | —     | One-shot: pulls `nomic-embed-text-v2-moe` and `llama3.2:3b` |
+| Service     | Image                    | Port  | Purpose                                                    |
+| ----------- | ------------------------ | ----- | ---------------------------------------------------------- |
+| PostgreSQL  | `pgvector/pgvector:pg16` | 5432  | Vector memory, agent state                                 |
+| Redis       | `redis:7-alpine`         | 6379  | Cache, events, job queues                                  |
+| Ollama      | `ollama/ollama:latest`   | 11434 | Local LLM runtime                                          |
+| ollama-init | `ollama/ollama:latest`   | —     | One-shot: pulls `nomic-embed-text-v2-moe` and `qwen3.5:4b` |
 
 ## Docker Compose Configuration
 
@@ -147,11 +147,11 @@ Probe `127.0.0.1` rather than `localhost`: in Alpine images `localhost` resolves
 
 ## Ollama in the Deployed Stack
 
-When the project's models run on a local Ollama (an `ollama/...` model that is not Ollama Cloud, or `memory.embedding` with `provider: ollama`), the Compose stack `cogitator deploy` generates runs Ollama next to the app. The `ollama` service keeps the models in the `ollama-data` volume, and a one-shot `ollama-pull` service pulls the chat and embedding models on the first start, before the app starts. The app reaches it at `http://ollama:11434` through `COGITATOR_OLLAMA_BASE_URL`, `OLLAMA_BASE_URL`, `OLLAMA_URL` and `OLLAMA_HOST`. With `llm.defaultProvider: ollama` a model needs no `ollama/` prefix (`defaultModel: qwen3:8b`), and the pulls use the bare name either way.
+When the project's models run on a local Ollama (an `ollama/...` model that is not Ollama Cloud, or `memory.embedding` with `provider: ollama`), the Compose stack `cogitator deploy` generates runs Ollama next to the app. The `ollama` service keeps the models in the `ollama-data` volume, and a one-shot `ollama-pull` service pulls the chat and embedding models on the first start, before the app starts. The app reaches it at `http://ollama:11434` through `COGITATOR_OLLAMA_BASE_URL`, `OLLAMA_BASE_URL`, `OLLAMA_URL` and `OLLAMA_HOST`. With `llm.defaultProvider: ollama` a model needs no `ollama/` prefix (`defaultModel: qwen3.5:9b`), and the pulls use the bare name either way.
 
 ```yaml title="cogitator.yml"
 llm:
-  defaultModel: ollama/qwen3:8b
+  defaultModel: ollama/qwen3.5:9b
 memory:
   embedding:
     provider: ollama
@@ -162,7 +162,7 @@ deploy:
 ```
 
 ```bash
-cogitator deploy                     # the first start downloads qwen3:8b and nomic-embed-text
+cogitator deploy                     # the first start downloads qwen3.5:9b and nomic-embed-text
 cogitator deploy logs ollama-pull    # watch the download
 cogitator deploy logs -f             # every service of the stack
 cogitator deploy logs app -n 200     # the last 200 lines of the app
@@ -183,7 +183,7 @@ Without a GPU, use the CPU compose variant (no GPU reservation; pulls `nomic-emb
 
 ```bash
 docker compose -f docker-compose.cpu.yml up -d
-docker compose exec ollama ollama pull llama3.2:3b
+docker compose exec ollama ollama pull qwen3.5:4b
 ```
 
 ## Production Checklist

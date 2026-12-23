@@ -9,7 +9,7 @@ const harness = createHarnessAgent({
 });
 
 const cog = new Cogitator(
-  harness.mergeConfig({ llm: { defaultModel: 'anthropic/claude-sonnet-5-5' } })
+  harness.mergeConfig({ llm: { defaultModel: 'anthropic/claude-sonnet-5-6' } })
 );
 
 const result = await cog.run(harness.agent, {
@@ -89,7 +89,7 @@ const HANDOFF_CODE = `
 const billing = new Agent({
   name: 'billing',
   description: 'Invoices, payments and refunds',
-  model: 'anthropic/claude-sonnet-5-5',
+  model: 'anthropic/claude-sonnet-5-6',
   instructions: 'You are the billing specialist.',
   tools: [lookupInvoice],
 });
