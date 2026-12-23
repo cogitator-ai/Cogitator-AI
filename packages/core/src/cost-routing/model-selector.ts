@@ -1,69 +1,5 @@
 import type { TaskRequirements, ModelRecommendation, CostRoutingConfig } from '@cogitator-ai/types';
-import { getModelRegistry, type ModelInfo } from '@cogitator-ai/models';
-
-const ADVANCED_MODELS = [
-  'gpt-6-astra',
-  'gpt-6.1-sol',
-  'gpt-6-sol',
-  'gpt-5.6-sol',
-  'gpt-5.5',
-  'claude-fable-5',
-  'claude-opus-5',
-  'claude-sonnet-5',
-  'claude-opus-4-8',
-  'claude-sonnet-4-6',
-  'gpt-4.1',
-  'gpt-4o',
-  'o3',
-  'claude-opus-4-5',
-  'claude-sonnet-4-5',
-  'gemini-3.1-pro',
-  'gemini-2.5-pro',
-  'gemini-3-pro',
-  'llama3.3:70b',
-  'qwen2.5:72b',
-  'mixtral',
-  'deepseek-r1',
-];
-
-const FAST_MODELS = [
-  'gpt-6-luna',
-  'gpt-5.6-luna',
-  'gemini-3.8-flash',
-  'gemini-3.5-flash',
-  'qwen3:0.6b',
-  'qwen3:8b',
-  'gpt-4.1-mini',
-  'gpt-4.1-nano',
-  'gpt-4o-mini',
-  'o4-mini',
-  'o3-mini',
-  'claude-haiku-4-5',
-  'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-3-flash',
-  'llama3.1:8b',
-  'phi4',
-  'qwen2.5:1.5b',
-  'qwen2.5:3b',
-];
-
-const CODE_MODELS = [
-  'gpt-6-astra',
-  'gpt-6.1-sol',
-  'gpt-6-sol',
-  'claude-fable-5',
-  'claude-opus-5',
-  'claude-sonnet-5',
-  'claude-sonnet-4-5',
-  'claude-opus-4-5',
-  'gpt-4.1',
-  'gpt-4o',
-  'codellama',
-  'deepseek-coder',
-  'qwen2.5-coder',
-];
+import { getModelRegistry, modelTraits, type ModelInfo } from '@cogitator-ai/models';
 
 type TaskComplexity = TaskRequirements['complexity'];
 
@@ -181,7 +117,7 @@ export class ModelSelector {
       }
     }
 
-    const isAdvanced = this.isAdvancedModel(model.id);
+    const { advanced: isAdvanced, fast: isFast, code: isCode } = modelTraits(model.id);
     if (requirements.needsReasoning === 'advanced') {
       if (isAdvanced) {
         score += 15;
@@ -195,7 +131,6 @@ export class ModelSelector {
       reasons.push('Appropriate for basic tasks');
     }
 
-    const isFast = this.isFastModel(model.id);
     if (requirements.needsSpeed === 'fast') {
       if (isFast || isLocal) {
         score += 10;
@@ -210,7 +145,7 @@ export class ModelSelector {
     }
 
     if (requirements.domains?.includes('code')) {
-      if (this.isCodeModel(model.id)) {
+      if (isCode) {
         score += 10;
         reasons.push('Strong coding capability');
       }
@@ -266,26 +201,11 @@ export class ModelSelector {
       score: 50,
       reasons: ['Fallback model - no suitable candidates found'],
       estimatedCost: 0.0005,
-      fallbacks: ['claude-haiku-4-5', 'gemini-3.5-flash-lite'],
+      fallbacks: ['claude-haiku-5-5', 'gemini-3.5-flash-lite'],
     };
   }
 
   private isLocalModel(model: ModelInfo): boolean {
     return model.provider === 'ollama' || model.provider === 'vllm';
-  }
-
-  private isAdvancedModel(modelId: string): boolean {
-    const lower = modelId.toLowerCase();
-    return ADVANCED_MODELS.some((m) => lower.includes(m.toLowerCase()));
-  }
-
-  private isFastModel(modelId: string): boolean {
-    const lower = modelId.toLowerCase();
-    return FAST_MODELS.some((m) => lower.includes(m.toLowerCase()));
-  }
-
-  private isCodeModel(modelId: string): boolean {
-    const lower = modelId.toLowerCase();
-    return CODE_MODELS.some((m) => lower.includes(m.toLowerCase()));
   }
 }

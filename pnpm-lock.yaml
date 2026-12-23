@@ -1956,6 +1956,9 @@ importers:
       '@cogitator-ai/core':
         specifier: workspace:*
         version: link:../core
+      '@cogitator-ai/models':
+        specifier: workspace:*
+        version: link:../models
       '@cogitator-ai/types':
         specifier: workspace:*
         version: link:../types

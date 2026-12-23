@@ -1,3 +1,4 @@
+import { modelTraits } from '@cogitator-ai/models';
 import type { DiscoveredModel, RoleRequirements } from '@cogitator-ai/types';
 
 export interface ScoredModel {
@@ -5,65 +6,6 @@ export interface ScoredModel {
   score: number;
   reasons: string[];
 }
-
-const ADVANCED_MODELS = [
-  'gpt-6-astra',
-  'gpt-6.1-sol',
-  'gpt-6-sol',
-  'gpt-5.6-sol',
-  'claude-fable-5',
-  'claude-opus-5',
-  'claude-sonnet-5',
-  'gemini-3.1-pro',
-  'gpt-4o',
-  'gpt-4.1',
-  'claude-opus-4-5',
-  'claude-sonnet-4',
-  'claude-sonnet-4-5',
-  'gemini-2.5-pro',
-  'llama3.1:70b',
-  'llama3.3:70b',
-  'qwen2.5:72b',
-  'mixtral',
-  'deepseek-r1',
-];
-
-const FAST_MODELS = [
-  'gpt-6-luna',
-  'gpt-5.6-luna',
-  'claude-haiku-4-5',
-  'gemini-3.8-flash',
-  'gemini-3.5-flash',
-  'qwen3:0.6b',
-  'qwen3:1.7b',
-  'qwen3.5:0.8b',
-  'qwen3.5:2b',
-  'gpt-4o-mini',
-  'claude-3-5-haiku',
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
-  'llama3.2:1b',
-  'llama3.2:latest',
-  'phi3',
-  'phi4',
-  'qwen2.5:1.5b',
-  'qwen2.5:3b',
-];
-
-const CODE_MODELS = [
-  'gpt-6-astra',
-  'gpt-6.1-sol',
-  'claude-fable-5',
-  'claude-opus-5',
-  'claude-sonnet-5',
-  'claude-sonnet-4-5',
-  'claude-sonnet-4',
-  'gpt-4o',
-  'codellama',
-  'starcoder',
-  'deepseek-coder',
-  'qwen2.5-coder',
-];
 
 export class ModelScorer {
   score(model: DiscoveredModel, requirements: RoleRequirements): ScoredModel {
@@ -107,7 +49,7 @@ export class ModelScorer {
       }
     }
 
-    const isAdvanced = this.isAdvancedModel(model);
+    const { advanced: isAdvanced, fast: isFast, code: isCode } = modelTraits(model.id);
     if (requirements.needsReasoning === 'advanced') {
       if (isAdvanced) {
         score += 15;
@@ -121,7 +63,6 @@ export class ModelScorer {
       reasons.push('Appropriate for basic tasks');
     }
 
-    const isFast = this.isFastModel(model);
     if (requirements.needsSpeed === 'fast') {
       if (isFast || model.isLocal) {
         score += 10;
@@ -136,7 +77,7 @@ export class ModelScorer {
     }
 
     if (requirements.domains?.includes('code')) {
-      if (this.isCodeModel(model)) {
+      if (isCode) {
         score += 10;
         reasons.push('Strong coding capability');
       }
@@ -170,20 +111,5 @@ export class ModelScorer {
       .map((model) => this.score(model, requirements))
       .filter((s) => s.score > 0)
       .sort((a, b) => b.score - a.score);
-  }
-
-  private isAdvancedModel(model: DiscoveredModel): boolean {
-    const id = model.id.toLowerCase();
-    return ADVANCED_MODELS.some((m) => id.includes(m.toLowerCase()));
-  }
-
-  private isFastModel(model: DiscoveredModel): boolean {
-    const id = model.id.toLowerCase();
-    return FAST_MODELS.some((m) => id.includes(m.toLowerCase()));
-  }
-
-  private isCodeModel(model: DiscoveredModel): boolean {
-    const id = model.id.toLowerCase();
-    return CODE_MODELS.some((m) => id.includes(m.toLowerCase()));
   }
 }

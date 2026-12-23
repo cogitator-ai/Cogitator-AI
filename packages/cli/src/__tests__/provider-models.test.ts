@@ -18,9 +18,9 @@ afterEach(() => {
 describe('fetchProviderModels', () => {
   it('lists the current default model of each provider first, as provider/model', async () => {
     expect((await fetchProviderModels('anthropic', offline))[0].value).toBe(
-      'anthropic/claude-sonnet-5-5'
+      'anthropic/claude-sonnet-5-6'
     );
-    expect((await fetchProviderModels('openai', offline))[0].value).toBe('openai/gpt-6.1-sol');
+    expect((await fetchProviderModels('openai', offline))[0].value).toBe('openai/gpt-6.2-sol');
     expect((await fetchProviderModels('google', offline))[0].value).toBe('google/gemini-3.8-flash');
   });
 

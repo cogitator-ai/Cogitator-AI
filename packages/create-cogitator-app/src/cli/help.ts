@@ -57,7 +57,7 @@ export function helpText(version: string): string {
     row('-p, --provider <name>', PROVIDERS.join(', ')),
     row(
       '-m, --model <id>',
-      "the model id at the provider, e.g. gpt-6.1-sol, default: the provider's"
+      "the model id at the provider, e.g. gpt-6.2-sol, default: the provider's"
     ),
     row('    --api-key <key>', 'written to .env (mode 600) and never printed'),
     '',

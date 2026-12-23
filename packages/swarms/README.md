@@ -16,8 +16,8 @@ Website docs: [Swarms](https://cogitator.app/docs/swarms), [Strategies](https://
 import { Cogitator, Agent } from '@cogitator-ai/core';
 import { SwarmBuilder } from '@cogitator-ai/swarms';
 
-const cogitator = new Cogitator({ llm: { defaultModel: 'ollama/llama3.2' } });
-const model = 'ollama/llama3.2';
+const cogitator = new Cogitator({ llm: { defaultModel: 'ollama/qwen3.5:4b' } });
+const model = 'ollama/qwen3.5:4b';
 
 const swarm = new SwarmBuilder('dev-team')
   .strategy('hierarchical')
@@ -448,7 +448,7 @@ await swarm.run({ input: 'Build a recommendation engine' });
 console.log(swarm.getLastAssessment()?.assignments);
 ```
 
-Assigned models are provider-qualified (e.g. `ollama/llama3.2:3b`). Unlocked agents are replaced by clones running the assigned model; locked agents keep theirs.
+Assigned models are provider-qualified (e.g. `ollama/qwen3.5:4b`). Unlocked agents are replaced by clones running the assigned model; locked agents keep theirs.
 
 `mode: 'rules'` (default) analyzes the task with keyword rules. `'ai'` lets the `assessorModel` (default: the Cogitator's default model) analyze it; `'hybrid'` adds every hard requirement the rules detect. Both fall back to the rules with a warning when the model cannot run. Inside a Swarm only cloud models whose provider the Cogitator can route (API key configured) are offered; standalone, pass the Cogitator to `createAssessor(config, cogitator)` for the same behaviour.
 
@@ -556,7 +556,7 @@ const worker = new DistributedSwarmWorker({
   keyPrefix: 'swarm', // must match distributed.redis.keyPrefix
   queue: 'swarm-agent-jobs', // must match distributed.queue
   concurrency: 4,
-  cogitator: new Cogitator({ llm: { defaultModel: 'ollama/llama3.2' } }),
+  cogitator: new Cogitator({ llm: { defaultModel: 'ollama/qwen3.5:4b' } }),
   tools: [searchTool, calculatorTool], // implementations of tools the agents reference
 });
 

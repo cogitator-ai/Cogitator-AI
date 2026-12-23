@@ -51,8 +51,10 @@ export function cliVersion(): string {
 }
 
 const PREFERRED_OLLAMA_MODELS = [
-  'qwen3:8b',
   'qwen3.5:9b',
+  'qwen3.5:4b',
+  'gemma4:e4b',
+  'qwen3:8b',
   'llama3.1:8b',
   'llama3:8b',
   'gemma3:4b',
@@ -260,9 +262,9 @@ export async function resolveRunConfig(options: {
 
 /** Hints for a run that found no model */
 export const NO_MODEL_HINTS = [
-  'Use -m to specify a model, e.g.: cogitator run -m ollama/qwen3:8b "Hello"',
+  'Use -m to specify a model, e.g.: cogitator run -m ollama/qwen3.5:9b "Hello"',
   'Or set COGITATOR_MODEL / llm.defaultModel in cogitator.yml',
-  'Or start Ollama and pull a model: ollama pull qwen3:8b',
+  'Or start Ollama and pull a model: ollama pull qwen3.5:9b',
 ];
 
 /** The runtime config and the model a run uses: the flags, the config file, else Ollama's models */
@@ -324,7 +326,7 @@ export const runCommand = new Command('run')
   .description('Run agent with a message')
   .argument('[message]', 'Message to send to agent')
   .option('-c, --config <path>', 'Config file path (default: ./cogitator.yml)')
-  .option('-m, --model <model>', 'Model to use (e.g. ollama/qwen3:8b)')
+  .option('-m, --model <model>', 'Model to use (e.g. ollama/qwen3.5:9b)')
   .option('-i, --interactive', 'Interactive mode')
   .option('-s, --stream', 'Stream response tokens', true)
   .option('--no-stream', 'Disable streaming')

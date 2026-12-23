@@ -29,11 +29,11 @@ import { initializeModels, getModel, getPrice, listModels } from '@cogitator-ai/
 
 await initializeModels();
 
-const model = getModel('gpt-6.1-sol');
+const model = getModel('gpt-6.2-sol');
 console.log(model?.contextWindow);
 console.log(model?.capabilities?.supportsVision);
 
-const price = getPrice('claude-sonnet-5-5');
+const price = getPrice('claude-sonnet-5-6');
 console.log(`Input: $${price?.input}/M tokens`);
 console.log(`Output: $${price?.output}/M tokens`);
 
@@ -59,7 +59,7 @@ getModel('openrouter/deepseek/deepseek-v4-pro');
 
 getModel('deepseek/deepseek-v4-pro'); // DeepSeek's own price, { input: 1.32, output: 3.96, ... }
 
-getModel('openai/gpt-6.1-sol'); // Cogitator model strings work
+getModel('openai/gpt-6.2-sol'); // Cogitator model strings work
 getModel('azure_ai/deepseek-v4-pro'); // and so do LiteLLM keys, at that provider's price
 ```
 
@@ -129,7 +129,7 @@ The offline catalogue is the built-in models plus every priced model of the copy
 ```typescript
 import { getPricing, LITELLM_SNAPSHOT, OPENROUTER_SNAPSHOT } from '@cogitator-ai/models';
 
-getPricing('deepseek/deepseek-chat'); // from the bundled copy, before initializeModels()
+getPricing('deepseek/deepseek-flash'); // from the bundled copy, before initializeModels()
 LITELLM_SNAPSHOT.fetchedAt; // the day the copy was made, 'YYYY-MM-DD'
 LITELLM_SNAPSHOT.source; // the LiteLLM catalogue URL at the commit the copy was made from
 OPENROUTER_SNAPSHOT.fetchedAt; // the day the OpenRouter copy was made
@@ -142,10 +142,10 @@ OPENROUTER_SNAPSHOT.fetchedAt; // the day the OpenRouter copy was made
 ```typescript
 await registry.initialize();
 
-const model = registry.getModel('gpt-6.1-sol');
+const model = registry.getModel('gpt-6.2-sol');
 
-const price = registry.getPrice('claude-sonnet-5-5'); // { input, output } per million tokens
-const pricing = registry.getPricing('claude-sonnet-5-5'); // full ModelPricing incl. cache prices
+const price = registry.getPrice('claude-sonnet-5-6'); // { input, output } per million tokens
+const pricing = registry.getPricing('claude-sonnet-5-6'); // full ModelPricing incl. cache prices
 
 const models = registry.listModels({
   provider: 'anthropic',
@@ -185,13 +185,13 @@ import {
 
 await initializeModels();
 
-const model = getModel('gpt-6.1-sol');
-const price = getPrice('gpt-6.1-sol');
-const pricing = getPricing('gpt-6.1-sol');
+const model = getModel('gpt-6.2-sol');
+const price = getPrice('gpt-6.2-sol');
+const pricing = getPricing('gpt-6.2-sol');
 const allModels = listModels();
 
 // USD for a call; cached and cache-write tokens are parts of inputTokens
-const cost = calculateCost('claude-sonnet-5-5', {
+const cost = calculateCost('claude-sonnet-5-6', {
   inputTokens: 12_000,
   outputTokens: 800,
   cachedInputTokens: 10_000,
@@ -209,7 +209,7 @@ shutdownModels();
 
 ### Prices of Your Own
 
-`ModelPricer` prices model calls from prices of your own first and the registry second, the way `@cogitator-ai/core` does with `llm.pricing`. A key matches the model string or its tail after any `/`, the longest match first, case-insensitively: `openai/gpt-4o` prices that model string and the ones that end in it, such as `openrouter/openai/gpt-4o`, `gpt-4o` the model at every provider that serves it under that name.
+`ModelPricer` prices model calls from prices of your own first and the registry second, the way `@cogitator-ai/core` does with `llm.pricing`. A key matches the model string or its tail after any `/`, the longest match first, case-insensitively: `openai/gpt-6.2-sol` prices that model string and the ones that end in it, such as `openrouter/openai/gpt-6.2-sol`, `gpt-6.2-sol` the model at every provider that serves it under that name.
 
 ```typescript
 import { ModelPricer, costOf, getPricing, type PricingOverrides } from '@cogitator-ai/models';
@@ -219,9 +219,9 @@ const pricer = new ModelPricer(overrides);
 
 pricer.pricing('openai/my-finetune'); // { input: 0.3, output: 1.2 }
 pricer.cost('openai/my-finetune', { inputTokens: 10_000, outputTokens: 500 }); // 0.0036, null when unknown
-pricer.hasOverride('claude-sonnet-5-5'); // false: priced from the registry
+pricer.hasOverride('claude-sonnet-5-6'); // false: priced from the registry
 
-costOf(getPricing('claude-sonnet-5-5')!, { inputTokens: 1000, outputTokens: 100 }); // USD at a given price
+costOf(getPricing('claude-sonnet-5-6')!, { inputTokens: 1000, outputTokens: 100 }); // USD at a given price
 ```
 
 ---
@@ -266,11 +266,11 @@ interface ModelCapabilities {
 ### Example Model
 
 ```typescript
-const model = getModel('gpt-6.1-sol');
+const model = getModel('gpt-6.2-sol');
 // {
-//   id: 'gpt-6.1-sol',
+//   id: 'gpt-6.2-sol',
 //   provider: 'openai',
-//   displayName: 'GPT-6.1 Sol',
+//   displayName: 'GPT-6.2 Sol',
 //   pricing: { input: 2, output: 10, inputCached: 0.1 },
 //   contextWindow: 1050000,
 //   maxOutputTokens: 128000,
@@ -400,8 +400,21 @@ import {
 
 Deprecated entries stay in the registry (with `deprecated: true`) so pricing and lookups keep working for existing configs; use `excludeDeprecated: true` to hide them.
 
+### Model traits
+
+`modelTraits(id)` tells from the name alone whether a model is `advanced` (for hard reasoning), `fast` or strong at `code`. The rules name families and sizes, not versions, so the next Sol, Opus or Flash is placed right the day it comes out. Cost routing in `@cogitator-ai/core` and the assessor of `@cogitator-ai/swarms` choose models by it.
+
+```typescript
+import { modelTraits } from '@cogitator-ai/models';
+
+modelTraits('openai/gpt-6.2-sol'); // { advanced: true, fast: false, code: true }
+modelTraits('ollama/qwen3.5:4b'); // { advanced: false, fast: true, code: false }
+modelTraits('some-new-family'); // { advanced: false, fast: false, code: false }
+```
+
 ### OpenAI Models
 
+- gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra
 - gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna
 - gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna
 - gpt-5.5, gpt-5.5-pro
@@ -412,19 +425,21 @@ Deprecated entries stay in the registry (with `deprecated: true`) so pricing and
 
 ### Anthropic Models
 
+- claude-fable-5-2, claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5
 - claude-fable-5-1, claude-opus-5-5, claude-sonnet-5-5
 - claude-opus-5, claude-sonnet-5, claude-fable-5
 - claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-sonnet-4-6
-- claude-opus-4-5, claude-sonnet-4-5, claude-haiku-4-5
-- Deprecated: claude-opus-4-1, claude-sonnet-4, claude-opus-4, claude-3-7-sonnet, claude-3-5-sonnet, claude-3-5-haiku, claude-3-opus, claude-3-haiku
+- claude-opus-4-5, claude-haiku-4-5
+- Deprecated: claude-sonnet-4-5, claude-opus-4-1, claude-sonnet-4, claude-opus-4, claude-3-7-sonnet, claude-3-5-sonnet, claude-3-5-haiku, claude-3-opus, claude-3-haiku
 
 ### Google Models
 
-- gemini-3.8-flash, gemini-3.5-flash-lite, gemini-3.5-flash
+- gemini-4-carbon, gemini-4-neon, gemini-4-hydrogen, gemini-helium
+- gemini-3.8-flash, gemini-3.5-flash-lite
 - gemini-3.1-pro-preview, gemini-3-flash-preview, gemini-3.1-flash-lite
-- Deprecated: gemini-3.1-flash-lite-preview, gemini-3-pro-preview, gemini-2.5-pro, gemini-2.5-flash, gemini-2.5-flash-lite, gemini-2.0-flash, gemini-2.0-flash-lite, gemini-1.5-pro, gemini-1.5-flash, gemini-1.5-flash-8b
+- Deprecated: gemini-3.5-flash, gemini-3.1-flash-lite-preview, gemini-3-pro-preview, gemini-2.5-pro, gemini-2.5-flash, gemini-2.5-flash-lite, gemini-2.0-flash, gemini-2.0-flash-lite, gemini-1.5-pro, gemini-1.5-flash, gemini-1.5-flash-8b
 
-Aliases resolve to the canonical id, for example `gemini-flash` / `gemini-3-flash` → `gemini-3.8-flash`, `gemini-flash-lite` / `gemini-3-flash-lite` → `gemini-3.5-flash-lite`, `claude-sonnet-5.5` → `claude-sonnet-5-5`.
+Aliases resolve to the canonical id, for example `gemini-flash` / `gemini-3-flash` → `gemini-3.8-flash`, `gemini-flash-lite` / `gemini-3-flash-lite` → `gemini-3.5-flash-lite`, `claude-sonnet-5.6` → `claude-sonnet-5-6`.
 
 ---
 
@@ -530,7 +545,7 @@ interface LiteLLMModelEntry {
 ```typescript
 import { calculateCost } from '@cogitator-ai/models';
 
-const cost = calculateCost('gpt-6.1-sol', { inputTokens: 10_000, outputTokens: 2_000 });
+const cost = calculateCost('gpt-6.2-sol', { inputTokens: 10_000, outputTokens: 2_000 });
 console.log(`Cost: $${cost?.toFixed(4)}`);
 ```
 

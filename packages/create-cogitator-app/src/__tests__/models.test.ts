@@ -11,22 +11,22 @@ describe('cloudModelChoices', () => {
       timeoutMs: 10,
     });
     expect(source).toBe('builtin');
-    expect(choices[0].value).toBe('claude-sonnet-5-5');
+    expect(choices[0].value).toBe('claude-sonnet-5-6');
     expect(choices[0].hint).toMatch(/^recommended, /);
     expect(choices.length).toBeLessThanOrEqual(8);
   });
 
   it('takes prices from the live catalogue when it answers', async () => {
     const live: ModelInfo = {
-      id: 'gpt-6.1-sol',
+      id: 'gpt-6.2-sol',
       provider: 'openai',
-      displayName: 'GPT-6.1 Sol',
+      displayName: 'GPT-6.2 Sol',
       pricing: { input: 1.5, output: 6 },
       contextWindow: 2_000_000,
     };
     const registry = {
       initialize: async () => undefined,
-      getModel: (id: string) => (id === 'openai/gpt-6.1-sol' ? live : null),
+      getModel: (id: string) => (id === 'openai/gpt-6.2-sol' ? live : null),
     };
     const { choices, source } = await cloudModelChoices('openai', { registry });
     expect(source).toBe('catalog');

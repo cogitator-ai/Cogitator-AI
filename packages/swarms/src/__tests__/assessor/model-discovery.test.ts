@@ -1,3 +1,4 @@
+import { getModel, getModelRegistry } from '@cogitator-ai/models';
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { ModelDiscovery } from '../../assessor/model-discovery';
 
@@ -379,13 +380,13 @@ describe('ModelDiscovery', () => {
 
   describe('getCloudModels', () => {
     it.each([
-      ['openai', 'gpt-6-astra', 'GPT-6 Astra'],
-      ['openai', 'gpt-6.1-sol', 'GPT-6.1 Sol'],
+      ['openai', 'gpt-6.3-astra', 'GPT-6.3 Astra'],
+      ['openai', 'gpt-6.2-sol', 'GPT-6.2 Sol'],
       ['openai', 'gpt-6-luna', 'GPT-6 Luna'],
-      ['anthropic', 'claude-opus-5-5', 'Claude Opus 5.5'],
-      ['anthropic', 'claude-sonnet-5-5', 'Claude Sonnet 5.5'],
-      ['anthropic', 'claude-haiku-4-5', 'Claude Haiku 4.5'],
-      ['google', 'gemini-3.1-pro-preview', 'Gemini 3.1 Pro Preview'],
+      ['anthropic', 'claude-opus-5-6', 'Claude Opus 5.6'],
+      ['anthropic', 'claude-sonnet-5-6', 'Claude Sonnet 5.6'],
+      ['anthropic', 'claude-haiku-5-5', 'Claude Haiku 5.5'],
+      ['google', 'gemini-4-carbon', 'Gemini 4 Carbon'],
       ['google', 'gemini-3.8-flash', 'Gemini 3.8 Flash'],
       ['google', 'gemini-3.5-flash-lite', 'Gemini 3.5 Flash-Lite'],
     ] as const)('should include %s model %s as "%s"', (provider, id, displayName) => {
@@ -406,6 +407,29 @@ describe('ModelDiscovery', () => {
       ]) {
         expect(ids).not.toContain(retired);
       }
+    });
+
+    it('prices and sizes a model as the registry does', () => {
+      const sol = discovery.getCloudModels(['openai']).find((m) => m.id === 'gpt-6.2-sol');
+      const known = getModel('openai/gpt-6.2-sol');
+
+      expect(sol?.pricing).toEqual({ input: known?.pricing.input, output: known?.pricing.output });
+      expect(sol?.contextWindow).toBe(known?.contextWindow);
+    });
+
+    it('stops offering a model once the registry says it is retired', () => {
+      const registry = getModelRegistry();
+      const lookup = registry.getModel.bind(registry);
+      const spy = vi.spyOn(registry, 'getModel').mockImplementation((id) => {
+        const model = lookup(id);
+        return model && id === 'openai/gpt-6.2-sol' ? { ...model, deprecated: true } : model;
+      });
+
+      const ids = discovery.getCloudModels(['openai']).map((m) => m.id);
+      spy.mockRestore();
+
+      expect(ids).not.toContain('gpt-6.2-sol');
+      expect(ids).toContain('gpt-6.3-astra');
     });
 
     it('should only return models for enabled providers', () => {
