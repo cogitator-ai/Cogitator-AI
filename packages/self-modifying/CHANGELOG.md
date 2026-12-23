@@ -1,5 +1,12 @@
 # @cogitator-ai/self-modifying
 
+## 19.4.61
+
+### Patch Changes
+
+- Updated dependencies [[`1719f1e`](https://github.com/cogitator-ai/Cogitator-AI/commit/1719f1ec188aec02b29c13f03dd443a056de7b20), [`4bc0c4f`](https://github.com/cogitator-ai/Cogitator-AI/commit/4bc0c4f8281c0f379d0e46cac2edf3090f2b4ef2)]:
+  - @cogitator-ai/core@0.81.0
+
 ## 19.4.60
 
 ### Patch Changes

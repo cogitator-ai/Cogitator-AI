@@ -44,7 +44,7 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@cogitator-ai/core": "workspace:>=0.80.0",
+    "@cogitator-ai/core": "workspace:>=0.81.0",
     "openai": "^6.0.0 || ^7.0.0"
   },
   "peerDependenciesMeta": {

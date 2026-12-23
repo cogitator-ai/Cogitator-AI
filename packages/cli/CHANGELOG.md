@@ -1,5 +1,29 @@
 # @cogitator-ai/cli
 
+## 0.32.7
+
+### Patch Changes
+
+- [#427](https://github.com/cogitator-ai/Cogitator-AI/pull/427) [`1719f1e`](https://github.com/cogitator-ai/Cogitator-AI/commit/1719f1ec188aec02b29c13f03dd443a056de7b20) - Choose models by family instead of by hand-written lists.
+
+  - `modelTraits(id)` in `@cogitator-ai/models` tells from a model's name whether it is advanced, fast or strong at code. Cost routing and the swarm assessor both use it, so the next version of a known family is placed right without a release.
+  - The swarm assessor takes the price, the window and the capabilities of its cloud models from the registry, and stops offering one the registry says is retired. It now offers GPT-6.3 Astra, GPT-6.2 Sol, Claude Opus 5.6, Sonnet 5.6 and Haiku 5.5, and Gemini 4 Carbon.
+  - New built-in models: GPT-6.3 Astra, GPT-6.2 Astra and Sol, GPT-6.1 Terra, Claude Fable 5.2, Opus 5.6, Sonnet 5.6 and Haiku 5.5, Gemini 4 Carbon, Neon and Hydrogen, Gemini Helium. The bundled catalogues are of 2026-12-23.
+  - `create-cogitator-app` starts OpenAI projects on `gpt-6.2-sol` and Anthropic ones on `claude-sonnet-5-6`, and `cogitator run` prefers the newer of the installed Ollama models.
+
+- Updated dependencies [[`1719f1e`](https://github.com/cogitator-ai/Cogitator-AI/commit/1719f1ec188aec02b29c13f03dd443a056de7b20), [`4bc0c4f`](https://github.com/cogitator-ai/Cogitator-AI/commit/4bc0c4f8281c0f379d0e46cac2edf3090f2b4ef2)]:
+  - @cogitator-ai/models@18.7.0
+  - @cogitator-ai/core@0.81.0
+  - create-cogitator-app@0.15.0
+  - @cogitator-ai/studio@0.10.8
+  - @cogitator-ai/acp@0.2.10
+  - @cogitator-ai/app-server@0.3.5
+  - @cogitator-ai/bridge@0.15.4
+  - @cogitator-ai/channels@0.22.5
+  - @cogitator-ai/evals@0.15.1
+  - @cogitator-ai/mcp@19.12.4
+  - @cogitator-ai/workflows@0.15.13
+
 ## 0.32.6
 
 ### Patch Changes
