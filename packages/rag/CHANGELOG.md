@@ -1,5 +1,13 @@
 # @cogitator-ai/rag
 
+## 0.9.24
+
+### Patch Changes
+
+- Updated dependencies [[`e9ed1a8`](https://github.com/cogitator-ai/Cogitator-AI/commit/e9ed1a83adfdf0ee500ccea03769635e73cf6810)]:
+  - @cogitator-ai/types@0.90.0
+  - @cogitator-ai/memory@0.29.9
+
 ## 0.9.23
 
 ### Patch Changes

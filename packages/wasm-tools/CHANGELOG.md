@@ -1,5 +1,12 @@
 # @cogitator-ai/wasm-tools
 
+## 0.11.27
+
+### Patch Changes
+
+- Updated dependencies [[`e9ed1a8`](https://github.com/cogitator-ai/Cogitator-AI/commit/e9ed1a83adfdf0ee500ccea03769635e73cf6810)]:
+  - @cogitator-ai/types@0.90.0
+
 ## 0.11.26
 
 ### Patch Changes
