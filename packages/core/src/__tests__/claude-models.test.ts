@@ -153,6 +153,7 @@ describe('supportsForcedToolChoice', () => {
     'claude-opus-4-8',
     'claude-sonnet-4-6',
     'claude-haiku-4-5',
+    'claude-haiku-5-5',
     'claude-3-5-sonnet-20241022',
     'gpt-4o',
   ])('%s accepts forced tool use', (id) => {

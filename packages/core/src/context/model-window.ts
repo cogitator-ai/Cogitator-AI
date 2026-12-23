@@ -21,7 +21,7 @@ export function modelContextWindow(modelString: string): number {
   if (lowerId.includes('gpt-4')) return 8192;
   if (lowerId.includes('gpt-3.5')) return 16385;
   if (
-    /claude-(?:fable|mythos)|claude-(?:opus|sonnet)-[5-9]|claude-opus-4-[6-9]|claude-sonnet-4-6/.test(
+    /claude-(?:fable|mythos)|claude-(?:opus|sonnet|haiku)-[5-9]|claude-opus-4-[6-9]|claude-sonnet-4-6/.test(
       lowerId
     )
   )
@@ -35,7 +35,7 @@ export function modelContextWindow(modelString: string): number {
     return 200000;
   if (lowerId.includes('claude-2')) return 100000;
   if (lowerId.includes('gemini-pro')) return 1000000;
-  if (/gemini-(?:[3-9]|2\.5)/.test(lowerId)) return 1048576;
+  if (/gemini-(?:[3-9]|2\.5|helium)/.test(lowerId)) return 1048576;
   if (lowerId.includes('llama')) return 8192;
   if (lowerId.includes('mistral')) return 32768;
 

@@ -50,6 +50,14 @@ describe('claudeThinkingParams', () => {
     ['claude-opus-5-6', { effort: 'none' }, undefined, 'low'],
     ['claude-fable-5-2', { effort: 'none' }, undefined, 'low'],
     ['claude-opus-4-8', { effort: 'none' }, { type: 'disabled' }, undefined],
+    ['claude-haiku-5-5', { effort: 'none' }, { type: 'disabled' }, undefined],
+    ['claude-haiku-5-5', { effort: 'xhigh' }, { type: 'adaptive', display: 'omitted' }, 'xhigh'],
+    [
+      'claude-haiku-5-5',
+      { budgetTokens: 3000 },
+      { type: 'adaptive', display: 'omitted' },
+      undefined,
+    ],
     ['claude-opus-4-6', { effort: 'xhigh' }, { type: 'adaptive', display: 'omitted' }, 'high'],
     [
       'claude-fable-5-1',
