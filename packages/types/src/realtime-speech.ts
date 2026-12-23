@@ -67,7 +67,7 @@ export function isRealtimeSpeechModel(model: string): boolean {
 
 /** The Realtime endpoint next to an API base URL such as `https://api.openai.com/v1` */
 export function realtimeSpeechUrl(model: string, baseURL = 'https://api.openai.com/v1'): string {
-  const url = new URL(`${baseURL.replace(/\/+$/, '')}/realtime`);
+  const url = new URL('realtime', baseURL.endsWith('/') ? baseURL : `${baseURL}/`);
   url.protocol = url.protocol === 'http:' ? 'ws:' : 'wss:';
   url.searchParams.set('model', model);
   return url.toString();
