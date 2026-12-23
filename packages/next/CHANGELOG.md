@@ -1,5 +1,14 @@
 # @cogitator-ai/next
 
+## 0.15.8
+
+### Patch Changes
+
+- Updated dependencies [[`881b9ac`](https://github.com/cogitator-ai/Cogitator-AI/commit/881b9ac4582e4d61107196a2d29ff79ebed18ba6), [`247d259`](https://github.com/cogitator-ai/Cogitator-AI/commit/247d2594452a8f5e9f0e8107f151f16f944fff73)]:
+  - @cogitator-ai/core@0.82.0
+  - @cogitator-ai/types@0.91.0
+  - @cogitator-ai/server-shared@0.17.4
+
 ## 0.15.7
 
 ### Patch Changes

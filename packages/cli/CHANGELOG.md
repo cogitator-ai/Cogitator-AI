@@ -1,5 +1,25 @@
 # @cogitator-ai/cli
 
+## 0.32.8
+
+### Patch Changes
+
+- Updated dependencies [[`881b9ac`](https://github.com/cogitator-ai/Cogitator-AI/commit/881b9ac4582e4d61107196a2d29ff79ebed18ba6), [`247d259`](https://github.com/cogitator-ai/Cogitator-AI/commit/247d2594452a8f5e9f0e8107f151f16f944fff73)]:
+  - @cogitator-ai/core@0.82.0
+  - @cogitator-ai/types@0.91.0
+  - @cogitator-ai/acp@0.2.11
+  - @cogitator-ai/app-server@0.3.6
+  - @cogitator-ai/bridge@0.15.5
+  - @cogitator-ai/channels@0.22.6
+  - @cogitator-ai/evals@0.15.1
+  - @cogitator-ai/mcp@19.12.5
+  - @cogitator-ai/studio@0.10.9
+  - @cogitator-ai/workflows@0.15.14
+  - @cogitator-ai/config@0.36.8
+  - @cogitator-ai/deploy@0.7.21
+  - @cogitator-ai/memory@0.29.10
+  - @cogitator-ai/server-shared@0.17.4
+
 ## 0.32.7
 
 ### Patch Changes

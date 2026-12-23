@@ -1,5 +1,20 @@
 # @cogitator-ai/core
 
+## 0.82.0
+
+### Minor Changes
+
+- [#429](https://github.com/cogitator-ai/Cogitator-AI/pull/429) [`881b9ac`](https://github.com/cogitator-ai/Cogitator-AI/commit/881b9ac4582e4d61107196a2d29ff79ebed18ba6) - Send the system prompt of GPT-6.2 and later as `developer` messages that open the input. These models read the top-level `instructions` after the input, so the system prompt was billed in full on every request. With prompt caching on, the default for runs, the end of the agent's instructions is marked as a cache breakpoint, so runs with different input share them. Tokens OpenAI wrote to its cache are now reported as `cacheWriteTokens` and priced as such, they counted as plain input before.
+
+- [#429](https://github.com/cogitator-ai/Cogitator-AI/pull/429) [`247d259`](https://github.com/cogitator-ai/Cogitator-AI/commit/247d2594452a8f5e9f0e8107f151f16f944fff73) - Keep Claude's thinking in step with the conversation. Claude 5.5 and later, Fable 5.1 and later reject a thinking block once anything before it has changed, so after tool outputs were cleared or a turn was compressed every request of the run was refused and sent again without thinking, and a run that streamed its tokens failed. The Anthropic and Bedrock backends now keep a hash of the conversation with each block (`ToolCallReplayState.prefix`) and send only the blocks that are still valid. A stream and a Bedrock request the API refuses for its thinking are now sent once more without it, as `chat()` of the Anthropic backend already was.
+
+### Patch Changes
+
+- Updated dependencies [[`881b9ac`](https://github.com/cogitator-ai/Cogitator-AI/commit/881b9ac4582e4d61107196a2d29ff79ebed18ba6), [`247d259`](https://github.com/cogitator-ai/Cogitator-AI/commit/247d2594452a8f5e9f0e8107f151f16f944fff73)]:
+  - @cogitator-ai/types@0.91.0
+  - @cogitator-ai/memory@0.29.10
+  - @cogitator-ai/sandbox@0.10.8
+
 ## 0.81.0
 
 ### Minor Changes
