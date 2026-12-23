@@ -308,6 +308,12 @@ const mcpToolOptions = vi.hoisted(
     >()
 );
 
+/** The model catalogue as it ships: without this every build here downloads it. */
+vi.mock('@cogitator-ai/models', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@cogitator-ai/models')>()),
+  initializeModels: async () => undefined,
+}));
+
 vi.mock('@cogitator-ai/mcp', () => ({
   MCPClient: {
     connect: vi.fn(async (config: { command: string }) => ({
