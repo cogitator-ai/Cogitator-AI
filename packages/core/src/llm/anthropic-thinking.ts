@@ -123,9 +123,19 @@ export function thinkingBlocksOf(toolCall: ToolCall): ClaudeThinkingBlock[] {
   return blocks;
 }
 
-/** Whether an API error rejected replayed thinking blocks (signature bound elsewhere or invalid). */
+/**
+ * Whether an error of the Anthropic API or of Bedrock rejected replayed thinking blocks (signature
+ * bound elsewhere or invalid).
+ */
 export function isThinkingReplayError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  const status = (error as { status?: unknown }).status;
-  return status === 400 && /signature/i.test(error.message) && /thinking/i.test(error.message);
+  const { status, $metadata } = error as {
+    status?: unknown;
+    $metadata?: { httpStatusCode?: number };
+  };
+  return (
+    (status ?? $metadata?.httpStatusCode) === 400 &&
+    /signature/i.test(error.message) &&
+    /thinking/i.test(error.message)
+  );
 }

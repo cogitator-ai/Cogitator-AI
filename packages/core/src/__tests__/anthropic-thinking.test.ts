@@ -140,24 +140,28 @@ describe('AnthropicBackend thinking and caching', () => {
   });
 
   it('replays thinking blocks within the current tool loop only', async () => {
-    mockCreate.mockResolvedValueOnce(toolTurn());
-    const first = await backend.chat({
-      model: 'claude-opus-5-5',
-      messages: [{ role: 'user', content: 'weather?' }],
-    });
     const assistant = (calls: ToolCall[]): Message =>
       ({ role: 'assistant', content: 'Checking.', toolCalls: calls }) as Message;
-    const earlier = assistant([{ ...first.toolCalls![0], id: 'old_call' }]);
+    mockCreate.mockResolvedValueOnce(toolTurn());
+    const earlier = await backend.chat({
+      model: 'claude-opus-5-5',
+      messages: [{ role: 'user', content: 'earlier question' }],
+    });
+    const history: Message[] = [
+      { role: 'user', content: 'earlier question' },
+      assistant([{ ...earlier.toolCalls![0], id: 'old_call' }]),
+      { role: 'tool', content: '1', toolCallId: 'old_call', name: 'weather' } as Message,
+      { role: 'user', content: 'weather?' },
+    ];
+    mockCreate.mockResolvedValueOnce(toolTurn());
+    const current = await backend.chat({ model: 'claude-opus-5-5', messages: history });
     mockCreate.mockResolvedValue({ ...toolTurn(), content: [{ type: 'text', text: 'Sunny' }] });
 
     await backend.chat({
       model: 'claude-opus-5-5',
       messages: [
-        { role: 'user', content: 'earlier question' },
-        earlier,
-        { role: 'tool', content: '1', toolCallId: 'old_call', name: 'weather' } as Message,
-        { role: 'user', content: 'weather?' },
-        assistant(first.toolCalls!),
+        ...history,
+        assistant(current.toolCalls!),
         { role: 'tool', content: '12C', toolCallId: 'call_1', name: 'weather' } as Message,
         { role: 'tool', content: '14:00', toolCallId: 'call_2', name: 'time' } as Message,
       ],
@@ -269,6 +273,7 @@ describe('AnthropicBackend thinking and caching', () => {
     const last = chunks.at(-1)!;
     expect(last.delta.toolCalls?.[0].replay).toEqual({
       precedingItems: [{ type: 'thinking', thinking: 'Let me check.', signature: 'sig-9' }],
+      prefix: expect.any(String),
     });
     expect(last.usage).toMatchObject({
       inputTokens: 1000,

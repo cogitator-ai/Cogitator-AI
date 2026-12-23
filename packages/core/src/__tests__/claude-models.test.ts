@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
+  bindsThinkingToConversation,
   createWarnOnce,
   forcedToolChoiceInstruction,
   getClaudeSamplingPolicy,
@@ -224,6 +225,32 @@ describe('createWarnOnce', () => {
       ['other instance', undefined],
     ]);
     warn.mockRestore();
+  });
+});
+
+describe('bindsThinkingToConversation', () => {
+  it.each([
+    'claude-opus-5-5',
+    'claude-opus-5-6',
+    'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
+    'claude-haiku-5-5',
+    'claude-fable-5-1',
+    'claude-fable-5-2',
+    'claude-mythos-5-1',
+    'us.anthropic.claude-opus-5-6-v1:0',
+  ])('is so for %s', (model) => {
+    expect(bindsThinkingToConversation(model)).toBe(true);
+  });
+
+  it.each([
+    'claude-opus-5',
+    'claude-opus-4-8',
+    'claude-sonnet-4-6',
+    'claude-fable-5',
+    'gpt-6.2-sol',
+  ])('is not for %s', (model) => {
+    expect(bindsThinkingToConversation(model)).toBe(false);
   });
 });
 

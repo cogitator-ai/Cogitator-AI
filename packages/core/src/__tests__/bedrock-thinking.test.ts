@@ -119,4 +119,118 @@ describe('Bedrock thinking and caching', () => {
       'toolUse',
     ]);
   });
+
+  describe('on a model that binds thinking to the conversation', () => {
+    const BOUND = 'us.anthropic.claude-opus-5-6-v1:0';
+    const refused = Object.assign(new Error('Invalid `signature` in `thinking` block.'), {
+      name: 'ValidationException',
+      $metadata: { httpStatusCode: 400 },
+    });
+    const answer = { ...toolTurn, output: { message: { content: [{ text: 'Sunny' }] } } };
+    const streamed = async function* () {
+      yield { contentBlockDelta: { contentBlockIndex: 0, delta: { text: 'Sunny' } } };
+      yield { contentBlockStop: { contentBlockIndex: 0 } };
+      yield { messageStop: { stopReason: 'end_turn' } };
+    };
+    const thinkingSent = () =>
+      mockSend.mock.calls.map(
+        ([command]) =>
+          ((command as MockCommand).input.messages as Array<{ content: object[] }>)
+            .flatMap((message) => message.content)
+            .filter((block) => 'reasoningContent' in block).length
+      );
+
+    async function afterOneTurn(question = '?') {
+      mockSend.mockResolvedValueOnce(toolTurn);
+      const first = await backend.chat({
+        model: BOUND,
+        messages: [{ role: 'user', content: '?' }],
+      });
+      mockSend.mockClear();
+      return {
+        model: BOUND,
+        messages: [
+          { role: 'user', content: question },
+          { role: 'assistant', content: 'Checking.', toolCalls: first.toolCalls } as Message,
+          { role: 'tool', content: '12C', toolCallId: 't1', name: 'weather' } as Message,
+        ] satisfies Message[],
+      };
+    }
+
+    it('sends thinking back while the conversation is unchanged', async () => {
+      const request = await afterOneTurn();
+      mockSend.mockResolvedValueOnce(answer);
+
+      await backend.chat(request);
+
+      expect(thinkingSent()).toEqual([1]);
+    });
+
+    it('leaves out thinking from before a change', async () => {
+      const request = await afterOneTurn('Another question');
+      mockSend.mockResolvedValueOnce(answer);
+
+      await backend.chat(request);
+
+      expect(thinkingSent()).toEqual([0]);
+    });
+
+    it('asks once more without thinking when Bedrock refuses it', async () => {
+      const request = await afterOneTurn();
+      mockSend.mockRejectedValueOnce(refused).mockResolvedValueOnce(answer);
+
+      expect((await backend.chat(request)).content).toBe('Sunny');
+      expect(thinkingSent()).toEqual([1, 0]);
+
+      mockSend.mockClear();
+      mockSend.mockRejectedValueOnce(refused).mockResolvedValueOnce({ stream: streamed() });
+      const text = [];
+      for await (const chunk of backend.chatStream(request)) text.push(chunk.delta.content);
+
+      expect(text.join('')).toBe('Sunny');
+      expect(thinkingSent()).toEqual([1, 0]);
+    });
+
+    it('keeps streamed thinking so that it goes back on the next turn', async () => {
+      mockSend.mockResolvedValueOnce({
+        stream: (async function* () {
+          const at = (contentBlockIndex: number, delta: object) => ({
+            contentBlockDelta: { contentBlockIndex, delta },
+          });
+          yield at(0, { reasoningContent: { text: 'Look it up.' } });
+          yield at(0, { reasoningContent: { signature: 'sig-b' } });
+          yield { contentBlockStop: { contentBlockIndex: 0 } };
+          yield at(1, { text: 'Checking.' });
+          yield { contentBlockStop: { contentBlockIndex: 1 } };
+          yield {
+            contentBlockStart: {
+              contentBlockIndex: 2,
+              start: { toolUse: { toolUseId: 't1', name: 'weather' } },
+            },
+          };
+          yield at(2, { toolUse: { input: '{"city":"Oslo"}' } });
+          yield { contentBlockStop: { contentBlockIndex: 2 } };
+          yield { messageStop: { stopReason: 'tool_use' } };
+        })(),
+      });
+      const question: Message = { role: 'user', content: '?' };
+      let toolCalls;
+      for await (const chunk of backend.chatStream({ model: BOUND, messages: [question] })) {
+        toolCalls = chunk.delta.toolCalls ?? toolCalls;
+      }
+      mockSend.mockClear();
+      mockSend.mockResolvedValueOnce(answer);
+
+      await backend.chat({
+        model: BOUND,
+        messages: [
+          question,
+          { role: 'assistant', content: 'Checking.', toolCalls } as Message,
+          { role: 'tool', content: '12C', toolCallId: 't1', name: 'weather' } as Message,
+        ],
+      });
+
+      expect(thinkingSent()).toEqual([1]);
+    });
+  });
 });
