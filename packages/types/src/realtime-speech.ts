@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 /**
  * Reading a text aloud over the OpenAI Realtime API, without the connection: `core` and `voice`
  * bring their own WebSocket and share the protocol.
@@ -100,12 +102,53 @@ export function splitSpeechText(text: string, maxBytes = MAX_PIECE_BYTES): strin
   return pieces;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+const ProviderErrorSchema = z.object({ message: z.string() });
+
+/** The messages of the server that a speech acts on */
+const ServerEventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('session.created') }),
+  z.object({ type: z.literal('session.updated') }),
+  z.object({ type: z.literal('response.output_audio.delta'), delta: z.base64() }),
+  z.object({
+    type: z.literal('response.done'),
+    response: z.object({
+      status: z.string(),
+      status_details: z
+        .object({ reason: z.string().nullish(), error: ProviderErrorSchema.partial().nullish() })
+        .nullish(),
+    }),
+  }),
+  z.object({ type: z.literal('error'), error: ProviderErrorSchema }),
+]);
+
+type ServerEvent = z.infer<typeof ServerEventSchema>;
+type SpeechResponse = Extract<ServerEvent, { type: 'response.done' }>['response'];
+
+const EVENT_TYPES: ReadonlySet<string> = new Set(
+  ServerEventSchema.options.map((option) => option.shape.type.value)
+);
+
+const AnyEventSchema = z.object({ type: z.string() });
+
+function parseJson(message: string): unknown {
+  try {
+    return JSON.parse(message);
+  } catch (error) {
+    throw new Error('The OpenAI Realtime API sent a message that is not JSON', { cause: error });
+  }
 }
 
-function messageOf(error: unknown): string | undefined {
-  return isRecord(error) && typeof error.message === 'string' ? error.message : undefined;
+/** The message as an event, or undefined when it is one a speech has no use for. */
+function parseServerEvent(message: string): ServerEvent | undefined {
+  const payload = parseJson(message);
+  const { data: known } = AnyEventSchema.safeParse(payload);
+  if (known && !EVENT_TYPES.has(known.type)) return undefined;
+  const event = ServerEventSchema.safeParse(payload);
+  if (event.success) return event.data;
+  throw new Error(
+    `The OpenAI Realtime API sent a malformed ${known?.type ?? 'message'}: ${z.prettifyError(event.error)}`,
+    { cause: event.error }
+  );
 }
 
 /**
@@ -134,21 +177,20 @@ export class RealtimeSpeech {
   }
 
   receive(message: string): RealtimeSpeechStep {
-    const event: unknown = JSON.parse(message);
-    if (!isRecord(event)) return {};
-    switch (event.type) {
+    const event = parseServerEvent(message);
+    switch (event?.type) {
       case 'session.created':
         return { send: JSON.stringify(this.sessionUpdate()) };
       case 'session.updated':
         return this.next === 0 ? this.readNext() : {};
       case 'response.output_audio.delta':
-        if (typeof event.delta !== 'string' || event.delta === '') return {};
+        if (event.delta === '') return {};
         this.heard = true;
         return { audio: event.delta };
       case 'response.done':
         return this.finish(event.response);
       case 'error':
-        throw new Error(messageOf(event.error) ?? 'The OpenAI Realtime API reported an error');
+        throw new Error(event.error.message);
       default:
         return {};
     }
@@ -190,13 +232,10 @@ export class RealtimeSpeech {
     };
   }
 
-  private finish(response: unknown): RealtimeSpeechStep {
-    const { status, status_details: details } = isRecord(response) ? response : {};
+  private finish({ status, status_details: details }: SpeechResponse): RealtimeSpeechStep {
     if (status !== 'completed') {
-      const reason = isRecord(details) ? (messageOf(details.error) ?? details.reason) : undefined;
-      throw new Error(
-        `The speech ended early (${String(status)})${reason === undefined ? '' : `: ${String(reason)}`}`
-      );
+      const reason = details?.error?.message ?? details?.reason;
+      throw new Error(`The speech ended early (${status})${reason ? `: ${reason}` : ''}`);
     }
     if (!this.heard) throw new Error('The model returned no audio');
     return this.readNext();

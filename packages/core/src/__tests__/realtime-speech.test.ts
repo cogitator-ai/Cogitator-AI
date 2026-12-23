@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { splitSpeechText, wavHeader, type ToolContext } from '@cogitator-ai/types';
+import { RealtimeSpeech, splitSpeechText, wavHeader, type ToolContext } from '@cogitator-ai/types';
 import { createGenerateSpeechTool } from '../tools/audio-generate';
 
 const sockets: FakeSocket[] = [];
@@ -133,6 +133,43 @@ describe('createGenerateSpeechTool over the Realtime API', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     await failed;
     expect(sockets[0]!.closed).toBe(true);
+  });
+});
+
+describe('RealtimeSpeech', () => {
+  const receive = (event: unknown) =>
+    new RealtimeSpeech({ text: 'Hello', voice: 'alloy', encoding: 'pcm16' }).receive(
+      typeof event === 'string' ? event : JSON.stringify(event)
+    );
+
+  it('refuses audio that is not base64 instead of passing on what is left of it', () => {
+    for (const delta of ['not base64!', 42, undefined]) {
+      expect(() => receive({ type: 'response.output_audio.delta', delta })).toThrow(
+        'malformed response.output_audio.delta'
+      );
+    }
+  });
+
+  it('refuses messages it cannot read', () => {
+    expect(() => receive('{')).toThrow('not JSON');
+    expect(() => receive([])).toThrow('malformed message');
+    expect(() => receive({ type: 'response.done' })).toThrow('malformed response.done');
+  });
+
+  it('ignores events it has no use for, whatever they hold', () => {
+    expect(receive({ type: 'rate_limits.updated', rate_limits: null })).toEqual({});
+    expect(receive({ type: 'response.output_audio.delta', delta: '' })).toEqual({});
+  });
+
+  it('says why the server failed the response', () => {
+    const response = {
+      status: 'failed',
+      status_details: { type: 'failed', error: { type: 'server_error', message: 'Overloaded' } },
+    };
+    expect(() => receive({ type: 'response.done', response })).toThrow('(failed): Overloaded');
+    expect(() =>
+      receive({ type: 'response.done', response: { status: 'cancelled', status_details: null } })
+    ).toThrow('ended early (cancelled)');
   });
 });
 
