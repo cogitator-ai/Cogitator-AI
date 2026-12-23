@@ -612,11 +612,11 @@ describe('TelegramChannel', () => {
     it('sets a command menu for one chat and refuses malformed commands', async () => {
       const { channel, raw } = await started();
       await channel.setCommands([{ command: 'status', description: 'What is going on' }], {
-        chatId: '5527347495',
+        chatId: '1234567890',
       });
       expect(raw('setMyCommands')).toHaveBeenCalledWith({
         commands: [{ command: 'status', description: 'What is going on' }],
-        scope: { type: 'chat', chat_id: 5527347495 },
+        scope: { type: 'chat', chat_id: 1234567890 },
       });
 
       await channel.setCommandMenu([{ command: 'help', description: 'Help' }], {
