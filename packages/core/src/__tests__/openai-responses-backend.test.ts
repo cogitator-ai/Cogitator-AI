@@ -203,6 +203,70 @@ describe('OpenAIBackend (Responses API)', () => {
       });
     });
 
+    it.each(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-7', 'ft:gpt-6.2-sol:acme::1'])(
+      'opens the input of %s with the system prompt, as it reads instructions last',
+      async (model) => {
+        mockResponsesCreate.mockResolvedValueOnce(response({ output: [textMessage('Hello!')] }));
+
+        await backend.chat({
+          model,
+          messages: [
+            { role: 'system', content: 'You are helpful.' },
+            { role: 'user', content: 'Hello' },
+          ],
+        });
+
+        expect(lastParams()).not.toHaveProperty('instructions');
+        expect(lastParams().input).toEqual([
+          { type: 'message', role: 'developer', content: 'You are helpful.' },
+          { type: 'message', role: 'user', content: 'Hello' },
+        ]);
+      }
+    );
+
+    it.each(['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.4-nano', 'o4-mini'])(
+      'keeps the system prompt of %s in instructions',
+      async (model) => {
+        mockResponsesCreate.mockResolvedValueOnce(response({ output: [textMessage('Hello!')] }));
+
+        await backend.chat({ model, messages: [{ role: 'system', content: 'You are helpful.' }] });
+
+        expect(lastParams()).toMatchObject({ instructions: 'You are helpful.', input: [] });
+      }
+    );
+
+    it('marks the end of the stable instructions for the cache of GPT-6.2', async () => {
+      mockResponsesCreate.mockResolvedValue(response({ output: [textMessage('Hello!')] }));
+      const request = {
+        model: 'gpt-6.2-sol',
+        messages: [
+          { role: 'system' as const, content: 'You are helpful.\n\nToday: Thursday' },
+          { role: 'user' as const, content: 'Hello' },
+        ],
+        cachePrefix: 'You are helpful.',
+      };
+
+      await backend.chat({ ...request, cache: {} });
+      expect(lastParams().input).toEqual([
+        {
+          type: 'message',
+          role: 'developer',
+          content: [
+            {
+              type: 'input_text',
+              text: 'You are helpful.',
+              prompt_cache_breakpoint: { mode: 'explicit' },
+            },
+          ],
+        },
+        { type: 'message', role: 'developer', content: 'Today: Thursday' },
+        { type: 'message', role: 'user', content: 'Hello' },
+      ]);
+
+      await backend.chat(request);
+      expect(JSON.stringify(lastParams())).not.toContain('prompt_cache_breakpoint');
+    });
+
     it('asks reasoning models for the effort and a reasoning summary', async () => {
       mockResponsesCreate.mockResolvedValue(response({ output: [textMessage('ok')] }));
 

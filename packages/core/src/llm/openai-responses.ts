@@ -40,6 +40,7 @@ import {
 } from './openai-profiles';
 import { createLLMError, llmInvalidResponse, type LLMError, type LLMErrorContext } from './errors';
 import { classifyProviderError, statusOfKind } from './error-tables';
+import { promptCacheMarks, splitSystemPrompt } from './prompt-cache';
 import { ToolInputStream } from './tool-input';
 import { finishRunsTools, normalizeTurn, toolCallArguments } from './turn';
 
@@ -47,6 +48,7 @@ export const DEFAULT_OPENAI_MODEL = 'gpt-6.1-sol';
 
 const REASONING_MODEL_PATTERN = /^(?:ft:)?(?:o\d|gpt-(?:[5-9]|\d{2,}))/;
 const CHAT_VARIANT_PATTERN = /-chat(?:-|$)/;
+const GPT_VERSION_PATTERN = /^(?:ft:)?gpt-(\d+)(?:\.(\d+))?(?![\d.])/;
 
 /**
  * Reasoning models (o-series, GPT-5 and later) reject sampling parameters and return
@@ -55,6 +57,17 @@ const CHAT_VARIANT_PATTERN = /-chat(?:-|$)/;
 export function isOpenAIReasoningModel(model: string): boolean {
   const id = model.toLowerCase();
   return REASONING_MODEL_PATTERN.test(id) && !CHAT_VARIANT_PATTERN.test(id);
+}
+
+/**
+ * Whether OpenAI puts the top-level `instructions` after `input`, as it does from GPT-6.2 on.
+ * There they are never cached, and rules meant to last belong in the first developer message.
+ */
+function readsInstructionsLast(model: string): boolean {
+  const version = GPT_VERSION_PATTERN.exec(model.toLowerCase());
+  if (!version) return false;
+  const major = Number(version[1]);
+  return major > 6 || (major === 6 && Number(version[2] ?? 0) >= 2);
 }
 
 export type ResponsesRequestParams = Omit<ResponseCreateParamsBase, 'stream'>;
@@ -71,11 +84,12 @@ export function buildResponsesParams(
   const reasoning = isOpenAIReasoningModel(model);
   const effort = reasoningEffortFor(profile, request.reasoning?.effort);
   const { instructions, input } = toResponsesInput(request.messages, reasoning);
+  const asDeveloper = instructions !== undefined && readsInstructionsLast(model);
 
   return {
     model,
-    input,
-    ...(instructions ? { instructions } : {}),
+    input: asDeveloper ? [...toDeveloperMessages(instructions, request), ...input] : input,
+    ...(instructions && !asDeveloper ? { instructions } : {}),
     tools: request.tools?.length ? request.tools.map(toFunctionTool) : undefined,
     tool_choice: toToolChoice(request.toolChoice),
     max_output_tokens: request.maxTokens,
@@ -232,6 +246,33 @@ function toResponsesInput(
 
   const input = messages.slice(start).flatMap((m) => toInputItems(m, replayReasoning));
   return { instructions: instructions.length > 0 ? instructions.join('\n\n') : undefined, input };
+}
+
+/**
+ * The system prompt as the developer messages that open the input. When the request asks for
+ * caching, its stable start gets a message of its own that ends at a cache breakpoint, so runs
+ * with different input share it.
+ */
+function toDeveloperMessages(instructions: string, request: ChatRequest): EasyInputMessage[] {
+  const developer = (content: EasyInputMessage['content']): EasyInputMessage => ({
+    type: 'message',
+    role: 'developer',
+    content,
+  });
+  const prefix = promptCacheMarks(request)?.systemPrefix;
+  const split = prefix ? splitSystemPrompt(instructions, prefix) : undefined;
+  if (!split) return [developer(instructions)];
+  const rest = split.rest.trim();
+  return [
+    developer([
+      {
+        type: 'input_text',
+        text: split.stable,
+        prompt_cache_breakpoint: { mode: 'explicit' },
+      },
+    ]),
+    ...(rest ? [developer(rest)] : []),
+  ];
 }
 
 function toInputItems(message: Message, replayReasoning: boolean): ResponseInputItem[] {
