@@ -93,6 +93,12 @@ export interface ToolCallReplayState {
    */
   precedingItems?: Record<string, unknown>[];
   /**
+   * Hash of the conversation the model read before it wrote the last of `precedingItems`, kept
+   * for Claude models that reject thinking once anything before it has changed. A backend leaves
+   * the thinking out of a request it no longer matches.
+   */
+  prefix?: string;
+  /**
    * Provider metadata of the call itself (an AI SDK tool call's `providerMetadata`), sent back
    * unchanged as the call's provider options.
    */

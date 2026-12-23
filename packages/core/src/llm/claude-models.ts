@@ -181,6 +181,24 @@ export function getClaudeThinkingMode(modelId: string): ClaudeThinkingMode {
   return 'none';
 }
 
+const THINKING_BOUND_FROM: Readonly<Record<string, ModelVersionThreshold>> = {
+  fable: { major: 5, minor: 1 },
+  mythos: { major: 5, minor: 1 },
+};
+const DEFAULT_THINKING_BOUND_FROM: ModelVersionThreshold = { major: 5, minor: 5 };
+
+/**
+ * Whether a Claude model has preserved thinking: a thinking block it wrote is valid only while
+ * the system prompt, the tools and every earlier message stay as they were, and a request with a
+ * block that is not is rejected with HTTP 400. Fable 5.1, Mythos 5.1, Opus 5.5, Sonnet 5.5,
+ * Haiku 5.5 and later.
+ */
+export function bindsThinkingToConversation(modelId: string): boolean {
+  const version = parseClaudeModelId(modelId);
+  if (!version) return false;
+  return isAtLeast(version, THINKING_BOUND_FROM[version.family] ?? DEFAULT_THINKING_BOUND_FROM);
+}
+
 export type ClaudeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 /**

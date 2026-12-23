@@ -9,6 +9,7 @@ import type {
   ChatStreamChunk,
   ChatUsage,
   ToolCall,
+  ToolCallReplayState,
   ToolSchema,
   ToolChoice,
   Message,
@@ -41,12 +42,9 @@ import {
   supportsMemoryTool,
 } from './claude-models';
 import { toClaudeStrictJsonSchema } from './claude-json-schema';
-import {
-  claudeThinkingParams,
-  isThinkingReplayError,
-  thinkingBlocksOf,
-  toThinkingItem,
-} from './anthropic-thinking';
+import { claudeThinkingParams, isThinkingReplayError, toThinkingItem } from './anthropic-thinking';
+import { planThinkingReplay, ThinkingRecorder, type ThinkingReplay } from './thinking-replay';
+import { getLogger } from '../logger';
 
 interface AnthropicConfig {
   apiKey: string;
@@ -88,8 +86,10 @@ export class AnthropicBackend extends BaseLLMBackend {
     const model = this.resolveModel(request.model);
     const ctx: LLMErrorContext = { provider: this.provider, model, endpoint: this.client.baseURL };
 
+    let recorder = new ThinkingRecorder();
     const send = (replayThinking: boolean) => {
-      const params = this.buildParams(request, model, replayThinking);
+      const { params, thinking } = this.buildParams(request, model, replayThinking);
+      recorder = thinking.recorder();
       return request.signal
         ? this.client.messages.create(params, { signal: request.signal })
         : this.client.messages.create(params);
@@ -99,11 +99,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     try {
       response = await send(true).catch((error: unknown) => {
         if (!isThinkingReplayError(error)) throw error;
-        this.warnOnce(
-          `thinking-replay:${model}`,
-          'Anthropic rejected replayed thinking blocks; retrying without them',
-          { provider: this.provider, model }
-        );
+        this.warnThinkingRefused(model);
         return send(false);
       });
     } catch (e) {
@@ -114,25 +110,25 @@ export class AnthropicBackend extends BaseLLMBackend {
     let content = '';
     let reasoning = '';
     let jsonSchemaResponse: Record<string, unknown> | null = null;
-    let thinking: Record<string, unknown>[] = [];
 
     for (const block of response.content) {
       if (block.type === 'text') {
         content += block.text;
+        recorder.text(block.text);
       } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
         if (block.type === 'thinking') reasoning += block.thinking;
-        thinking.push(toThinkingItem(block));
+        recorder.thinking(toThinkingItem(block));
       } else if (block.type === 'tool_use') {
         if (block.name === JSON_RESPONSE_TOOL) {
           jsonSchemaResponse = block.input as Record<string, unknown>;
         } else {
-          toolCalls.push({
+          const call: ToolCall = {
             id: block.id,
             name: block.name,
             arguments: block.input as Record<string, unknown>,
-            ...(thinking.length > 0 && { replay: { precedingItems: thinking } }),
-          });
-          thinking = [];
+          };
+          const replay = recorder.replayOf(call);
+          toolCalls.push({ ...call, ...(replay && { replay }) });
         }
       }
     }
@@ -155,34 +151,32 @@ export class AnthropicBackend extends BaseLLMBackend {
     const model = this.resolveModel(request.model);
     const ctx: LLMErrorContext = { provider: this.provider, model, endpoint: this.client.baseURL };
 
-    let stream: ReturnType<typeof this.client.messages.stream>;
-    try {
-      const params = this.buildParams(request, model, true);
-      stream = request.signal
+    let recorder = new ThinkingRecorder();
+    const open = (replayThinking: boolean) => {
+      const { params, thinking } = this.buildParams(request, model, replayThinking);
+      recorder = thinking.recorder();
+      return request.signal
         ? this.client.messages.stream(params, { signal: request.signal })
         : this.client.messages.stream(params);
-    } catch (e) {
-      throw abortReason(request.signal) ?? this.wrapAnthropicError(e, ctx);
-    }
+    };
 
     const id = this.generateId();
     const toolUses: StreamedToolUse[] = [];
     let currentToolUse: StreamedToolUse | null = null;
     let currentThinking: { thinking: string; signature: string } | null = null;
-    let thinking: Record<string, unknown>[] = [];
+    let currentText = '';
     let startUsage: Anthropic.Usage | null = null;
     let outputTokens = 0;
     let streamStopReason: string | null = null;
 
     try {
-      for await (const event of stream) {
+      for await (const event of this.streamEvents(open, model)) {
         if (event.type === 'message_start') {
           startUsage = event.message.usage;
         } else if (event.type === 'content_block_start') {
           const block = event.content_block;
           if (block.type === 'tool_use') {
-            currentToolUse = { id: block.id, name: block.name, inputJson: '', thinking };
-            thinking = [];
+            currentToolUse = { id: block.id, name: block.name, inputJson: '' };
             if (block.name !== JSON_RESPONSE_TOOL) {
               yield {
                 id,
@@ -194,11 +188,12 @@ export class AnthropicBackend extends BaseLLMBackend {
           } else if (block.type === 'thinking') {
             currentThinking = { thinking: block.thinking, signature: block.signature };
           } else if (block.type === 'redacted_thinking') {
-            thinking.push(toThinkingItem(block));
+            recorder.thinking(toThinkingItem(block));
           }
         } else if (event.type === 'content_block_delta') {
           const delta = event.delta;
           if (delta.type === 'text_delta') {
+            currentText += delta.text;
             yield { id, delta: { content: delta.text } };
           } else if (delta.type === 'input_json_delta' && currentToolUse) {
             currentToolUse.inputJson += delta.partial_json;
@@ -220,10 +215,15 @@ export class AnthropicBackend extends BaseLLMBackend {
           }
         } else if (event.type === 'content_block_stop') {
           if (currentThinking) {
-            thinking.push({ type: 'thinking', ...currentThinking });
+            recorder.thinking({ type: 'thinking', ...currentThinking });
             currentThinking = null;
+          } else if (currentText) {
+            recorder.text(currentText);
+            currentText = '';
           } else if (currentToolUse) {
-            toolUses.push(currentToolUse);
+            const { id: callId, name, inputJson } = currentToolUse;
+            const call = { id: callId, name, ...toolCallArguments(inputJson) };
+            toolUses.push({ ...currentToolUse, replay: recorder.replayOf(call) });
             if (currentToolUse.name !== JSON_RESPONSE_TOOL) {
               yield {
                 id,
@@ -276,26 +276,67 @@ export class AnthropicBackend extends BaseLLMBackend {
   }
 
   /**
-   * Request parameters shared by `chat` and `chatStream`. Thinking blocks are
-   * replayed only for the turns after the last user message — the current
-   * tool loop — since earlier ones are tied to a conversation prefix that
-   * memory and context management may have changed since.
+   * The events of the stream `open` starts. When the API refuses the thinking blocks sent back,
+   * which it does before the first event, the request goes out once more without them.
+   */
+  private async *streamEvents(
+    open: (replayThinking: boolean) => AsyncIterable<Anthropic.MessageStreamEvent>,
+    model: string
+  ): AsyncGenerator<Anthropic.MessageStreamEvent> {
+    let started = false;
+    try {
+      for await (const event of open(true)) {
+        started = true;
+        yield event;
+      }
+      return;
+    } catch (error) {
+      if (started || !isThinkingReplayError(error)) throw error;
+    }
+    this.warnThinkingRefused(model);
+    yield* open(false);
+  }
+
+  private warnThinkingRefused(model: string): void {
+    this.warnOnce(
+      `thinking-replay:${model}`,
+      'Anthropic rejected replayed thinking blocks; retrying without them',
+      { provider: this.provider, model }
+    );
+  }
+
+  /**
+   * Request parameters shared by `chat` and `chatStream`, and the thinking blocks they send back:
+   * those of the current tool loop the model still accepts, see `planThinkingReplay`.
    */
   private buildParams(
     request: ChatRequest,
     model: string,
     replayThinking: boolean
-  ): Anthropic.MessageCreateParamsNonStreaming {
-    const { system, messages, breakpoints } = this.convertMessages(
-      request.messages,
-      replayThinking
-    );
+  ): { params: Anthropic.MessageCreateParamsNonStreaming; thinking: ThinkingReplay } {
     const { tools, toolChoice, systemSuffix, outputConfig } = this.prepareJsonMode(request, model);
 
     const allTools: Anthropic.ToolUnion[] = [
       ...(request.tools?.map((t) => anthropicTool(t, model)) ?? []),
       ...tools,
     ];
+
+    const system = this.buildSystemPrompt(this.systemText(request.messages), systemSuffix);
+    const replayed = planThinkingReplay({
+      model,
+      system: system ?? '',
+      tools: allTools,
+      messages: request.messages,
+      replay: replayThinking,
+    });
+    if (replayed.leftOut > 0) {
+      getLogger().debug('Left out thinking from before the conversation changed', {
+        provider: this.provider,
+        model,
+        blocks: replayed.leftOut,
+      });
+    }
+    const { messages, breakpoints } = this.convertMessages(request.messages, replayed);
 
     const reasoning = claudeThinkingParams(model, request.reasoning, request.maxTokens ?? 4096);
     const forcedTool = toolChoice?.type === 'tool' || toolChoice?.type === 'any';
@@ -316,9 +357,9 @@ export class AnthropicBackend extends BaseLLMBackend {
     if (cacheMarks) {
       for (const at of breakpoints) markCacheEnd(messages[at], cacheMarks.control);
     }
-    return {
+    const params: Anthropic.MessageCreateParamsNonStreaming = {
       model,
-      system: this.systemParam(this.buildSystemPrompt(system, systemSuffix), cacheMarks),
+      system: this.systemParam(system, cacheMarks),
       messages,
       tools: allTools.length > 0 ? allTools : undefined,
       tool_choice: toolChoice,
@@ -329,6 +370,7 @@ export class AnthropicBackend extends BaseLLMBackend {
       ...(config && { output_config: config }),
       ...(cacheMarks?.conversation && { cache_control: cacheMarks.control }),
     };
+    return { params, thinking: replayed };
   }
 
   /**
@@ -354,27 +396,29 @@ export class AnthropicBackend extends BaseLLMBackend {
     return combined.length > 0 ? combined : undefined;
   }
 
+  private systemText(messages: Message[]): string {
+    return messages
+      .filter((message) => message.role === 'system')
+      .map((message) => this.getTextContent(message.content))
+      .filter((text) => text.length > 0)
+      .join('\n\n');
+  }
+
   private convertMessages(
     messages: Message[],
-    replayThinking: boolean
+    thinking: ThinkingReplay
   ): {
-    system: string;
     messages: Anthropic.MessageParam[];
     /** The converted messages that end at a `cacheBreakpoint` */
     breakpoints: number[];
   } {
-    const systemParts: string[] = [];
     const anthropicMessages: Anthropic.MessageParam[] = [];
-    const lastUser = messages.map((m) => m.role).lastIndexOf('user');
     const breakpoints = new Set<number>();
 
-    for (const [index, m] of messages.entries()) {
+    for (const m of messages) {
       switch (m.role) {
-        case 'system': {
-          const text = this.getTextContent(m.content);
-          if (text) systemParts.push(text);
+        case 'system':
           break;
-        }
         case 'user':
           anthropicMessages.push({
             role: 'user',
@@ -384,7 +428,7 @@ export class AnthropicBackend extends BaseLLMBackend {
         case 'assistant':
           anthropicMessages.push({
             role: 'assistant',
-            content: this.convertAssistantContent(m, replayThinking && index > lastUser),
+            content: this.convertAssistantContent(m, thinking),
           });
           break;
         case 'tool': {
@@ -413,7 +457,6 @@ export class AnthropicBackend extends BaseLLMBackend {
     }
 
     return {
-      system: systemParts.join('\n\n'),
       messages: anthropicMessages,
       breakpoints: [...breakpoints],
     };
@@ -436,12 +479,12 @@ export class AnthropicBackend extends BaseLLMBackend {
 
   /**
    * An assistant turn: its text, then each tool call preceded by the thinking
-   * blocks that came before it when `withThinking` is set. The first call's
-   * thinking leads the turn, as the API expects.
+   * blocks that go back with it. The first call's thinking leads the turn, as
+   * the API expects.
    */
   private convertAssistantContent(
     message: Message,
-    withThinking: boolean
+    thinking: ThinkingReplay
   ): string | Anthropic.ContentBlockParam[] {
     const content = this.convertContent(message.content);
     const toolCalls = (message as Message & { toolCalls?: ToolCall[] }).toolCalls;
@@ -452,7 +495,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     const text: Anthropic.ContentBlockParam[] =
       typeof content === 'string' ? (content ? [{ type: 'text', text: content }] : []) : content;
     const [first, ...rest] = toolCalls.map((tc) => ({
-      thinking: withThinking ? thinkingBlocksOf(tc) : [],
+      thinking: thinking.blocksOf(tc),
       toolUse: { type: 'tool_use' as const, id: tc.id, name: tc.name, input: tc.arguments },
     }));
 
@@ -629,7 +672,8 @@ interface StreamedToolUse {
   id: string;
   name: string;
   inputJson: string;
-  thinking: Record<string, unknown>[];
+  /** Its thinking, known once the call is complete */
+  replay?: ToolCallReplayState;
 }
 
 /** Anthropic's memory tool, which only some Claude models take */
@@ -657,7 +701,7 @@ function toToolCall(use: StreamedToolUse, args: ToolCallArguments): ToolCall {
     id: use.id,
     name: use.name,
     ...args,
-    ...(use.thinking.length > 0 && { replay: { precedingItems: use.thinking } }),
+    ...(use.replay && { replay: use.replay }),
   };
 }
 

@@ -11,6 +11,7 @@ import type {
   ChatStreamChunk,
   ChatUsage,
   ToolCall,
+  ToolCallReplayState,
   ToolChoice,
   Message,
   MessageContent,
@@ -42,10 +43,12 @@ import {
 import { toClaudeStrictJsonSchema } from './claude-json-schema';
 import {
   claudeThinkingParams,
-  thinkingBlocksOf,
+  isThinkingReplayError,
   type ClaudeThinkingBlock,
   type ClaudeThinkingParams,
 } from './anthropic-thinking';
+import { planThinkingReplay, type ThinkingRecorder, type ThinkingReplay } from './thinking-replay';
+import { getLogger } from '../logger';
 import { fetchImageAsBase64 } from '../utils/image-fetch';
 
 type DocumentType =
@@ -278,19 +281,16 @@ export class BedrockBackend extends BaseLLMBackend {
     const moduleName = '@aws-sdk/client-bedrock-runtime';
     const { ConverseCommand } = await import(/* webpackIgnore: true */ moduleName);
 
-    const input = await this.buildConverseInput(request);
+    const { response, recorder } = await this.sendWithThinking(request, ctx, (input) => {
+      const command = new ConverseCommand(input);
+      return (
+        request.signal
+          ? client.send(command, { abortSignal: request.signal })
+          : client.send(command)
+      ) as Promise<ConverseCommandOutput>;
+    });
 
-    let response: ConverseCommandOutput;
-    try {
-      const command = new ConverseCommand(input as ConverseCommandInput);
-      response = (await (request.signal
-        ? client.send(command, { abortSignal: request.signal })
-        : client.send(command))) as ConverseCommandOutput;
-    } catch (e) {
-      throw this.wrapBedrockError(e, ctx, request.signal);
-    }
-
-    return this.parseResponse(response);
+    return this.parseResponse(response, recorder);
   }
 
   async *chatStream(request: ChatRequest): AsyncGenerator<ChatStreamChunk> {
@@ -303,17 +303,14 @@ export class BedrockBackend extends BaseLLMBackend {
     const moduleName = '@aws-sdk/client-bedrock-runtime';
     const { ConverseStreamCommand } = await import(/* webpackIgnore: true */ moduleName);
 
-    const input: ConverseStreamCommandInput = await this.buildConverseInput(request);
-
-    const command = new ConverseStreamCommand(input as ConverseStreamCommandInput);
-    let response: ConverseStreamCommandOutput;
-    try {
-      response = (await (request.signal
-        ? client.send(command, { abortSignal: request.signal })
-        : client.send(command))) as ConverseStreamCommandOutput;
-    } catch (e) {
-      throw this.wrapBedrockError(e, ctx, request.signal);
-    }
+    const { response, recorder } = await this.sendWithThinking(request, ctx, (input) => {
+      const command = new ConverseStreamCommand(input satisfies ConverseStreamCommandInput);
+      return (
+        request.signal
+          ? client.send(command, { abortSignal: request.signal })
+          : client.send(command)
+      ) as Promise<ConverseStreamCommandOutput>;
+    });
 
     const id = this.generateId();
     const state: StreamState = {
@@ -321,7 +318,8 @@ export class BedrockBackend extends BaseLLMBackend {
       toolCallInputs: new Map(),
       toolInputs: new ToolInputStream(),
       reasoning: new Map(),
-      thinking: [],
+      texts: new Map(),
+      recorder,
     };
 
     if (!response.stream) {
@@ -337,6 +335,35 @@ export class BedrockBackend extends BaseLLMBackend {
     }
     const aborted = abortReason(request.signal);
     if (aborted) throw aborted;
+  }
+
+  /**
+   * Sends `request` with the thinking blocks the model still accepts, and once more without any
+   * when the API refuses them all the same.
+   */
+  private async sendWithThinking<T>(
+    request: ChatRequest,
+    ctx: LLMErrorContext,
+    send: (input: ConverseCommandInput) => Promise<T>
+  ): Promise<{ response: T; recorder: ThinkingRecorder }> {
+    const planned = await this.buildConverseInput(request, true);
+    try {
+      return { response: await send(planned.input), recorder: planned.thinking.recorder() };
+    } catch (error) {
+      if (!isThinkingReplayError(error)) throw this.wrapBedrockError(error, ctx, request.signal);
+    }
+
+    this.warnOnce(
+      `thinking-replay:${request.model}`,
+      'Bedrock rejected replayed thinking blocks; retrying without them',
+      { provider: this.provider, model: request.model }
+    );
+    const bare = await this.buildConverseInput(request, false);
+    try {
+      return { response: await send(bare.input), recorder: bare.thinking.recorder() };
+    } catch (error) {
+      throw this.wrapBedrockError(error, ctx, request.signal);
+    }
   }
 
   private *processStreamEvent(
@@ -361,6 +388,7 @@ export class BedrockBackend extends BaseLLMBackend {
       const delta = event.contentBlockDelta.delta;
 
       if (delta?.text) {
+        state.texts.set(idx, (state.texts.get(idx) ?? '') + delta.text);
         yield {
           id,
           delta: { content: delta.text },
@@ -400,13 +428,16 @@ export class BedrockBackend extends BaseLLMBackend {
       const reasoning = state.reasoning.get(idx);
       if (reasoning) {
         const item = toThinkingItem(reasoning);
-        if (item) state.thinking.push(item);
+        if (item) state.recorder.thinking(item);
       } else if (toolCall) {
-        toolUses.push({ ...toolCall, thinking: state.thinking });
+        const { id: callId, name, input } = toolCall;
+        const call = { id: callId, name, ...toolCallArguments(input) };
+        toolUses.push({ ...toolCall, replay: state.recorder.replayOf(call) });
         toolCallInputs.delete(idx);
-        state.thinking = [];
         const toolInput = state.toolInputs.end(idx);
         if (toolInput.length > 0) yield { id, delta: { toolInput } };
+      } else {
+        state.recorder.text(state.texts.get(idx) ?? '');
       }
     }
 
@@ -417,7 +448,7 @@ export class BedrockBackend extends BaseLLMBackend {
             id: use.id,
             name: use.name,
             ...toolCallArguments(use.input),
-            ...(use.thinking.length > 0 && { replay: { precedingItems: use.thinking } }),
+            ...(use.replay && { replay: use.replay }),
           }))
         : [];
       const end = normalizeTurn({ finishReason, toolCalls });
@@ -429,24 +460,25 @@ export class BedrockBackend extends BaseLLMBackend {
     }
   }
 
+  private systemText(messages: Message[]): string {
+    return messages
+      .filter((message) => message.role === 'system')
+      .map((message) => this.getTextContent(message.content))
+      .filter((text) => text.length > 0)
+      .join('\n\n');
+  }
+
   private async convertMessages(
     messages: Message[],
+    thinking: ThinkingReplay,
     signal?: AbortSignal
-  ): Promise<{
-    system: string | null;
-    messages: BedrockMessage[];
-  }> {
-    const systemParts: string[] = [];
+  ): Promise<BedrockMessage[]> {
     const bedrockMessages: BedrockMessage[] = [];
-    const lastUser = messages.map((m) => m.role).lastIndexOf('user');
 
-    for (const [index, msg] of messages.entries()) {
+    for (const msg of messages) {
       switch (msg.role) {
-        case 'system': {
-          const text = this.getTextContent(msg.content);
-          if (text) systemParts.push(text);
+        case 'system':
           break;
-        }
 
         case 'user':
           bedrockMessages.push({
@@ -458,9 +490,8 @@ export class BedrockBackend extends BaseLLMBackend {
         case 'assistant': {
           const text = await this.convertContentToBlocks(msg.content, signal);
           const toolCalls = (msg as Message & { toolCalls?: ToolCall[] }).toolCalls ?? [];
-          const withThinking = index > lastUser;
           const calls = toolCalls.map((tc) => ({
-            thinking: withThinking ? thinkingBlocksOf(tc).map(toReasoningContent) : [],
+            thinking: thinking.blocksOf(tc).map(toReasoningContent),
             toolUse: {
               toolUse: { toolUseId: tc.id, name: tc.name, input: tc.arguments as DocumentType },
             },
@@ -505,10 +536,7 @@ export class BedrockBackend extends BaseLLMBackend {
       }
     }
 
-    return {
-      system: systemParts.length > 0 ? systemParts.join('\n\n') : null,
-      messages: bedrockMessages,
-    };
+    return bedrockMessages;
   }
 
   private async convertContentToBlocks(
@@ -663,12 +691,11 @@ export class BedrockBackend extends BaseLLMBackend {
     };
   }
 
-  private async buildConverseInput(request: ChatRequest): Promise<ConverseCommandInput> {
-    const { system, messages } = await this.convertMessages(request.messages, request.signal);
-    const input: ConverseCommandInput = {
-      modelId: request.model,
-      messages,
-    };
+  private async buildConverseInput(
+    request: ChatRequest,
+    replayThinking: boolean
+  ): Promise<{ input: ConverseCommandInput; thinking: ThinkingReplay }> {
+    const input: ConverseCommandInput = { modelId: request.model, messages: [] };
 
     const hasTools = request.tools !== undefined && request.tools.length > 0;
     const { toolChoice, instruction: toolInstruction } = hasTools
@@ -687,12 +714,28 @@ export class BedrockBackend extends BaseLLMBackend {
       input.outputConfig = outputConfig;
     }
 
-    const systemText = [system ?? '', toolInstruction, formatInstruction]
+    const systemText = [this.systemText(request.messages), toolInstruction, formatInstruction]
       .filter((part) => part.length > 0)
       .join('\n\n');
     if (systemText) {
       input.system = [{ text: systemText }];
     }
+
+    const replayed = planThinkingReplay({
+      model: request.model,
+      system: systemText,
+      tools: input.toolConfig?.tools ?? [],
+      messages: request.messages,
+      replay: replayThinking,
+    });
+    if (replayed.leftOut > 0) {
+      getLogger().debug('Left out thinking from before the conversation changed', {
+        provider: this.provider,
+        model: request.model,
+        blocks: replayed.leftOut,
+      });
+    }
+    input.messages = await this.convertMessages(request.messages, replayed, request.signal);
 
     const forcedTool = toolChoice?.any !== undefined || toolChoice?.tool !== undefined;
     const reasoning = claudeThinkingParams(
@@ -721,32 +764,32 @@ export class BedrockBackend extends BaseLLMBackend {
       if (last) last.content = [...last.content, { cachePoint: { type: 'default' } }];
     }
 
-    return input;
+    return { input, thinking: replayed };
   }
 
-  private parseResponse(response: ConverseCommandOutput): ChatResponse {
+  private parseResponse(response: ConverseCommandOutput, recorder: ThinkingRecorder): ChatResponse {
     const message = response.output?.message;
     let content = '';
     let reasoning = '';
-    let thinking: Record<string, unknown>[] = [];
     const toolCalls: ToolCall[] = [];
 
     if (message?.content) {
       for (const block of message.content) {
         if ('text' in block && block.text) {
           content += block.text;
+          recorder.text(block.text);
         } else if (block.reasoningContent) {
           reasoning += block.reasoningContent.reasoningText?.text ?? '';
           const item = toThinkingItem(block.reasoningContent);
-          if (item) thinking.push(item);
+          if (item) recorder.thinking(item);
         } else if ('toolUse' in block && block.toolUse) {
-          toolCalls.push({
+          const call: ToolCall = {
             id: block.toolUse.toolUseId ?? '',
             name: block.toolUse.name ?? '',
             arguments: (block.toolUse.input as Record<string, unknown>) ?? {},
-            ...(thinking.length > 0 && { replay: { precedingItems: thinking } }),
-          });
-          thinking = [];
+          };
+          const replay = recorder.replayOf(call);
+          toolCalls.push({ ...call, ...(replay && { replay }) });
         }
       }
     }
@@ -837,12 +880,13 @@ function statusFromMessage(message: string): number | undefined {
 
 interface StreamState {
   /** Finished `toolUse` blocks, kept as raw JSON until the turn's stop reason is known */
-  toolUses: Array<{ id: string; name: string; input: string; thinking: Record<string, unknown>[] }>;
+  toolUses: Array<{ id: string; name: string; input: string; replay?: ToolCallReplayState }>;
   toolCallInputs: Map<number, { id: string; name: string; input: string }>;
   /** What the client hears of the calls while the model writes them */
   toolInputs: ToolInputStream;
   reasoning: Map<number, ReasoningContentBlock>;
-  thinking: Record<string, unknown>[];
+  texts: Map<number, string>;
+  recorder: ThinkingRecorder;
 }
 
 /**
