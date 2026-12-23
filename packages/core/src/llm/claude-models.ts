@@ -36,6 +36,7 @@ const BEDROCK_STRUCTURED_OUTPUT_UNTIL: ModelVersionThreshold = { major: 4, minor
 const FORCED_TOOL_CHOICE_REJECTED_FROM: Readonly<Record<string, ModelVersionThreshold>> = {
   fable: { major: 5, minor: 1 },
   mythos: { major: 5, minor: 1 },
+  haiku: { major: 5, minor: 6 },
 };
 const DEFAULT_FORCED_TOOL_CHOICE_REJECTED_FROM: ModelVersionThreshold = { major: 5, minor: 5 };
 
@@ -115,7 +116,7 @@ export function getClaudeSamplingPolicy(modelId: string): ClaudeSamplingPolicy {
 /**
  * Whether `tool_choice` `any` / `tool` is accepted. Claude Opus 5.5, Sonnet 5.5,
  * Fable 5.1 and Mythos 5.1 (and later) reject forced tool use with HTTP 400;
- * only `auto` and `none` remain. Non-Claude ids are assumed to support it.
+ * only `auto` and `none` remain. Haiku 5.5 still takes it. Non-Claude ids are assumed to support it.
  */
 export function supportsForcedToolChoice(modelId: string): boolean {
   const version = parseClaudeModelId(modelId);
@@ -175,7 +176,7 @@ export function getClaudeThinkingMode(modelId: string): ClaudeThinkingMode {
   if (!version) return 'none';
   if (ALWAYS_CURRENT_FAMILIES.has(version.family)) return 'adaptive';
   if (version.major === null) return 'none';
-  if (isAtLeast(version, ADAPTIVE_THINKING_FROM) && version.family !== 'haiku') return 'adaptive';
+  if (isAtLeast(version, ADAPTIVE_THINKING_FROM)) return 'adaptive';
   if (isAtLeast(version, BUDGET_THINKING_FROM)) return 'budget';
   return 'none';
 }
@@ -192,7 +193,7 @@ export function getClaudeEffortLevels(modelId: string): readonly ClaudeEffort[] 
   if (!version) return [];
   const all: readonly ClaudeEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
   if (ALWAYS_CURRENT_FAMILIES.has(version.family)) return all;
-  if (version.major === null || version.family === 'haiku') return [];
+  if (version.major === null) return [];
   if (isAtLeast(version, { major: 4, minor: 7 })) return all;
   if (isAtLeast(version, { major: 4, minor: 6 })) return ['low', 'medium', 'high', 'max'];
   if (version.family === 'opus' && isAtLeast(version, { major: 4, minor: 5 })) {
@@ -203,7 +204,7 @@ export function getClaudeEffortLevels(modelId: string): readonly ClaudeEffort[] 
 
 /**
  * How a Claude model with adaptive thinking turns thinking off:
- * - `disabled`: `thinking: { type: 'disabled' }` (4.6 – 4.8, Sonnet 5, Opus 5 at effort `high` or below)
+ * - `disabled`: `thinking: { type: 'disabled' }` (4.6 to 4.8, Sonnet 5, and Opus 5 and Haiku 5.5 at effort `high` or below)
  * - `between_tools`: `thinking: { type: 'between_tools' }` (Sonnet 5.5)
  * - `never`: it cannot; the lowest effort is the closest (Opus 5.5+, Sonnet 5.6+, Fable, Mythos)
  */
