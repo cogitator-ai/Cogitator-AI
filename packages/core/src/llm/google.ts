@@ -864,7 +864,8 @@ function geminiThinkingLevel(
 }
 
 /**
- * `thinkingConfig` for a reasoning config: Gemini 3+ and Helium take a thinking level,
+ * `thinkingConfig` for a reasoning config: Gemini 3+ and Helium take a thinking level (a budget
+ * is an error on Gemini 4 and deprecated on 3, so it is left out),
  * Gemini 2.5 a token budget (Pro cannot think less than 128 tokens). Older
  * models do not think.
  */
@@ -885,9 +886,6 @@ export function geminiThinkingConfig(
         thinkingLevel: geminiThinkingLevel(model, { major, minor }, reasoning.effort),
         ...includeThoughts,
       };
-    }
-    if (reasoning.budgetTokens !== undefined) {
-      return { thinkingBudget: reasoning.budgetTokens, ...includeThoughts };
     }
     return reasoning.summary ? { includeThoughts: true } : undefined;
   }
