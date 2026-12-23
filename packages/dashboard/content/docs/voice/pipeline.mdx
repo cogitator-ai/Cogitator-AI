@@ -53,7 +53,7 @@ const pipeline = new VoicePipeline({
 });
 ```
 
-Without `ttsOptions` the TTS provider's defaults apply (MP3 output). `format: 'pcm16'` returns raw PCM16 mono at 24kHz. `VoiceAgent` accepts the same `ttsOptions` in pipeline mode.
+Without `ttsOptions` the TTS provider's defaults apply: WAV from OpenAI, MP3 from ElevenLabs. Set `pcm16` for a live session on OpenAI, where every sentence of a streamed answer would otherwise bring its own WAV header. `format: 'pcm16'` returns raw PCM16 mono at 24kHz. `VoiceAgent` accepts the same `ttsOptions` in pipeline mode.
 
 `openai` is an optional peer dependency: install it only when you use `OpenAISTT` / `OpenAITTS`. They load it on the first `transcribe` / `synthesize` call, which throws with an install hint if it is missing.
 

@@ -39,6 +39,7 @@ export class ElevenLabsTTS implements TTSProvider {
     pcm16: 24000,
     mulaw: 8000,
   };
+  readonly formats: readonly VoiceAudioFormat[] = ['mp3', 'opus', 'flac', 'pcm16', 'mulaw'];
 
   private readonly apiKey: string;
   private readonly voiceId: string;

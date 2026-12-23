@@ -1,6 +1,6 @@
 ---
 title: TTS Providers
-description: Text-to-speech providers for @cogitator-ai/voice — OpenAI (gpt-4o-mini-tts with 13 voices and instructions) and ElevenLabs (eleven_flash_v2_5 with low-latency streaming).
+description: Text-to-speech providers for @cogitator-ai/voice - OpenAI (gpt-realtime-2.1-mini with 10 voices and instructions) and ElevenLabs (eleven_flash_v2_5 with low-latency streaming).
 ---
 
 ## Overview
@@ -10,40 +10,43 @@ TTS providers convert text to audio. Every provider implements the `TTSProvider`
 ```typescript
 interface TTSProvider {
   readonly name: string;
+  readonly rawSampleRates?: Readonly<Partial<Record<RawAudioEncoding, number>>>;
+  readonly formats?: readonly VoiceAudioFormat[];
   synthesize(text: string, options?: TTSOptions): Promise<Buffer>;
   streamSynthesize(text: string, options?: TTSOptions): AsyncGenerator<Buffer>;
 }
 ```
 
+`rawSampleRates` gives the sample rate of each raw format, and `formats` what the provider returns, its default first: the `speak_text` tool offers an agent exactly these.
+
 Both providers support batch synthesis via `synthesize()` and streaming via `streamSynthesize()`. Empty or whitespace-only text throws.
 
 ## Provider Comparison
 
-| Feature            | OpenAI TTS                       | ElevenLabs TTS                                             |
-| ------------------ | -------------------------------- | ---------------------------------------------------------- |
-| Default model      | `gpt-4o-mini-tts`                | `eleven_flash_v2_5`                                        |
-| Streaming          | Yes                              | Yes                                                        |
-| Voice selection    | By name (13 built-in)            | By voice ID                                                |
-| Voice instructions | Yes (style, tone, etc.)          | No                                                         |
-| Speed control      | 0.25x - 4.0x                     | 0.7x - 1.2x                                                |
-| Output formats     | mp3, opus, aac, flac, wav, pcm16 | mp3, opus, flac, pcm16                                     |
-| Other models       | `tts-1`, `tts-1-hd`              | `eleven_turbo_v2_5`, `eleven_multilingual_v2`, `eleven_v3` |
+| Feature            | OpenAI TTS                                | ElevenLabs TTS                                             |
+| ------------------ | ----------------------------------------- | ---------------------------------------------------------- |
+| Default model      | `gpt-realtime-2.1-mini`                   | `eleven_flash_v2_5`                                        |
+| Streaming          | Yes                                       | Yes                                                        |
+| Voice selection    | By name (10 built-in)                     | By voice ID                                                |
+| Voice instructions | Yes (style, tone, etc.)                   | No                                                         |
+| Speed control      | 0.25x - 1.5x                              | 0.7x - 1.2x                                                |
+| Output formats     | wav, pcm16, mulaw                         | mp3, opus, flac, pcm16, mulaw                              |
+| Other models       | `gpt-realtime-2.1`, the Speech API models | `eleven_turbo_v2_5`, `eleven_multilingual_v2`, `eleven_v3` |
 
 ## OpenAI TTS
 
-Uses the OpenAI Audio Speech API. Default model is `gpt-4o-mini-tts` with 13 built-in voices.
-
-Requires the optional `openai` peer (`pnpm add openai`). It is loaded on the first `synthesize` / `streamSynthesize` call, not when you import the package or construct `OpenAITTS`; if it is missing, that call throws with an install hint.
+Speaks over the OpenAI Realtime API with `gpt-realtime-2.1-mini`, the model OpenAI names in place of its Speech API models, which it retires on 2027-01-06. This path needs no extra package.
 
 ```typescript
 import { OpenAITTS } from '@cogitator-ai/voice';
 
 const tts = new OpenAITTS({
   apiKey: process.env.OPENAI_API_KEY!,
-  model: 'gpt-4o-mini-tts',
   voice: 'coral',
 });
 ```
+
+A `gpt-realtime` model is a conversational model told to read the text word for word. It can still change a word, or answer a text that reads like a question to it. Where every word has to be exact, use [ElevenLabs](#elevenlabs-tts).
 
 ### Batch Synthesis
 
@@ -52,24 +55,27 @@ import fs from 'node:fs';
 
 const audio = await tts.synthesize('Hello, world!', {
   speed: 1.0,
-  format: 'mp3',
   instructions: 'Speak in a warm, friendly tone',
 });
 
-fs.writeFileSync('output.mp3', audio);
+fs.writeFileSync('output.wav', audio);
 ```
+
+The format is `wav` unless you set another: `pcm16` is raw mono at 24kHz, `mulaw` G.711 μ-law at 8kHz for phone calls. `mp3`, `opus`, `aac` and `flac` throw, since the Realtime API has no compressed output. A text longer than about 1500 bytes is read in pieces, cut at the ends of sentences, over one connection.
 
 ### Streaming
 
 ```typescript
-for await (const chunk of tts.streamSynthesize('Streaming response...')) {
+for await (const chunk of tts.streamSynthesize('Streaming response...', { format: 'pcm16' })) {
   playAudio(chunk);
 }
 ```
 
+A `wav` stream starts with a header that leaves the length open. Take `pcm16` for a live session, where each sentence of the answer is a stream of its own and would bring its own header.
+
 ### Voice Instructions
 
-The `gpt-4o-mini-tts` model supports the `instructions` parameter to control speaking style:
+`instructions` control the speaking style:
 
 ```typescript
 await tts.synthesize('Welcome to the show!', {
@@ -83,16 +89,39 @@ await tts.synthesize('I am sorry for the inconvenience.', {
 
 ### Available Voices
 
-`alloy`, `ash`, `ballad`, `coral`, `echo`, `fable`, `onyx`, `nova`, `sage`, `shimmer`, `verse`, `marin`, `cedar`
+`alloy`, `ash`, `ballad`, `cedar`, `coral`, `echo`, `marin`, `sage`, `shimmer`, `verse`
+
+### Speech API Models
+
+A model whose name does not start with `gpt-realtime` speaks over `POST /audio/speech`, as before: `gpt-4o-mini-tts`, `tts-1` and `tts-1-hd` until OpenAI turns them off on 2027-01-06, and any model of an OpenAI-compatible server. With a `baseURL` the default model is `gpt-4o-mini-tts`, since such servers offer that endpoint.
+
+```typescript
+const local = new OpenAITTS({
+  apiKey: 'not-needed',
+  baseURL: 'http://localhost:8880/v1',
+  model: 'kokoro',
+});
+```
+
+These models return `mp3` (the default), `opus`, `aac`, `flac`, `wav` and `pcm16`, take a speed of 0.25 to 4.0, and add the voices `fable`, `nova` and `onyx`. They require the optional `openai` peer (`pnpm add openai`), which is loaded on the first call, and that call throws with an install hint when it is missing.
+
+### Moving from `gpt-4o-mini-tts`
+
+| Before                         | Now                                                   |
+| ------------------------------ | ----------------------------------------------------- |
+| No format returned `mp3`       | No format returns `wav`                               |
+| `mp3`, `opus`, `aac`, `flac`   | Encode the `pcm16` output yourself, or use ElevenLabs |
+| Voices `fable`, `nova`, `onyx` | One of the 10 voices above                            |
+| Speed up to 4.0                | Speed up to 1.5                                       |
 
 ### Configuration
 
-| Field     | Type     | Default           | Description         |
-| --------- | -------- | ----------------- | ------------------- |
-| `apiKey`  | `string` | required          | OpenAI API key      |
-| `model`   | `string` | `gpt-4o-mini-tts` | Model ID            |
-| `voice`   | `string` | `alloy`           | Default voice name  |
-| `baseURL` | `string` | —                 | Custom API base URL |
+| Field     | Type     | Default                 | Description                                   |
+| --------- | -------- | ----------------------- | --------------------------------------------- |
+| `apiKey`  | `string` | required                | OpenAI API key                                |
+| `model`   | `string` | `gpt-realtime-2.1-mini` | Model ID (`gpt-4o-mini-tts` with a `baseURL`) |
+| `voice`   | `string` | `alloy`                 | Default voice name                            |
+| `baseURL` | `string` | -                       | An OpenAI-compatible server                   |
 
 ## ElevenLabs TTS
 
@@ -137,12 +166,12 @@ Formats map to ElevenLabs output formats: `mp3` → 44.1kHz 128kbps (default), `
 
 Options shared by both providers:
 
-| Field          | Type               | Description                                                                                                                                    |
-| -------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `voice`        | `string`           | Override the default voice (OpenAI voice name, ElevenLabs voice ID)                                                                            |
-| `speed`        | `number`           | Playback speed (OpenAI 0.25 - 4.0, ElevenLabs 0.7 - 1.2)                                                                                       |
-| `format`       | `VoiceAudioFormat` | Output format: `"mp3"` (default), `"pcm16"` (raw PCM16 mono **24kHz** for both providers), `"mulaw"` (G.711 μ-law 8kHz, ElevenLabs only), etc. |
-| `instructions` | `string`           | Voice style instructions (OpenAI `gpt-4o-mini-tts` only)                                                                                       |
+| Field          | Type               | Description                                                                                                                                                  |
+| -------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `voice`        | `string`           | Override the default voice (OpenAI voice name, ElevenLabs voice ID)                                                                                          |
+| `speed`        | `number`           | Playback speed (OpenAI 0.25 - 1.5, ElevenLabs 0.7 - 1.2)                                                                                                     |
+| `format`       | `VoiceAudioFormat` | Output format. By default `"wav"` from OpenAI and `"mp3"` from ElevenLabs. Both return `"pcm16"` (raw PCM16 mono **24kHz**) and `"mulaw"` (G.711 μ-law 8kHz) |
+| `instructions` | `string`           | Voice style instructions (OpenAI only)                                                                                                                       |
 
 `VoicePipeline` and pipeline-mode `VoiceAgent` pass their `ttsOptions` to every call (see [TTS options](/docs/voice/pipeline#tts-options)). With a streaming runner a session calls `streamSynthesize` once per sentence of the answer, in order, so a provider with a low time to first byte matters more than one with high throughput (see [Streaming replies](/docs/voice/pipeline#streaming-replies)).
 
@@ -155,6 +184,7 @@ import type { TTSProvider, TTSOptions } from '@cogitator-ai/voice';
 
 class PiperTTS implements TTSProvider {
   readonly name = 'piper';
+  readonly formats = ['wav'] as const;
 
   async synthesize(text: string, options?: TTSOptions): Promise<Buffer> {
     // call your local Piper instance

@@ -20,7 +20,7 @@ vi.mock('openai', () => {
 
 import { OpenAITTS } from '../../tts/openai-tts';
 
-describe('OpenAITTS', () => {
+describe('OpenAITTS over the Speech API', () => {
   let tts: OpenAITTS;
 
   beforeEach(() => {
@@ -28,7 +28,7 @@ describe('OpenAITTS', () => {
     mockCreate.mockResolvedValue({
       arrayBuffer: () => Promise.resolve(new Uint8Array([1, 2, 3, 4]).buffer),
     });
-    tts = new OpenAITTS({ apiKey: 'test-key' });
+    tts = new OpenAITTS({ apiKey: 'test-key', model: 'gpt-4o-mini-tts' });
   });
 
   it('has correct name', () => {
@@ -42,11 +42,10 @@ describe('OpenAITTS', () => {
     expect(result).toEqual(Buffer.from([1, 2, 3, 4]));
   });
 
-  it('uses gpt-4o-mini-tts by default', async () => {
-    await tts.synthesize('test');
+  it('uses gpt-4o-mini-tts by default with a baseURL', async () => {
+    await new OpenAITTS({ apiKey: 'k', baseURL: 'http://localhost:8880/v1' }).synthesize('test');
 
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.model).toBe('gpt-4o-mini-tts');
+    expect(mockCreate.mock.calls[0][0].model).toBe('gpt-4o-mini-tts');
   });
 
   it('uses alloy voice by default', async () => {
@@ -141,7 +140,11 @@ describe('OpenAITTS', () => {
   });
 
   it('passes config voice as default when no option voice', async () => {
-    const customTts = new OpenAITTS({ apiKey: 'test-key', voice: 'sage' });
+    const customTts = new OpenAITTS({
+      apiKey: 'test-key',
+      model: 'gpt-4o-mini-tts',
+      voice: 'sage',
+    });
     await customTts.synthesize('test');
 
     const args = mockCreate.mock.calls[0][0];
@@ -149,7 +152,11 @@ describe('OpenAITTS', () => {
   });
 
   it('option voice overrides config voice', async () => {
-    const customTts = new OpenAITTS({ apiKey: 'test-key', voice: 'sage' });
+    const customTts = new OpenAITTS({
+      apiKey: 'test-key',
+      model: 'gpt-4o-mini-tts',
+      voice: 'sage',
+    });
     await customTts.synthesize('test', { voice: 'echo' });
 
     const args = mockCreate.mock.calls[0][0];

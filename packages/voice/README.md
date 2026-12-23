@@ -10,12 +10,12 @@ Two modes: **Pipeline** (STT -> Agent -> TTS) for any LLM, and **Realtime** (nat
 pnpm add @cogitator-ai/voice
 
 # Optional
-pnpm add openai                    # OpenAISTT / OpenAITTS
+pnpm add openai                    # OpenAISTT, OpenAITTS with a Speech API model
 pnpm add @cogitator-ai/core        # Cogitator agents (createCogitatorRunner) and tools (createRealtimeTools)
 pnpm add onnxruntime-node          # Silero VAD (neural network-based)
 ```
 
-`openai` is an optional peer, needed only for `OpenAISTT` and `OpenAITTS`. They load it on first use (constructing them does not), so the package works without it when you use Deepgram, ElevenLabs or the realtime providers; a missing `openai` surfaces as an error with an install hint on the first `transcribe` / `synthesize` call. Deepgram, the realtime sessions and the WebSocket transport use the bundled `ws`; ElevenLabs uses `fetch`.
+`openai` is an optional peer, needed only for `OpenAISTT` and for `OpenAITTS` with a model of the Speech API. They load it on first use (constructing them does not), so the package works without it when you use Deepgram, ElevenLabs or the realtime providers; a missing `openai` surfaces as an error with an install hint on the first `transcribe` / `synthesize` call. `OpenAITTS` by default, Deepgram, the realtime sessions and the WebSocket transport use the bundled `ws`; ElevenLabs uses `fetch`.
 
 Full documentation: [cogitator.app/docs/voice](https://cogitator.app/docs/voice).
 
@@ -26,7 +26,7 @@ Full documentation: [cogitator.app/docs/voice](https://cogitator.app/docs/voice)
 - **Spoken-only Memory** - an interrupted reply leaves only what the user heard in the conversation
 - **Realtime Mode** - Native speech-to-speech via OpenAI Realtime API or Gemini Live API, with the agent's own tools run through approvals, guardrails and the sandbox
 - **2 STT Providers** - OpenAI (gpt-transcribe) and Deepgram (nova-3, real-time streaming)
-- **2 TTS Providers** - OpenAI (gpt-4o-mini-tts) and ElevenLabs (eleven_flash_v2_5, ~75ms latency)
+- **2 TTS Providers** - OpenAI (gpt-realtime-2.1-mini) and ElevenLabs (eleven_flash_v2_5, ~75ms latency)
 - **2 VAD Providers** - Energy-based (zero deps) and Silero (ONNX neural network)
 - **WebSocket Transport** - Built-in server for browser/mobile clients
 - **Phone Calls** - Twilio Media Streams with signed upgrades, one-time session tokens, barge-in and memory of only what the caller heard
@@ -136,12 +136,12 @@ const { text } = await stream.close();
 
 Docs: [TTS providers](https://cogitator.app/docs/voice/tts-providers).
 
-| Provider        | Default Model       | Streaming | Voices                                                                                 | Notes                                                                                   |
-| --------------- | ------------------- | --------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `OpenAITTS`     | `gpt-4o-mini-tts`   | Yes       | alloy, ash, ballad, coral, echo, fable, onyx, nova, sage, shimmer, verse, marin, cedar | Also supports `tts-1`, `tts-1-hd`. Supports `instructions` for voice style control      |
-| `ElevenLabsTTS` | `eleven_flash_v2_5` | Yes       | By voice ID                                                                            | ~75ms latency. Also supports `eleven_turbo_v2_5`, `eleven_multilingual_v2`, `eleven_v3` |
+| Provider        | Default Model           | Streaming | Voices                                                              | Notes                                                                                                |
+| --------------- | ----------------------- | --------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `OpenAITTS`     | `gpt-realtime-2.1-mini` | Yes       | alloy, ash, ballad, cedar, coral, echo, marin, sage, shimmer, verse | Over the Realtime API. Supports `instructions` for voice style control. Speech API models by `model` |
+| `ElevenLabsTTS` | `eleven_flash_v2_5`     | Yes       | By voice ID                                                         | ~75ms latency. Also supports `eleven_turbo_v2_5`, `eleven_multilingual_v2`, `eleven_v3`              |
 
-Default output is MP3. `format: 'pcm16'` returns raw PCM16 mono at **24kHz** for both providers, and `format: 'mulaw'` returns G.711 μ-law at 8 kHz from ElevenLabs (OpenAI TTS has no μ-law, a phone call transcodes its PCM16). Each provider lists its raw formats and their rates in `rawSampleRates`. ElevenLabs supports `speed` (0.7 to 1.2) but not `wav`/`aac` output.
+Without a `format` OpenAI returns WAV and ElevenLabs MP3. For both, `pcm16` is raw PCM16 mono at **24kHz** and `mulaw` G.711 μ-law at 8 kHz, which a phone call sends as is. Each provider lists what it returns in `formats` and the rates of its raw formats in `rawSampleRates`. ElevenLabs supports `speed` (0.7 to 1.2) but not `wav`/`aac` output.
 
 ### OpenAI TTS
 
@@ -150,13 +150,12 @@ import { OpenAITTS } from '@cogitator-ai/voice';
 
 const tts = new OpenAITTS({
   apiKey: process.env.OPENAI_API_KEY!,
-  model: 'gpt-4o-mini-tts',
   voice: 'coral',
 });
 
 const audio = await tts.synthesize('Hello, world!', {
   speed: 1.0,
-  format: 'mp3',
+  format: 'wav',
   instructions: 'Speak in a warm, friendly tone',
 });
 
@@ -164,6 +163,10 @@ for await (const chunk of tts.streamSynthesize('Streaming response...')) {
   process.stdout.write('.');
 }
 ```
+
+The default model speaks over the Realtime API and returns `wav`, `pcm16` and `mulaw` at a speed of 0.25 to 1.5. It is a conversational model told to read the text word for word, so where every word has to be exact, use ElevenLabs.
+
+A model whose name does not start with `gpt-realtime` speaks over `POST /audio/speech`: `gpt-4o-mini-tts`, `tts-1` and `tts-1-hd`, which OpenAI turns off on 2027-01-06, and any model of an OpenAI-compatible server behind `baseURL`. Those return `mp3` by default.
 
 ### ElevenLabs TTS
 
@@ -281,7 +284,7 @@ const pipeline = new VoicePipeline({
 });
 ```
 
-Without it the provider defaults apply (MP3 output).
+Without it the provider defaults apply: WAV from OpenAI, MP3 from ElevenLabs. Set `pcm16` for a live session on OpenAI, where every sentence of a streamed answer would otherwise bring its own WAV header.
 
 ### Streaming sessions
 
@@ -677,7 +680,7 @@ Each stream is checked twice. The WebSocket upgrade must carry a valid `X-Twilio
 
 The caller's audio is G.711 μ-law at 8 kHz:
 
-- **Pipeline mode**: a VAD is required, since Twilio never says when the caller stopped speaking, and each call gets its own (a factory, or a `clone()` of the instance). An STT that lists `mulaw` in `streamEncodings` gets the audio as is (Deepgram streams with `encoding=mulaw&sample_rate=8000`), any other gets it decoded to 8 kHz PCM16. The VAD gets it decoded and resampled to its `sampleRate` (give Silero `sampleRate: 8000` for 256-sample windows). The answer is asked from the TTS as μ-law when its `rawSampleRates` lists `mulaw: 8000` (ElevenLabs `ulaw_8000`), else as PCM16 (OpenAI TTS at 24 kHz) and resampled and encoded on the way out.
+- **Pipeline mode**: a VAD is required, since Twilio never says when the caller stopped speaking, and each call gets its own (a factory, or a `clone()` of the instance). An STT that lists `mulaw` in `streamEncodings` gets the audio as is (Deepgram streams with `encoding=mulaw&sample_rate=8000`), any other gets it decoded to 8 kHz PCM16. The VAD gets it decoded and resampled to its `sampleRate` (give Silero `sampleRate: 8000` for 256-sample windows). The answer is asked from the TTS as μ-law when its `rawSampleRates` lists `mulaw: 8000` (OpenAI over the Realtime API, ElevenLabs `ulaw_8000`), else as PCM16 (an OpenAI Speech API model at 24 kHz) and resampled and encoded on the way out.
 - **Realtime mode**: the session runs with `audioFormat: 'pcmu'`. OpenAI Realtime takes and returns `audio/pcmu` natively, the Gemini adapter decodes the call's audio to 16 kHz PCM and turns the model's 24 kHz audio into μ-law.
 
 Audio goes back as `media` messages of 20 ms, followed by `mark`s. Twilio echoes a mark once the audio before it was played, so the server knows what the caller actually heard rather than what it sent. A mark whose echo does not come within the duration of the audio before it plus `markTimeoutMargin` (3 seconds) counts as not heard.
@@ -833,12 +836,12 @@ const mulaw = Buffer.concat([toPhone.push(pcm), toPhone.flush()]);
 
 ### `OpenAITTSConfig`
 
-| Field     | Type     | Default           | Description         |
-| --------- | -------- | ----------------- | ------------------- |
-| `apiKey`  | `string` | —                 | OpenAI API key      |
-| `model`   | `string` | `gpt-4o-mini-tts` | Model ID            |
-| `voice`   | `string` | `alloy`           | Default voice       |
-| `baseURL` | `string` | —                 | Custom API base URL |
+| Field     | Type     | Default                 | Description                                   |
+| --------- | -------- | ----------------------- | --------------------------------------------- |
+| `apiKey`  | `string` | -                       | OpenAI API key                                |
+| `model`   | `string` | `gpt-realtime-2.1-mini` | Model ID (`gpt-4o-mini-tts` with a `baseURL`) |
+| `voice`   | `string` | `alloy`                 | Default voice                                 |
+| `baseURL` | `string` | -                       | An OpenAI-compatible server                   |
 
 ### `ElevenLabsTTSConfig`
 

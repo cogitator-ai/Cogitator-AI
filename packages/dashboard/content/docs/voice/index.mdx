@@ -108,14 +108,14 @@ The realtime model gets the agent's own tools, run through [`createRealtimeTools
 
 All raw audio in the voice package is **PCM16**: 16-bit signed integers, little-endian, mono.
 
-| Path                        | Input                                        | Output                                 |
-| --------------------------- | -------------------------------------------- | -------------------------------------- |
-| Pipeline (STT streams, VAD) | 16kHz (Deepgram and VAD take a `sampleRate`) | MP3 by default, or `ttsOptions.format` |
-| OpenAI Realtime             | 24kHz                                        | 24kHz                                  |
-| Gemini Live                 | 16kHz                                        | 24kHz                                  |
-| Twilio phone call           | μ-law 8kHz                                   | μ-law 8kHz                             |
+| Path                        | Input                                        | Output                                                                      |
+| --------------------------- | -------------------------------------------- | --------------------------------------------------------------------------- |
+| Pipeline (STT streams, VAD) | 16kHz (Deepgram and VAD take a `sampleRate`) | The provider's default (OpenAI WAV, ElevenLabs MP3), or `ttsOptions.format` |
+| OpenAI Realtime             | 24kHz                                        | 24kHz                                                                       |
+| Gemini Live                 | 16kHz                                        | 24kHz                                                                       |
+| Twilio phone call           | μ-law 8kHz                                   | μ-law 8kHz                                                                  |
 
-STT providers also accept containerized files (wav, mp3, ogg, flac, webm, mp4); the container is detected from magic bytes. The pipeline passes its `ttsOptions` to every TTS call; without them it gets the provider's default format (MP3). Set `ttsOptions: { format: 'pcm16' }` on the pipeline or `VoiceAgent` for raw 24kHz PCM (see [TTS options](/docs/voice/pipeline#tts-options)).
+STT providers also accept containerized files (wav, mp3, ogg, flac, webm, mp4); the container is detected from magic bytes. The pipeline passes its `ttsOptions` to every TTS call; without them it gets the provider's default format (WAV from OpenAI, MP3 from ElevenLabs). Set `ttsOptions: { format: 'pcm16' }` on the pipeline or `VoiceAgent` for raw 24kHz PCM (see [TTS options](/docs/voice/pipeline#tts-options)).
 
 The package includes audio conversion utilities:
 

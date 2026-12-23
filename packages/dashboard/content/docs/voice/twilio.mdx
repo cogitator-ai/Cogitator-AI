@@ -115,11 +115,11 @@ Twilio streams G.711 μ-law at 8 kHz, mono, in both directions.
 
 ### Pipeline mode
 
-| Step | What happens                                                                                                                                                                                                                                     |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| STT  | A provider that lists `mulaw` in `streamEncodings` gets the call's audio as is: Deepgram streams with `encoding=mulaw&sample_rate=8000`, OpenAI STT decodes it before upload. Any other gets 8 kHz PCM16.                                        |
-| VAD  | Required, since Twilio never says when the caller stopped speaking. Each call gets its own (a factory, or a `clone()` of the instance) and the audio decoded, resampled to its `sampleRate`. Give `SileroVAD` or `EnergyVAD` `sampleRate: 8000`. |
-| TTS  | Asked for `mulaw` when `rawSampleRates` lists it at 8000 (ElevenLabs `ulaw_8000`), else for `pcm16` (OpenAI TTS at 24 kHz), which is resampled with a band-limited filter and encoded on the way out.                                            |
+| Step | What happens                                                                                                                                                                                                                                        |
+| ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| STT  | A provider that lists `mulaw` in `streamEncodings` gets the call's audio as is: Deepgram streams with `encoding=mulaw&sample_rate=8000`, OpenAI STT decodes it before upload. Any other gets 8 kHz PCM16.                                           |
+| VAD  | Required, since Twilio never says when the caller stopped speaking. Each call gets its own (a factory, or a `clone()` of the instance) and the audio decoded, resampled to its `sampleRate`. Give `SileroVAD` or `EnergyVAD` `sampleRate: 8000`.    |
+| TTS  | Asked for `mulaw` when `rawSampleRates` lists it at 8000 (OpenAI over the Realtime API, ElevenLabs `ulaw_8000`), else for `pcm16` (an OpenAI Speech API model at 24 kHz), which is resampled with a band-limited filter and encoded on the way out. |
 
 A TTS provider of your own declares what it returns with `rawSampleRates`, such as `{ pcm16: 22050 }`. A provider without it cannot serve a call, and `attachTwilio` says so.
 

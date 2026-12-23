@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { ToolContentResult } from '@cogitator-ai/types';
+import type { ToolContentResult, VoiceAudioFormat } from '@cogitator-ai/types';
 import type { STTProvider, TTSProvider } from './types.js';
 
 export interface VoiceTool<TParams = unknown> {
@@ -21,16 +21,23 @@ const TranscribeParamsSchema = z.object({
 
 type TranscribeParams = z.infer<typeof TranscribeParamsSchema>;
 
-const SpeakParamsSchema = z.object({
-  text: z.string().describe('Text to convert to speech'),
-  voice: z.string().optional().describe('Voice to use'),
-  format: z
-    .enum(['pcm16', 'mp3', 'opus', 'aac', 'flac', 'wav'])
-    .optional()
-    .describe('Output audio format'),
-});
+const SPEECH_FORMATS = ['mp3', 'opus', 'aac', 'flac', 'wav', 'pcm16'] as const;
 
-type SpeakParams = z.infer<typeof SpeakParamsSchema>;
+type SpeechFormat = (typeof SPEECH_FORMATS)[number];
+
+function isSpeechFormat(format: VoiceAudioFormat): format is SpeechFormat {
+  return format !== 'mulaw';
+}
+
+function speakParamsSchema(formats: readonly SpeechFormat[]) {
+  return z.object({
+    text: z.string().describe('Text to convert to speech'),
+    voice: z.string().optional().describe('Voice to use'),
+    format: z.enum(formats).optional().describe(`Output audio format (default: ${formats[0]})`),
+  });
+}
+
+type SpeakParams = z.infer<ReturnType<typeof speakParamsSchema>>;
 
 export function transcribeTool(stt: STTProvider): VoiceTool<TranscribeParams> {
   return {
@@ -45,8 +52,6 @@ export function transcribeTool(stt: STTProvider): VoiceTool<TranscribeParams> {
   };
 }
 
-type SpeechFormat = NonNullable<SpeakParams['format']>;
-
 const SPEECH_MEDIA_TYPES: Record<SpeechFormat, string> = {
   mp3: 'audio/mpeg',
   opus: 'audio/ogg',
@@ -60,16 +65,18 @@ const SPEECH_MEDIA_TYPES: Record<SpeechFormat, string> = {
  * `speak_text`: synthesizes speech and returns it as a tool result with a `file` part (see
  * `ToolContentResult`). The application gets the audio from the result, in `onToolResult` or
  * `RunResult.toolCalls`, while the model sees only a one-line description instead of the base64
- * audio, which would fill its context.
+ * audio, which would fill its context. The model can ask for the `formats` of the provider.
  */
 export function speakTool(tts: TTSProvider): VoiceTool<SpeakParams> {
+  const listed = tts.formats?.filter(isSpeechFormat) ?? [];
+  const formats = listed.length > 0 ? listed : SPEECH_FORMATS;
   return {
     name: 'speak_text',
     description: 'Convert text to speech audio, which is delivered to the application',
-    parameters: SpeakParamsSchema,
+    parameters: speakParamsSchema(formats),
     execute: async ({ text, voice, format }) => {
       const audio = await tts.synthesize(text, { voice, format });
-      const speechFormat = format ?? 'mp3';
+      const speechFormat = format ?? formats[0]!;
       const result: ToolContentResult = {
         type: 'tool-content',
         content: [

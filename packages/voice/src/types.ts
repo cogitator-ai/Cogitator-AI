@@ -89,6 +89,12 @@ export interface TTSProvider {
    * 8000, and else for `pcm16`, which it resamples and encodes.
    */
   readonly rawSampleRates?: Readonly<Partial<Record<RawAudioEncoding, number>>>;
+  /**
+   * The formats the provider returns, first the one it returns when `format` is not set. The
+   * `speak_text` tool offers these to the model, and all of them with MP3 as the default when
+   * they are not listed.
+   */
+  readonly formats?: readonly VoiceAudioFormat[];
   synthesize(text: string, options?: TTSOptions): Promise<Buffer>;
   streamSynthesize(text: string, options?: TTSOptions): AsyncGenerator<Buffer>;
 }
