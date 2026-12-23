@@ -1152,7 +1152,7 @@ Not part of `builtinTools`. `createAnalyzeImageTool` takes an `llm` backend; the
 | `createAnalyzeImageTool`    | `analyzeImage`    | `gpt-6.1-sol` (`defaultModel`) on the backend you pass in                                                                                                                           |
 | `createGenerateImageTool`   | `generateImage`   | `gpt-image-2.5-flare`; returns `imageBase64` (`url` only from legacy `dall-e-*` endpoints). `size` / `quality` default to `auto`; legacy `standard` / `hd` map to `medium` / `high` |
 | `createTranscribeAudioTool` | `transcribeAudio` | `gpt-transcribe`; `whisper-1` when word timestamps are requested without an explicit model                                                                                          |
-| `createGenerateSpeechTool`  | `generateSpeech`  | `gpt-4o-mini-tts`                                                                                                                                                                   |
+| `createGenerateSpeechTool`  | `generateSpeech`  | `gpt-realtime-2.1-mini`                                                                                                                                                             |
 
 ```typescript
 import { Agent, builtinTools } from '@cogitator-ai/core';

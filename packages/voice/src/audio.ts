@@ -1,3 +1,4 @@
+import { wavHeader } from '@cogitator-ai/types';
 import { resampleBandLimited } from './resampler.js';
 
 export function float32ToPcm16(samples: Float32Array): Buffer {
@@ -21,29 +22,11 @@ export function pcm16ToFloat32(buffer: Buffer): Float32Array {
 }
 
 export function pcmToWav(pcm: Buffer, sampleRate = 16000): Buffer {
-  const header = Buffer.alloc(44);
-  const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
-  const channels = 1;
-  const bitsPerSample = 16;
-  const byteRate = sampleRate * channels * (bitsPerSample / 8);
-  const blockAlign = channels * (bitsPerSample / 8);
-
-  header.write('RIFF', 0);
-  view.setUint32(4, 36 + pcm.length, true);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, channels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, byteRate, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bitsPerSample, true);
-  header.write('data', 36);
-  view.setUint32(40, pcm.length, true);
-
-  return Buffer.concat([header, pcm]);
+  return Buffer.concat([wavHeader(sampleRate, pcm.length), pcm]);
 }
+
+/** The size a WAV header gives when it was written before the audio, as in a stream */
+const UNKNOWN_WAV_SIZE = 0xffffffff;
 
 export function wavToPcm(wav: Buffer): { samples: Float32Array; sampleRate: number } {
   if (
@@ -67,11 +50,12 @@ export function wavToPcm(wav: Buffer): { samples: Float32Array; sampleRate: numb
   while (offset + 8 <= wav.length) {
     const chunkId = wav.toString('ascii', offset, offset + 4);
     const chunkSize = view.getUint32(offset + 4, true);
-    if (offset + 8 + chunkSize > wav.length) {
+    const streamed = chunkId === 'data' && chunkSize === UNKNOWN_WAV_SIZE;
+    if (!streamed && offset + 8 + chunkSize > wav.length) {
       throw new Error('Truncated WAV chunk');
     }
     if (chunkId === 'data') {
-      const pcmData = wav.subarray(offset + 8, offset + 8 + chunkSize);
+      const pcmData = wav.subarray(offset + 8, streamed ? undefined : offset + 8 + chunkSize);
       return { samples: pcm16ToFloat32(pcmData), sampleRate };
     }
     offset += 8 + chunkSize;

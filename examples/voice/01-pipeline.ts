@@ -15,7 +15,7 @@ async function main() {
   const stt = new OpenAISTT({ apiKey });
   const tts = new OpenAITTS({ apiKey, voice: 'coral' });
   console.log('STT: OpenAI gpt-transcribe');
-  console.log('TTS: OpenAI gpt-4o-mini-tts (coral voice)');
+  console.log('TTS: OpenAI gpt-realtime-2.1-mini (coral voice)');
 
   section('2. Create pipeline with a Cogitator agent');
   const cogitator = createCogitator();

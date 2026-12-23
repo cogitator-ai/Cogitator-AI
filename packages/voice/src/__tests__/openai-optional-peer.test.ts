@@ -18,16 +18,16 @@ describe('openai optional peer dependency', () => {
   });
 
   it('reports the missing package when an OpenAI provider is used', async () => {
-    await expect(new OpenAITTS({ apiKey: 'key' }).synthesize('hello')).rejects.toThrow(
-      'pnpm add openai'
-    );
+    await expect(
+      new OpenAITTS({ apiKey: 'key', model: 'tts-1' }).synthesize('hello')
+    ).rejects.toThrow('pnpm add openai');
     await expect(new OpenAISTT({ apiKey: 'key' }).transcribe(Buffer.alloc(64))).rejects.toThrow(
       'pnpm add openai'
     );
   });
 
   it('reports the missing package from streaming synthesis', async () => {
-    const stream = new OpenAITTS({ apiKey: 'key' }).streamSynthesize('hello');
+    const stream = new OpenAITTS({ apiKey: 'key', model: 'tts-1' }).streamSynthesize('hello');
     await expect(stream.next()).rejects.toThrow('pnpm add openai');
   });
 });

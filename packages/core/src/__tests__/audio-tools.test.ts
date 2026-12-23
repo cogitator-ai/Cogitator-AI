@@ -240,9 +240,12 @@ describe('audio tools', () => {
     });
   });
 
-  describe('createGenerateSpeechTool', () => {
+  describe('createGenerateSpeechTool over the Speech API', () => {
     it('should create a tool with correct metadata', () => {
-      const tool = createGenerateSpeechTool({ apiKey: 'test-key' });
+      const tool = createGenerateSpeechTool({
+        apiKey: 'test-key',
+        defaultModel: 'gpt-4o-mini-tts',
+      });
 
       expect(tool.name).toBe('generateSpeech');
       expect(tool.description).toContain('Convert text to');
@@ -260,7 +263,10 @@ describe('audio tools', () => {
         })
       );
 
-      const tool = createGenerateSpeechTool({ apiKey: 'test-key' });
+      const tool = createGenerateSpeechTool({
+        apiKey: 'test-key',
+        defaultModel: 'gpt-4o-mini-tts',
+      });
 
       const result = await tool.execute({ text: 'Hello, world!' }, mockContext);
 
@@ -296,7 +302,10 @@ describe('audio tools', () => {
         })
       );
 
-      const tool = createGenerateSpeechTool({ apiKey: 'test-key' });
+      const tool = createGenerateSpeechTool({
+        apiKey: 'test-key',
+        defaultModel: 'gpt-4o-mini-tts',
+      });
 
       const result = await tool.execute(
         {
@@ -374,7 +383,10 @@ describe('audio tools', () => {
         })
       );
 
-      const tool = createGenerateSpeechTool({ apiKey: 'test-key' });
+      const tool = createGenerateSpeechTool({
+        apiKey: 'test-key',
+        defaultModel: 'gpt-4o-mini-tts',
+      });
 
       await expect(tool.execute({ text: 'Hello' }, mockContext)).rejects.toThrow(
         'Speech generation failed: Text too long'
@@ -394,7 +406,10 @@ describe('audio tools', () => {
         })
       );
 
-      const tool = createGenerateSpeechTool({ apiKey: 'test-key' });
+      const tool = createGenerateSpeechTool({
+        apiKey: 'test-key',
+        defaultModel: 'gpt-4o-mini-tts',
+      });
 
       await expect(
         tool.execute({ text: 'Hello' }, { ...mockContext, signal: controller.signal })

@@ -52,6 +52,7 @@ export * from './deploy';
 export * from './logging';
 export * from './rag';
 export * from './voice';
+export * from './realtime-speech';
 export * from './session';
 export * from './channel';
 export * from './feed';
