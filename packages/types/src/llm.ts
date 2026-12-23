@@ -82,7 +82,8 @@ export interface ReasoningConfig {
 /**
  * Provider prompt caching. Anthropic caches the stable prefix of a request
  * (tools, system prompt, history) only when asked, so the backend marks it;
- * OpenAI and Gemini cache on their own and report the hits.
+ * OpenAI and Gemini cache on their own and report the hits. GPT-6.2 and later
+ * also get a mark at the end of the agent's instructions.
  */
 export interface PromptCacheConfig {
   /** How long Anthropic keeps a cached prefix (default `5m`) */
