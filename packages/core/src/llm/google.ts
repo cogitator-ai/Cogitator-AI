@@ -137,8 +137,10 @@ interface GeminiUsageMetadata {
   cachedContentTokenCount?: number;
 }
 
+type GeminiThinkingLevel = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+
 interface GeminiThinkingConfig {
-  thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+  thinkingLevel?: GeminiThinkingLevel;
   thinkingBudget?: number;
   includeThoughts?: boolean;
 }
@@ -445,7 +447,7 @@ export class GoogleBackend extends BaseLLMBackend {
       'gemini-3.1-pro': 'gemini-3.1-pro-preview',
       'gemini-3-flash': 'gemini-3.8-flash',
       'gemini-3-flash-lite': 'gemini-3.5-flash-lite',
-      'gemini-2-flash': 'gemini-2.5-flash',
+      'gemini-2-flash': 'gemini-3.5-flash-lite',
     };
 
     return modelMap[stripped] ?? stripped;
@@ -823,16 +825,16 @@ function toChatUsage(meta: GeminiUsageMetadata): ChatUsage {
 }
 
 const GEMINI_VERSION = /gemini-(\d+)(?:\.(\d+))?/i;
-const GEMINI_THINKING_LEVELS: Readonly<
-  Record<ReasoningEffort, NonNullable<GeminiThinkingConfig['thinkingLevel']>>
-> = {
+const GEMINI_HELIUM = /gemini-helium/i;
+const GEMINI_XHIGH_THINKING = /gemini-(?:helium|4-(?:neon|hydrogen))/i;
+const GEMINI_THINKING_LEVELS: Readonly<Record<ReasoningEffort, GeminiThinkingLevel>> = {
   none: 'minimal',
   minimal: 'minimal',
   low: 'low',
   medium: 'medium',
   high: 'high',
-  xhigh: 'high',
-  max: 'high',
+  xhigh: 'xhigh',
+  max: 'xhigh',
 };
 const GEMINI_THINKING_BUDGETS: Readonly<Record<ReasoningEffort, number>> = {
   none: 0,
@@ -845,7 +847,24 @@ const GEMINI_THINKING_BUDGETS: Readonly<Record<ReasoningEffort, number>> = {
 };
 
 /**
- * `thinkingConfig` for a reasoning config: Gemini 3+ takes a thinking level,
+ * The closest thinking level a model takes. All take `low` to `high`. `minimal` is an error on
+ * the Pro models, 3.8 Flash and Gemini 4, only Helium and the Flash models before 3.7 have it
+ * (3.7 Flash is served by 3.8). `xhigh` came with Hydrogen, Neon and Helium.
+ */
+function geminiThinkingLevel(
+  model: string,
+  version: { major: number; minor: number },
+  effort: ReasoningEffort
+): GeminiThinkingLevel {
+  const level = GEMINI_THINKING_LEVELS[effort];
+  if (level === 'xhigh') return GEMINI_XHIGH_THINKING.test(model) ? 'xhigh' : 'high';
+  if (level !== 'minimal') return level;
+  const earlyFlash = version.major === 3 && version.minor < 7 && !/pro/i.test(model);
+  return earlyFlash || GEMINI_HELIUM.test(model) ? 'minimal' : 'low';
+}
+
+/**
+ * `thinkingConfig` for a reasoning config: Gemini 3+ and Helium take a thinking level,
  * Gemini 2.5 a token budget (Pro cannot think less than 128 tokens). Older
  * models do not think.
  */
@@ -855,14 +874,17 @@ export function geminiThinkingConfig(
 ): GeminiThinkingConfig | undefined {
   if (!reasoning) return undefined;
   const match = GEMINI_VERSION.exec(model);
-  if (!match) return undefined;
-  const major = Number(match[1]);
-  const minor = Number(match[2] ?? 0);
+  if (!match && !GEMINI_HELIUM.test(model)) return undefined;
+  const major = Number(match?.[1] ?? 4);
+  const minor = Number(match?.[2] ?? 0);
   const includeThoughts = reasoning.summary ? { includeThoughts: true } : {};
 
   if (major >= 3) {
     if (reasoning.effort) {
-      return { thinkingLevel: GEMINI_THINKING_LEVELS[reasoning.effort], ...includeThoughts };
+      return {
+        thinkingLevel: geminiThinkingLevel(model, { major, minor }, reasoning.effort),
+        ...includeThoughts,
+      };
     }
     if (reasoning.budgetTokens !== undefined) {
       return { thinkingBudget: reasoning.budgetTokens, ...includeThoughts };
