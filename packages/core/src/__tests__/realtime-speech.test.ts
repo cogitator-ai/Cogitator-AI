@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { RealtimeSpeech, splitSpeechText, wavHeader, type ToolContext } from '@cogitator-ai/types';
+import {
+  RealtimeSpeech,
+  realtimeSpeechUrl,
+  splitSpeechText,
+  wavHeader,
+  type ToolContext,
+} from '@cogitator-ai/types';
 import { createGenerateSpeechTool } from '../tools/audio-generate';
 
 const sockets: FakeSocket[] = [];
@@ -133,6 +139,19 @@ describe('createGenerateSpeechTool over the Realtime API', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     await failed;
     expect(sockets[0]!.closed).toBe(true);
+  });
+});
+
+describe('realtimeSpeechUrl', () => {
+  it('puts the endpoint next to the base URL, with or without a slash at its end', () => {
+    for (const base of ['http://localhost:8880/v1', 'http://localhost:8880/v1/']) {
+      expect(realtimeSpeechUrl('gpt-realtime-2.1', base)).toBe(
+        'ws://localhost:8880/v1/realtime?model=gpt-realtime-2.1'
+      );
+    }
+    expect(realtimeSpeechUrl('gpt-realtime-2.1')).toBe(
+      'wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1'
+    );
   });
 });
 
