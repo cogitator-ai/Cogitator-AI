@@ -3,7 +3,7 @@ import type { EmbeddingService, MemoryAdapter, Message } from '@cogitator-ai/typ
 import { InMemoryAdapter } from '../adapters/memory';
 import { InMemoryEmbeddingAdapter } from '../adapters/memory-embedding';
 import { ContextBuilder } from '../context-builder';
-import { MessageIndex } from '../message-index';
+import { indexedText, MessageIndex } from '../message-index';
 import { countMessageTokens } from '../token-counter';
 
 const TOPICS = ['cat', 'tax', 'car', 'rain'];
@@ -197,6 +197,18 @@ describe('MessageIndex', () => {
     await failingIndex.flush();
     expect(vectors.has(added.data.id)).toBe(true);
     expect(await storedSources()).toContain(added.data.id);
+  });
+
+  it('leaves the result of a background call out, as any tool result', async () => {
+    const message: Message = {
+      role: 'user',
+      content: 'the cat is out',
+      lateResult: { callId: 'c1', name: 'look' },
+    };
+    const added = await memory.addEntry({ threadId, message, tokenCount: 1 });
+    if (!added.success) throw new Error(added.error);
+    expect(indexedText(added.data)).toBeUndefined();
+    expect(indexedText({ ...added.data, message: { role: 'user', content: 'cat' } })).toBeDefined();
   });
 
   it('stops indexing an adapter once closed', async () => {

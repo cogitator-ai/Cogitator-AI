@@ -9,6 +9,7 @@
     "custom-tools",
     "results",
     "concurrency",
+    "background-calls",
     "streaming-input",
     "timeouts",
     "tool-search",

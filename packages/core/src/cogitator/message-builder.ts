@@ -32,6 +32,7 @@ import { ensureThreadAccess, threadMetadata } from './threads';
 import { memoryAgentId } from '../agent';
 import type { ReflectionEngine } from '../reflection/index';
 import type { AgentContext } from '@cogitator-ai/types';
+import { closeBackgroundCalls } from '../utils/late-results';
 import { repairUnansweredToolCalls, sanitizeToolHistory } from '../utils/tool-history';
 import { transcribeAudio } from '../tools/audio-transcribe';
 
@@ -329,7 +330,7 @@ function givenHistory(history: RunOptions['history']): Message[] | undefined {
       code: ErrorCode.VALIDATION_ERROR,
     });
   }
-  return sanitizeToolHistory(history);
+  return sanitizeToolHistory(closeBackgroundCalls(history));
 }
 
 /** What memory holds for the run, such as its memory files, or nothing when it fails to load */

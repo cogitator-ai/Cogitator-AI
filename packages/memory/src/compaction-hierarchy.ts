@@ -72,9 +72,10 @@ export function chapterTranscript(
   const room = entryTokens * 4;
   return window
     .map((entry, at) => {
+      const { lateResult } = entry.message;
       const role =
-        entry.message.role === 'tool'
-          ? `tool ${entry.message.name ?? ''}`.trim()
+        lateResult || entry.message.role === 'tool'
+          ? `tool ${lateResult?.name ?? entry.message.name ?? ''}`.trim()
           : entry.message.role;
       const calls = (entry.toolCalls ?? [])
         .map((call) => ` [calls ${call.name} ${JSON.stringify(call.arguments)}]`)
@@ -152,7 +153,7 @@ function checkedAtom(
     const piece: Evidence = { entryId: entry.id, quote: quote.quote };
     evidence.push(piece);
     if (verifyEvidence(piece, entry) !== 'verified') verified = false;
-    if (entry.message.role !== 'tool') spoken = true;
+    if (entry.message.role !== 'tool' && !entry.message.lateResult) spoken = true;
   }
   if (SPOKEN_KINDS.has(item.kind) && !spoken) verified = false;
   return { kind: item.kind, status: item.status, text: item.text, evidence, verified };

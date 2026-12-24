@@ -905,6 +905,7 @@ function baseOf(replay: ThreadReplay): HistoryMessage[] {
     if ((entry.type ?? 'message') !== 'message' || (role !== 'user' && role !== 'assistant')) {
       return [];
     }
+    if (entry.message.lateResult) return [];
     const content = entry.message.content;
     const text =
       typeof content === 'string'

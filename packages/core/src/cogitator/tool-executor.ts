@@ -4,6 +4,7 @@ import type {
   MessageContent,
   RunMiddlewareContext,
   Tool,
+  ToolBackground,
   ToolCall,
   ToolCallRequest,
   ToolContext,
@@ -120,6 +121,13 @@ export interface ToolCallExecution {
    * call that timed out or was aborted while the tool goes on regardless of its signal
    */
   onStarted?: (execution: Promise<unknown>) => void;
+  /**
+   * Settles when the call goes on in the background (`Tool.background`): it lets go of the step
+   * then, so the calls after it run, and keeps its lock keys until the tool is done
+   */
+  detached?: Promise<void>;
+  /** The step let the call in: it runs now, or waits for the lock keys another call holds */
+  admitted?: () => void;
 }
 
 /**
@@ -205,6 +213,29 @@ function safeWith(tool: Tool, parsed: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Milliseconds a call of `tool` with `args` may hold its step before it goes on in the background
+ * (`Tool.background`), undefined when the run waits for it. A check that throws waits
+ */
+export function backgroundAfter(tool: Tool, args: Record<string, unknown>): number | undefined {
+  if (tool.background === undefined) return undefined;
+  let setting: ToolBackground;
+  try {
+    setting =
+      typeof tool.background === 'function'
+        ? tool.background(parsedArguments(tool, args))
+        : tool.background;
+  } catch (error) {
+    getLogger().warn('The background check of a tool failed, the run waits for the call', {
+      tool: tool.name,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return undefined;
+  }
+  if (typeof setting === 'boolean') return setting ? 0 : undefined;
+  return Math.max(0, setting.afterMs);
 }
 
 /** How a client shows a call of `tool` with the arguments its schema read, from its `presentation` */
@@ -336,12 +367,13 @@ async function runTool(call: ToolCallRequest, execution: ToolCallExecution): Pro
   if (abortedAfterKeys) return abortedAfterKeys;
   try {
     if (step) {
-      releases.push(
-        await (!step.alone && safeWith(tool, args)
-          ? step.gate.share(signal)
-          : step.gate.exclusive(signal))
-      );
+      const leaveStep = await (!step.alone && safeWith(tool, args)
+        ? step.gate.share(signal)
+        : step.gate.exclusive(signal));
+      releases.push(leaveStep);
+      void execution.detached?.then(leaveStep);
     }
+    execution.admitted?.();
     const held = heldLockKeys();
     const fresh = keys.filter((key) => !held.has(key));
     if (fresh.length > 0) {

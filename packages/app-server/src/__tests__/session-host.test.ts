@@ -73,6 +73,40 @@ describe('SessionHost', () => {
     await host.close();
   });
 
+  it('shows the result of a background call as the tool message it is', async () => {
+    const release = deferred<string>();
+    const { backend } = scriptedBackend([
+      callTools([{ id: 'b1', name: 'build', arguments: {} }]),
+      () => {
+        setTimeout(() => release.resolve('built'), 10);
+        return answer('It runs');
+      },
+      answer('Done'),
+    ]);
+    const build = tool({
+      name: 'build',
+      description: 'Builds',
+      parameters: z.object({}),
+      background: true,
+      execute: () => release.promise,
+    });
+    const { host, notifications } = createTestHost({ backend, tools: [build] });
+    const thread = await host.startThread({});
+    const turn = await host.startTurn({ threadId: thread.id, input: text('Go') });
+    await completed(notifications, turn.id);
+
+    const { messages } = await host.resumeThread(thread.id);
+    expect(messages.map((message) => message.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'assistant',
+      'tool',
+      'assistant',
+    ]);
+    await host.close();
+  });
+
   it('streams reset-step when a streamed step starts over', async () => {
     let calls = 0;
     const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };

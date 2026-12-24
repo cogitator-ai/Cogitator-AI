@@ -105,7 +105,7 @@ export function memoryCompactionMiddleware(
       if (tokens < threshold) return;
       if (read.data[0]?.type === 'compaction') {
         const turns = sinceSummary(read.data).filter(
-          (entry) => entry.message.role === 'user'
+          (entry) => entry.message.role === 'user' && !entry.message.lateResult
         ).length;
         if (turns <= THRASH_TURNS) {
           getLogger().warn(

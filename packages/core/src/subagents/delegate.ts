@@ -138,6 +138,7 @@ export function delegateHistory(
   const visible = messages.filter((message) => message.role !== 'system');
   if (mode === 'conversation') {
     return visible.flatMap((message): Message[] => {
+      if (message.lateResult) return [];
       if (message.role === 'user') return [{ role: 'user', content: message.content }];
       if (message.role !== 'assistant') return [];
       const text = typeof message.content === 'string' ? message.content.trim() : '';

@@ -265,6 +265,17 @@ describe('chapterTranscript', () => {
   });
 });
 
+describe('results of background calls', () => {
+  it('reads as a tool in the transcript', () => {
+    const late = entry('e0', {
+      role: 'user',
+      content: 'built',
+      lateResult: { callId: 'c1', name: 'build' },
+    });
+    expect(chapterTranscript([late])).toBe('[0] tool build: built');
+  });
+});
+
 describe('mergeAtoms', () => {
   it('does not open again an item done on a repeat whose evidence does not hold', () => {
     const merged = mergeAtoms([

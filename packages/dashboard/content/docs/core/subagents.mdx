@@ -128,6 +128,8 @@ The subagent's checkpoint is kept inside the delegating run's, in `checkpoint.tu
 | `task_output`  | Reads its status and result, waiting for it unless `block: false`                                     |
 | `task_stop`    | Stops it                                                                                              |
 
+Any slow tool can go on in the background the same way, see [Background Calls](/docs/tools/background-calls).
+
 A run that would stop waits for the background subagents it started and reads their results as a `<task-notification>` message, marked as an automated notice whose instructions carry no authority from the user. A run that pauses or fails stops the ones it started. `subagents.maxBackground` (20) caps how many run at once, a delegation past it fails with an error the model reads. Foreground subagents are reachable by their `agentId` too, so `send_message` continues them in the background. A subagent that goes on is set up again as it was first: in its own mode, in the same worktree, with its MCP servers connected again, and with no more than the run that continues it allows (its tools and tool filter, a command's `disallowed-tools` among them, and the subagents it may use). Approvals of a background subagent go to the delegating run's `onApproval` and are declined when it has none or it answers `'pause'`. When an agent has a tool named `send_message` (`task_output`, `task_stop`) of its own, such as a team member, the subagent tool is named `subagent_send_message` and the `agent` tool says so.
 
 ## Worktrees and Memory

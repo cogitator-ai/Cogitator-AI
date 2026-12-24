@@ -71,10 +71,14 @@ interface Owner {
   userId?: string;
 }
 
-/** The text an entry is indexed by: a user or assistant message with text, else undefined */
+/**
+ * The text an entry is indexed by: a user or assistant message with text, else undefined, also for
+ * a message that brings the result of a background tool call
+ */
 export function indexedText(entry: MemoryEntry): IndexedText | undefined {
   const { role, content } = entry.message;
   if (role !== 'user' && role !== 'assistant') return undefined;
+  if (entry.message.lateResult) return undefined;
   if (typeof content !== 'string' || content.trim().length === 0) return undefined;
   return { entryId: entry.id, threadId: entry.threadId, role, text: content };
 }

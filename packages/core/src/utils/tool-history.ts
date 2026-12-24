@@ -1,4 +1,5 @@
 import type { Message, ToolCall } from '@cogitator-ai/types';
+import { closeBackgroundCalls } from './late-results';
 
 type AssistantWithToolCalls = Message & { toolCalls?: ToolCall[] };
 
@@ -93,7 +94,8 @@ export const OUTCOME_UNKNOWN =
 /**
  * A history restored from memory with an answer for every tool call left without one, such as
  * the calls a crashed or aborted run had going ({@link OUTCOME_UNKNOWN}), so the model knows they
- * may have run. The answers are only in the messages, the thread's log is not rewritten.
+ * may have run. A background call whose result never came says so too. The answers are only in
+ * the messages, the thread's log is not rewritten.
  */
 export function repairUnansweredToolCalls(messages: readonly Message[]): Message[] {
   const result: Message[] = [];
@@ -129,5 +131,5 @@ export function repairUnansweredToolCalls(messages: readonly Message[]): Message
     result.push(...exchange.filter((candidate) => candidate.role === 'system'));
     index = end;
   }
-  return result;
+  return closeBackgroundCalls(result);
 }

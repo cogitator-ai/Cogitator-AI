@@ -41,6 +41,25 @@ export interface Message {
    * history a context was built from: a backend that caches prompts marks the cache there.
    */
   cacheBreakpoint?: boolean;
+  /**
+   * Set on the `tool` message of a call that went on in the background (`Tool.background`): its
+   * content only says so, and the result comes later in a message with {@link lateResult}
+   */
+  running?: true;
+  /**
+   * Set on the `user` message that brings the result of a background call. Its content is a notice
+   * every model can read, a backend whose API has late tool results sends it as one instead
+   */
+  lateResult?: LateToolResult;
+}
+
+/** The background call whose result a message brings, see {@link Message.lateResult} */
+export interface LateToolResult {
+  callId: string;
+  /** The tool that was called */
+  name: string;
+  /** The call failed or was stopped, its content says why */
+  failed?: true;
 }
 
 export interface ToolCallMessage extends Message {
@@ -117,4 +136,9 @@ export interface ToolResult {
   details?: unknown;
   /** How a client shows the call, see `ToolPresentation` */
   presentation?: ToolPresentation;
+  /**
+   * The call went on in the background (`Tool.background`), so this is no result yet. Middleware
+   * sees it in the batch of the step (`afterToolBatch`), `onToolResult` hears of the real one only
+   */
+  running?: true;
 }

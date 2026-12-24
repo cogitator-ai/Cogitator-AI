@@ -65,7 +65,7 @@ console.log(result.output);
 
 - **Multi-Provider LLM Support** - Ollama, OpenAI, Anthropic, Google, Azure OpenAI, Bedrock, vLLM, Mistral, Groq, Together, DeepSeek
 - **Type-Safe Tools** - Zod-validated tool definitions, `toolset()` for typed tool tuples
-- **Tool Execution** - Concurrency-safe calls run together, lock keys keep writes of one file apart, `toolOutput()` with details and presentation for the UI, progress with `context.update()`, tool input streamed as the model writes it, stage timeouts
+- **Tool Execution** - Concurrency-safe calls run together, lock keys keep writes of one file apart, slow tools go on in the background, `toolOutput()` with details and presentation for the UI, progress with `context.update()`, tool input streamed as the model writes it, stage timeouts
 - **Streaming Responses** - Real-time token and reasoning streaming
 - **Structured Output** - `responseFormat` with a Zod schema, validated and repaired once on mismatch
 - **Handoffs & Approvals** - Pass a conversation to another agent; pause runs for human approval and resume them later
@@ -939,7 +939,23 @@ await cog.run(agent, {
 - In a streamed run `onToolInputStart`, `onToolInputDelta`, `onToolInputAvailable` and `onToolInputAbandoned` (and the tool's own `onInputStart` / `onInputDelta` / `onInputAvailable` / `onInputAbandoned`) see each call while the model writes it. Available fires as soon as a call is complete, and every started call ends in `onToolCall` or in abandoned (`reason: 'incomplete'` when its arguments never came complete, `'discarded'` when the turn kept no such call). OpenAI-compatible backends, OpenAI Responses, Anthropic and Bedrock stream the arguments piece by piece and an `end` when the call is complete, Gemini and Ollama report each whole call at once. A custom backend emits `start`, `delta` and `end` parts in `delta.toolInput` of `chatStream`.
 - `timeouts` (run or agent, merged field by field, all off by default): `totalMs` the whole run (`RUN_TIMEOUT`), `stepMs` one model call with its retries and fallbacks (`RUN_STEP_TIMEOUT`), `chunkMs` a streamed call without a chunk (`RUN_CHUNK_TIMEOUT`), `toolMs` the calls of tools without their own `timeout`, which fail with `errorCode: 'TOOL_TIMEOUT'` while the run goes on.
 
-See [Concurrency](https://cogitator.app/docs/tools/concurrency), [Results and Progress](https://cogitator.app/docs/tools/results), [Streaming Tool Input](https://cogitator.app/docs/tools/streaming-input) and [Stage Timeouts](https://cogitator.app/docs/tools/timeouts).
+#### Background Calls
+
+A tool with `background` lets the run go on while it works, with every model:
+
+```typescript
+const runTests = tool({
+  name: 'run_tests',
+  description: 'Runs the test suite of a package',
+  parameters: z.object({ package: z.string() }),
+  background: true, // or { afterMs: 5_000 }, or (args) => either
+  execute: async (args, { signal }) => suite.run(args.package, { signal }),
+});
+```
+
+The model reads that the call goes on, works further and gets the result before its next turn once the tool returned. It may `wait` for one or stop it with `task_stop`, both added next to such a tool. A run that would stop waits for its calls first, one that pauses, fails or is aborted stops them. Claude Opus 4.8 and the Claude 5 models get the result as a late `tool_result`, other models as a marked notice (`lateResult` on the message). `timeouts.totalMs` (2 minutes unless set) bounds the run with its background calls.
+
+See [Concurrency](https://cogitator.app/docs/tools/concurrency), [Background Calls](https://cogitator.app/docs/tools/background-calls), [Results and Progress](https://cogitator.app/docs/tools/results), [Streaming Tool Input](https://cogitator.app/docs/tools/streaming-input) and [Stage Timeouts](https://cogitator.app/docs/tools/timeouts).
 
 ### Tool Dependencies
 

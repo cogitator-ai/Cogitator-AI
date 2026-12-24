@@ -39,6 +39,11 @@ const FORCED_TOOL_CHOICE_REJECTED_FROM: Readonly<Record<string, ModelVersionThre
   haiku: { major: 5, minor: 6 },
 };
 const DEFAULT_FORCED_TOOL_CHOICE_REJECTED_FROM: ModelVersionThreshold = { major: 5, minor: 5 };
+const ASYNC_TOOLS_FROM: Readonly<Record<string, ModelVersionThreshold>> = {
+  opus: { major: 4, minor: 8 },
+  haiku: { major: 5, minor: 5 },
+};
+const DEFAULT_ASYNC_TOOLS_FROM: ModelVersionThreshold = { major: 5, minor: 0 };
 
 const CLAUDE_ID_PREFIX = 'claude-';
 const CLAUDE_ID_CHAR = /[a-z0-9.@:[\]-]/i;
@@ -134,6 +139,17 @@ export function supportsMemoryTool(modelId: string): boolean {
   const version = parseClaudeModelId(modelId);
   if (!version) return false;
   return ALWAYS_CURRENT_FAMILIES.has(version.family) || (version.major ?? 0) >= 4;
+}
+
+/**
+ * Whether a Claude model takes late tool results: a `tool_result` that says the call is still
+ * running, its result in a later message, and the `wait_20261101` tool. Claude 5 and later (Haiku
+ * from 5.5) and Opus 4.8
+ */
+export function supportsAsyncTools(modelId: string): boolean {
+  const version = parseClaudeModelId(modelId);
+  if (!version) return false;
+  return isAtLeast(version, ASYNC_TOOLS_FROM[version.family] ?? DEFAULT_ASYNC_TOOLS_FROM);
 }
 
 /**

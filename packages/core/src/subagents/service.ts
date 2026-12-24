@@ -101,6 +101,11 @@ export interface SubagentScope {
   catalog: SubagentCatalog;
   /** The tools of the run, as they are when a call delegates */
   tools: () => readonly Tool[];
+  /**
+   * Stops a tool call the run left in the background, for `task_stop`, undefined when it names
+   * none. Absent for a run without such tools
+   */
+  stopCall?: (id: string) => Record<string, unknown> | undefined;
 }
 
 /** What the service needs of the runtime that owns it */
@@ -957,14 +962,25 @@ export class SubagentService {
     return markCompanion(
       tool({
         name,
-        description: 'Stops a background agent you started',
+        description: scope.stopCall
+          ? 'Stops a background agent you started, or a tool call you left running in the background'
+          : 'Stops a background agent you started',
         parameters: z.object({
-          task_id: z.string().min(1).describe('The agentId or name of the agent'),
+          task_id: z
+            .string()
+            .min(1)
+            .describe(
+              scope.stopCall
+                ? 'The agentId or name of the agent, or the id of the call'
+                : 'The agentId or name of the agent'
+            ),
         }),
         sideEffects: ['external'],
         execute: async ({ task_id }, context) => {
           const task = this.find(scope.threadId, task_id);
           if (!task) {
+            const stopped = scope.stopCall?.(task_id);
+            if (stopped) return stopped;
             const gone = this.findLost(scope.threadId, task_id);
             if (gone) return this.reportLost(gone);
             return { error: `No agent "${task_id}" was started in this conversation` };

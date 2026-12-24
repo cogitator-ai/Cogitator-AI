@@ -114,6 +114,7 @@ export function tool<TParams, TResult, TDeps = unknown>(
         context: BaseToolContext<TDeps>
       ) => readonly string[] | Promise<readonly string[]>,
     }),
+    ...(config.background !== undefined && { background: config.background }),
     ...(config.presentation !== undefined && { presentation: config.presentation }),
     ...(config.onInputStart && { onInputStart: config.onInputStart }),
     ...(config.onInputDelta && { onInputDelta: config.onInputDelta }),
@@ -127,7 +128,7 @@ export function tool<TParams, TResult, TDeps = unknown>(
 
 /**
  * The fields of `tool` that decide how its calls are scheduled, permitted and shown, to keep on a
- * tool that wraps it: concurrency, lock keys, access, MCP origin, app, presentation and input hooks.
+ * tool that wraps it: concurrency, lock keys, background, access, MCP origin, app, presentation and input hooks.
  */
 export function executionFieldsOf<TParams, TResult, TDeps>(
   tool: Tool<TParams, TResult, TDeps>
@@ -135,6 +136,7 @@ export function executionFieldsOf<TParams, TResult, TDeps>(
   Tool<TParams, TResult, TDeps>,
   | 'isConcurrencySafe'
   | 'lockKeys'
+  | 'background'
   | 'access'
   | 'mcp'
   | 'app'
@@ -147,6 +149,7 @@ export function executionFieldsOf<TParams, TResult, TDeps>(
   return {
     ...(tool.isConcurrencySafe !== undefined && { isConcurrencySafe: tool.isConcurrencySafe }),
     ...(tool.lockKeys && { lockKeys: (params, context) => tool.lockKeys!(params, context) }),
+    ...(tool.background !== undefined && { background: tool.background }),
     ...(tool.access && { access: tool.access }),
     ...(tool.mcp && { mcp: { ...tool.mcp } }),
     ...(tool.app && { app: tool.app }),
