@@ -47,7 +47,7 @@ A run whose model has no windows fails with `CONFIGURATION_ERROR` before it asks
 - **Streaming**: there is none. `onToken` gets each answer in one piece
 - **Fallback models** answer at once, at their usual price
 - **Costs and budgets** count the discount. `usage.discount` of a model response holds it
-- **Aborting** the run cancels the answer in the queue
+- **Aborting** the run cancels the answer in the queue, and so does a failed run or a fallback model that answered instead
 - **Follow-up turns** share a continuation id, the run's id, which gives them a better place in the queue
 - **Concurrency**: a waiting run keeps its slot of `limits.maxConcurrentRuns`
 

@@ -65,10 +65,9 @@ describe('completionWindow', () => {
       completionWindow: '8h',
     });
 
-    expect(slow.map((request) => request.queued)).toEqual([
-      { window: '8h', continuationId: result.runId },
-      { window: '8h', continuationId: result.runId },
-    ]);
+    const order = { window: '8h', continuationId: result.runId };
+    expect(slow.map((request) => request.queued)).toMatchObject([order, order]);
+    expect(slow[0]?.queued?.store).toBeUndefined();
   });
 
   it('takes the setting of the agent, which a run turns off', async () => {
@@ -100,13 +99,14 @@ describe('completionWindow', () => {
     const broken = () => {
       throw Object.assign(new Error('ECONNRESET timeout'), { code: 'ECONNRESET' });
     };
-    const { cog, usual } = setup([broken], {}, [answer('from the other')]);
+    const { cog, slow, usual } = setup([broken], {}, [answer('from the other')]);
     const result = await cog.run(agentOf({ fallbackModels: ['usual/m'] }), {
       input: 'Go',
       completionWindow: '2h',
     });
     expect(result.output).toBe('from the other');
     expect(usual[0]?.queued).toBeUndefined();
+    expect(slow[0]?.queued?.abandoned?.aborted).toBe(true);
   });
 
   it('has no default, step or chunk timeout, and keeps the one it was given', async () => {
@@ -270,6 +270,7 @@ describe('completionWindow', () => {
         cog.run(agentOf(), { input: 'Go', completionWindow: '2h' })
       ).rejects.toMatchObject({ code: ErrorCode.RUN_SUSPENDED });
       expect(slow[0]?.queued?.keepOnAbort?.()).toBe(true);
+      expect(slow[0]?.queued?.abandoned?.aborted).toBe(false);
     });
 
     it('has the answer cancelled when the run is, not only its process', async () => {

@@ -5560,9 +5560,13 @@ export class Cogitator implements ToolInvoker {
         if (window) dropDefaultTimeout();
         const waitedFor = queuedResponse;
         queuedResponse = undefined;
+        const handedOver = () =>
+          isSuspension(abortController.signal.reason) || isLeaseLoss(abortController.signal.reason);
+        const abandoned = new AbortController();
         const queued: QueuedCompletion | undefined = window && {
           window,
           continuationId: runId,
+          abandoned: abandoned.signal,
           ...(waitedFor?.model === candidates[0].model && { responseId: waitedFor.responseId }),
           ...(keeper && {
             store: true,
@@ -5572,9 +5576,7 @@ export class Cogitator implements ToolInvoker {
                 model: candidates[0].model,
                 iteration: iterations,
               }),
-            keepOnAbort: () =>
-              isSuspension(abortController.signal.reason) ||
-              isLeaseLoss(abortController.signal.reason),
+            keepOnAbort: handedOver,
           }),
         };
         const stage = turnStage(abortController.signal, queued ? {} : timeouts);
@@ -5708,7 +5710,10 @@ export class Cogitator implements ToolInvoker {
               stage.signal
             )
           )
-          .catch(abandonInputs);
+          .catch(abandonInputs)
+          .finally(() => {
+            if (!(keeper && handedOver())) abandoned.abort();
+          });
         const answeredBy = turn.candidate;
         fellBackTo = answeredBy === candidates[0] ? undefined : answeredBy.name;
         let response = turn.result;

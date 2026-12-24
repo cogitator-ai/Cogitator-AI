@@ -45,6 +45,7 @@ export class OpenAIResponseQueue {
     const known = this.ordered.get(queued);
     const earlier = known === undefined ? queued.responseId : known;
     if (earlier) {
+      this.take(queued, earlier);
       const found = await this.wait(earlier, call);
       this.ordered.set(queued, null);
       if (found && found.status !== 'failed' && found.status !== 'cancelled') return found;
@@ -90,11 +91,11 @@ export class OpenAIResponseQueue {
       throw abortReason(signal) ?? wrap(error);
     }
     const { id } = response;
-    this.ordered.set(queued, id);
+    this.take(queued, id);
     try {
       await queued.onQueued?.(id);
     } catch (error) {
-      this.cancel(id);
+      this.cancel(queued, id);
       throw error;
     }
     return id;
@@ -123,12 +124,23 @@ export class OpenAIResponseQueue {
     } catch (error) {
       if (!signal?.aborted) throw error;
     }
-    if (!queued.keepOnAbort?.()) this.cancel(id);
+    if (!queued.keepOnAbort?.()) this.cancel(queued, id);
     throw abortReason(signal) ?? new Error('Aborted');
   }
 
-  /** Takes a request back out of the queue, without holding up the caller */
-  private cancel(id: string): void {
+  /** Remembers what the request waits for, and cancels it if the request is abandoned meanwhile */
+  private take(queued: QueuedCompletion, id: string): void {
+    if (this.ordered.get(queued) === id) return;
+    this.ordered.set(queued, id);
+    const { abandoned } = queued;
+    if (abandoned?.aborted) this.cancel(queued, id);
+    else abandoned?.addEventListener('abort', () => this.cancel(queued, id), { once: true });
+  }
+
+  /** Takes an answer nobody got yet back out of the queue, without holding up the caller */
+  private cancel(queued: QueuedCompletion, id: string): void {
+    if (this.ordered.get(queued) !== id) return;
+    this.ordered.set(queued, null);
     this.responses()
       .cancel(id)
       .catch((error: unknown) => {

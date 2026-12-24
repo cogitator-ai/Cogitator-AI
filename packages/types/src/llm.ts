@@ -119,6 +119,11 @@ export interface QueuedCompletion {
   onQueued?: (responseId: string) => void | Promise<void>;
   /** Whether an abort leaves the answer in the queue, for another process to fetch. By default it is cancelled */
   keepOnAbort?: () => boolean;
+  /**
+   * Aborts once nobody will ask for the answer again, such as after another model answered: one
+   * still in the queue is cancelled then. A failed call alone does not cancel it, for a retry
+   */
+  abandoned?: AbortSignal;
 }
 
 export interface ChatRequest {
