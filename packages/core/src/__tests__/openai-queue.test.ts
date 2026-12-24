@@ -199,6 +199,41 @@ describe('OpenAI completion windows', () => {
     expect(api.cancel).toHaveBeenCalledWith('resp_1');
   });
 
+  it('cancels an answer it gave up polling for once the request is abandoned', async () => {
+    api.retrieve.mockRejectedValue(httpError(503));
+    const abandoned = new AbortController();
+    const waiting = new RetryingBackend(backend(), { maxRetries: 1 }).chat(
+      request({ abandoned: abandoned.signal })
+    );
+    await expect(settle(waiting)).rejects.toThrow();
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.cancel).not.toHaveBeenCalled();
+    abandoned.abort();
+    expect(api.cancel).toHaveBeenCalledTimes(1);
+    expect(api.cancel).toHaveBeenCalledWith('resp_1');
+  });
+
+  it('has nothing to cancel when the request ends with its answer', async () => {
+    api.retrieve.mockResolvedValue(answer('completed'));
+    const abandoned = new AbortController();
+    await settle(backend().chat(request({ abandoned: abandoned.signal })));
+    abandoned.abort();
+    expect(api.cancel).not.toHaveBeenCalled();
+  });
+
+  it('cancels once when a call is aborted and its request abandoned', async () => {
+    api.retrieve.mockResolvedValue(answer('queued'));
+    const controller = new AbortController();
+    const waiting = backend().chat(
+      request({ abandoned: controller.signal }, { signal: controller.signal })
+    );
+    waiting.catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(10_000);
+    controller.abort(new Error('enough'));
+    await expect(waiting).rejects.toThrow('enough');
+    expect(api.cancel).toHaveBeenCalledTimes(1);
+  });
+
   it('passes on what OpenAI refuses, without a retry', async () => {
     api.create.mockRejectedValue(httpError(400, 'windows are not supported for this model'));
     await expect(settle(new RetryingBackend(backend()).chat(request()))).rejects.toThrow(
