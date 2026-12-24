@@ -19,6 +19,7 @@
     "triggers",
     "project-instructions",
     "llm-backends",
+    "completion-windows",
     "model-registry",
     "structured-outputs",
     "decisions",

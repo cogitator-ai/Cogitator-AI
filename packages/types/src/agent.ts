@@ -5,7 +5,7 @@
 import type { Tool } from './tool';
 import type { AgentSkillSource } from './skill';
 import type { ZodType } from 'zod';
-import type { ReasoningConfig } from './llm';
+import type { CompletionWindow, ReasoningConfig } from './llm';
 import type { RunMiddleware } from './middleware';
 import type { Workspace } from './workspace';
 import type { FileCheckpointsConfig } from './checkpoints';
@@ -69,6 +69,11 @@ export interface AgentConfig<TDeps = unknown> {
   timeout?: number;
   /** Deadlines of the stages of this agent's runs, see `RunTimeouts`. A run's `timeouts` win field by field */
   timeouts?: RunTimeouts;
+  /**
+   * How long each model turn of this agent may wait for a cheaper answer, see
+   * `RunOptions.completionWindow`, which wins
+   */
+  completionWindow?: CompletionWindow;
   /**
    * Whether this agent's runs keep a checkpoint after every step to be recovered after a crash,
    * see `CogitatorConfig.durable`. Overrides the runtime's setting, a run's `durable` wins
@@ -178,6 +183,7 @@ export interface SerializedAgentConfig {
   onIterationLimit?: 'answer' | 'stop';
   timeout?: number;
   timeouts?: RunTimeouts;
+  completionWindow?: CompletionWindow;
   todos?: boolean;
   deferredTools?: string[];
   permissions?: PermissionOptions;

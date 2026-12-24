@@ -89,7 +89,7 @@ model: 'openai/gpt-6-luna';
 model: 'openai/gpt-6.3-astra';
 ```
 
-The official OpenAI backend talks to the **Responses API**. GPT-6 models only support tool calling there, and GPT-5.x/GPT-6 reject non-default sampling parameters on Chat Completions. Requests are stateless (`store: false`); encrypted reasoning items are kept on `ToolCall.replay` and sent back with the call on the next turn, so reasoning models keep their chain of thought across tool calls (also after a memory round-trip).
+The official OpenAI backend talks to the **Responses API**. GPT-6 models only support tool calling there, and GPT-5.x/GPT-6 reject non-default sampling parameters on Chat Completions. Requests are stateless (`store: false`, except in a [completion window](/docs/core/completion-windows) of a durable run); encrypted reasoning items are kept on `ToolCall.replay` and sent back with the call on the next turn, so reasoning models keep their chain of thought across tool calls (also after a memory round-trip).
 
 | Behaviour          | Details                                                                                                                                                                                                                    |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -99,6 +99,8 @@ The official OpenAI backend talks to the **Responses API**. GPT-6 models only su
 | `maxTokens`        | Sent as `max_output_tokens` on the Responses API, on Chat Completions as `max_completion_tokens` for the official endpoint and for reasoning models, otherwise in the field the server's [profile](#server-profiles) names |
 | Structured output  | `responseFormat` maps to `text.format` (`json_object` / `json_schema`), images are sent as `input_image`                                                                                                                   |
 | Usage              | `usage.cachedInputTokens` and `usage.reasoningTokens` are reported when OpenAI returns them (both already included in `inputTokens` / `outputTokens`)                                                                      |
+
+Turns nobody waits for cost 30% or 40% less in a [completion window](/docs/core/completion-windows).
 
 OpenAI-compatible providers (Azure, Mistral, Groq, Together, DeepSeek, vLLM, any custom `baseUrl`) stay on Chat Completions, with the fields their [profile](#server-profiles) allows. `DEFAULT_OPENAI_MODEL` and `isOpenAIReasoningModel(model)` are exported from `@cogitator-ai/core`.
 

@@ -74,9 +74,9 @@ export class CallPricer {
     return pricing ? costOf(pricing, usage) : null;
   }
 
-  /** The cost of one call: what the provider reported, otherwise the price of `model`. */
+  /** The cost of one call: what the provider reported, otherwise the price of `model`, less its discount. */
   callCost(model: string, usage: ChatUsage): number {
-    return usage.cost ?? this.cost(model, usage);
+    return usage.cost ?? this.cost(model, usage) * (1 - (usage.discount ?? 0));
   }
 
   /**
@@ -97,10 +97,11 @@ export class CallPricer {
 
 /**
  * Adds up a run's cost over its model calls. A call whose provider reports its cost counts at
- * that price; the tokens of the others are kept by the model that answered and priced from the
- * model registry when the total is asked for, so a run that hands off to another model counts
- * each call at its own model's price. The state survives a pause in the run checkpoint, and a
- * checkpoint without it prices all its tokens from the registry.
+ * that price, one with a discount at its model's price less the discount. The tokens of the others
+ * are kept by the model that answered and priced from the model registry when the total is asked
+ * for, so a run that hands off to another model counts each call at its own model's price. The
+ * state survives a pause in the run checkpoint, and a checkpoint without it prices all its tokens
+ * from the registry.
  */
 export class RunCostMeter {
   private reportedUsd: number;
@@ -123,6 +124,10 @@ export class RunCostMeter {
   add(usage: ChatUsage, model: string): void {
     if (usage.cost !== undefined && Number.isFinite(usage.cost)) {
       this.reportedUsd += usage.cost;
+      return;
+    }
+    if (usage.discount && this.pricer.pricing(model)) {
+      this.reportedUsd += this.pricer.callCost(model, usage);
       return;
     }
     const tokens = this.byModel.get(model) ?? noTokens();

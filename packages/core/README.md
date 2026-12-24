@@ -197,7 +197,7 @@ See [LLM Backends](https://cogitator.app/docs/core/llm-backends) for every provi
 
 ### Provider Notes
 
-- **OpenAI** - the official backend uses the Responses API and defaults to `gpt-6.1-sol`. Requests are stateless (`store: false`), reasoning items are round-tripped between tool-call turns via `ToolCall.replay`. Reasoning models (o-series, GPT-5+) get no `temperature` / `top_p` and, on Chat Completions, `max_completion_tokens`. Requests with stop sequences fall back to Chat Completions (the Responses API has no stop parameter). OpenAI-compatible providers (Azure, Mistral, Groq, Together, DeepSeek, vLLM, custom `baseUrl`) stay on Chat Completions. Force either path with `providers.openai.api: 'responses' | 'chat-completions'`. Usage includes `cachedInputTokens` and `reasoningTokens` when reported.
+- **OpenAI** - the official backend uses the Responses API and defaults to `gpt-6.1-sol`. Requests are stateless (`store: false`, except in a completion window of a durable run), reasoning items are round-tripped between tool-call turns via `ToolCall.replay`. Reasoning models (o-series, GPT-5+) get no `temperature` / `top_p` and, on Chat Completions, `max_completion_tokens`. Requests with stop sequences fall back to Chat Completions (the Responses API has no stop parameter). OpenAI-compatible providers (Azure, Mistral, Groq, Together, DeepSeek, vLLM, custom `baseUrl`) stay on Chat Completions. Force either path with `providers.openai.api: 'responses' | 'chat-completions'`. Usage includes `cachedInputTokens` and `reasoningTokens` when reported.
 - **Azure** - a deployment serving a reasoning model gets no `temperature` / `top_p` and `max_completion_tokens`, told by its name (`azure/gpt-6.2-sol`) or by `providers.azure.model` when the name is your own. `apiVersion` defaults to `2025-04-01-preview`.
 - **Anthropic** — defaults to `claude-sonnet-5-5`. Sampling params are omitted for Claude 4.7+, 5.x and Fable (they reject non-default values); Claude 4.0 – 4.6 get at most one of `temperature` / `top_p` (`temperature` wins). Requests name the API version `2026-10-21`, or `2023-06-01` when they carry a sampling param, which the newer version no longer has. `headers` can replace `anthropic-version` and the `X-Api-Key` the key goes out as. `json_schema` uses native structured outputs on Claude 4.5+. Forced tool choice falls back to `auto` with a system-prompt instruction and a one-time warning on Opus/Sonnet 5.5 and Fable.
 - **Bedrock** — Claude models follow the same sampling and tool-choice rules; `json_object` and `json_schema` response formats are supported (schema enforced via `outputConfig.textFormat` on Claude 4.5 – 4.6, system-prompt instruction otherwise).
@@ -2231,6 +2231,16 @@ const hypotheses = await generator.generateFromFailure(trace, { agentId: 'agent-
 ---
 
 ## Error Handling & Resilience
+
+### Completion Windows
+
+OpenAI answers cheaper when it may choose the time: 30% less within 2 hours, 40% less within 8.
+
+```typescript
+await cog.run(agent, { input: feedback, completionWindow: '8h', durable: true });
+```
+
+The window is per model turn, so it suits work of one or two turns nobody waits for. Models without windows fail the run instead of running at the full price, fallback models answer at once. Such a run has no default timeout, `timeouts.totalMs` still holds, costs and budgets count the discount, and an abort cancels the answer. With `durable` OpenAI stores the answer (`store: true`), and a recovered run fetches it instead of ordering it again.
 
 ### Retrying LLM Calls
 

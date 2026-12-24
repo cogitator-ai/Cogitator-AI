@@ -1,0 +1,69 @@
+---
+title: Completion Windows
+description: Pay 30% or 40% less for model turns that may take up to 2 or 8 hours.
+---
+
+## Overview
+
+OpenAI answers cheaper when it may choose the time. With `completionWindow` each model turn of a run waits in its queue: `'2h'` costs 30% less than the usual price, `'8h'` 40% less.
+
+```typescript
+import { Agent, Cogitator } from '@cogitator-ai/core';
+
+const cog = new Cogitator({
+  llm: { providers: { openai: { apiKey: process.env.OPENAI_API_KEY! } } },
+  memory: { adapter: 'sqlite', sqlite: { path: 'runs.db' } },
+  durable: true,
+});
+
+const reporter = new Agent({
+  name: 'nightly-report',
+  model: 'openai/gpt-6.2-sol',
+  instructions: 'Summarize the feedback of the day in ten bullet points.',
+});
+
+const result = await cog.run(reporter, { input: feedback, completionWindow: '8h' });
+console.log(result.usage.cost); // the discount is in it
+```
+
+`completionWindow` can also be set on the agent. A run's option wins, and `false` turns the agent's off.
+
+## When to Use It
+
+The window is **per model turn, not per run**. An agent that calls tools ten times may wait ten times, so `'8h'` can take days. It suits work of one or two turns that nobody waits for: evals, labelling, summaries, nightly reports.
+
+It is also a target, not a guarantee. OpenAI does not say what happens when an answer misses its window, and calls this a public beta.
+
+| Works with                                                                                     | Does not                                                             |
+| ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna` (December 2026) | the default model `gpt-6.1-sol` and all others, which OpenAI refuses |
+| OpenAI's Responses API                                                                         | Chat Completions, other providers, agents with `stopSequences`       |
+
+A run whose model has no windows fails with `CONFIGURATION_ERROR` before it asks anything, rather than run at the full price without a word. A model that OpenAI does not offer them for fails with OpenAI's own message, at no cost.
+
+## What Changes in a Run
+
+- **Timeouts**: the default timeout (2 minutes, or `limits.defaultTimeout`) does not apply, nor do `stepMs`, `chunkMs` and `llm.retry.requestTimeout`. A `timeout` or `timeouts.totalMs` of the run or the agent still ends it, see [Stage Timeouts](/docs/tools/timeouts)
+- **Streaming**: there is none. `onToken` gets each answer in one piece
+- **Fallback models** answer at once, at their usual price
+- **Costs and budgets** count the discount. `usage.discount` of a model response holds it
+- **Aborting** the run cancels the answer in the queue
+- **Follow-up turns** share a continuation id, the run's id, which gives them a better place in the queue
+- **Concurrency**: a waiting run keeps its slot of `limits.maxConcurrentRuns`
+
+The option holds for the turns of that run. Subagents and agents used as tools have their own `completionWindow`. The run that calls them keeps its own timeout, so give it a longer one.
+
+## Surviving a Restart
+
+A process that waits for hours will be restarted at some point. Without [`durable`](/docs/core/durable-runs) the answer is lost then, and OpenAI may still bill it.
+
+A durable run writes the id of the answer to its journal before it waits. `cog.recoverRuns()` fetches that answer instead of ordering a new one, and if it is gone, orders it again. Messages queued for the run meanwhile come after it.
+
+## What OpenAI Stores
+
+|                 | `store` | What it means                                                                                            |
+| --------------- | ------- | -------------------------------------------------------------------------------------------------------- |
+| without durable | `false` | OpenAI still keeps the response for a short time to run it, and drops it soon after it is ready          |
+| with `durable`  | `true`  | OpenAI keeps input and output for its usual retention time, at least 30 days, so a recovery can fetch it |
+
+This is the only case where Cogitator asks OpenAI to store a response. If that is not acceptable for your data, use windows without `durable`, or `durable` without windows. Organizations with Zero Data Retention never store, so a recovery there only finds an answer that became ready a moment ago.

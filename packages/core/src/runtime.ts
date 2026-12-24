@@ -65,6 +65,8 @@ import type {
   ToolInvocationResult,
   ToolInvoker,
   ChatRequest,
+  CompletionWindow,
+  QueuedCompletion,
   RunMiddlewareContext,
   RunNotification,
   ModelCallRequest,
@@ -2609,13 +2611,17 @@ export class Cogitator implements ToolInvoker {
     let timeouts: RunTimeouts = { ...agent.config?.timeouts, ...ownTimeouts };
     let parallelToolCalls = options.parallelToolCalls;
     let maxParallelToolCalls = options.maxParallelToolCalls;
-    const timeout =
+    let ownWindow = options.completionWindow;
+    const windowOf = (of: Agent): CompletionWindow | undefined =>
+      (ownWindow ?? of.config?.completionWindow) || undefined;
+    const ownTimeout =
       options.timeouts?.totalMs ??
       options.timeout ??
       agent.config?.timeouts?.totalMs ??
-      agent.config?.timeout ??
-      this.config.limits?.defaultTimeout ??
-      DEFAULT_RUN_TIMEOUT;
+      agent.config?.timeout;
+    const timeout =
+      ownTimeout ??
+      (windowOf(agent) ? 0 : (this.config.limits?.defaultTimeout ?? DEFAULT_RUN_TIMEOUT));
     const abortController = new AbortController();
     let finishRun: () => void = () => undefined;
     const runDone = new Promise<void>((resolve) => {
@@ -2660,6 +2666,12 @@ export class Cogitator implements ToolInvoker {
       }, ms);
     };
     if (timeout) armTimeout(timeout);
+    /** Whether only the default timeout holds the run, which one in a completion window outlasts */
+    let timedByDefault = ownTimeout === undefined;
+    const dropDefaultTimeout = () => {
+      if (timedByDefault) armTimeout(0);
+      timedByDefault = false;
+    };
 
     const rootSpanId = newSpanId();
     let releaseRunSlot: (() => void) | undefined;
@@ -2707,6 +2719,10 @@ export class Cogitator implements ToolInvoker {
             code: ErrorCode.THREAD_ACCESS_DENIED,
           });
         }
+        if (ownWindow === undefined && checkpoint.completionWindow !== undefined) {
+          ownWindow = checkpoint.completionWindow;
+          if (windowOf(agent)) dropDefaultTimeout();
+        }
         const kept = checkpoint.toolExecution;
         if (kept) {
           parallelToolCalls ??= kept.parallelToolCalls;
@@ -2720,6 +2736,7 @@ export class Cogitator implements ToolInvoker {
             options.timeout === undefined
           ) {
             armTimeout(keptTotal);
+            timedByDefault = false;
           }
         }
         runId = checkpoint.runId;
@@ -4974,6 +4991,8 @@ export class Cogitator implements ToolInvoker {
       let lastFinishReason: ChatResponse['finishReason'] | undefined = checkpoint?.finishReason;
       /** The run answered and has not settled what happens at its stop, see `RunCheckpoint.stopping` */
       let stopping = false;
+      /** The answer the run waited for before its process stopped, until a turn takes it */
+      let queuedResponse = checkpoint?.queuedResponse;
 
       /** The run as a checkpoint, at `turn` and waiting on `interrupts` */
       const snapshot = (
@@ -5041,6 +5060,8 @@ export class Cogitator implements ToolInvoker {
           ...(pendingContext.length > 0 && { context: [...pendingContext] }),
           ...(running && limit.closingTurn && { closingTurn: true as const }),
           ...(running && stopping && { stopping: true as const }),
+          ...(ownWindow !== undefined && { completionWindow: ownWindow }),
+          ...(running && queuedResponse && { queuedResponse }),
           ...(running && lastFinishReason !== undefined && { finishReason: lastFinishReason }),
           ...((stopContinued || stopContinuations > 0) && {
             stopHooks: { continuations: stopContinuations, continued: stopContinued },
@@ -5274,10 +5295,12 @@ export class Cogitator implements ToolInvoker {
       ) {
         throwIfAborted(abortController.signal);
         if (stopRequest) break;
-        if (background.ready) await deliverLate(background.take());
-        const steering = queue?.takeForTurn(deliveredAtStop) ?? [];
-        deliveredAtStop = false;
-        if (steering.length > 0) await deliver(steering);
+        if (!queuedResponse) {
+          if (background.ready) await deliverLate(background.take());
+          const steering = queue?.takeForTurn(deliveredAtStop) ?? [];
+          deliveredAtStop = false;
+          if (steering.length > 0) await deliver(steering);
+        }
         if (stopRequest) break;
         if (!interruptLimits) {
           this.assertTokenBudget(totalInputTokens + totalOutputTokens);
@@ -5530,7 +5553,31 @@ export class Cogitator implements ToolInvoker {
           inputLedger.abandonAll();
         };
         const turnPipeline = pipeline;
-        const stage = turnStage(abortController.signal, timeouts);
+        const window = windowOf(active);
+        if (window && !candidates[0].backend.supportsCompletionWindow) {
+          throw noCompletionWindow(window, candidates[0].name);
+        }
+        if (window) dropDefaultTimeout();
+        const waitedFor = queuedResponse;
+        queuedResponse = undefined;
+        const queued: QueuedCompletion | undefined = window && {
+          window,
+          continuationId: runId,
+          ...(waitedFor?.model === candidates[0].model && { responseId: waitedFor.responseId }),
+          ...(keeper && {
+            store: true,
+            onQueued: (responseId: string) =>
+              keeper?.queuedResponse({
+                responseId,
+                model: candidates[0].model,
+                iteration: iterations,
+              }),
+            keepOnAbort: () =>
+              isSuspension(abortController.signal.reason) ||
+              isLeaseLoss(abortController.signal.reason),
+          }),
+        };
+        const stage = turnStage(abortController.signal, queued ? {} : timeouts);
         const turn = await stage
           .run(() =>
             waitForAbortable(
@@ -5560,6 +5607,7 @@ export class Cogitator implements ToolInvoker {
                     reasoning,
                     cache: promptCache,
                     cachePrefix: harness.systemPrompt(active),
+                    ...(queued && candidate === candidates[0] && { queued }),
                     signal: stage.signal,
                   };
                   const call: ModelCallRequest = {
@@ -5594,7 +5642,11 @@ export class Cogitator implements ToolInvoker {
                                   sent.request,
                                   sent.stream,
                                   timing,
-                                  { chunkTimeout: timeouts.chunkMs }
+                                  {
+                                    chunkTimeout: sent.request.queued
+                                      ? undefined
+                                      : timeouts.chunkMs,
+                                  }
                                 )
                               : await candidate.backend.chat(sent.request)
                           );
@@ -9297,6 +9349,15 @@ function savedToolResult(
       ...(presentation !== undefined && { presentation }),
     },
   ];
+}
+
+/** The run asked for a cheaper answer its model cannot give: said before anything is paid in full */
+function noCompletionWindow(window: CompletionWindow, model: string): CogitatorError {
+  return new CogitatorError({
+    message: `${model} has no completion window: completionWindow '${window}' needs OpenAI's Responses API, leave it out to run at the usual price`,
+    code: ErrorCode.CONFIGURATION_ERROR,
+    details: { model, completionWindow: window },
+  });
 }
 
 /** The signal a model turn runs with, and how the turn is held to `timeouts.stepMs` */

@@ -1,5 +1,6 @@
 import type {
   DurableQueuedMessage,
+  QueuedModelResponse,
   DurableRunHolder,
   DurableRunMark,
   DurableRunRecord,
@@ -234,6 +235,12 @@ export class DurableRunKeeper {
         await this.appendHeld([mark]);
       })
     );
+  }
+
+  /** Notes the answer the run waits for in the provider's queue, so a recovery fetches that one */
+  queuedResponse(response: QueuedModelResponse): Promise<void> {
+    const mark = this.named({ kind: 'queuedResponse', ...response });
+    return this.queue(() => this.write(() => this.appendHeld([mark])));
   }
 
   /** Notes the messages queued on the run's handle that it has not delivered yet */
@@ -625,6 +632,12 @@ export async function rebuildDurableRun(
       repairs.push({ toolCall: call, result: failed(call, ABORTED_BEFORE_DISPATCH) });
     }
   }
+  let queuedResponse = checkpoint.queuedResponse;
+  for (const mark of journal) {
+    if (mark.kind !== 'queuedResponse') continue;
+    const { responseId, model, iteration } = mark;
+    queuedResponse = { responseId, model, iteration };
+  }
   const lateResults = new Map(
     (checkpoint.lateResults ?? []).map((result) => [result.callId, result])
   );
@@ -654,6 +667,7 @@ export async function rebuildDurableRun(
     stopping: _stopping,
     iterationLimit: _limit,
     closingTurn: _closing,
+    queuedResponse: _response,
     ...rest
   } = checkpoint;
   const lastWritten = later.at(-1);
@@ -668,6 +682,7 @@ export async function rebuildDurableRun(
       status: 'running',
       ...(iterationLimit !== undefined && { iterationLimit }),
       ...(closingTurn && { closingTurn }),
+      ...(queuedResponse && queuedResponse.iteration > iterations && { queuedResponse }),
       messages,
       toolCalls,
       ...(lateResults.size > 0 && { lateResults: [...lateResults.values()] }),

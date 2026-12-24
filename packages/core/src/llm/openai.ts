@@ -8,7 +8,9 @@ import type {
   OpenAICompatibleProfile,
   OpenAICompatibleServer,
   OpenAIWireApi,
+  QueuedCompletion,
 } from '@cogitator-ai/types';
+import { ErrorCode } from '@cogitator-ai/types';
 import {
   OpenAICompatibleBackend,
   cacheBreakpoints,
@@ -20,12 +22,13 @@ import {
   type CacheControl,
   type PromptCacheMarks,
 } from './prompt-cache';
-import { abortReason, type LLMErrorContext } from './errors';
+import { abortReason, LLMError, type LLMErrorContext } from './errors';
 import {
   OPENAI_COMPATIBLE_PROFILES,
   resolveOpenAICompatibleProfile,
   type ResolvedOpenAICompatibleProfile,
 } from './openai-profiles';
+import { OpenAIResponseQueue, windowDiscount } from './openai-queue';
 import {
   DEFAULT_OPENAI_MODEL,
   buildResponsesParams,
@@ -96,6 +99,7 @@ export class OpenAIBackend extends OpenAICompatibleBackend {
   protected override readonly profile: ResolvedOpenAICompatibleProfile;
   private readonly official: boolean;
   private readonly openRouter: boolean;
+  private readonly queue = new OpenAIResponseQueue(() => this.client.responses);
 
   constructor(config: OpenAIConfig) {
     super();
@@ -113,6 +117,11 @@ export class OpenAIBackend extends OpenAICompatibleBackend {
       maxRetries: config.maxRetries,
       ...(config.headers && { defaultHeaders: config.headers }),
     });
+  }
+
+  /** Only OpenAI has completion windows, and only on its Responses API */
+  get supportsCompletionWindow(): boolean {
+    return this.provider === 'openai' && this.api === 'responses';
   }
 
   protected override supportsResponseFormatWithTools(): boolean {
@@ -176,6 +185,7 @@ export class OpenAIBackend extends OpenAICompatibleBackend {
   }
 
   override async chat(request: ChatRequest): Promise<ChatResponse> {
+    if (request.queued) return this.queuedChat(request, request.queued);
     if (!this.usesResponses(request)) {
       return super.chat(request);
     }
@@ -198,7 +208,45 @@ export class OpenAIBackend extends OpenAICompatibleBackend {
     return parseResponsesResponse(response, ctx);
   }
 
+  /** The answer to a request that waits in a completion window */
+  private async queuedChat(request: ChatRequest, queued: QueuedCompletion): Promise<ChatResponse> {
+    const model = this.resolveModel(request);
+    const ctx = this.errorContext(model);
+    if (!this.supportsCompletionWindow || !this.usesResponses(request)) {
+      throw new LLMError(
+        `A completion window needs OpenAI's Responses API${request.stop?.length ? ', which takes no stop sequences' : ''}`,
+        ErrorCode.CONFIGURATION_ERROR,
+        ctx
+      );
+    }
+    const response = await this.queue.answer({
+      params: buildResponsesParams(request, model, this.profile),
+      queued,
+      signal: request.signal,
+      ctx,
+      wrap: (error) => this.wrapAPIError(error, ctx),
+    });
+    const answer = parseResponsesResponse(response, ctx);
+    const discount = windowDiscount(response, queued.window);
+    return discount === undefined ? answer : { ...answer, usage: { ...answer.usage, discount } };
+  }
+
+  /** A request in a completion window is not streamed: its whole answer comes as one chunk */
   override async *chatStream(request: ChatRequest): AsyncGenerator<ChatStreamChunk> {
+    if (request.queued) {
+      const answer = await this.queuedChat(request, request.queued);
+      yield {
+        id: answer.id,
+        delta: {
+          ...(answer.reasoning && { reasoning: answer.reasoning }),
+          ...(answer.content && { content: answer.content }),
+          ...(answer.toolCalls && { toolCalls: answer.toolCalls }),
+        },
+        finishReason: answer.finishReason,
+        usage: answer.usage,
+      };
+      return;
+    }
     if (!this.usesResponses(request)) {
       yield* super.chatStream(request);
       return;

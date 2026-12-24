@@ -4,7 +4,7 @@
  * every setting of the agent and every part of its result.
  */
 
-import type { LLMBackendProvider, ReasoningConfig } from './llm';
+import type { CompletionWindow, LLMBackendProvider, ReasoningConfig } from './llm';
 import type { ToolSchema } from './tool';
 import type {
   HandoffEvent,
@@ -76,6 +76,8 @@ export interface AgentWireAgent {
   timeout?: number;
   /** Deadlines of the stages of a run, as in `AgentConfig.timeouts` */
   timeouts?: RunTimeouts;
+  /** The window its model turns may wait in, as in `AgentConfig.completionWindow` */
+  completionWindow?: CompletionWindow;
   /** Whether the agent keeps a todo list with `write_todos`, as in `AgentConfig.todos` */
   todos?: boolean;
   /** Tools whose schemas wait for `tool_search`, as in `AgentConfig.deferredTools` */

@@ -20,6 +20,7 @@ import type {
   ModelPriceConfig,
   LLMRetryConfig,
   PromptCacheConfig,
+  CompletionWindow,
   ReasoningConfig,
   ToolChoice,
 } from './llm';
@@ -57,7 +58,7 @@ import type {
 import type { HooksConfig } from './hooks';
 import type { PluginsConfig } from './plugins';
 import type { TriggersConfig } from './triggers';
-import type { DurableQueuedMessage, DurableRunsConfig } from './durable-runs';
+import type { DurableQueuedMessage, DurableRunsConfig, QueuedModelResponse } from './durable-runs';
 import type { CogitatorCheckpointsConfig, FileCheckpointsConfig } from './checkpoints';
 import type { InstructionsConfig, LoadedInstructionFile } from './instructions';
 
@@ -390,6 +391,16 @@ export interface RunOptions<TDeps = unknown> {
    * one is off, `totalMs` falls back to `timeout`
    */
   timeouts?: RunTimeouts;
+  /**
+   * Lets each model turn of the run wait in the provider's queue for a cheaper answer: OpenAI
+   * aims for 2 hours at 30% less or 8 hours at 40% less, per turn and not for the whole run. For
+   * work nobody waits for: evals, summaries, nightly reports. The run fails before it asks when
+   * its model has no windows, fallback models answer at once at their usual price. Such a run has
+   * no default timeout and its `stepMs` and `chunkMs` are off, `totalMs` still holds. With
+   * `durable`, the provider stores the answers (`store: true`), so a recovered run picks up the
+   * one it waited for. Over the agent's setting, `false` turns that off
+   */
+  completionWindow?: CompletionWindow | false;
   /** Abort signal for cancelling the run. */
   signal?: AbortSignal;
   stream?: boolean;
@@ -1085,6 +1096,13 @@ export interface RunCheckpoint {
    * the same place
    */
   branch?: { parentId?: string | null; activate: boolean; branchPoint?: string | null };
+  /** The run's own `completionWindow`, which `resume()` keeps unless its options set one */
+  completionWindow?: CompletionWindow | false;
+  /**
+   * The answer a durable run waits for in the provider's queue. A recovery fetches it instead of
+   * ordering it again
+   */
+  queuedResponse?: QueuedModelResponse;
   /**
    * How the paused run ran its tools, so `resume()` runs them the same way unless its options
    * say otherwise. Missing in checkpoints saved before it existed

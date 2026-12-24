@@ -49,6 +49,7 @@ cp .env.example .env  # add GOOGLE_API_KEY at minimum
 | 32  | `32-plugins.ts`           | A Claude Code plugin loaded unchanged, a plugin in code, an isolated plugin refused by its permissions, hot reload by generation |
 | 33  | `33-triggers.ts`          | Routines on a cron schedule, an API trigger and a signed GitHub webhook, an injection kept as data, the inbox and an approval    |
 | 34  | `34-background-calls.ts`  | A slow check goes on in the background while the agent reads files, `wait`, a call that is fast enough to stay                   |
+| 35  | `35-completion-window.ts` | A cheaper answer within two hours, fetched after a restart too (needs `OPENAI_API_KEY`)                                          |
 
 ## Running
 

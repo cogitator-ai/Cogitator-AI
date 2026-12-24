@@ -173,6 +173,10 @@ export class PiiMaskingBackend implements LLMBackend {
     this.masker = new PiiMasker(config);
   }
 
+  get supportsCompletionWindow(): boolean {
+    return this.inner.supportsCompletionWindow === true;
+  }
+
   async chat(request: ChatRequest): Promise<ChatResponse> {
     const { masked, vault } = maskChatRequest(request, this.masker, this.config);
     const response = await this.inner.chat(masked);

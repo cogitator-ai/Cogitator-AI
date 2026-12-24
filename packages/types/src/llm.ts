@@ -97,6 +97,30 @@ export interface PromptCacheConfig {
   conversation?: boolean;
 }
 
+/**
+ * How long a model answer may take in exchange for a lower price: OpenAI aims to answer within 2
+ * hours at 30% less, within 8 hours at 40% less. A target, not a guarantee
+ */
+export type CompletionWindow = '2h' | '8h';
+
+/** A request that waits for its answer in the provider's queue, see `RunOptions.completionWindow` */
+export interface QueuedCompletion {
+  window: CompletionWindow;
+  /** Names related requests, such as the steps of one run: later ones get a better place in the queue */
+  continuationId?: string;
+  /**
+   * Has the provider keep the answer for its usual retention time, so another process can still
+   * fetch it. Without it the answer is gone minutes after it is ready
+   */
+  store?: boolean;
+  /** An answer ordered before, by the process that ran this before: it is waited for, not ordered again */
+  responseId?: string;
+  /** The provider took the request. The backend waits for this before it waits for the answer */
+  onQueued?: (responseId: string) => void | Promise<void>;
+  /** Whether an abort leaves the answer in the queue, for another process to fetch. By default it is cancelled */
+  keepOnAbort?: () => boolean;
+}
+
 export interface ChatRequest {
   model: string;
   messages: Message[];
@@ -117,6 +141,8 @@ export interface ChatRequest {
    * that mark their cache put a breakpoint at its end, so runs with different input share it.
    */
   cachePrefix?: string;
+  /** Waits for a cheaper answer in the provider's queue, for backends that say they can */
+  queued?: QueuedCompletion;
   /** Abort signal for cancelling the provider request. */
   signal?: AbortSignal;
 }
@@ -173,6 +199,8 @@ export interface ChatUsage {
    * runtime prefers it over prices from the model registry.
    */
   cost?: number;
+  /** The share the provider takes off the model's price for this call, such as `0.3` for 30% */
+  discount?: number;
 }
 
 /** A piece of a tool call the model is writing, see `ChatStreamChunk.delta.toolInput` */
@@ -210,6 +238,8 @@ export interface LLMBackend {
   chat(request: ChatRequest): Promise<ChatResponse>;
   chatStream(request: ChatRequest): AsyncGenerator<ChatStreamChunk>;
   complete?(request: Omit<ChatRequest, 'model'> & { model?: string }): Promise<ChatResponse>;
+  /** Whether the backend can wait for an answer in the provider's queue (`ChatRequest.queued`) */
+  readonly supportsCompletionWindow?: boolean;
 }
 
 /**
