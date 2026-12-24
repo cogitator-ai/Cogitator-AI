@@ -570,8 +570,8 @@ importers:
         specifier: ^2.7.0
         version: 2.7.0
       nodemailer:
-        specifier: ^10.1.4
-        version: 10.2.1
+        specifier: ^11.1.0
+        version: 11.1.0
       postal-mime:
         specifier: ^4.1.2
         version: 4.1.2
@@ -716,7 +716,7 @@ importers:
         specifier: ^6.0.1
         version: 6.0.1
       nodemailer:
-        specifier: ^6.0.0 || ^7.0.0 || ^8.0.0 || ^9.0.0 || ^10.0.0
+        specifier: ^6.0.0 || ^7.0.0 || ^8.0.0 || ^9.0.0 || ^10.0.0 || ^11.0.0
         version: 10.2.1
       openai:
         specifier: ^7.25.0
@@ -1074,8 +1074,8 @@ importers:
         specifier: ^6.0.0
         version: 6.0.0(supports-color@10.2.2)
       nodemailer:
-        specifier: ^10.1.4
-        version: 10.2.1
+        specifier: ^11.1.0
+        version: 11.1.0
       openai:
         specifier: ^7.25.0
         version: 7.25.0(@aws-sdk/credential-provider-node@3.972.84)(@smithy/signature-v4@5.7.4)(undici@8.14.1)(ws@8.23.4)(zod@4.6.7)
@@ -7567,6 +7567,10 @@ packages:
 
   nodemailer@10.2.1:
     resolution: {integrity: sha512-ZrDNsPFoDMwefNs7sJwrYiEJ/CG4ClJWDZv05iNJsEBWa8GRDry1QJHTJxsuTAY9eDDKjX4k+q3SxslXJOao7w==}
+    engines: {node: '>=20.0.0'}
+
+  nodemailer@11.1.0:
+    resolution: {integrity: sha512-Bg69Z1Pb+k6fYoeoyJsNLmRWflW+sINpDq8+Ad5QDyEOT32qk/NpH6elDIqkrcEe7PHLrlRN+RJZp6z0nDFN0w==}
     engines: {node: '>=20.0.0'}
 
   npm-run-path@4.0.1:
@@ -15028,6 +15032,8 @@ snapshots:
     optional: true
 
   nodemailer@10.2.1: {}
+
+  nodemailer@11.1.0: {}
 
   npm-run-path@4.0.1:
     dependencies:

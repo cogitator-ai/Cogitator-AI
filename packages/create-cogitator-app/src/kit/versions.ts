@@ -83,7 +83,7 @@ export const VERSIONS = {
   atprotoApi: '^0.24.0',
   imapflow: '^2.7.0',
   postalMime: '^4.1.2',
-  nodemailer: '^10.0.13',
+  nodemailer: '^11.1.0',
   langfuse: '^3.39.2',
   modelContextProtocol: '^1.32.1',
 } as const;
