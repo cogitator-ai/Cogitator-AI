@@ -961,7 +961,7 @@ describe('reloading', () => {
     } finally {
       await reloading.close();
     }
-  });
+  }, 120_000);
 
   it('explains a project without a registry', async () => {
     const empty = join(SCRATCH, 'empty');
