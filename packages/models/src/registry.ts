@@ -108,13 +108,19 @@ async function fetchCatalogue(): Promise<FetchedCatalogue> {
 /**
  * The built-in models with `fetched` catalogue models over them, their prices and limits taken
  * from the catalogue. A model `fetched` lists twice takes the later listing's price, unless that
- * listing has none: then the earlier price stays, and whether it is known goes with it.
+ * listing has none: then the earlier price stays, and whether it is known goes with it. An alias
+ * of a deprecated built-in model that the catalogue lists on its own is deprecated with it.
  */
 function mergeCatalogue(fetched: ModelInfo[]): ModelInfo[] {
   const modelMap = new Map<string, ModelInfo>();
+  const deprecatedAliases = new Set<string>();
 
   for (const model of BUILTIN_MODELS) {
     modelMap.set(modelKey(model), model);
+    if (!model.deprecated) continue;
+    for (const alias of model.aliases ?? []) {
+      deprecatedAliases.add(modelKey({ provider: model.provider, id: alias }));
+    }
   }
 
   for (const model of fetched) {
@@ -138,7 +144,7 @@ function mergeCatalogue(fetched: ModelInfo[]): ModelInfo[] {
         ...(aliases.length > 0 && { aliases }),
       });
     } else {
-      modelMap.set(key, model);
+      modelMap.set(key, deprecatedAliases.has(key) ? { ...model, deprecated: true } : model);
     }
   }
 

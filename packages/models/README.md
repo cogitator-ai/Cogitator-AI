@@ -420,9 +420,7 @@ modelTraits('some-new-family'); // { advanced: false, fast: false, code: false }
 - gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna
 - gpt-5.5, gpt-5.5-pro
 - gpt-5.4, gpt-5.4-mini, gpt-5.4-pro
-- gpt-4.1, gpt-4.1-mini
-- gpt-4o, gpt-4o-mini
-- Deprecated: gpt-5.4-nano, gpt-4.1-nano, o3, o3-mini, o3-pro, o4-mini, o1, o1-mini, o1-preview, gpt-4-turbo, gpt-4, gpt-3.5-turbo
+- Deprecated: gpt-5.4-nano, gpt-4.1, gpt-4.1-mini, gpt-4.1-nano, gpt-4o, gpt-4o-mini, o3, o3-mini, o3-pro, o4-mini, o1, o1-mini, o1-preview, gpt-4-turbo, gpt-4, gpt-3.5-turbo
 
 ### Anthropic Models
 

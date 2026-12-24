@@ -237,7 +237,7 @@ modelTraits('ollama/qwen3.5:4b'); // { advanced: false, fast: true, code: false 
 
 Built-in fallbacks cover current model families for major providers, including OpenAI GPT-6 (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`), Anthropic Claude Fable 5.2 / Opus 5.6 / Sonnet 5.6 / Haiku 5.5, and Google Gemini 4 Carbon, Neon and Hydrogen / Gemini Helium / Gemini 3.8 Flash / Gemini 3.5 Flash-Lite.
 
-Retired or retiring models stay in the registry with `deprecated: true` so lookups and pricing keep working for existing configs — among them `o3`, `o3-mini`, `o3-pro`, `o4-mini`, `gpt-4.1-nano`, `gpt-5.4-nano`, `gpt-4`, `gpt-4-turbo`, `claude-sonnet-4-5`, `claude-sonnet-4`, `claude-opus-4`, `claude-opus-4-1`, the Claude 3.x models, `gemini-3.5-flash`, and Gemini 2.5 / 2.0 / 1.5. Use `excludeDeprecated: true` (or filter on `model.deprecated`) to skip them.
+Retired or retiring models stay in the registry with `deprecated: true` so lookups and pricing keep working for existing configs — among them `o3`, `o3-mini`, `o3-pro`, `o4-mini`, `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5.4-nano`, `gpt-4`, `gpt-4-turbo`, `claude-sonnet-4-5`, `claude-sonnet-4`, `claude-opus-4`, `claude-opus-4-1`, the Claude 3.x models, `gemini-3.5-flash`, and Gemini 2.5 / 2.0 / 1.5. Use `excludeDeprecated: true` (or filter on `model.deprecated`) to skip them.
 
 ```typescript
 import {
