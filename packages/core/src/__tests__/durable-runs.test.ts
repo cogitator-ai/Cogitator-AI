@@ -126,9 +126,15 @@ describe('durable runs', () => {
         execute: () => release,
       });
 
+    let store: InMemoryDurableRunStore;
+    beforeEach(() => {
+      store = new InMemoryDurableRunStore();
+    });
+    const processInMemory = (turns: ScriptedTurn[]) => processWith(turns, store, 'host-a');
+
     it('tells the model that a call going on was lost with its process', async () => {
       const agent = agentWith(slow(new Promise<string>(() => undefined)));
-      const first = processOn([
+      const first = processInMemory([
         callTools([{ id: 'b1', name: 'build', arguments: {} }]),
         () => new Promise<never>(() => undefined),
       ]);
@@ -136,7 +142,7 @@ describe('durable runs', () => {
       await vi.waitFor(() => expect(first.requests).toHaveLength(2), { timeout: 10_000 });
       await first.cog.close();
 
-      const second = processOn([answer('It has to be checked')]);
+      const second = processInMemory([answer('It has to be checked')]);
       const { resumed } = await second.cog.recoverRuns({ agents: [agent] });
       const result = await resumed[0]!.handle.result;
       await second.cog.close();
@@ -153,7 +159,7 @@ describe('durable runs', () => {
     it('keeps a result that came back before the process stopped', async () => {
       const release = deferred<string>();
       const agent = agentWith(slow(release.promise));
-      const first = processOn([
+      const first = processInMemory([
         callTools([{ id: 'b1', name: 'build', arguments: {} }]),
         () => new Promise<never>(() => undefined),
       ]);
@@ -166,7 +172,7 @@ describe('durable runs', () => {
       await back.promise;
       await first.cog.close();
 
-      const second = processOn([answer('Built')]);
+      const second = processInMemory([answer('Built')]);
       const { resumed } = await second.cog.recoverRuns({ agents: [agent] });
       const result = await resumed[0]!.handle.result;
       await second.cog.close();
