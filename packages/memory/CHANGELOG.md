@@ -1,5 +1,11 @@
 # @cogitator-ai/memory
 
+## 0.29.11
+
+### Patch Changes
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`32249f8`](https://github.com/cogitator-ai/Cogitator-AI/commit/32249f84bedce14264511ecdd635083dcdfe5cbc) - Allow `mongodb` 8 for `MongoDBAdapter`, next to 6 and 7. The driver needs Node.js 22.24 from version 8 on.
+
 ## 0.29.10
 
 ### Patch Changes

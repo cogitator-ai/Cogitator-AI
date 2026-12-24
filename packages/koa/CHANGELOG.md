@@ -1,5 +1,16 @@
 # @cogitator-ai/koa
 
+## 0.15.13
+
+### Patch Changes
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`6d3cc80`](https://github.com/cogitator-ai/Cogitator-AI/commit/6d3cc807416bcfa419edf3371f4c39c02181992b) - Check `auth` and `anonymous` on every route, not only in the middleware of the router. `@koa/router` before 15.7.2 can match a route and skip the middleware of `router.use()`, for example for `/API/inbox` when the adapter is mounted at `/api` ([GHSA-78g3-5m3v-3pq3](https://github.com/koajs/router/security/advisories/GHSA-78g3-5m3v-3pq3), [GHSA-cqcx-fqf2-6364](https://github.com/koajs/router/security/advisories/GHSA-cqcx-fqf2-6364)). Such a request then reached `GET /inbox` and `PATCH /inbox/:id` without `auth`, which mattered with `triggers` and `anonymous: 'allow'`, and the other routes answered it with 500. Update `@koa/router` too: routes and middleware of your own have the same problem on those versions.
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`97397bc`](https://github.com/cogitator-ai/Cogitator-AI/commit/97397bc60abbcb620cc502ae1aca3601e97ad8f3) - Work on `@koa/router` 16. The peer range already allowed it, and the tests of the adapter now run on 15 and 16. New projects of `create-cogitator-app` start on 16. The docs ask for 15.7.2 or later, the first version without the known ways around the middleware of `router.use()`.
+- Updated dependencies [[`b84c910`](https://github.com/cogitator-ai/Cogitator-AI/commit/b84c91062dfb86422017593a3df5b33b191c3283), [`32249f8`](https://github.com/cogitator-ai/Cogitator-AI/commit/32249f84bedce14264511ecdd635083dcdfe5cbc), [`791cfdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/791cfdd136a9a27a3e5ee9fe0db5d69a455708b0)]:
+  - @cogitator-ai/core@0.84.0
+  - @cogitator-ai/memory@0.29.11
+
 ## 0.15.12
 
 ### Patch Changes

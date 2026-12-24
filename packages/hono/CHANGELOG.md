@@ -1,5 +1,14 @@
 # @cogitator-ai/hono
 
+## 0.15.12
+
+### Patch Changes
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`5cd4714`](https://github.com/cogitator-ai/Cogitator-AI/commit/5cd4714a578b069fd10de5fb59771d7905136d80) - Work on Hono 5. The Hono adapters already allowed it, and their tests now run on it. The tests of `@cogitator-ai/hono` run on Hono 4 as well. New projects of `create-cogitator-app` start on Hono 5. The docs name `@hono/bun`, `@hono/deno` and `@hono/cloudflare-workers` for `upgradeWebSocket`, as Hono 5 no longer has it in `hono/bun` and the like.
+- Updated dependencies [[`b84c910`](https://github.com/cogitator-ai/Cogitator-AI/commit/b84c91062dfb86422017593a3df5b33b191c3283), [`32249f8`](https://github.com/cogitator-ai/Cogitator-AI/commit/32249f84bedce14264511ecdd635083dcdfe5cbc), [`791cfdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/791cfdd136a9a27a3e5ee9fe0db5d69a455708b0)]:
+  - @cogitator-ai/core@0.84.0
+  - @cogitator-ai/memory@0.29.11
+
 ## 0.15.11
 
 ### Patch Changes

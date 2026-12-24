@@ -1,5 +1,14 @@
 # @cogitator-ai/tetsu
 
+## 0.14.12
+
+### Patch Changes
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`a798795`](https://github.com/cogitator-ai/Cogitator-AI/commit/a798795c376a4e8074e693797b57fa8fb806bc67) - Allow Tetsu 0.7 next to 0.6. New projects of `create-cogitator-app` start on 0.7.
+- Updated dependencies [[`b84c910`](https://github.com/cogitator-ai/Cogitator-AI/commit/b84c91062dfb86422017593a3df5b33b191c3283), [`32249f8`](https://github.com/cogitator-ai/Cogitator-AI/commit/32249f84bedce14264511ecdd635083dcdfe5cbc), [`791cfdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/791cfdd136a9a27a3e5ee9fe0db5d69a455708b0)]:
+  - @cogitator-ai/core@0.84.0
+  - @cogitator-ai/memory@0.29.11
+
 ## 0.14.11
 
 ### Patch Changes

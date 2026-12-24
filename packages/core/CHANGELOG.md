@@ -1,5 +1,21 @@
 # @cogitator-ai/core
 
+## 0.84.0
+
+### Minor Changes
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`b84c910`](https://github.com/cogitator-ai/Cogitator-AI/commit/b84c91062dfb86422017593a3df5b33b191c3283) - Move the Anthropic backend to `@anthropic-ai/sdk` 1.x and the API version `2026-10-21`.
+
+  - That version refuses `temperature` and `top_p` on every model. Claude models before 4.7 still take them on `2023-06-01`, so a request that carries one goes out with that version and keeps its effect.
+  - The SDK now sends the key as `Authorization: Bearer`. The backend keeps sending `X-Api-Key`, which gateways and proxies in front of the API read. `providers.anthropic.headers` can replace both, and `anthropic-version` too.
+  - A `client` given to `anthropicCompactionSummarizer` should come from `@anthropic-ai/sdk` 1.x.
+
+### Patch Changes
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`791cfdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/791cfdd136a9a27a3e5ee9fe0db5d69a455708b0) - Allow `nodemailer` 11 for `sendEmail` and the email channel. New projects of `create-cogitator-app` with the email channel start on it. Version 11 refuses a sender or recipient that is not an address as a whole, instead of sending to what looks like one in it.
+- Updated dependencies [[`32249f8`](https://github.com/cogitator-ai/Cogitator-AI/commit/32249f84bedce14264511ecdd635083dcdfe5cbc)]:
+  - @cogitator-ai/memory@0.29.11
+
 ## 0.83.0
 
 ### Minor Changes

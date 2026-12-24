@@ -1,5 +1,17 @@
 # create-cogitator-app
 
+## 0.15.1
+
+### Patch Changes
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`5cd4714`](https://github.com/cogitator-ai/Cogitator-AI/commit/5cd4714a578b069fd10de5fb59771d7905136d80) - Work on Hono 5. The Hono adapters already allowed it, and their tests now run on it. The tests of `@cogitator-ai/hono` run on Hono 4 as well. New projects of `create-cogitator-app` start on Hono 5. The docs name `@hono/bun`, `@hono/deno` and `@hono/cloudflare-workers` for `upgradeWebSocket`, as Hono 5 no longer has it in `hono/bun` and the like.
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`97397bc`](https://github.com/cogitator-ai/Cogitator-AI/commit/97397bc60abbcb620cc502ae1aca3601e97ad8f3) - Work on `@koa/router` 16. The peer range already allowed it, and the tests of the adapter now run on 15 and 16. New projects of `create-cogitator-app` start on 16. The docs ask for 15.7.2 or later, the first version without the known ways around the middleware of `router.use()`.
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`791cfdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/791cfdd136a9a27a3e5ee9fe0db5d69a455708b0) - Allow `nodemailer` 11 for `sendEmail` and the email channel. New projects of `create-cogitator-app` with the email channel start on it. Version 11 refuses a sender or recipient that is not an address as a whole, instead of sending to what looks like one in it.
+
+- [#434](https://github.com/cogitator-ai/Cogitator-AI/pull/434) [`a798795`](https://github.com/cogitator-ai/Cogitator-AI/commit/a798795c376a4e8074e693797b57fa8fb806bc67) - Allow Tetsu 0.7 next to 0.6. New projects of `create-cogitator-app` start on 0.7.
+
 ## 0.15.0
 
 ### Minor Changes
