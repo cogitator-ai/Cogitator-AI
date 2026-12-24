@@ -82,10 +82,13 @@ export class AnthropicBackend extends BaseLLMBackend {
 
   readonly provider = 'anthropic' as const;
   private client: Anthropic;
+  /** Whether the config names the API version, which every request then keeps */
+  private readonly versionPinned: boolean;
   private readonly warnOnce = createWarnOnce();
 
   constructor(config: AnthropicConfig) {
     super();
+    this.versionPinned = new Headers(config.headers).has('anthropic-version');
     this.client = new Anthropic({
       apiKey: config.apiKey,
       maxRetries: config.maxRetries,
@@ -102,7 +105,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     const send = (replayThinking: boolean) => {
       const { params, thinking } = this.buildParams(request, model, replayThinking);
       recorder = thinking.recorder();
-      return this.client.messages.create(params, ...requestOptions(request, params));
+      return this.client.messages.create(params, ...this.requestOptions(request, params));
     };
 
     let response: Anthropic.Message;
@@ -165,7 +168,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     const open = (replayThinking: boolean) => {
       const { params, thinking } = this.buildParams(request, model, replayThinking);
       recorder = thinking.recorder();
-      return this.client.messages.stream(params, ...requestOptions(request, params));
+      return this.client.messages.stream(params, ...this.requestOptions(request, params));
     };
 
     const id = this.generateId();
@@ -570,6 +573,22 @@ export class AnthropicBackend extends BaseLLMBackend {
     };
   }
 
+  /** The SDK options of a request, if any: its signal and the API version sampling parameters need */
+  private requestOptions(
+    request: ChatRequest,
+    params: SampledParams
+  ): [options?: Anthropic.RequestOptions] {
+    const sampled = params.temperature !== undefined || params.top_p !== undefined;
+    const oldVersion = sampled && !this.versionPinned;
+    if (!request.signal && !oldVersion) return [];
+    return [
+      {
+        ...(request.signal && { signal: request.signal }),
+        ...(oldVersion && { headers: { 'anthropic-version': SAMPLING_API_VERSION } }),
+      },
+    ];
+  }
+
   private prepareJsonMode(
     request: ChatRequest,
     model: string
@@ -673,21 +692,6 @@ export class AnthropicBackend extends BaseLLMBackend {
   private wrapAnthropicError(error: unknown, ctx: LLMErrorContext): LLMError {
     return wrapSDKError(error, ctx);
   }
-}
-
-/** The SDK options of a request, if any: its signal and the API version sampling parameters need */
-function requestOptions(
-  request: ChatRequest,
-  params: SampledParams
-): [options?: Anthropic.RequestOptions] {
-  const sampled = params.temperature !== undefined || params.top_p !== undefined;
-  if (!request.signal && !sampled) return [];
-  return [
-    {
-      ...(request.signal && { signal: request.signal }),
-      ...(sampled && { headers: { 'anthropic-version': SAMPLING_API_VERSION } }),
-    },
-  ];
 }
 
 /** A `tool_use` block of a stream, kept as raw JSON until the turn's stop reason is known. */
