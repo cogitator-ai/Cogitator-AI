@@ -1,5 +1,11 @@
 # @cogitator-ai/models
 
+## 18.8.1
+
+### Patch Changes
+
+- [#436](https://github.com/cogitator-ai/Cogitator-AI/pull/436) [`a98cb0a`](https://github.com/cogitator-ai/Cogitator-AI/commit/a98cb0afe8e17cfa1c54bb6eb8bfafa2489745ac) - Mark `gpt-4o`, `gpt-4o-mini`, `gpt-4.1` and `gpt-4.1-mini` as deprecated: OpenAI turns them off on 2027-01-14 and names `gpt-6-luna` as the replacement. `excludeDeprecated`, cost routing and the model lists leave them out from now on, lookups and prices work as before. A catalogue entry that is an alias of a deprecated built-in model is now deprecated as well.
+
 ## 18.8.0
 
 ### Minor Changes

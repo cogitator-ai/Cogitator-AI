@@ -1,5 +1,12 @@
 # @cogitator-ai/express
 
+## 0.16.16
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.85.1
+
 ## 0.16.15
 
 ### Patch Changes

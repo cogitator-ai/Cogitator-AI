@@ -1,5 +1,12 @@
 # @cogitator-ai/next
 
+## 0.15.13
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.85.1
+
 ## 0.15.12
 
 ### Patch Changes

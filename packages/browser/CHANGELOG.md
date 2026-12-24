@@ -1,5 +1,12 @@
 # @cogitator-ai/browser
 
+## 0.4.77
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.85.1
+
 ## 0.4.76
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @cogitator-ai/workflows
 
+## 0.15.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.85.1
+
 ## 0.15.18
 
 ### Patch Changes
