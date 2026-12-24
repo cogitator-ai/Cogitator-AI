@@ -588,13 +588,15 @@ const cheapTool = selectBestModel({
 
 ### Models Retiring Soon
 
+Some built-in models are marked `deprecated` before their date, so this does not use `excludeDeprecated`.
+
 ```typescript
 import { listModels } from '@cogitator-ai/models';
 
 const today = new Date().toISOString().slice(0, 10);
 const in90Days = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-const retiringSoon = listModels({ excludeDeprecated: true }).filter(
+const retiringSoon = listModels().filter(
   (model) =>
     model.deprecationDate !== undefined &&
     model.deprecationDate >= today &&

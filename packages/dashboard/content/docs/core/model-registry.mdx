@@ -198,7 +198,7 @@ interface ModelInfo {
 }
 ```
 
-When LiteLLM (`deprecation_date`) or OpenRouter (`expiration_date`) lists a valid `YYYY-MM-DD` retirement date, `deprecationDate` carries it through even while the model is still active (`deprecated` only becomes `true` once the date has passed). You can use it to spot models retiring in the next 90 days:
+When LiteLLM (`deprecation_date`) or OpenRouter (`expiration_date`) lists a valid `YYYY-MM-DD` retirement date, `deprecationDate` carries it, also while the model still works. The catalogues turn `deprecated` to `true` once the date has passed, but some built-in models are marked earlier, so leave `excludeDeprecated` out when you look for the models retiring in the next 90 days:
 
 ```typescript
 import { listModels } from '@cogitator-ai/models';
@@ -206,7 +206,7 @@ import { listModels } from '@cogitator-ai/models';
 const today = new Date().toISOString().slice(0, 10);
 const in90Days = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-const retiringSoon = listModels({ excludeDeprecated: true }).filter(
+const retiringSoon = listModels().filter(
   (model) =>
     model.deprecationDate !== undefined &&
     model.deprecationDate >= today &&
