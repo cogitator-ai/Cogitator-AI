@@ -214,14 +214,14 @@ importers:
         specifier: ^16.0.0
         version: 16.0.0(koa@3.3.1)(supports-color@10.2.2)
       '@tetsujs/core':
-        specifier: ^0.6.1
-        version: 0.6.1
+        specifier: ^0.7.2
+        version: 0.7.2
       '@tetsujs/openapi':
-        specifier: ^0.6.1
-        version: 0.6.1(@tetsujs/core@0.6.1)
+        specifier: ^0.7.2
+        version: 0.7.2(@tetsujs/core@0.7.2)
       '@tetsujs/sse':
-        specifier: ^0.6.1
-        version: 0.6.1(@tetsujs/core@0.6.1)
+        specifier: ^0.7.2
+        version: 0.7.2(@tetsujs/core@0.7.2)
       ai:
         specifier: ^7.0.127
         version: 7.0.127(zod@4.6.7)
@@ -717,7 +717,7 @@ importers:
         version: 6.0.1
       nodemailer:
         specifier: ^6.0.0 || ^7.0.0 || ^8.0.0 || ^9.0.0 || ^10.0.0 || ^11.0.0
-        version: 10.2.1
+        version: 11.1.0
       openai:
         specifier: ^7.25.0
         version: 7.25.0(@aws-sdk/credential-provider-node@3.972.84)(@smithy/signature-v4@5.7.4)(undici@8.14.1)(ws@8.23.4)(zod@4.6.7)
@@ -1010,11 +1010,11 @@ importers:
         specifier: ^16.0.0
         version: 16.0.0(koa@3.3.1)(supports-color@10.2.2)
       '@tetsujs/core':
-        specifier: ^0.6.1
-        version: 0.6.1
+        specifier: ^0.7.2
+        version: 0.7.2
       '@tetsujs/sse':
-        specifier: ^0.6.1
-        version: 0.6.1(@tetsujs/core@0.6.1)
+        specifier: ^0.7.2
+        version: 0.7.2(@tetsujs/core@0.7.2)
       ai:
         specifier: ^7.0.127
         version: 7.0.127(zod@4.6.7)
@@ -1347,14 +1347,14 @@ importers:
         specifier: ^1.19.0
         version: 1.19.0(typescript@6.0.3)
       '@tetsujs/core':
-        specifier: ^0.6.1
-        version: 0.6.1
+        specifier: ^0.7.2
+        version: 0.7.2
       '@tetsujs/openapi':
-        specifier: ^0.6.1
-        version: 0.6.1(@tetsujs/core@0.6.1)
+        specifier: ^0.7.2
+        version: 0.7.2(@tetsujs/core@0.7.2)
       '@tetsujs/sse':
-        specifier: ^0.6.1
-        version: 0.6.1(@tetsujs/core@0.6.1)
+        specifier: ^0.7.2
+        version: 0.7.2(@tetsujs/core@0.7.2)
       ai:
         specifier: ^7.0.127
         version: 7.0.127(zod@4.6.7)
@@ -2032,14 +2032,14 @@ importers:
         version: 4.6.7
     devDependencies:
       '@tetsujs/core':
-        specifier: ^0.6.1
-        version: 0.6.1
+        specifier: ^0.7.2
+        version: 0.7.2
       '@tetsujs/openapi':
-        specifier: ^0.6.1
-        version: 0.6.1(@tetsujs/core@0.6.1)
+        specifier: ^0.7.2
+        version: 0.7.2(@tetsujs/core@0.7.2)
       '@tetsujs/sse':
-        specifier: ^0.6.1
-        version: 0.6.1(@tetsujs/core@0.6.1)
+        specifier: ^0.7.2
+        version: 0.7.2(@tetsujs/core@0.7.2)
       '@types/bun':
         specifier: ^1.4.5
         version: 1.5.0
@@ -4767,21 +4767,21 @@ packages:
   '@tailwindcss/postcss@4.3.3':
     resolution: {integrity: sha512-JTSZZGQi1AyKirbLN3azmjVzef92tcX7h+iSqPdaeStyFpGpDlKvvpxeOE8njhbUanbRwr3z8DyzhICWnMtQeg==}
 
-  '@tetsujs/core@0.6.1':
-    resolution: {integrity: sha512-EJrNIJPUTVkPsmTNQsJdq3GTW/W3Gq7kPtFsFdx7QaqHOQVc4XhpUo6ubvO8rKy3CCxEBZWwHAvUl2nW4G4vQA==}
+  '@tetsujs/core@0.7.2':
+    resolution: {integrity: sha512-edkDgx6Oaf8z4IFWHGENNJVqhTKLayMimx2tJqh+oQHZOx/uW+wfaBL2A3MmG4Yt71YTpuwHFEwXCqLohj+R6g==}
     engines: {bun: '>=1.4'}
 
-  '@tetsujs/openapi@0.6.1':
-    resolution: {integrity: sha512-4sCy2sbdzwB/XaE5qYqq40WO6txWgMNlDElnKMMAjBIAOBN2zxrnr+d45obK2jU8aiogJaO+OUfYTI6UF6Y3sw==}
+  '@tetsujs/openapi@0.7.2':
+    resolution: {integrity: sha512-7x/HvhazTaRA2yMUacftYjQ7tXgk7ZA6qT3/CYF26tMiamVjwsxr2kku0FijRxms7vPZaHqT3TDRa8xnfp5HTA==}
     engines: {bun: '>=1.4'}
     peerDependencies:
-      '@tetsujs/core': ^0.6.1
+      '@tetsujs/core': ^0.7.2
 
-  '@tetsujs/sse@0.6.1':
-    resolution: {integrity: sha512-qtclV0wyRsKCSmyk2/C6lQBqVa+JNXHbg/s5egXD6dIprgcAnDcb1hHsuW4P4OgoOlzb7AbiLGEwkTahZc6Nmw==}
+  '@tetsujs/sse@0.7.2':
+    resolution: {integrity: sha512-0ynWZN9hmmV6ON0152UbjT+3WF7SqiVJJWH6CZsNVV7dXNtxW1xvIN8tHeUTlMw8aPunDzfHpyn4QiR4YJAzRg==}
     engines: {bun: '>=1.4'}
     peerDependencies:
-      '@tetsujs/core': ^0.6.1
+      '@tetsujs/core': ^0.7.2
 
   '@tokenizer/inflate@0.4.1':
     resolution: {integrity: sha512-2mAv+8pkG6GIZiF1kNg1jAjh27IDxEPKwdGul3snfztFerfPGI1LjDezZp3i7BElXompqEtPmoPx6c2wgtWsOA==}
@@ -7564,10 +7564,6 @@ packages:
   node-gyp-build-optional-packages@5.2.2:
     resolution: {integrity: sha512-s+w+rBWnpTMwSFbaE0UXsRlg7hU4FjekKU4eyAih5T8nJuNZT1nNsskXpxmeqSK9UzkBl6UgRlnKc8hz8IEqOw==}
     hasBin: true
-
-  nodemailer@10.2.1:
-    resolution: {integrity: sha512-ZrDNsPFoDMwefNs7sJwrYiEJ/CG4ClJWDZv05iNJsEBWa8GRDry1QJHTJxsuTAY9eDDKjX4k+q3SxslXJOao7w==}
-    engines: {node: '>=20.0.0'}
 
   nodemailer@11.1.0:
     resolution: {integrity: sha512-Bg69Z1Pb+k6fYoeoyJsNLmRWflW+sINpDq8+Ad5QDyEOT32qk/NpH6elDIqkrcEe7PHLrlRN+RJZp6z0nDFN0w==}
@@ -11714,15 +11710,15 @@ snapshots:
       postcss: 8.5.28
       tailwindcss: 4.3.3
 
-  '@tetsujs/core@0.6.1': {}
+  '@tetsujs/core@0.7.2': {}
 
-  '@tetsujs/openapi@0.6.1(@tetsujs/core@0.6.1)':
+  '@tetsujs/openapi@0.7.2(@tetsujs/core@0.7.2)':
     dependencies:
-      '@tetsujs/core': 0.6.1
+      '@tetsujs/core': 0.7.2
 
-  '@tetsujs/sse@0.6.1(@tetsujs/core@0.6.1)':
+  '@tetsujs/sse@0.7.2(@tetsujs/core@0.7.2)':
     dependencies:
-      '@tetsujs/core': 0.6.1
+      '@tetsujs/core': 0.7.2
 
   '@tokenizer/inflate@0.4.1(supports-color@10.2.2)':
     dependencies:
@@ -15030,8 +15026,6 @@ snapshots:
     dependencies:
       detect-libc: 2.1.2
     optional: true
-
-  nodemailer@10.2.1: {}
 
   nodemailer@11.1.0: {}
 
