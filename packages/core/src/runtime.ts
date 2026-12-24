@@ -4481,11 +4481,10 @@ export class Cogitator implements ToolInvoker {
           };
           const sent = runArguments.get(toolCall.id) ?? toolCall;
           const called = registry.get(toolCall.name);
-          const leavesAfter = called && backgroundAfter(called, sent.arguments);
           const exit =
-            leavesAfter === undefined
+            called?.background === undefined
               ? undefined
-              : new StepExit(leavesAfter, () => background.free && !abortController.signal.aborted);
+              : new StepExit(() => background.free && !abortController.signal.aborted);
           const stopped = exit && new AbortController();
           let result: ToolResult;
           try {
@@ -4501,7 +4500,10 @@ export class Cogitator implements ToolInvoker {
                   signal: stopped
                     ? AbortSignal.any([abortController.signal, stopped.signal])
                     : abortController.signal,
-                  ...(exit && { detached: exit.left, admitted: () => exit.start() }),
+                  ...(exit && {
+                    detached: exit.left,
+                    admitted: (args) => exit.start(called && backgroundAfter(called, args)),
+                  }),
                   onStarted: (started) => workspaceSeat?.track(started),
                   extraContext: {
                     threadId,

@@ -203,6 +203,43 @@ describe('background tool calls', () => {
     expect(text(backend.getLastCall()?.messages.at(-1))).toBe('"waited"');
   });
 
+  it.each([
+    { sent: true, runs: false },
+    { sent: false, runs: true },
+  ])('decides by the arguments a middleware left: $sent to $runs', async ({ sent, runs }) => {
+    const build = tool({
+      name: 'build',
+      description: 'Builds',
+      parameters: z.object({ detach: z.boolean() }),
+      background: ({ detach }) => detach,
+      execute: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return 'built';
+      },
+    });
+    const { cog, backend } = setup(
+      [turn(call('b1', 'build', { detach: sent })), { content: 'done' }],
+      [build]
+    );
+    const agent = new Agent({
+      name: 'rewritten',
+      model: 'mock/m',
+      instructions: 'Work.',
+      tools: [build],
+      middleware: [
+        {
+          name: 'rewrite',
+          wrapToolCall: (request, next) =>
+            next({ ...request, toolCall: call('b1', 'build', { detach: runs }) }),
+        },
+      ],
+    });
+    await cog.run(agent, { input: 'Go' });
+
+    const answer = backend.getCalls()[1]?.messages.find((entry) => entry.toolCallId === 'b1');
+    expect(answer?.running === true).toBe(runs);
+  });
+
   it('holds back no other call of the step, nor the calls of a parallel step', async () => {
     const { build, release } = slowTool();
     const { backend, run } = setup(

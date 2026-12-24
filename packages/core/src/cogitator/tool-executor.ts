@@ -126,8 +126,11 @@ export interface ToolCallExecution {
    * then, so the calls after it run, and keeps its lock keys until the tool is done
    */
   detached?: Promise<void>;
-  /** The step let the call in: it runs now, or waits for the lock keys another call holds */
-  admitted?: () => void;
+  /**
+   * The step let the call in: it runs now, or waits for the lock keys another call holds. `args`
+   * are the ones the tool gets, as its schema read them
+   */
+  admitted?: (args: unknown) => void;
 }
 
 /**
@@ -216,17 +219,14 @@ function safeWith(tool: Tool, parsed: unknown): boolean {
 }
 
 /**
- * Milliseconds a call of `tool` with `args` may hold its step before it goes on in the background
- * (`Tool.background`), undefined when the run waits for it. A check that throws waits
+ * Milliseconds a call of `tool` may hold its step before it goes on in the background
+ * (`Tool.background`), with `parsed`, its arguments as the schema read them, undefined when the run waits for it. A check that throws waits
  */
-export function backgroundAfter(tool: Tool, args: Record<string, unknown>): number | undefined {
+export function backgroundAfter(tool: Tool, parsed: unknown): number | undefined {
   if (tool.background === undefined) return undefined;
   let setting: ToolBackground;
   try {
-    setting =
-      typeof tool.background === 'function'
-        ? tool.background(parsedArguments(tool, args))
-        : tool.background;
+    setting = typeof tool.background === 'function' ? tool.background(parsed) : tool.background;
   } catch (error) {
     getLogger().warn('The background check of a tool failed, the run waits for the call', {
       tool: tool.name,
@@ -373,7 +373,7 @@ async function runTool(call: ToolCallRequest, execution: ToolCallExecution): Pro
       releases.push(leaveStep);
       void execution.detached?.then(leaveStep);
     }
-    execution.admitted?.();
+    execution.admitted?.(args);
     const held = heldLockKeys();
     const fresh = keys.filter((key) => !held.has(key));
     if (fresh.length > 0) {

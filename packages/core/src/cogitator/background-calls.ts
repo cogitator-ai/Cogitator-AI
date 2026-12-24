@@ -26,36 +26,38 @@ export interface BackgroundCall {
 }
 
 /**
- * When a call leaves its step for the background: `afterMs` after the step let it in, whether its
- * tool runs by then or waits for a lock another call holds, unless `mayLeave` says no then, which keeps it in the step until it returns
+ * When a call leaves its step for the background: some time after the step let it in, whether its
+ * tool runs by then or waits for a lock another call holds, unless `mayLeave` says no then, which
+ * keeps it in the step until it returns
  */
 export class StepExit {
   /** Resolves once the call left its step */
   readonly left: Promise<void>;
   private leave: () => void = () => undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private ended = false;
 
-  constructor(
-    private readonly afterMs: number,
-    private readonly mayLeave: () => boolean
-  ) {
+  constructor(private readonly mayLeave: () => boolean) {
     this.left = new Promise((resolve) => {
       this.leave = resolve;
     });
   }
 
-  /** The step let the call in */
-  start(): void {
+  /** The step let the call in, which may leave `afterMs` from now, never when undefined */
+  start(afterMs: number | undefined): void {
+    clearTimeout(this.timer);
+    if (afterMs === undefined || this.ended) return;
     this.timer = setTimeout(
       () => {
         if (this.mayLeave()) this.leave();
       },
-      Math.min(this.afterMs, NO_TIMEOUT)
+      Math.min(afterMs, NO_TIMEOUT)
     );
   }
 
   /** The call returned or left */
   end(): void {
+    this.ended = true;
     clearTimeout(this.timer);
   }
 }
