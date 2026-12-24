@@ -25,6 +25,16 @@ export const ModelPricingSchema = z.object({
 
 export type ModelPricing = z.infer<typeof ModelPricingSchema>;
 
+/** A calendar date in `YYYY-MM-DD` form. */
+export const DeprecationDateSchema = z.iso.date();
+
+/** Returns `value` when it is a valid `YYYY-MM-DD` calendar date, otherwise `undefined`. */
+export function parseDeprecationDate(value: string | null | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const parsed = DeprecationDateSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
 export const ModelInfoSchema = z.object({
   /** The model's name at its provider, e.g. `gpt-6-luna` or `deepseek/deepseek-v4-pro` on OpenRouter. */
   id: z.string(),
@@ -41,6 +51,8 @@ export const ModelInfoSchema = z.object({
   maxOutputTokens: z.number().optional(),
   capabilities: ModelCapabilitiesSchema.optional(),
   deprecated: z.boolean().optional(),
+  /** The day the provider retires the model, `YYYY-MM-DD`. */
+  deprecationDate: DeprecationDateSchema.optional(),
   /**
    * The catalogue lists the model without a price. `pricing` is zero only as a placeholder, and
    * the registry's price lookups answer `null`, so a call to the model is not counted as free.

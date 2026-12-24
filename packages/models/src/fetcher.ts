@@ -1,4 +1,10 @@
-import type { LiteLLMModelData, LiteLLMModelEntry, ModelInfo, ModelPricing } from './types';
+import {
+  parseDeprecationDate,
+  type LiteLLMModelData,
+  type LiteLLMModelEntry,
+  type ModelInfo,
+  type ModelPricing,
+} from './types';
 
 export const LITELLM_URL =
   'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
@@ -259,6 +265,7 @@ export function transformLiteLLMData(data: LiteLLMModelData): ModelInfo[] {
     const isDeprecated = entry.deprecation_date
       ? new Date(entry.deprecation_date) < new Date()
       : false;
+    const deprecationDate = parseDeprecationDate(entry.deprecation_date);
 
     const model: ModelInfo = {
       id,
@@ -275,6 +282,7 @@ export function transformLiteLLMData(data: LiteLLMModelData): ModelInfo[] {
         supportsJson: entry.supports_response_schema,
       },
       deprecated: isDeprecated,
+      ...(deprecationDate !== undefined && { deprecationDate }),
       ...(!isPriced(entry) && { priceUnknown: true }),
     };
 
