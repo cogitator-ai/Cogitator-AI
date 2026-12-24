@@ -1,5 +1,12 @@
 # @cogitator-ai/koa
 
+## 0.15.14
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.84.1
+
 ## 0.15.13
 
 ### Patch Changes

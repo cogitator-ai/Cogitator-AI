@@ -1,5 +1,11 @@
 # @cogitator-ai/models
 
+## 18.8.0
+
+### Minor Changes
+
+- [#430](https://github.com/cogitator-ai/Cogitator-AI/pull/430) [`5eba3b4`](https://github.com/cogitator-ai/Cogitator-AI/commit/5eba3b406e05eea470e0d5445a44579ad8bed2a4) Thanks [@bhushan4work](https://github.com/bhushan4work)! - Expose `deprecationDate` (`YYYY-MM-DD`) on `ModelInfo` and `ModelInfoSchema`, populated from LiteLLM `deprecation_date` and OpenRouter `expiration_date` and preserved across catalogue merges.
+
 ## 18.7.0
 
 ### Minor Changes

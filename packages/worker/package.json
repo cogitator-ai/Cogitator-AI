@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/worker",
-  "version": "0.13.19",
+  "version": "0.13.20",
   "description": "Distributed job queue for Cogitator agent execution",
   "keywords": [
     "cogitator",

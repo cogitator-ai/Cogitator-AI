@@ -1,5 +1,12 @@
 # @cogitator-ai/tetsu
 
+## 0.14.13
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.84.1
+
 ## 0.14.12
 
 ### Patch Changes

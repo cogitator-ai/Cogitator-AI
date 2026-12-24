@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/studio",
-  "version": "0.10.11",
+  "version": "0.10.12",
   "description": "Cogitator Studio: a local debugger for agent projects with chat, traces, costs, approvals, workflow runs and time-travel forks",
   "keywords": [
     "cogitator",
@@ -46,8 +46,8 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@cogitator-ai/swarms": "workspace:>=0.16.3",
-    "@cogitator-ai/workflows": "workspace:>=0.15.16",
+    "@cogitator-ai/swarms": "workspace:>=0.16.4",
+    "@cogitator-ai/workflows": "workspace:>=0.15.17",
     "tsx": ">=4.0.0"
   },
   "peerDependenciesMeta": {

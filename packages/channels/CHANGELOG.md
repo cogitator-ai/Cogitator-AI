@@ -1,5 +1,15 @@
 # @cogitator-ai/channels
 
+## 0.22.9
+
+### Patch Changes
+
+- Updated dependencies [[`5eba3b4`](https://github.com/cogitator-ai/Cogitator-AI/commit/5eba3b406e05eea470e0d5445a44579ad8bed2a4)]:
+  - @cogitator-ai/models@18.8.0
+  - @cogitator-ai/core@0.84.1
+  - @cogitator-ai/browser@0.4.75
+  - @cogitator-ai/mcp@19.12.8
+
 ## 0.22.8
 
 ### Patch Changes
