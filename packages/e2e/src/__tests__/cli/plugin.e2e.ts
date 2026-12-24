@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
+import { getOllamaUrl, getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 const describeOllama = describe.skipIf((await ollamaSkipReason()) !== null);
 
@@ -34,6 +34,9 @@ function cli(args: string[], cwd = join(base, 'project')) {
       USERPROFILE: join(base, 'home'),
       CLAUDE_CONFIG_DIR: join(base, 'home', '.claude'),
       COGITATOR_PLUGINS_DIR: join(base, 'plugins'),
+      OLLAMA_URL: getOllamaUrl(),
+      OLLAMA_HOST: '',
+      OLLAMA_API_KEY: '',
     },
     encoding: 'utf-8',
     timeout: 120_000,
