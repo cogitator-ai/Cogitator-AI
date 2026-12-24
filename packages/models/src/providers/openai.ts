@@ -272,6 +272,7 @@ export const OPENAI_MODELS: ModelInfo[] = [
       supportsJson: true,
     },
     aliases: ['gpt-4.1'],
+    deprecated: true,
   },
   {
     id: 'gpt-4.1-mini-2025-04-14',
@@ -288,6 +289,7 @@ export const OPENAI_MODELS: ModelInfo[] = [
       supportsJson: true,
     },
     aliases: ['gpt-4.1-mini'],
+    deprecated: true,
   },
   {
     id: 'gpt-4.1-nano-2025-04-14',
@@ -372,6 +374,8 @@ export const OPENAI_MODELS: ModelInfo[] = [
       supportsStreaming: true,
       supportsJson: true,
     },
+    aliases: ['gpt-4o-2024-08-06', 'gpt-4o-2024-11-20'],
+    deprecated: true,
   },
   {
     id: 'gpt-4o-mini',
@@ -387,6 +391,8 @@ export const OPENAI_MODELS: ModelInfo[] = [
       supportsStreaming: true,
       supportsJson: true,
     },
+    aliases: ['gpt-4o-mini-2024-07-18'],
+    deprecated: true,
   },
   {
     id: 'o1',

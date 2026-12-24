@@ -242,6 +242,10 @@ describe('Builtin data integrity', () => {
 
     for (const id of [
       'gpt-4',
+      'gpt-4o',
+      'gpt-4o-mini',
+      'gpt-4.1-2025-04-14',
+      'gpt-4.1-mini-2025-04-14',
       'gpt-4.1-nano-2025-04-14',
       'o3-mini',
       'o4-mini-2025-04-16',
