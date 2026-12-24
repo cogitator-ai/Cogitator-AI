@@ -497,13 +497,13 @@ importers:
   packages/channels:
     dependencies:
       '@cogitator-ai/browser':
-        specifier: workspace:>=0.4.72
+        specifier: workspace:>=0.4.73
         version: link:../browser
       '@cogitator-ai/core':
         specifier: workspace:*
         version: link:../core
       '@cogitator-ai/mcp':
-        specifier: workspace:^19.12.5
+        specifier: workspace:^19.12.6
         version: link:../mcp
       '@cogitator-ai/memory':
         specifier: workspace:*

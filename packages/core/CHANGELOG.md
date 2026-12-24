@@ -1,5 +1,11 @@
 # @cogitator-ai/core
 
+## 0.83.0
+
+### Minor Changes
+
+- [#431](https://github.com/cogitator-ai/Cogitator-AI/pull/431) [`2bda9f0`](https://github.com/cogitator-ai/Cogitator-AI/commit/2bda9f021cdb3fda1b26c54b0d3fc66676ee7aa3) - Keep word timestamps after OpenAI turns `whisper-1` off on 2027-02-26, when none of its models returns them. `createTranscribeAudioTool` takes a `baseUrl`, a server that runs Whisper behind the same API, such as Groq, and any model name as `defaultModel`. `timestamps` with an OpenAI model that has none now fails with an explanation, where the words were silently missing before.
+
 ## 0.82.0
 
 ### Minor Changes
