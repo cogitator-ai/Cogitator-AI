@@ -54,6 +54,9 @@ async function api<T>(
   return json;
 }
 
+/** A reload compiles the project in a new process, which a busy CI runner takes over 20 s for */
+const RELOAD_TIMEOUT_MS = 60_000;
+
 async function waitFor<T>(probe: () => Promise<T | undefined>, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -953,7 +956,7 @@ describe('reloading', () => {
           current.registry.agents[0].description === 'The reloaded assistant'
           ? current
           : undefined;
-      });
+      }, RELOAD_TIMEOUT_MS);
       expect(status.state).toBe('ready');
     } finally {
       await reloading.close();
