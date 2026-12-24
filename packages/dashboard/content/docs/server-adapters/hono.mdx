@@ -283,7 +283,7 @@ root.route(
 injectWebSocket(serve({ fetch: root.fetch, port: 3000 }));
 ```
 
-Use `upgradeWebSocket` from `hono/bun`, `hono/deno` or `hono/cloudflare-workers` on those runtimes. Without it the endpoint answers `501 UNIMPLEMENTED`.
+Use `upgradeWebSocket` from `@hono/bun`, `@hono/deno` or `@hono/cloudflare-workers` on those runtimes. These packages need Hono 4.13.9 or later. An older Hono 4 has it in `hono/bun`, `hono/deno` and `hono/cloudflare-workers`, which Hono 5 no longer has. Without it the endpoint answers `501 UNIMPLEMENTED`.
 
 Clients send:
 

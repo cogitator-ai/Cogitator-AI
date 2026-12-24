@@ -51,7 +51,7 @@ export const VERSIONS = {
   typesExpress: '^5.0.6',
   fastify: '^5.12.5',
   fastifyCors: '^11.3.0',
-  hono: '^4.13.13',
+  hono: '^5.0.4',
   honoNodeServer: '^2.1.3',
   koa: '^3.2.1',
   koaRouter: '^15.7.0',

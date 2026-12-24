@@ -377,7 +377,7 @@ const server = serve({ fetch: app.fetch, port: 3000 });
 injectWebSocket(server);
 ```
 
-On Bun use `upgradeWebSocket` from `hono/bun`, on Deno from `hono/deno`, on Cloudflare Workers from `hono/cloudflare-workers`. Without `upgradeWebSocket` the endpoint answers `501 UNIMPLEMENTED`.
+On Bun use `upgradeWebSocket` from `@hono/bun`, on Deno from `@hono/deno`, on Cloudflare Workers from `@hono/cloudflare-workers`. These packages need Hono 4.13.9 or later. On an older Hono 4 import it from `hono/bun`, `hono/deno` or `hono/cloudflare-workers`, which Hono 5 no longer has. Without `upgradeWebSocket` the endpoint answers `501 UNIMPLEMENTED`.
 
 **Protocol:**
 
