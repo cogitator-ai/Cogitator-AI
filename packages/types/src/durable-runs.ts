@@ -8,6 +8,16 @@ import type { ToolResult } from './message';
 import type { QueuedRunMessage, RunHandle, StartOptions } from './run-control';
 import type { RunCheckpoint } from './runtime';
 
+/** An answer a run ordered with a `completionWindow` and waits for */
+export interface QueuedModelResponse {
+  /** The provider's id of the answer */
+  responseId: string;
+  /** The model it was ordered from, as the request named it */
+  model: string;
+  /** The model turn it answers, counted from 1 */
+  iteration: number;
+}
+
 /** A message queued on a durable run's handle, with the id the queue gave it */
 export type DurableQueuedMessage = QueuedRunMessage & { id?: string };
 
@@ -40,8 +50,8 @@ export interface DurableRunLease extends DurableRunHolder {
 
 /**
  * What happened in a durable run since its last checkpoint, in order: a tool call that started,
- * one that returned, the messages queued on its handle that it has not delivered yet, and one it
- * delivered
+ * one that returned, the messages queued on its handle that it has not delivered yet, one it
+ * delivered, and an answer it waits for in the provider's queue
  */
 export type DurableRunMark = (
   | { kind: 'started'; toolCallId: string }
@@ -68,6 +78,7 @@ export type DurableRunMark = (
       /** Tool calls charged */
       toolCalls: number;
     }
+  | ({ kind: 'queuedResponse' } & QueuedModelResponse)
 ) & {
   /**
    * Names the mark, so a mark a store kept twice (a write retried after its reply was lost) is

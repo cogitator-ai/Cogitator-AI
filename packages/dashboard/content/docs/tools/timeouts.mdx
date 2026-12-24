@@ -37,6 +37,8 @@ Every field is off unless set, so a run without `timeouts` behaves as before. `R
 
 `totalMs` is the run's deadline, as `timeout` is. The first one set wins, in this order: the run's `timeouts.totalMs`, the run's `timeout`, the agent's `timeouts.totalMs`, the agent's `timeout`, `limits.defaultTimeout` of the Cogitator, and 2 minutes. So a run's `timeout` still overrides what an agent says in `timeouts`.
 
+A run in a [completion window](/docs/core/completion-windows) has no default deadline, and its `stepMs` and `chunkMs` are off: it waits for hours on purpose. A `timeout` or `totalMs` of the run or its agent still holds.
+
 A paused run keeps its own `timeouts` in `checkpoint.toolExecution`, and `cog.resume()` uses them again unless its options set them. A kept `totalMs` gives the resumed run that deadline anew, unless the resume passes `timeouts.totalMs` or `timeout`.
 
 ## Model Calls

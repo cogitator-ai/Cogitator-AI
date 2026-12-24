@@ -90,6 +90,7 @@ interface RunOptions<TDeps = unknown> {
   threadId?: string;
   timeout?: number; // ms the whole run may take, RUN_TIMEOUT
   timeouts?: RunTimeouts; // deadlines of the stages, over the agent's field by field
+  completionWindow?: '2h' | '8h' | false; // model turns wait for a cheaper answer, over the agent's
   signal?: AbortSignal;
   stream?: boolean; // streams only together with onToken, onReasoning or a tool input callback
   onToken?: (token: string) => void;

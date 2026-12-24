@@ -43,15 +43,19 @@ export class LLMRetryPolicy {
     };
   }
 
-  /** Runs `call` until it succeeds, fails for good or runs out of retries. */
+  /**
+   * Runs `call` until it succeeds, fails for good or runs out of retries, each attempt within
+   * `requestTimeout` unless `untimed`
+   */
   async run<T>(
     model: string,
     signal: AbortSignal | undefined,
-    call: (signal: AbortSignal | undefined) => Promise<T>
+    call: (signal: AbortSignal | undefined) => Promise<T>,
+    untimed = false
   ): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.timed(model, signal, call);
+        return untimed ? await call(signal) : await this.timed(model, signal, call);
       } catch (error) {
         await this.beforeRetry(error, attempt, model, signal);
       }
@@ -125,11 +129,13 @@ export function retryLLMCall<T>(
  * An LLM backend that retries the calls of another one on retryable errors,
  * by `LLMRetryPolicy`. A stream is retried only before its first chunk: after
  * that the caller has already seen part of the answer, so the error is passed
- * on. With `requestTimeout`, a stream gets that long for each chunk.
+ * on. With `requestTimeout`, a stream gets that long for each chunk. A call that waits in the
+ * provider's queue (`ChatRequest.queued`) is not held to it: it is meant to take hours.
  */
 export class RetryingBackend implements LLMBackend {
   readonly provider: LLMBackendProvider;
   readonly complete?: LLMBackend['complete'];
+  readonly supportsCompletionWindow?: boolean;
   private readonly policy: LLMRetryPolicy;
 
   constructor(
@@ -138,6 +144,7 @@ export class RetryingBackend implements LLMBackend {
   ) {
     this.provider = inner.provider;
     this.policy = new LLMRetryPolicy(inner.provider, config);
+    if (inner.supportsCompletionWindow) this.supportsCompletionWindow = true;
     const complete = inner.complete?.bind(inner);
     if (complete) {
       this.complete = (request) =>
@@ -148,8 +155,11 @@ export class RetryingBackend implements LLMBackend {
   }
 
   chat(request: ChatRequest): Promise<ChatResponse> {
-    return this.policy.run(request.model, request.signal, (signal) =>
-      this.inner.chat(withSignal(request, signal))
+    return this.policy.run(
+      request.model,
+      request.signal,
+      (signal) => this.inner.chat(withSignal(request, signal)),
+      request.queued !== undefined
     );
   }
 
@@ -172,7 +182,7 @@ export class RetryingBackend implements LLMBackend {
   /** The inner stream, with `requestTimeout` for each chunk. */
   private async *timedStream(request: ChatRequest): AsyncGenerator<ChatStreamChunk> {
     const limit = this.policy.config.requestTimeout;
-    if (limit === undefined) {
+    if (limit === undefined || request.queued) {
       yield* this.inner.chatStream(request);
       return;
     }

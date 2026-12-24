@@ -57,6 +57,10 @@ export class LLMDebugWrapper implements LLMBackend {
     };
   }
 
+  get supportsCompletionWindow(): boolean {
+    return this.backend.supportsCompletionWindow === true;
+  }
+
   async chat(request: ChatRequest): Promise<ChatResponse> {
     if (!this.options.enabled) {
       return this.backend.chat(request);

@@ -95,6 +95,7 @@ export class Agent<TDeps = unknown> implements IAgent<TDeps> {
    * @param config.temperature - Sampling temperature (default: 0.7)
    * @param config.maxIterations - Maximum tool call iterations (default: 10)
    * @param config.timeout - Run timeout in milliseconds (default: 120000)
+   * @param config.completionWindow - Let model turns wait up to `2h` or `8h` for a cheaper answer
    */
   constructor(config: AgentConfig<TDeps>) {
     this.name = config.name;
@@ -211,6 +212,7 @@ export class Agent<TDeps = unknown> implements IAgent<TDeps> {
         ...(this.config.onIterationLimit && { onIterationLimit: this.config.onIterationLimit }),
         timeout: this.config.timeout,
         ...(this.config.timeouts && { timeouts: { ...this.config.timeouts } }),
+        ...(this.config.completionWindow && { completionWindow: this.config.completionWindow }),
         ...(this.config.todos !== undefined && { todos: this.config.todos }),
         ...(this.config.deferredTools && { deferredTools: [...this.config.deferredTools] }),
         ...(this.config.permissions && { permissions: copyPermissions(this.config.permissions) }),
@@ -286,6 +288,9 @@ export class Agent<TDeps = unknown> implements IAgent<TDeps> {
       }),
       timeout: snapshot.config.timeout,
       ...(snapshot.config.timeouts && { timeouts: { ...snapshot.config.timeouts } }),
+      ...(snapshot.config.completionWindow && {
+        completionWindow: snapshot.config.completionWindow,
+      }),
       ...(snapshot.config.todos !== undefined && { todos: snapshot.config.todos }),
       ...(snapshot.config.deferredTools && {
         deferredTools: [...snapshot.config.deferredTools],

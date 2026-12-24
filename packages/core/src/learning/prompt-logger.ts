@@ -46,6 +46,10 @@ export class PromptLogger implements LLMBackend {
     };
   }
 
+  get supportsCompletionWindow(): boolean {
+    return this.backend.supportsCompletionWindow === true;
+  }
+
   setContext(context: PromptLoggerContext): void {
     this.context = context;
   }

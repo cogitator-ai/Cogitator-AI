@@ -179,6 +179,7 @@ describe('agent wire format', () => {
       maxIterations: 7,
       onIterationLimit: 'stop',
       timeout: 600000,
+      completionWindow: '8h',
       timeouts: { stepMs: 30000, chunkMs: 5000, toolMs: 60000 },
       todos: true,
       deferredTools: ['cite'],

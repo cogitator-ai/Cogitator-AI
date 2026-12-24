@@ -62,6 +62,10 @@ export class MeteredBackend implements LLMBackend {
     private readonly onUsage: UsageListener
   ) {}
 
+  get supportsCompletionWindow(): boolean {
+    return this.inner.supportsCompletionWindow === true;
+  }
+
   async chat(request: ChatRequest): Promise<ChatResponse> {
     const response = await this.inner.chat(request);
     this.report(request.model, response.usage);
