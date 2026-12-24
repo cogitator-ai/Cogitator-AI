@@ -11,8 +11,8 @@ pnpm add @cogitator-ai/sandbox
 pnpm add dockerode       # For Docker sandbox
 pnpm add @extism/extism  # For WASM sandbox
 pnpm add e2b             # For E2BWorkspace (2.28.1 or later)
-pnpm add @daytona/sdk    # For DaytonaWorkspace
-pnpm add @vercel/sandbox # For VercelSandboxWorkspace
+pnpm add @daytona/sdk    # For DaytonaWorkspace (2.x, or 0.226 and later 0.x)
+pnpm add @vercel/sandbox # For VercelSandboxWorkspace (3.9 to 5.x)
 ```
 
 ## Quick Start
@@ -311,7 +311,9 @@ All three are `RemoteShellWorkspace` over a small driver (create or connect, rea
 - Reads copy at most one byte over `maxFileBytes` before they download, listings are sorted, cut at `limit` and narrowed by `glob` in the sandbox, and a command that prints more than `maxStreamBytes` (64 MiB) is stopped, because the SDKs keep whole outputs in memory
 - E2B and Vercel sandboxes get a `lifetime` (30 minutes) that the workspace pushes back while it is used
 
-`onDispose` picks what `dispose()` does with the sandbox: `destroy` (default for a created one), `stop` (Daytona and Vercel, the files survive) or `keep` (default for one given by id or name, `stop` for a named Vercel sandbox). The image needs `sh`, GNU coreutils, findutils and tar, and util-linux `setsid`, as the providers' default images have, and `start()` names what is missing. Without the SDK or the credentials the first operation fails with a `WorkspaceError` of code `UNAVAILABLE`. `e2b` needs 2.28.1 or later, and from 2.59 it needs Node.js 22.19 or later. A process that starts a session of its own (`setsid`) escapes the group kill and lives until the sandbox goes. `DaytonaWorkspace` passes `env` in a short-lived file of a private directory, so Daytona's record of the command line never holds the values.
+`onDispose` picks what `dispose()` does with the sandbox: `destroy` (default for a created one), `stop` (Daytona and Vercel, the files survive) or `keep` (default for one given by id or name, `stop` for a named Vercel sandbox). The image needs `sh`, GNU coreutils, findutils and tar, and util-linux `setsid`, as the providers' default images have, and `start()` names what is missing. Without the SDK or the credentials the first operation fails with a `WorkspaceError` of code `UNAVAILABLE`. `e2b` needs 2.28.1 or later, and from 2.59 it needs Node.js 22.19 or later, as `@vercel/sandbox` does from 4.0. `@daytona/sdk` 2.x needs Node.js 22.15. A process that starts a session of its own (`setsid`) escapes the group kill and lives until the sandbox goes. `DaytonaWorkspace` passes `env` in a short-lived file of a private directory, so Daytona's record of the command line never holds the values.
+
+`@daytona/sdk` 0.x and 2.x both work. 2.x connects only to Daytona's cloud, so for a server of your own (`apiUrl` or `DAYTONA_API_URL`) install `@daytona/sdk@0`: with 2.x the workspace refuses to start instead of sending your key to the cloud. `@vercel/sandbox` 5 has no runtimes, so there the deprecated `runtime` option (`node22`, `node24`, `node26`, `python3.13`) starts the Amazon Linux image Vercel names as its replacement, and any other value is refused with `UNSUPPORTED`.
 
 Bring another provider by implementing `RemoteShellDriver` and passing it to `new RemoteShellWorkspace({ driver })`. `shellQuote` and `shellCommand` build a safe shell line from an argv.
 

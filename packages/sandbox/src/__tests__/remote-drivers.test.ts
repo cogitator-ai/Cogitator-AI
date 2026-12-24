@@ -11,6 +11,8 @@ const fake = vi.hoisted(() => {
     exitCode: 0,
     lateOutput: undefined as (() => void) | undefined,
     hold: undefined as Promise<void> | undefined,
+    /** Major version of the provider's SDK the fake behaves like */
+    sdk: 0,
   };
   return {
     state,
@@ -21,6 +23,7 @@ const fake = vi.hoisted(() => {
       state.exitCode = 0;
       state.lateOutput = undefined;
       state.hold = undefined;
+      state.sdk = 0;
     },
     record(kind: string, ...args: unknown[]) {
       state.calls.push({ kind, args });
@@ -248,10 +251,7 @@ vi.mock('@daytona/sdk', () => {
       return Promise.resolve();
     },
   });
-  class Daytona {
-    constructor(config: unknown) {
-      fake.record('new Daytona', config);
-    }
+  class DaytonaV0 {
     create(params: unknown, options: unknown) {
       fake.record('daytona.create', params, options);
       return Promise.resolve(sandbox('dt-new', 'started'));
@@ -261,7 +261,27 @@ vi.mock('@daytona/sdk', () => {
       return Promise.resolve(sandbox(idOrName, 'stopped'));
     }
   }
-  return { Daytona, DaytonaNotFoundError };
+  class Daytona0 extends DaytonaV0 {
+    constructor(config: unknown) {
+      super();
+      fake.record('new Daytona', config);
+    }
+  }
+  class Daytona2 {
+    constructor(config: object) {
+      if ('apiUrl' in config) throw new Error("DaytonaConfig does not take 'apiUrl'");
+      fake.record('new Daytona', config);
+    }
+    get v0() {
+      return new DaytonaV0();
+    }
+  }
+  return {
+    get Daytona() {
+      return fake.state.sdk === 2 ? Daytona2 : Daytona0;
+    },
+    DaytonaNotFoundError,
+  };
 });
 
 vi.mock('@vercel/sandbox', () => {
@@ -323,16 +343,24 @@ vi.mock('@vercel/sandbox', () => {
       return Promise.resolve();
     },
   });
+  class Sandbox5 {
+    static create(params: unknown) {
+      fake.record('Sandbox.create', params);
+      return Promise.resolve(sandbox('vercel-new'));
+    }
+    static getOrCreate(params: { name: string }) {
+      fake.record('Sandbox.getOrCreate', params);
+      return Promise.resolve(sandbox(params.name));
+    }
+  }
+  class Sandbox4 extends Sandbox5 {
+    get runtime() {
+      return String(fake.state.sdk);
+    }
+  }
   return {
-    Sandbox: {
-      create: (params: unknown) => {
-        fake.record('Sandbox.create', params);
-        return Promise.resolve(sandbox('vercel-new'));
-      },
-      getOrCreate: (params: { name: string }) => {
-        fake.record('Sandbox.getOrCreate', params);
-        return Promise.resolve(sandbox(params.name));
-      },
+    get Sandbox() {
+      return fake.state.sdk === 4 ? Sandbox4 : Sandbox5;
     },
   };
 });
@@ -456,9 +484,10 @@ describe('E2BWorkspace', () => {
   });
 });
 
-describe('DaytonaWorkspace', () => {
+describe.each([0, 2])('DaytonaWorkspace on @daytona/sdk %i.x', (sdk) => {
   beforeEach(() => {
     fake.reset('/home/daytona');
+    fake.state.sdk = sdk;
     vi.stubEnv('DAYTONA_API_KEY', '');
     vi.stubEnv('DAYTONA_API_URL', '');
     vi.stubEnv('DAYTONA_TARGET', '');
@@ -477,8 +506,9 @@ describe('DaytonaWorkspace', () => {
     const workspace = new DaytonaWorkspace({ image: 'node:24', resources: { cpu: 2 } });
     const result = await workspace.exec('echo hi', { env: { A: "it's" } });
     expect(result).toMatchObject({ stdout: 'hi\n', exitCode: 3 });
-    expect(fake.callsOf('new Daytona')[0].args[0]).toEqual({ apiKey: 'dtn_test', target: 'eu' });
+    expect(fake.callsOf('new Daytona')[0].args[0]).toEqual({ apiKey: 'dtn_test' });
     expect(fake.callsOf('daytona.create')[0].args[0]).toEqual({
+      target: 'eu',
       image: 'node:24',
       resources: { cpu: 2 },
     });
@@ -551,9 +581,53 @@ describe('DaytonaWorkspace', () => {
   });
 });
 
+describe('DaytonaWorkspace and the API URL', () => {
+  beforeEach(() => {
+    fake.reset('/home/daytona');
+    vi.stubEnv('DAYTONA_API_KEY', 'dtn_test');
+    vi.stubEnv('DAYTONA_API_URL', '');
+    vi.stubEnv('DAYTONA_TARGET', '');
+  });
+
+  it('passes the URL of a server of your own to 0.x', async () => {
+    const workspace = new DaytonaWorkspace({ apiUrl: 'https://daytona.acme.dev/api' });
+    await workspace.start();
+    expect(fake.callsOf('new Daytona')[0].args[0]).toEqual({
+      apiKey: 'dtn_test',
+      apiUrl: 'https://daytona.acme.dev/api',
+    });
+    await workspace.dispose();
+  });
+
+  it.each(['https://daytona.acme.dev/api', 'daytona.acme.dev', 'http://app.daytona.io/api'])(
+    'does not send the key to the cloud when 2.x cannot use %s',
+    async (url) => {
+      fake.state.sdk = 2;
+      vi.stubEnv('DAYTONA_API_URL', url);
+      await expect(new DaytonaWorkspace().start()).rejects.toMatchObject({
+        code: 'UNAVAILABLE',
+        message: expect.stringContaining('@daytona/sdk@0'),
+      });
+      expect(fake.callsOf('new Daytona')).toHaveLength(0);
+    }
+  );
+
+  it.each(['https://app.daytona.io/api/', 'https://APP.daytona.io/api', 'https://api.daytona.com'])(
+    "takes %s on 2.x, an address of Daytona's cloud",
+    async (url) => {
+      fake.state.sdk = 2;
+      const workspace = new DaytonaWorkspace({ apiUrl: url });
+      await workspace.start();
+      expect(fake.callsOf('new Daytona')[0].args[0]).toEqual({ apiKey: 'dtn_test' });
+      await workspace.dispose();
+    }
+  );
+});
+
 describe('VercelSandboxWorkspace', () => {
   beforeEach(() => {
     fake.reset('/vercel/sandbox');
+    fake.state.sdk = 5;
     for (const name of [
       'VERCEL_OIDC_TOKEN',
       'VERCEL_TOKEN',
@@ -599,6 +673,33 @@ describe('VercelSandboxWorkspace', () => {
     expect(() => new VercelSandboxWorkspace({ image: 'a', runtime: 'node24' })).toThrow(
       /an image or a runtime/
     );
+  });
+
+  it.each([
+    [4, 'node24', { runtime: 'node24' }],
+    [4, 'node28', { runtime: 'node28' }],
+    [5, 'node22', { image: 'vercel/sandbox/node:al-22' }],
+    [5, 'node24', { image: 'vercel/sandbox/node:al-24' }],
+    [5, 'node26', { image: 'vercel/sandbox/node:al-26' }],
+    [5, 'python3.13', { image: 'vercel/sandbox/python:al-3.13.1' }],
+  ])('on @vercel/sandbox %i starts the runtime %s from %o', async (sdk, runtime, picked) => {
+    fake.state.sdk = sdk;
+    const workspace = new VercelSandboxWorkspace({ runtime });
+    await workspace.start();
+    expect(fake.callsOf('Sandbox.create')[0].args[0]).toEqual({
+      ...picked,
+      timeout: 30 * 60_000,
+      persistent: false,
+    });
+    await workspace.dispose();
+  });
+
+  it('refuses a runtime without a known image instead of starting the default one', async () => {
+    await expect(new VercelSandboxWorkspace({ runtime: 'node28' }).start()).rejects.toMatchObject({
+      code: 'UNSUPPORTED',
+      message: expect.stringContaining('pass image'),
+    });
+    expect(fake.callsOf('Sandbox.create')).toHaveLength(0);
   });
 
   it('reuses a sandbox by name with the token triple and stops it on dispose', async () => {

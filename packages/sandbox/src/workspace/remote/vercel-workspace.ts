@@ -20,6 +20,13 @@ import { RemoteShellWorkspace, type RemoteWorkspaceOptions } from './remote-shel
 
 const PROVIDER = 'Vercel Sandbox';
 const DEFAULT_LIFETIME = 30 * 60_000;
+/** The images Vercel names as the replacement of each runtime, on the same Amazon Linux. */
+const RUNTIME_IMAGES = new Map([
+  ['node22', 'vercel/sandbox/node:al-22'],
+  ['node24', 'vercel/sandbox/node:al-24'],
+  ['node26', 'vercel/sandbox/node:al-26'],
+  ['python3.13', 'vercel/sandbox/python:al-3.13.1'],
+]);
 
 export interface VercelSandboxWorkspaceOptions extends RemoteWorkspaceOptions {
   /**
@@ -41,7 +48,8 @@ export interface VercelSandboxWorkspaceOptions extends RemoteWorkspaceOptions {
    */
   image?: string;
   /**
-   * Legacy runtime of a created sandbox, e.g. `node24`
+   * Legacy runtime of a created sandbox: `node22`, `node24`, `node26` or `python3.13`.
+   * `@vercel/sandbox` 5 has no runtimes, so there it picks the image that replaced the runtime
    *
    * @deprecated Use `image`, as `@vercel/sandbox` does
    */
@@ -119,9 +127,28 @@ interface VercelSandbox {
 /** The part of the `@vercel/sandbox` package the workspace uses. */
 export interface VercelSandboxModule {
   Sandbox: {
+    readonly prototype: object;
     create(params?: VercelCreateParams): Promise<VercelSandbox>;
     getOrCreate(params?: VercelCreateParams & { resume?: boolean }): Promise<VercelSandbox>;
   };
+}
+
+/** What picks the environment of a created sandbox. `@vercel/sandbox` ignores `runtime` since 5. */
+function environment(
+  sdk: VercelSandboxModule,
+  { image, runtime }: VercelSandboxWorkspaceOptions
+): Pick<VercelCreateParams, 'image' | 'runtime'> {
+  if (image !== undefined) return { image };
+  if (runtime === undefined) return {};
+  if ('runtime' in sdk.Sandbox.prototype) return { runtime };
+  const replacement = RUNTIME_IMAGES.get(runtime);
+  if (replacement === undefined) {
+    throw new WorkspaceError(
+      'UNSUPPORTED',
+      `@vercel/sandbox 5 has no runtimes and no image is known to replace ${JSON.stringify(runtime)}: pass image instead`
+    );
+  }
+  return { image: replacement };
 }
 
 async function loadVercel(): Promise<VercelSandboxModule> {
@@ -166,8 +193,7 @@ class VercelDriver implements RemoteShellDriver {
     const params: VercelCreateParams = {
       ...credentials,
       ...(o.name !== undefined && { name: o.name }),
-      ...(o.image !== undefined && { image: o.image }),
-      ...(o.runtime !== undefined && { runtime: o.runtime }),
+      ...environment(sdk, o),
       timeout: lifetime,
       ...(o.ports && { ports: o.ports }),
       ...(o.vcpus !== undefined && { resources: { vcpus: o.vcpus } }),
