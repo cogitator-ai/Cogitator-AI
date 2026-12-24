@@ -1,5 +1,5 @@
 import Router from '@koa/router';
-import type { Context } from 'koa';
+import type { Context, Middleware } from 'koa';
 import type { CogitatorState, ThreadResponse } from '../types.js';
 import { assertThreadAccess, ensureThreadAccess } from '@cogitator-ai/core';
 import { countMessageTokens } from '@cogitator-ai/memory';
@@ -23,10 +23,10 @@ async function threadRefused(ctx: Context, threadId: string): Promise<boolean> {
   return refusal !== undefined;
 }
 
-export function createThreadRoutes(): Router<CogitatorState> {
+export function createThreadRoutes(...guards: Middleware[]): Router<CogitatorState> {
   const router = new Router<CogitatorState>();
 
-  router.get('/threads/:id', async (ctx) => {
+  router.get('/threads/:id', ...guards, async (ctx) => {
     const memory = await ctx.state.cogitator.runtime.getMemory();
     if (!memory) {
       respondMemoryUnavailable(ctx);
@@ -52,7 +52,7 @@ export function createThreadRoutes(): Router<CogitatorState> {
     }
   });
 
-  router.post('/threads/:id/messages', async (ctx) => {
+  router.post('/threads/:id/messages', ...guards, async (ctx) => {
     const memory = await ctx.state.cogitator.runtime.getMemory();
     if (!memory) {
       respondMemoryUnavailable(ctx);
@@ -93,7 +93,7 @@ export function createThreadRoutes(): Router<CogitatorState> {
     }
   });
 
-  router.delete('/threads/:id', async (ctx) => {
+  router.delete('/threads/:id', ...guards, async (ctx) => {
     const memory = await ctx.state.cogitator.runtime.getMemory();
     if (!memory) {
       respondMemoryUnavailable(ctx);

@@ -75,10 +75,11 @@ export function createTriggerRoutes(
 /** Experimental. `GET /inbox` and `PATCH /inbox/:id`, behind the router's auth */
 export function createInboxRoutes(
   host: TriggersHost,
-  anonymous?: AnonymousPolicy
+  anonymous?: AnonymousPolicy,
+  ...guards: Middleware[]
 ): Router<CogitatorState> {
   const router = new Router<CogitatorState>();
-  router.get('/inbox', async (ctx) => {
+  router.get('/inbox', ...guards, async (ctx) => {
     try {
       const query = Object.fromEntries(
         Object.entries(ctx.query).map(([key, value]) => [
@@ -91,7 +92,7 @@ export function createInboxRoutes(
       respondWithError(ctx, error, 'Inbox error');
     }
   });
-  router.patch('/inbox/:id', async (ctx) => {
+  router.patch('/inbox/:id', ...guards, async (ctx) => {
     try {
       send(
         ctx,

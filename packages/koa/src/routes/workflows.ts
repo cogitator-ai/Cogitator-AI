@@ -1,5 +1,5 @@
 import Router from '@koa/router';
-import type { ParameterizedContext } from 'koa';
+import type { ParameterizedContext, Middleware } from 'koa';
 import type {
   CheckpointStore,
   WorkflowExecuteOptions,
@@ -203,10 +203,10 @@ async function stream(ctx: WorkflowContext, start: WorkflowStart) {
   }
 }
 
-export function createWorkflowRoutes(): Router<CogitatorState> {
+export function createWorkflowRoutes(...guards: Middleware[]): Router<CogitatorState> {
   const router = new Router<CogitatorState>();
 
-  router.get('/workflows', (ctx) => {
+  router.get('/workflows', ...guards, (ctx) => {
     const { workflows } = ctx.state.cogitator;
     const workflowList = Object.entries(workflows).map(([name, workflow]) => ({
       name,
@@ -218,22 +218,22 @@ export function createWorkflowRoutes(): Router<CogitatorState> {
     ctx.body = response;
   });
 
-  router.post('/workflows/:name/run', async (ctx) => {
+  router.post('/workflows/:name/run', ...guards, async (ctx) => {
     const start = admitRun(ctx);
     if (start) await respond(ctx, start, 'Workflow run error');
   });
 
-  router.post('/workflows/:name/stream', async (ctx) => {
+  router.post('/workflows/:name/stream', ...guards, async (ctx) => {
     const start = admitRun(ctx);
     if (start) await stream(ctx, start);
   });
 
-  router.post('/workflows/:name/resume', async (ctx) => {
+  router.post('/workflows/:name/resume', ...guards, async (ctx) => {
     const start = await admitResume(ctx);
     if (start) await respond(ctx, start, 'Workflow resume error');
   });
 
-  router.post('/workflows/:name/resume/stream', async (ctx) => {
+  router.post('/workflows/:name/resume/stream', ...guards, async (ctx) => {
     const start = await admitResume(ctx);
     if (start) await stream(ctx, start);
   });
