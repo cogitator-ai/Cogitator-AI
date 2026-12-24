@@ -1,4 +1,5 @@
 import Router from '@koa/router';
+import type { Middleware } from 'koa';
 import type { CogitatorState } from '../types.js';
 import {
   generateOpenAPISpec,
@@ -13,7 +14,10 @@ function mountPath(requestPath: string, route: '/openapi.json' | '/docs'): strin
   return prefix || '/';
 }
 
-export function createSwaggerRoutes(config?: SwaggerConfig): Router<CogitatorState> {
+export function createSwaggerRoutes(
+  config?: SwaggerConfig,
+  ...guards: Middleware[]
+): Router<CogitatorState> {
   const router = new Router<CogitatorState>();
 
   function getSpec(
@@ -35,13 +39,13 @@ export function createSwaggerRoutes(config?: SwaggerConfig): Router<CogitatorSta
     });
   }
 
-  router.get('/openapi.json', (ctx) => {
+  router.get('/openapi.json', ...guards, (ctx) => {
     const spec = getSpec(ctx.state.cogitator, mountPath(ctx.path, '/openapi.json'));
     ctx.type = 'application/json';
     ctx.body = spec;
   });
 
-  router.get('/docs', (ctx) => {
+  router.get('/docs', ...guards, (ctx) => {
     const spec = getSpec(ctx.state.cogitator, mountPath(ctx.path, '/docs'));
     ctx.type = 'text/html';
     ctx.body = generateSwaggerHTML(spec);

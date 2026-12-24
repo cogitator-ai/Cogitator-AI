@@ -1,4 +1,5 @@
 import Router from '@koa/router';
+import type { Middleware } from 'koa';
 import type { CogitatorState, SwarmListResponse, BlackboardResponse } from '../types.js';
 import { KoaStreamWriter, setupSSEHeaders } from '../streaming/index.js';
 import {
@@ -22,10 +23,10 @@ import {
 import { getRequestBody, onClientDisconnect, refuseThread } from '../utils/request.js';
 import { serializeSwarmUsage, toSwarmRunResponse } from '../utils/results.js';
 
-export function createSwarmRoutes(): Router<CogitatorState> {
+export function createSwarmRoutes(...guards: Middleware[]): Router<CogitatorState> {
   const router = new Router<CogitatorState>();
 
-  router.get('/swarms', (ctx) => {
+  router.get('/swarms', ...guards, (ctx) => {
     const { swarms } = ctx.state.cogitator;
     const swarmList = Object.entries(swarms).map(([name, config]) => {
       const agents = swarmAgentNames(config);
@@ -41,7 +42,7 @@ export function createSwarmRoutes(): Router<CogitatorState> {
     ctx.body = response;
   });
 
-  router.post('/swarms/:name/run', async (ctx) => {
+  router.post('/swarms/:name/run', ...guards, async (ctx) => {
     const { swarms, runtime } = ctx.state.cogitator;
     const { name } = ctx.params;
     const swarmConfig = getOwn(swarms, name);
@@ -98,7 +99,7 @@ export function createSwarmRoutes(): Router<CogitatorState> {
     }
   });
 
-  router.post('/swarms/:name/stream', async (ctx) => {
+  router.post('/swarms/:name/stream', ...guards, async (ctx) => {
     const { swarms, runtime } = ctx.state.cogitator;
     const { name } = ctx.params;
     const swarmConfig = getOwn(swarms, name);
@@ -194,7 +195,7 @@ export function createSwarmRoutes(): Router<CogitatorState> {
     }
   });
 
-  router.get('/swarms/:name/blackboard', (ctx) => {
+  router.get('/swarms/:name/blackboard', ...guards, (ctx) => {
     const { swarms } = ctx.state.cogitator;
     const { name } = ctx.params;
     const swarmConfig = getOwn(swarms, name);

@@ -18,6 +18,7 @@ import {
   createInboxRoutes,
 } from './routes/index.js';
 import { createSwaggerRoutes } from './swagger/index.js';
+import { chain, oncePerRequest } from './middleware/guards.js';
 import { forRoutes, routeUnmatched } from './middleware/unmatched.js';
 
 /**
@@ -35,35 +36,40 @@ export function cogitatorApp(opts: CogitatorAppOptions): Router<CogitatorState> 
   const anonymous = createAnonymousMiddleware(opts.anonymous);
 
   if (opts.triggers) router.use(createTriggerRoutes(opts.triggers, errorHandler).routes());
-  router.use(forRoutes(errorHandler));
-  router.use(forRoutes(createBodyParser({ limit: opts.bodyLimit })));
-  router.use(forRoutes(context));
-  for (const middleware of authenticate) router.use(forRoutes(middleware));
 
-  const publicRouters = [createHealthRoutes()];
+  const guard = oncePerRequest(
+    chain([errorHandler, createBodyParser({ limit: opts.bodyLimit }), context, ...authenticate])
+  );
+  const admit = oncePerRequest(anonymous);
+  router.use(forRoutes(guard));
+
+  const publicRouters = [createHealthRoutes(guard)];
   if (opts.enableSwagger) {
     publicRouters.push(
-      createSwaggerRoutes({
-        ...opts.swagger,
-        auth: opts.swagger?.auth ?? Boolean(opts.auth),
-        ...(opts.limits && { limits: opts.limits }),
-        ...(opts.resumableStreams && { resumableStreams: true }),
-        ...(opts.triggers && { triggers: true }),
-      })
+      createSwaggerRoutes(
+        {
+          ...opts.swagger,
+          auth: opts.swagger?.auth ?? Boolean(opts.auth),
+          ...(opts.limits && { limits: opts.limits }),
+          ...(opts.resumableStreams && { resumableStreams: true }),
+          ...(opts.triggers && { triggers: true }),
+        },
+        guard
+      )
     );
   }
 
   const apiRouters = [
-    createAgentRoutes(),
-    createThreadRoutes(),
-    createToolRoutes(),
-    createWorkflowRoutes(),
-    createSwarmRoutes(),
-    ...(opts.triggers ? [createInboxRoutes(opts.triggers, opts.anonymous)] : []),
+    createAgentRoutes(guard, admit),
+    createThreadRoutes(guard, admit),
+    createToolRoutes(guard, admit),
+    createWorkflowRoutes(guard, admit),
+    createSwarmRoutes(guard, admit),
+    ...(opts.triggers ? [createInboxRoutes(opts.triggers, opts.anonymous, guard, admit)] : []),
   ];
 
   for (const sub of publicRouters) router.use(sub.routes());
-  router.use(forRoutes(anonymous));
+  router.use(forRoutes(admit));
   for (const sub of apiRouters) router.use(sub.routes());
 
   routeUnmatched(router, [errorHandler, context, ...authenticate, anonymous]);

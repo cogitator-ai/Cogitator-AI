@@ -1,5 +1,5 @@
 import Router from '@koa/router';
-import type { ParameterizedContext } from 'koa';
+import type { ParameterizedContext, Middleware } from 'koa';
 import type { RunResult } from '@cogitator-ai/types';
 import type { AuthContext, CogitatorState, AgentListResponse } from '../types.js';
 import { KoaStreamWriter, setupSSEHeaders } from '../streaming/index.js';
@@ -113,10 +113,10 @@ async function streamAgent(
   }
 }
 
-export function createAgentRoutes(): Router<CogitatorState> {
+export function createAgentRoutes(...guards: Middleware[]): Router<CogitatorState> {
   const router = new Router<CogitatorState>();
 
-  router.delete('/agents/:name/stream/:streamId', async (ctx) => {
+  router.delete('/agents/:name/stream/:streamId', ...guards, async (ctx) => {
     const { agents, resumableStreams: streams } = ctx.state.cogitator;
     const { name, streamId } = ctx.params;
     if (!streams) {
@@ -132,7 +132,7 @@ export function createAgentRoutes(): Router<CogitatorState> {
     else sendError(ctx, cancelled.error);
   });
 
-  router.get('/agents', (ctx) => {
+  router.get('/agents', ...guards, (ctx) => {
     const { agents } = ctx.state.cogitator;
     const agentList = Object.entries(agents).map(([name, agent]) => ({
       name,
@@ -144,7 +144,7 @@ export function createAgentRoutes(): Router<CogitatorState> {
     ctx.body = response;
   });
 
-  router.post('/agents/:name/run', async (ctx) => {
+  router.post('/agents/:name/run', ...guards, async (ctx) => {
     const { agents, runtime } = ctx.state.cogitator;
     const { name } = ctx.params;
     const agent = getOwn(agents, name);
@@ -186,7 +186,7 @@ export function createAgentRoutes(): Router<CogitatorState> {
     }
   });
 
-  router.post('/agents/:name/resume', async (ctx) => {
+  router.post('/agents/:name/resume', ...guards, async (ctx) => {
     const { agents, runtime } = ctx.state.cogitator;
     const { name } = ctx.params;
     const agent = getOwn(agents, name);
@@ -229,7 +229,7 @@ export function createAgentRoutes(): Router<CogitatorState> {
     }
   });
 
-  router.post('/agents/:name/stream', async (ctx) => {
+  router.post('/agents/:name/stream', ...guards, async (ctx) => {
     const { agents, runtime } = ctx.state.cogitator;
     const { name } = ctx.params;
     const agent = getOwn(agents, name);
@@ -268,7 +268,7 @@ export function createAgentRoutes(): Router<CogitatorState> {
     );
   });
 
-  router.post('/agents/:name/resume/stream', async (ctx) => {
+  router.post('/agents/:name/resume/stream', ...guards, async (ctx) => {
     const { agents, runtime } = ctx.state.cogitator;
     const { name } = ctx.params;
     const agent = getOwn(agents, name);
@@ -307,7 +307,7 @@ export function createAgentRoutes(): Router<CogitatorState> {
     );
   });
 
-  router.post('/agents/:name/agui', async (ctx) => {
+  router.post('/agents/:name/agui', ...guards, async (ctx) => {
     const { agents, runtime } = ctx.state.cogitator;
     const { name } = ctx.params;
     const agent = getOwn(agents, name);

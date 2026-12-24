@@ -1,10 +1,11 @@
 import Router from '@koa/router';
+import type { Middleware } from 'koa';
 import type { CogitatorState, ToolListResponse } from '../types.js';
 
-export function createToolRoutes(): Router<CogitatorState> {
+export function createToolRoutes(...guards: Middleware[]): Router<CogitatorState> {
   const router = new Router<CogitatorState>();
 
-  router.get('/tools', (ctx) => {
+  router.get('/tools', ...guards, (ctx) => {
     const { agents } = ctx.state.cogitator;
     const tools = new Map<string, ToolListResponse['tools'][number]>();
 

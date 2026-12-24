@@ -3,6 +3,7 @@ import type { RouterContext } from '@koa/router';
 import type { Context, Middleware, Next } from 'koa';
 import type { CogitatorState } from '../types.js';
 import { notFound } from '../utils/errors.js';
+import { chain } from './guards.js';
 
 /** The name of the route that answers what no other route of the router serves */
 const UNMATCHED_ROUTE = 'cogitator:unmatched';
@@ -49,15 +50,6 @@ function unanswered(ctx: Context): boolean {
   return ctx.respond !== false && !ctx.headerSent && ctx.status === 404 && ctx.body == null;
 }
 
-async function runChain(chain: readonly Middleware[], ctx: Context, last: () => void) {
-  const dispatch = async (at: number): Promise<void> => {
-    const middleware = chain[at];
-    if (middleware) await middleware(ctx, () => dispatch(at + 1));
-    else last();
-  };
-  await dispatch(0);
-}
-
 /**
  * Registers the last route of the router, the one for the requests no other route serves. It
  * lets the middleware downstream of the router answer them first. What is left unanswered goes
@@ -72,6 +64,7 @@ export function routeUnmatched(
   router: Router<CogitatorState>,
   guards: readonly Middleware[]
 ): void {
+  const guard = chain(guards);
   const answer = async (ctx: Context, next: Next) => {
     const allowed = ctx.method === 'OPTIONS' ? allowedMethods(ctx) : [];
     if (allowed.length > 0) {
@@ -81,7 +74,7 @@ export function routeUnmatched(
     }
     await next();
     if (!unanswered(ctx)) return;
-    await runChain(guards, ctx, () => notFound(ctx, 'Not found'));
+    await guard(ctx, async () => notFound(ctx, 'Not found'));
   };
 
   for (const [at, path] of ANY_PATH.entries()) {
