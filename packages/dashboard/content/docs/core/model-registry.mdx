@@ -176,6 +176,44 @@ const largeContext = listModels({
 | `maxPricePerMillion` | `number`  | Max average price per million tokens    |
 | `excludeDeprecated`  | `boolean` | Exclude deprecated models               |
 
+### ModelInfo and Deprecation Dates
+
+Each entry returned by `getModel()` and `listModels()` is a `ModelInfo` object:
+
+```typescript
+interface ModelInfo {
+  id: string;
+  provider: string;
+  catalogId?: string;
+  displayName: string;
+  pricing: ModelPricing;
+  contextWindow: number;
+  maxOutputTokens?: number;
+  capabilities?: ModelCapabilities;
+  deprecated?: boolean;
+  deprecationDate?: string; // 'YYYY-MM-DD'
+  priceUnknown?: boolean;
+  aliases?: string[];
+  kind?: 'chat' | 'decision';
+}
+```
+
+When LiteLLM (`deprecation_date`) or OpenRouter (`expiration_date`) lists a valid `YYYY-MM-DD` retirement date, `deprecationDate` carries it through even while the model is still active (`deprecated` only becomes `true` once the date has passed). You can use it to spot models retiring in the next 90 days:
+
+```typescript
+import { listModels } from '@cogitator-ai/models';
+
+const today = new Date().toISOString().slice(0, 10);
+const in90Days = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+const retiringSoon = listModels({ excludeDeprecated: true }).filter(
+  (model) =>
+    model.deprecationDate !== undefined &&
+    model.deprecationDate >= today &&
+    model.deprecationDate <= in90Days
+);
+```
+
 ## Built-in Providers
 
 The registry includes provider entries (`BUILTIN_PROVIDERS`) for 16 providers:

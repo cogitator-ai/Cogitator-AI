@@ -241,6 +241,7 @@ interface ModelInfo {
   maxOutputTokens?: number;
   capabilities?: ModelCapabilities;
   deprecated?: boolean;
+  deprecationDate?: string; // the day the provider retires the model, 'YYYY-MM-DD'
   aliases?: string[];
   kind?: 'chat' | 'decision'; // decision models answer typed questions through cog.decide()
 }
@@ -583,6 +584,22 @@ const cheapTool = selectBestModel({
   needsTools: true,
   maxCost: 2.0,
 });
+```
+
+### Models Retiring Soon
+
+```typescript
+import { listModels } from '@cogitator-ai/models';
+
+const today = new Date().toISOString().slice(0, 10);
+const in90Days = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+const retiringSoon = listModels({ excludeDeprecated: true }).filter(
+  (model) =>
+    model.deprecationDate !== undefined &&
+    model.deprecationDate >= today &&
+    model.deprecationDate <= in90Days
+);
 ```
 
 ### Provider Dashboard
