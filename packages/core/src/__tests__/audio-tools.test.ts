@@ -183,6 +183,111 @@ describe('audio tools', () => {
       expect(formData.get('model')).toBe('gpt-4o-transcribe');
     });
 
+    describe('word timestamps', () => {
+      const audio = { data: Buffer.from('fake audio').toString('base64'), format: 'mp3' as const };
+      const requestBody = () => vi.mocked(fetch).mock.calls[0][1]?.body as FormData;
+
+      afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+      });
+
+      function answer(body: unknown, ok = true) {
+        vi.stubGlobal(
+          'fetch',
+          vi.fn().mockResolvedValue({
+            ok,
+            statusText: 'Not Found',
+            json: () => Promise.resolve(body),
+          })
+        );
+      }
+
+      it.each([
+        ['the agent', {}, { model: 'gpt-transcribe' as const }],
+        ['the config', { defaultModel: 'gpt-4o-transcribe' as const }, {}],
+      ])('refuses a model without them set by %s before any request', async (_by, config, args) => {
+        answer({ text: 'Hello' });
+        const tool = createTranscribeAudioTool({
+          fetch: viaGlobalFetch,
+          apiKey: 'test-key',
+          ...config,
+        });
+
+        await expect(
+          tool.execute(
+            { audio: 'https://example.com/a.mp3', timestamps: true, ...args },
+            mockContext
+          )
+        ).rejects.toThrow(/transcribe returns no word timestamps.*baseUrl.*DeepgramSTT/);
+        expect(fetch).not.toHaveBeenCalled();
+      });
+
+      it('takes them from another server with the same API', async () => {
+        vi.stubEnv('OPENAI_API_KEY', 'openai-key');
+        const words = [{ word: 'Hello', start: 0, end: 0.4 }];
+        answer({ text: 'Hello', language: 'English', duration: 0.5, words });
+        const tool = createTranscribeAudioTool({
+          fetch: viaGlobalFetch,
+          apiKey: 'groq-key',
+          baseUrl: 'https://api.groq.com/openai/v1/',
+          defaultModel: 'whisper-large-v3',
+        });
+
+        const result = await tool.execute({ audio, timestamps: true, language: 'en' }, mockContext);
+
+        expect(fetch).toHaveBeenCalledWith(
+          'https://api.groq.com/openai/v1/audio/transcriptions',
+          expect.objectContaining({ headers: { Authorization: 'Bearer groq-key' } })
+        );
+        expect(requestBody().get('model')).toBe('whisper-large-v3');
+        expect(requestBody().get('language')).toBe('en');
+        expect(requestBody().get('response_format')).toBe('verbose_json');
+        expect(requestBody().get('timestamp_granularities[]')).toBe('word');
+        expect(result).toEqual({ text: 'Hello', language: 'English', duration: 0.5, words });
+      });
+
+      it('does not offer the models of OpenAI for another server', () => {
+        const offered = (baseUrl?: string) =>
+          createTranscribeAudioTool({ baseUrl }).toJSON().parameters.properties;
+
+        expect(offered()).toHaveProperty('model');
+        expect(offered('http://localhost:8000/v1')).not.toHaveProperty('model');
+      });
+
+      it('does not send the key of OpenAI to another server', async () => {
+        vi.stubEnv('OPENAI_API_KEY', 'openai-key');
+        answer({ text: 'Hello' });
+        const tool = createTranscribeAudioTool({
+          fetch: viaGlobalFetch,
+          baseUrl: 'http://localhost:8000/v1',
+          defaultModel: 'whisper-large-v3',
+        });
+
+        await tool.execute({ audio }, mockContext);
+
+        expect(vi.mocked(fetch).mock.calls[0][1]?.headers).toEqual({});
+      });
+
+      it.each([
+        ['2027-02-25', {}, /^Transcription failed: The model does not exist$/],
+        ['2027-02-26', {}, /does not exist\. OpenAI set 2027-02-26.*whisper-1.*DeepgramSTT/],
+        [
+          '2027-02-26',
+          { model: 'gpt-4o-transcribe' as const, timestamps: false },
+          /does not exist\. OpenAI set 2027-02-26.*gpt-4o-transcribe.*Use gpt-transcribe/,
+        ],
+      ])('explains on %s why a model that was turned off fails', async (day, args, message) => {
+        vi.useFakeTimers({ now: new Date(`${day}T12:00:00Z`), toFake: ['Date'] });
+        answer({ error: { message: 'The model does not exist' } }, false);
+        const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch, apiKey: 'test-key' });
+
+        await expect(
+          tool.execute({ audio, timestamps: true, ...args }, mockContext)
+        ).rejects.toThrow(message);
+      });
+    });
+
     it('should throw error when API key is missing', async () => {
       const originalEnv = process.env.OPENAI_API_KEY;
       delete process.env.OPENAI_API_KEY;
