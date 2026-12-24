@@ -35,6 +35,8 @@ const result = await cog.run(agent, {
 
 Results reach the model in the order of the calls either way, whichever finished first.
 
+The calls of a step all return before the model goes on. For a tool that takes minutes, see [Background Calls](/docs/tools/background-calls).
+
 ## Safe Calls
 
 `isConcurrencySafe` says whether a call may run beside other safe calls of its step:

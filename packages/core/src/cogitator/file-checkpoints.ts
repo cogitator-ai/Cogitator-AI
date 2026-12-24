@@ -103,13 +103,17 @@ export interface CheckpointAtPoint {
 }
 
 function isUserMessage(entry: MemoryEntry): boolean {
-  return (entry.type ?? 'message') === 'message' && entry.message.role === 'user';
+  return (
+    (entry.type ?? 'message') === 'message' &&
+    entry.message.role === 'user' &&
+    !entry.message.lateResult
+  );
 }
 
 /** Whether an entry tells of work that may have changed files: a model turn or a tool result */
 function mayChangeFiles(entry: MemoryEntry): boolean {
   const type = entry.type ?? 'message';
-  if (type === 'tool_result') return true;
+  if (type === 'tool_result' || entry.message.lateResult) return true;
   return (
     type === 'message' && (entry.message.role === 'assistant' || entry.message.role === 'tool')
   );

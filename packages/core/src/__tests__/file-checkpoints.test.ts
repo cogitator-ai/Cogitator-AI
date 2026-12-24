@@ -578,6 +578,18 @@ describe('checkpointAt', () => {
     expect(checkpointAt(branch, 0)).toMatchObject({ entryId: 'u1', exact: true });
   });
 
+  it('takes the result of a background call for work, not for a user message', () => {
+    const late: MemoryEntry = {
+      ...entry('l1', 'user'),
+      message: { role: 'user', content: 'r', lateResult: { callId: 'c1', name: 'build' } },
+    };
+    const branch = [entry('u1', 'user', 's1'), entry('a1', 'assistant'), late];
+    expect(checkpointAt([...branch, entry('u2', 'user', 's2')], 1)).toMatchObject({
+      entryId: 'u1',
+      exact: false,
+    });
+  });
+
   it('falls back to an earlier checkpoint, and to none', () => {
     const branch = [
       entry('u1', 'user', 's1'),

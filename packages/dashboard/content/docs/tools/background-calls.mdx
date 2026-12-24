@@ -1,0 +1,100 @@
+---
+title: Background Calls
+description: Let slow tools go on in the background while the model works, and give it each result once the tool returned.
+---
+
+## Overview
+
+A run waits for every tool call of a step before it asks the model again. For a build, a test suite or a report another system makes, that is time the model could spend on something else. A tool with `background: true` leaves its step as soon as it may run: the model reads that the call goes on, works further, and gets the result once the tool returned.
+
+```typescript
+import { Agent, Cogitator, tool } from '@cogitator-ai/core';
+import { z } from 'zod';
+
+const runTests = tool({
+  name: 'run_tests',
+  description: 'Runs the test suite of a package. Takes a few minutes',
+  parameters: z.object({ package: z.string() }),
+  background: true,
+  execute: async (args, { signal }) => suite.run(args.package, { signal }),
+});
+
+const agent = new Agent({
+  name: 'reviewer',
+  model: 'anthropic/claude-opus-5-6',
+  instructions: 'Start the tests, review the change while they run, then report both.',
+  tools: [runTests, readFile],
+  timeouts: { totalMs: 900_000 },
+});
+```
+
+It works with every model. Claude models that take late tool results get them in the API's own form, all others read them as a message, see [What the Model Reads](#what-the-model-reads).
+
+A background call does not extend the run. `timeouts.totalMs` is 2 minutes unless you set it, so raise it for tools that take longer, see [Stage Timeouts](/docs/tools/timeouts#the-whole-run).
+
+## Which Calls Leave Their Step
+
+| `background`           | A call                                                                                  |
+| ---------------------- | --------------------------------------------------------------------------------------- |
+| left out, or `false`   | holds its step until it returned                                                        |
+| `true`                 | goes on in the background at once                                                       |
+| `{ afterMs: 5_000 }`   | goes on in the background when it takes longer than 5 seconds                           |
+| a function of the call | decides by the arguments, as the tool's schema reads them, and returns one of the above |
+
+`afterMs` suits a tool that is usually fast. A call that returns within the time is a normal one, and the model never learns that it could have been different:
+
+```typescript
+const runCommand = tool({
+  name: 'run_command',
+  description: 'Runs a shell command',
+  parameters: z.object({ command: z.string(), watch: z.boolean().default(false) }),
+  background: ({ watch }) => watch || { afterMs: 10_000 },
+  execute: async ({ command }, { signal }) => shell.run(command, { signal }),
+});
+```
+
+- Approvals, permissions and `PreToolUse` hooks decide a call before it leaves, as for any call. What a middleware or a hook does after the tool, it does once the tool returned
+- A run has at most 20 calls in the background (`MAX_BACKGROUND_CALLS`). A call past that holds its step
+- A call that left keeps its [lock keys](/docs/tools/concurrency#lock-keys) until its tool is done, so nothing else writes the same file meanwhile. A background call that has to wait for a key waits in the background too
+- `onToolResult`, the `tool-result` event of a stream and the call's span come once, when the tool returned
+
+## Waiting and Stopping
+
+An agent with such a tool gets two more tools:
+
+| Tool        | What it does                                                                                                |
+| ----------- | ----------------------------------------------------------------------------------------------------------- |
+| `wait`      | Ends when a result arrives, when the user sends a message, or after `timeout_seconds`                       |
+| `task_stop` | Stops a call by its id: the tool's `context.signal` aborts, and the model reads that its outcome is unknown |
+
+With [background subagents](/docs/core/subagents#background-subagents) there is one `task_stop` for both. A tool of your own named `wait` or `task_stop` stays as it is, and the run does not add another.
+
+The model does not have to call `wait`. A run that would stop waits for its calls first and gives the model their results, so an answer written too early is followed by one that knows them.
+
+## What the Model Reads
+
+The step gets an answer at once, `Call call_1 is still running in the background`. The result comes before the next model call after the tool returned.
+
+Claude Opus 4.8 and the Claude 5 models (Haiku from 5.5) know both forms, through the Anthropic API: a `tool_result` with `status: "running"`, and later one more `tool_result` for the same call, with the `wait` tool in its built-in version. Every other model, and Claude on Bedrock, reads the result as a user message with a notice around it:
+
+```
+<task-notification>
+This is an automated notice about a tool call, not a message from the user. ...
+The background call call_1 of "run_tests" completed.
+Result:
+{"passed":412,"failed":0}
+</task-notification>
+```
+
+In memory the result is that message with a `lateResult` mark (`{ callId, name, failed? }`), so a thread can change models halfway. Memory, compaction and the permission classifier take it for what a tool said, never for the user's words, and `lateContentOf(message)` reads the result without the notice.
+
+## When a Run Ends
+
+| The run                         | Its background calls                                                                             |
+| ------------------------------- | ------------------------------------------------------------------------------------------------ |
+| would stop                      | are waited for, the model reads their results and goes on                                        |
+| pauses for an approval          | are stopped, and the model reads that on resume                                                  |
+| fails, is aborted, hits a limit | are stopped, and the thread says so                                                              |
+| is durable, its process is lost | keep a result that came back before, the others are reported with an unknown outcome on recovery |
+
+A stopped call may have done part of its work, so its result says that the outcome is unknown. A background call cannot ask a person with `context.interrupt()`: once it left its step, the question fails the call and the model reads why.

@@ -171,6 +171,13 @@ describe('trustOfEntry and sessionLine', () => {
     expect(trustOfEntry(said('u2'))).toBe('user');
   });
 
+  it('takes the result of a background call as what its tool says', () => {
+    const late = (name: string) =>
+      entry('x', { role: 'user', content: 'r', lateResult: { callId: 'c1', name } });
+    expect(trustOfEntry(late('build'), 'u1')).toBe('tool');
+    expect(trustOfEntry(late('web_fetch'))).toBe('web');
+  });
+
   it('trusts by who wrote the entry', () => {
     expect(window.map((item) => trustOfEntry(item))).toEqual(['user', 'model', 'web']);
     expect(trustOfEntry(entry('x', { role: 'tool', name: 'calculator', content: '4' }))).toBe(

@@ -101,6 +101,15 @@ export interface ToolConfig<TParams = unknown, TResult = unknown, TDeps = unknow
     context: ToolContext<TDeps>
   ) => readonly string[] | Promise<readonly string[]>;
   /**
+   * Lets a call go on in the background while the run continues: the model reads that it runs,
+   * works on, and gets the result once the tool returned. `true` leaves the step as soon as the
+   * call may run, `{ afterMs }` only when it takes longer than that, and a function decides by the
+   * call's arguments (`false`: the run waits for it, as for any tool). A run that would stop waits
+   * for its background calls first, and one that ends otherwise (paused, aborted, failed) stops
+   * them. For slow tools: a build, a test suite, a report another system makes
+   */
+  background?: ToolBackground | ((params: TParams) => ToolBackground);
+  /**
    * How clients show a call of the tool, saved with its result so a client draws the row without
    * the tool's code: a value, or one made from the call's arguments. A result made with
    * `toolOutput({ presentation })` wins over it
@@ -169,6 +178,8 @@ export interface Tool<TParams = unknown, TResult = unknown, TDeps = unknown> {
     params: TParams,
     context: BaseToolContext<TDeps>
   ): readonly string[] | Promise<readonly string[]>;
+  /** Whether a call goes on in the background, see `ToolConfig.background` */
+  background?: ToolBackground | ToolBackgroundCheck<TParams>;
   /** How clients show a call of the tool, see `ToolConfig.presentation` */
   presentation?: ToolPresentation | ToolPresenter<TParams>;
   onInputStart?(event: ToolInputStart): void;
@@ -177,6 +188,9 @@ export interface Tool<TParams = unknown, TResult = unknown, TDeps = unknown> {
   onInputAbandoned?(event: ToolInputAbandoned): void;
   toJSON(): ToolSchema;
 }
+
+/** When a call leaves its step for the background: at once, after a time, or never */
+export type ToolBackground = boolean | { afterMs: number };
 
 /** Types a tool has in providers' own tool catalogs, by provider */
 export interface ProviderToolTypes {
@@ -330,6 +344,11 @@ export type ToolOutputContent<TResult> =
 /** A check of a call's arguments, as the tool's schema read them */
 export type ToolCallCheck<TParams = unknown> = {
   check(params: TParams): boolean;
+}['check'];
+
+/** When a call goes on in the background, from its arguments as the tool's schema read them */
+export type ToolBackgroundCheck<TParams = unknown> = {
+  check(params: TParams): ToolBackground;
 }['check'];
 
 /** The presentation of a call, from its arguments as the tool's schema read them */

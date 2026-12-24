@@ -112,6 +112,71 @@ function around(inner: DurableRunStore): DurableRunStore {
 }
 
 describe('durable runs', () => {
+  describe('with calls in the background', () => {
+    const texts = (request: ChatRequest | undefined): string =>
+      (request?.messages ?? []).map((message) => String(message.content)).join('\n');
+    const agentWith = (...tools: NonNullable<ConstructorParameters<typeof Agent>[0]['tools']>) =>
+      new Agent({ id: 'dev', name: 'dev', model: 'mock/m', instructions: 'Work.', tools });
+    const slow = (release: Promise<string>) =>
+      tool({
+        name: 'build',
+        description: 'Builds',
+        parameters: z.object({}),
+        background: true,
+        execute: () => release,
+      });
+
+    it('tells the model that a call going on was lost with its process', async () => {
+      const agent = agentWith(slow(new Promise<string>(() => undefined)));
+      const first = processOn([
+        callTools([{ id: 'b1', name: 'build', arguments: {} }]),
+        () => new Promise<never>(() => undefined),
+      ]);
+      first.cog.run(agent, { input: 'Go', threadId: 'lost' }).catch(() => undefined);
+      await vi.waitFor(() => expect(first.requests).toHaveLength(2), { timeout: 10_000 });
+      await first.cog.close();
+
+      const second = processOn([answer('It has to be checked')]);
+      const { resumed } = await second.cog.recoverRuns({ agents: [agent] });
+      const result = await resumed[0]!.handle.result;
+      await second.cog.close();
+
+      expect(result.output).toBe('It has to be checked');
+      expect(second.requests).toHaveLength(1);
+      expect(second.requests[0]?.messages.at(-1)?.lateResult).toMatchObject({
+        callId: 'b1',
+        failed: true,
+      });
+      expect(texts(second.requests[0])).toContain('Its outcome is unknown');
+    });
+
+    it('keeps a result that came back before the process stopped', async () => {
+      const release = deferred<string>();
+      const agent = agentWith(slow(release.promise));
+      const first = processOn([
+        callTools([{ id: 'b1', name: 'build', arguments: {} }]),
+        () => new Promise<never>(() => undefined),
+      ]);
+      const back = deferred();
+      first.cog
+        .run(agent, { input: 'Go', threadId: 'kept', onToolResult: () => back.resolve() })
+        .catch(() => undefined);
+      await vi.waitFor(() => expect(first.requests).toHaveLength(2), { timeout: 10_000 });
+      release.resolve('built');
+      await back.promise;
+      await first.cog.close();
+
+      const second = processOn([answer('Built')]);
+      const { resumed } = await second.cog.recoverRuns({ agents: [agent] });
+      const result = await resumed[0]!.handle.result;
+      await second.cog.close();
+
+      expect(result.output).toBe('Built');
+      expect(texts(second.requests[0])).toContain('Result:\n"built"');
+      expect(texts(second.requests[0])).not.toContain('outcome is unknown');
+    });
+  });
+
   it('recovers a run whose process stopped while a tool ran, without running a finished call again', async () => {
     const charge = countedTool('charge');
     const ship = countedTool('ship', forever);

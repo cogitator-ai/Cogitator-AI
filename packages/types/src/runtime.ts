@@ -994,6 +994,11 @@ export interface RunCheckpoint {
     output?: string;
     error?: string;
   }[];
+  /**
+   * Results of background tool calls (`Tool.background`) that came back and the model has not
+   * read. A background call without one here or in `messages` was lost with its process
+   */
+  lateResults?: ToolResult[];
   toolCalls: ToolCall[];
   prompt?: RunPrompt;
   /** The agent the run was in when it paused, after handoffs */

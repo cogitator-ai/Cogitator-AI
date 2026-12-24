@@ -148,6 +148,30 @@ describe('AgentStreamSession reset-step', () => {
     });
   });
 
+  it('takes back a step that a result of a background call arrived in, not the result', () => {
+    const { events, callbacks } = session({ resetSteps: true });
+    callbacks.onToolCall({ id: 'c1', name: 'build', arguments: {} });
+    callbacks.onToken('Half');
+    callbacks.onToolResult({ callId: 'c1', name: 'build', result: 'built' });
+    callbacks.onToken(' an answer');
+    callbacks.onStepReset?.({ reason: 'fallback', model: 'm' });
+
+    expect(events.map((event) => event.type).slice(3)).toEqual([
+      'text-start',
+      'text-delta',
+      'text-end',
+      'tool-result',
+      'text-start',
+      'text-delta',
+      'text-end',
+      'reset-step',
+    ]);
+    const parts = events
+      .filter((event) => event.type === 'text-start')
+      .map((event) => ('id' in event ? event.id : ''));
+    expect(events.at(-1)).toEqual({ type: 'reset-step', partIds: parts, toolCallIds: [] });
+  });
+
   it('leaves onStepReset out unless resetSteps is on, for itself and its delegated runs', () => {
     const start: DelegatedRunStart = {
       parentToolCallId: 'c1',

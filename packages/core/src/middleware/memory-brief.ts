@@ -132,7 +132,7 @@ export function memoryBriefMiddleware(
     const agentId = context.memoryAgentId;
     if (!memory || !place || agentId === undefined) return undefined;
     let at = event.messages.length - 1;
-    while (at >= 0 && event.messages[at]?.role !== 'user') at--;
+    while (at >= 0 && (event.messages[at]?.role !== 'user' || event.messages[at]?.lateResult)) at--;
     const asked = event.messages[at];
     if (!asked) return undefined;
     const input = withoutTurnContext(textOf(asked)).trim();

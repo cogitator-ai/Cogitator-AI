@@ -84,15 +84,23 @@ const itemSchema = z.object({
   ),
 });
 
+/** How far memory trusts the results of the tool `name` */
+function trustOfTool(name: string | undefined): MemoryItemTrust {
+  return WEB_TOOL.test(name ?? '') ? 'web' : 'tool';
+}
+
 /** A tool whose results come from the web, which is trusted less than other tools */
 const WEB_TOOL = /web|fetch|browse|search|scrape|crawl|http|url|page/i;
 
 /**
  * How far memory trusts what `entry` says: by who wrote it. A user message another user wrote
  * (`metadata.userId`, kept on the entries of a run with a user) is not the word of `userId`, the
- * user whose memory it goes to, so it counts as a claim, not as theirs.
+ * user whose memory it goes to, so it counts as a claim, not as theirs. A user message that brings
+ * the result of a background call (`lateResult`) is what that tool says.
  */
 export function trustOfEntry(entry: MemoryEntry, userId?: string): MemoryItemTrust {
+  const { lateResult } = entry.message;
+  if (lateResult) return trustOfTool(lateResult.name);
   switch (entry.message.role) {
     case 'user': {
       const author = entry.metadata?.userId;
@@ -103,7 +111,7 @@ export function trustOfEntry(entry: MemoryEntry, userId?: string): MemoryItemTru
     case 'system':
       return 'system';
     case 'tool':
-      return WEB_TOOL.test(entry.message.name ?? '') ? 'web' : 'tool';
+      return trustOfTool(entry.message.name);
     default:
       return 'model';
   }

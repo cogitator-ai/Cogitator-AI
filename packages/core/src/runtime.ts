@@ -236,6 +236,12 @@ async function playbookNote(
   );
 }
 import { TruncateStrategy } from './context/strategies/index';
+import {
+  callsWithoutLateResult,
+  lateResultMessage,
+  runningMessage,
+  runningText,
+} from './utils/late-results';
 import { ABORTED_BEFORE_DISPATCH, sanitizeToolHistory } from './utils/tool-history';
 import { RunQueue } from './cogitator/run-queue';
 import { leavesOut } from './workspace/snapshot-store';
@@ -362,6 +368,15 @@ import {
 import { parseKeptTodos, TODOS_METADATA_KEY, type KeptTodos } from './tools/write-todos';
 import { createSpan, getTextContent } from './cogitator/span-factory';
 import {
+  BackgroundCalls,
+  StepExit,
+  stopCall,
+  stopCallTool,
+  waitTool,
+  type LateResult,
+} from './cogitator/background-calls';
+import {
+  backgroundAfter,
   runToolCall,
   createToolMessage,
   createToolMessageWithOffload,
@@ -417,6 +432,7 @@ import {
   DEFAULT_DURABLE_LEASE_MS,
   DEFAULT_STORE_RETRIES,
   DurableRunKeeper,
+  jsonSafeResult,
   rebuildDurableRun,
   type RebuiltRun,
 } from './cogitator/durable-runs';
@@ -529,12 +545,15 @@ const TRANSCRIPT_MESSAGE_CHARS = 1000;
 
 /**
  * The newest `count` user and assistant messages, as `role: text` lines for the classifier. Tool
- * results are left out: they come from outside and could talk the classifier into a decision
+ * results, those of background calls among them, are left out: they come from outside and could
+ * talk the classifier into a decision
  */
 function transcriptOf(messages: readonly Message[], count: number): string[] {
   if (count <= 0) return [];
   return messages
-    .filter((message) => message.role === 'user' || message.role === 'assistant')
+    .filter(
+      (message) => (message.role === 'user' || message.role === 'assistant') && !message.lateResult
+    )
     .slice(-count)
     .map((message) => {
       const text = getTextContent(message.content);
@@ -2602,6 +2621,8 @@ export class Cogitator implements ToolInvoker {
     const runDone = new Promise<void>((resolve) => {
       finishRun = resolve;
     });
+    /** Stops the background calls of the run, `keep` gives the thread what they came to */
+    let endBackground: ((keep: boolean) => Promise<void>) | undefined;
     /** The run's place in the workspaces it works in, which file restores look at */
     let workspaceSeat: WorkspaceRegistration | undefined;
     let usageSoFar: () => RunUsage | undefined = () => undefined;
@@ -2963,8 +2984,23 @@ export class Cogitator implements ToolInvoker {
       });
       const runToolFilter = toolFilterOf(agent);
       const runSwap = workspaceSwapOf(agent);
+      const background = new BackgroundCalls(
+        ({ toolCall, result }) => {
+          const from = launched.get(toolCall.id);
+          if (from) reportToolCall(toolCall, result, { ...from, end: Date.now() });
+          else options.onToolResult?.(result);
+          keeper?.finished(toolCall.id, result).catch(() => undefined);
+        },
+        () => queue?.pending.some((item) => item.kind === 'steer') === true
+      );
+      queue?.watch(() => background.wake());
+      const wait = waitTool(background);
+      const stopTool = stopCallTool(background);
+      permissions.allowInPlan(stopTool);
       const buildRegistry = (owner: Agent) => {
         const ownerRegistry = new ToolRegistry();
+        const leavesCalls = () =>
+          ownerRegistry.getAll().some((candidate) => candidate.background !== undefined);
         const handoff = handoffTools(owner);
         const own = new Set([...owner.tools, ...handoff.tools].map((t) => t.name));
         ownerRegistry.registerMany(this.builtinTools(owner).filter((t) => !own.has(t.name)));
@@ -2985,6 +3021,7 @@ export class Cogitator implements ToolInvoker {
               ...(workspaceOf(owner) && { workspace: workspaceOf(owner) }),
               catalog: subagentCatalog,
               tools: () => registry.getAll(),
+              ...(leavesCalls() && { stopCall: (id: string) => stopCall(background, id) }),
             },
             (name) => ownerRegistry.has(name)
           );
@@ -3012,6 +3049,11 @@ export class Cogitator implements ToolInvoker {
             .filter((candidate) => filters.every((keep) => keep(candidate)));
           ownerRegistry.clear();
           ownerRegistry.registerMany(kept);
+        }
+        if (leavesCalls()) {
+          for (const own of [wait, stopTool]) {
+            if (!ownerRegistry.has(own.name)) ownerRegistry.register(own);
+          }
         }
         if (permissions.active && !ownerRegistry.has(planTool.name)) {
           ownerRegistry.register(planTool);
@@ -3562,6 +3604,118 @@ export class Cogitator implements ToolInvoker {
         toolName: toolCall.name,
       });
 
+      /** Where the calls in the background came from, for their spans and results */
+      const launched = new Map<string, Omit<ToolCallSpan, 'end'>>();
+      const maxLengthOf = (toolCall: ToolCall): number =>
+        registry.get(toolCall.name)?.maxResultLength ??
+        this.config.limits?.maxToolResultLength ??
+        DEFAULT_TOOL_RESULT_MAX_LENGTH;
+      /** Records the span of a call that returned and tells the application its result */
+      const reportToolCall = (toolCall: ToolCall, result: ToolResult, span: ToolCallSpan): void => {
+        const toolSpan = createSpan(
+          `tool.${toolCall.name}`,
+          traceId,
+          rootSpanId,
+          span.start,
+          span.end,
+          {
+            'tool.name': toolCall.name,
+            'tool.call_id': toolCall.id,
+            'tool.arguments': JSON.stringify(toolCall.arguments),
+            'tool.success': !result.error,
+            'tool.error': result.error,
+            [GEN_AI.operationName]: 'execute_tool',
+            [GEN_AI.toolName]: toolCall.name,
+            [GEN_AI.toolCallId]: toolCall.id,
+            [GEN_AI.toolType]: 'function',
+            [GEN_AI.agentName]: span.agentName,
+            ...(conversationId && { [GEN_AI.conversationId]: conversationId }),
+            ...(result.error && { [GEN_AI.errorType]: result.errorCode ?? TOOL_ERROR_TYPE }),
+            ...(captureContent && {
+              [GEN_AI.toolCallArguments]: safeJson(toolCall.arguments),
+              ...(!result.error && {
+                [GEN_AI.toolCallResult]: toolResultContent(result.result, span.maxLength),
+              }),
+            }),
+          },
+          result.error ? 'error' : 'ok',
+          'internal',
+          options.onSpan,
+          span.id
+        );
+        spans.push(toolSpan);
+
+        options.onToolResult?.(result);
+      };
+      /** The first answer of a call that goes on in the background */
+      const answerRunning = async (toolCall: ToolCall): Promise<void> => {
+        const message = runningMessage(toolCall);
+        messages.push(message);
+        await runMemory.save(active.id, message, undefined, [runningResult(toolCall)]);
+      };
+      /** The message a result the model reads becomes, one too long saved to the workspace first */
+      const messageOfResult = (
+        toolCall: ToolCall,
+        result: ToolResult,
+        maxLength: number
+      ): Promise<Message> => {
+        const offloadTo = offloadWorkspace(registry, workspaceOf(active));
+        return createToolMessageWithOffload(
+          toolCall,
+          result,
+          maxLength,
+          offloadTo
+            ? {
+                workspace: offloadTo,
+                runId,
+                retention: this.config.limits?.toolResultRetention,
+              }
+            : undefined
+        );
+      };
+      /** Gives the model the results background calls came back with */
+      const deliverLate = async (late: readonly LateResult[]): Promise<void> => {
+        for (const { toolCall, result } of late) {
+          const { content } = await messageOfResult(
+            toolCall,
+            result,
+            launched.get(toolCall.id)?.maxLength ?? maxLengthOf(toolCall)
+          );
+          const message = lateResultMessage(toolCall, content, result.error !== undefined);
+          messages.push(message);
+          const [saved, metadata] = savedToolResult(result);
+          await runMemory.save(active.id, message, undefined, saved, {
+            ...metadata,
+            lateResult: toolCall.id,
+          });
+          allActions.push({
+            type: 'tool_call',
+            toolName: toolCall.name,
+            input: toolCall.arguments,
+            output: result.result,
+            error: result.error,
+          });
+          lastToolCallSig = '';
+        }
+      };
+      /** Takes over the background calls of a run that stopped, those lost with it as stopped */
+      const takeOverLateResults = (from: RunCheckpoint): void => {
+        for (const toolCall of callsWithoutLateResult(messages)) {
+          background.restore(
+            toolCall,
+            from.lateResults?.find((result) => result.callId === toolCall.id)
+          );
+        }
+      };
+      endBackground = async (keep) => {
+        if (!keep) {
+          background.abandon();
+          return;
+        }
+        background.stopAll('The run that started the call ended');
+        await deliverLate(background.takeEnded());
+      };
+
       const handleToolTurn = async (
         toolCalls: ToolCall[],
         resumed?: {
@@ -3589,6 +3743,7 @@ export class Cogitator implements ToolInvoker {
       ): Promise<PausedTurn | undefined> => {
         const done = new Set(resumed?.completed ?? []);
         const open = toolCalls.filter((call) => !done.has(call.id));
+        background.turnCalls = toolCalls.length;
         if (!resumed) {
           const currentSig = toolCalls
             .map(
@@ -3596,7 +3751,8 @@ export class Cogitator implements ToolInvoker {
                 `${tc.name}:${tc.argumentsError === undefined ? JSON.stringify(tc.arguments) : `unreadable ${tc.argumentsError}`}`
             )
             .join('|');
-          if (currentSig === lastToolCallSig) {
+          const onlyWaits = toolCalls.every((tc) => registry.get(tc.name) === wait);
+          if (currentSig === lastToolCallSig && !onlyWaits) {
             for (const tc of toolCalls) {
               const errorResult: ToolResult = {
                 callId: tc.id,
@@ -4323,101 +4479,142 @@ export class Cogitator implements ToolInvoker {
             for (const parent of parents) parent.budget.noteToolCalls(parent.agentId(), 1);
             return undefined;
           };
+          const sent = runArguments.get(toolCall.id) ?? toolCall;
+          const called = registry.get(toolCall.name);
+          const leavesAfter = called && backgroundAfter(called, sent.arguments);
+          const exit =
+            leavesAfter === undefined
+              ? undefined
+              : new StepExit(leavesAfter, () => background.free && !abortController.signal.aborted);
+          const stopped = exit && new AbortController();
           let result: ToolResult;
           try {
-            result = await waitForAbortable(
-              withTraceContext({ traceId, parentSpanId: toolSpanId }, () =>
-                insideToolOf(runId, () =>
-                  runToolCall({
-                    registry,
-                    toolCall: runArguments.get(toolCall.id) ?? toolCall,
-                    runId,
-                    agentId: active.id,
-                    sandboxManager: this.state.sandboxManager,
-                    initializeSandbox: () => initializeSandbox(this.config, this.state),
-                    signal: abortController.signal,
-                    onStarted: (started) => workspaceSeat?.track(started),
-                    extraContext: {
-                      threadId,
-                      userId: options.userId,
-                      channelType: options.channelType,
-                      channelId: options.channelId,
-                      topicId: options.topicId,
-                      conversationId: options.conversationId,
-                      ...(options.deps !== undefined && { deps: options.deps }),
-                      ...(workspaceOf(active) && { workspace: workspaceOf(active) }),
-                      interrupt: toolInterrupter(toolCall, askedBefore, (id, schema) =>
-                        this.interruptSchemas.remember(runId, id, schema)
-                      ),
-                      data: (part: DataPart) => {
-                        const id = part.id ?? `data_${nanoid(12)}`;
-                        notify('onData', () =>
-                          options.onData?.({
-                            ...part,
-                            id,
-                            toolCallId: toolCall.id,
-                            toolName: toolCall.name,
-                          })
-                        );
-                        return id;
-                      },
-                      state: runStateAccess,
-                      ...(permissions.view(workspaceOf(active)) && {
-                        permissions: permissions.view(workspaceOf(active)),
-                      }),
-                      delegation: {
-                        conversation: () => messages,
-                        ...(options.onApproval && { onApproval: options.onApproval }),
-                        depth: budgetAncestors.length,
-                        ...(options.onDelegatedRun && {
-                          stream: delegatedStream(options.onDelegatedRun, {
-                            parentToolCallId: toolCall.id,
-                            parentRunId: runId,
-                            depth: budgetAncestors.length + 1,
-                          }),
-                        }),
-                        ...(resumed?.children?.has(toolCall.id) && {
-                          resume: resumed.children.get(toolCall.id),
-                        }),
-                      },
+            const work = withTraceContext({ traceId, parentSpanId: toolSpanId }, () =>
+              insideToolOf(runId, () =>
+                runToolCall({
+                  registry,
+                  toolCall: sent,
+                  runId,
+                  agentId: active.id,
+                  sandboxManager: this.state.sandboxManager,
+                  initializeSandbox: () => initializeSandbox(this.config, this.state),
+                  signal: stopped
+                    ? AbortSignal.any([abortController.signal, stopped.signal])
+                    : abortController.signal,
+                  ...(exit && { detached: exit.left, admitted: () => exit.start() }),
+                  onStarted: (started) => workspaceSeat?.track(started),
+                  extraContext: {
+                    threadId,
+                    userId: options.userId,
+                    channelType: options.channelType,
+                    channelId: options.channelId,
+                    topicId: options.topicId,
+                    conversationId: options.conversationId,
+                    ...(options.deps !== undefined && { deps: options.deps }),
+                    ...(workspaceOf(active) && { workspace: workspaceOf(active) }),
+                    interrupt: toolInterrupter(toolCall, askedBefore, (id, schema) =>
+                      this.interruptSchemas.remember(runId, id, schema)
+                    ),
+                    data: (part: DataPart) => {
+                      const id = part.id ?? `data_${nanoid(12)}`;
+                      notify('onData', () =>
+                        options.onData?.({
+                          ...part,
+                          id,
+                          toolCallId: toolCall.id,
+                          toolName: toolCall.name,
+                        })
+                      );
+                      return id;
                     },
-                    approved: decision?.approved === true,
-                    allowNativeFallback: this.config.sandbox?.allowNativeFallback !== false,
-                    middleware: pipeline,
-                    context: middlewareContext(),
-                    ...(permissions.active && {
-                      permit: (tool: Tool, args: Record<string, unknown>) =>
-                        permitChanged(toolCall, tool, args),
+                    state: runStateAccess,
+                    ...(permissions.view(workspaceOf(active)) && {
+                      permissions: permissions.view(workspaceOf(active)),
                     }),
-                    dispatch,
-                    ...(keeper && {
-                      dispatched: async () => {
-                        await charging;
-                      },
-                    }),
-                    stopped: () => stopRequest !== undefined,
-                    ...(this.state.constitutionalAI && {
-                      guardrails: this.state.constitutionalAI,
-                    }),
-                    ...(permissions.active && {
-                      recheck: (_tool: Tool, args: Record<string, unknown>) =>
-                        recheck(toolCall, args),
-                    }),
-                    ...(timeouts.toolMs !== undefined && { defaultTimeout: timeouts.toolMs }),
-                    ...(stepGate && { step: { gate: stepGate, alone: runsAlone(toolCall) } }),
-                    ...(options.onToolUpdate && {
-                      onUpdate: (progress: ToolProgress) =>
-                        options.onToolUpdate?.({
-                          ...progress,
-                          callId: toolCall.id,
-                          name: toolCall.name,
+                    delegation: {
+                      conversation: () => messages,
+                      ...(options.onApproval && { onApproval: options.onApproval }),
+                      depth: budgetAncestors.length,
+                      ...(options.onDelegatedRun && {
+                        stream: delegatedStream(options.onDelegatedRun, {
+                          parentToolCallId: toolCall.id,
+                          parentRunId: runId,
+                          depth: budgetAncestors.length + 1,
                         }),
-                    }),
-                  })
-                )
-              ),
-              abortController.signal
+                      }),
+                      ...(resumed?.children?.has(toolCall.id) && {
+                        resume: resumed.children.get(toolCall.id),
+                      }),
+                    },
+                  },
+                  approved: decision?.approved === true,
+                  allowNativeFallback: this.config.sandbox?.allowNativeFallback !== false,
+                  middleware: pipeline,
+                  context: middlewareContext(),
+                  ...(permissions.active && {
+                    permit: (tool: Tool, args: Record<string, unknown>) =>
+                      permitChanged(toolCall, tool, args),
+                  }),
+                  dispatch,
+                  ...(keeper && {
+                    dispatched: async () => {
+                      await charging;
+                    },
+                  }),
+                  stopped: () => stopRequest !== undefined,
+                  ...(this.state.constitutionalAI && {
+                    guardrails: this.state.constitutionalAI,
+                  }),
+                  ...(permissions.active && {
+                    recheck: (_tool: Tool, args: Record<string, unknown>) =>
+                      recheck(toolCall, args),
+                  }),
+                  ...(timeouts.toolMs !== undefined && { defaultTimeout: timeouts.toolMs }),
+                  ...(stepGate && { step: { gate: stepGate, alone: runsAlone(toolCall) } }),
+                  ...(options.onToolUpdate && {
+                    onUpdate: (progress: ToolProgress) =>
+                      options.onToolUpdate?.({
+                        ...progress,
+                        callId: toolCall.id,
+                        name: toolCall.name,
+                      }),
+                  }),
+                })
+              )
             );
+            const returned = await waitForAbortable(
+              exit ? Promise.race([work, exit.left.then(() => undefined)]) : work,
+              abortController.signal
+            ).finally(() => exit?.end());
+            if (!returned) {
+              launched.set(toolCall.id, {
+                id: toolSpanId,
+                start: toolSpanStart,
+                agentName: active.name,
+                maxLength: maxLengthOf(toolCall),
+              });
+              background.add({
+                toolCall,
+                result: work.catch((error: unknown) => {
+                  if (!isToolInterrupt(error) && !isDelegatePause(error)) throw error;
+                  return {
+                    callId: toolCall.id,
+                    name: toolCall.name,
+                    result: null,
+                    error: 'The tool asked a question, which a call in the background cannot do',
+                  };
+                }),
+                abort: (reason) => stopped?.abort(reason),
+              });
+              return {
+                toolCall,
+                background: true,
+                toolSpanId,
+                toolSpanStart,
+                toolSpanEnd: toolSpanStart,
+              };
+            }
+            result = returned;
           } catch (error) {
             if (isDelegatePause(error) && !abortController.signal.aborted) {
               const interrupts = nestInterrupts(toolCall.id, error.agent, error.interrupts);
@@ -4450,10 +4647,6 @@ export class Cogitator implements ToolInvoker {
           return { toolCall, result, toolSpanId, toolSpanStart, toolSpanEnd };
         };
 
-        const maxLengthOf = (toolCall: ToolCall): number =>
-          registry.get(toolCall.name)?.maxResultLength ??
-          this.config.limits?.maxToolResultLength ??
-          DEFAULT_TOOL_RESULT_MAX_LENGTH;
         const dispatched = new Set<string>();
         const finished = new Map<string, ToolResult>();
         const dispatch = async (toolCall: ToolCall): Promise<ToolOutcome> => {
@@ -4471,6 +4664,10 @@ export class Cogitator implements ToolInvoker {
         const recordAbortedTurn = async () => {
           for (const toolCall of open) {
             const ran = finished.get(toolCall.id);
+            if (!ran && background.has(toolCall.id)) {
+              await answerRunning(toolCall);
+              continue;
+            }
             if (!ran && dispatched.has(toolCall.id)) continue;
             const result: ToolResult = ran ?? {
               callId: toolCall.id,
@@ -4527,60 +4724,34 @@ export class Cogitator implements ToolInvoker {
 
         for (const outcome of outcomes) {
           const { toolCall, toolSpanId, toolSpanStart, toolSpanEnd } = outcome;
-          const result = outcome.result ?? (stopRequest ? notStartedAtStop(toolCall) : undefined);
+          const early = outcome.background ? background.reclaim(toolCall.id) : undefined;
+          if (outcome.background && !early) {
+            const placeholder = runningResult(toolCall);
+            finished.set(toolCall.id, placeholder);
+            await keeper?.finished(toolCall.id, placeholder);
+            await answerRunning(toolCall);
+            continue;
+          }
+          const result =
+            early?.result ??
+            outcome.result ??
+            (stopRequest ? notStartedAtStop(toolCall) : undefined);
           if (!result) {
             asked.push(outcome);
             continue;
           }
           if (!outcome.result) finished.set(toolCall.id, result);
-          const toolSpan = createSpan(
-            `tool.${toolCall.name}`,
-            traceId,
-            rootSpanId,
-            toolSpanStart,
-            toolSpanEnd,
-            {
-              'tool.name': toolCall.name,
-              'tool.call_id': toolCall.id,
-              'tool.arguments': JSON.stringify(toolCall.arguments),
-              'tool.success': !result.error,
-              'tool.error': result.error,
-              [GEN_AI.operationName]: 'execute_tool',
-              [GEN_AI.toolName]: toolCall.name,
-              [GEN_AI.toolCallId]: toolCall.id,
-              [GEN_AI.toolType]: 'function',
-              [GEN_AI.agentName]: active.name,
-              ...(conversationId && { [GEN_AI.conversationId]: conversationId }),
-              ...(result.error && { [GEN_AI.errorType]: result.errorCode ?? TOOL_ERROR_TYPE }),
-              ...(captureContent && {
-                [GEN_AI.toolCallArguments]: safeJson(toolCall.arguments),
-                ...(!result.error && {
-                  [GEN_AI.toolCallResult]: toolResultContent(result.result, maxLengthOf(toolCall)),
-                }),
-              }),
-            },
-            result.error ? 'error' : 'ok',
-            'internal',
-            options.onSpan,
-            toolSpanId
-          );
-          spans.push(toolSpan);
+          if (!early) {
+            reportToolCall(toolCall, result, {
+              id: toolSpanId,
+              start: toolSpanStart,
+              end: toolSpanEnd,
+              agentName: active.name,
+              maxLength: maxLengthOf(toolCall),
+            });
+          }
 
-          options.onToolResult?.(result);
-
-          const offloadTo = offloadWorkspace(registry, workspaceOf(active));
-          const toolMessage = await createToolMessageWithOffload(
-            toolCall,
-            result,
-            maxLengthOf(toolCall),
-            offloadTo
-              ? {
-                  workspace: offloadTo,
-                  runId,
-                  retention: this.config.limits?.toolResultRetention,
-                }
-              : undefined
-          );
+          const toolMessage = await messageOfResult(toolCall, result, maxLengthOf(toolCall));
           messages.push(toolMessage);
 
           await runMemory.save(active.id, toolMessage, undefined, ...savedToolResult(result));
@@ -4811,7 +4982,7 @@ export class Cogitator implements ToolInvoker {
       ): RunCheckpoint => {
         const permissionState = permissions.state();
         const placement = runMemory.placement;
-        const background = running ? (subagents?.backgroundOf(threadId, runId) ?? []) : [];
+        const delegated = running ? (subagents?.backgroundOf(threadId, runId) ?? []) : [];
         return {
           version: 1,
           ...(running && { status: 'running' as const }),
@@ -4826,7 +4997,10 @@ export class Cogitator implements ToolInvoker {
           ...(running &&
             queue &&
             queue.pending.length > 0 && { queued: withQueueIds(queue, queue.pending) }),
-          ...(background.length > 0 && { background }),
+          ...(delegated.length > 0 && { background: delegated }),
+          ...(background.unread.length > 0 && {
+            lateResults: background.unread.map((late) => jsonSafeResult(late.result)),
+          }),
           toolCalls: [...calls],
           ...(prompt && { prompt }),
           ...(active !== agent && { activeAgent: active.name }),
@@ -4907,21 +5081,21 @@ export class Cogitator implements ToolInvoker {
           );
         }
         if (budgetStop) {
+          takeOverLateResults(checkpoint);
           await closeTurnAtBudget(checkpoint.turn.toolCalls, checkpoint.turn.completed ?? []);
         } else if (resumeFrom.recovered) {
           subagents?.restoreLost(threadId, runId, checkpoint.background ?? []);
           for (const { toolCall, result } of resumeFrom.recovered.repairs) {
+            if (result.running) {
+              await answerRunning(toolCall);
+              continue;
+            }
             options.onToolResult?.(result);
-            const toolMessage = createToolMessage(
-              toolCall,
-              result,
-              registry.get(toolCall.name)?.maxResultLength ??
-                this.config.limits?.maxToolResultLength ??
-                DEFAULT_TOOL_RESULT_MAX_LENGTH
-            );
+            const toolMessage = createToolMessage(toolCall, result, maxLengthOf(toolCall));
             messages.push(toolMessage);
             await runMemory.save(active.id, toolMessage, undefined, ...savedToolResult(result));
           }
+          takeOverLateResults(checkpoint);
           const turnCalls = checkpoint.turn.toolCalls;
           await keepDurable(
             turnCalls.length > 0 ? checkpoint.turn : undefined,
@@ -4941,6 +5115,7 @@ export class Cogitator implements ToolInvoker {
             }
           }
         } else {
+          takeOverLateResults(checkpoint);
           const children = new Map<string, DelegatedResume>(
             Object.entries(checkpoint.turn.children ?? {}).map(([callId, child]) => [
               callId,
@@ -5018,26 +5193,44 @@ export class Cogitator implements ToolInvoker {
        * asks `beforeStop` (the `Stop` hooks) whether to go on. `stop` once nothing keeps it going
        */
       const atStop = async (output: string): Promise<'stop' | 'continue'> => {
-        let delivered = 0;
-        for (let next = queue?.takeAtStop() ?? []; next.length > 0 && delivered === 0;) {
-          delivered = await deliver(next, iterations + maxIterations);
-          if (delivered === 0) next = queue?.takeAtStop() ?? [];
+        const mayGoOn = () => !limit.closingTurn && !stopRequest && iterations < iterationCap;
+        const takeQueued = async (): Promise<number> => {
+          let taken = 0;
+          for (let next = queue?.takeAtStop() ?? []; next.length > 0 && taken === 0;) {
+            taken = await deliver(next, iterations + maxIterations);
+            if (taken === 0) next = queue?.takeAtStop() ?? [];
+          }
+          return taken;
+        };
+        let delivered = await takeQueued();
+        while (delivered === 0 && background.pending && mayGoOn()) {
+          if (background.ready) {
+            await deliverLate(background.take());
+            stopping = false;
+            emptyAnswerRetries = 0;
+            structuredRepaired = false;
+            return 'continue';
+          }
+          await background.news(
+            abortController.signal,
+            () => queue?.pending.some((item) => item.kind !== 'inject') === true
+          );
+          delivered = await takeQueued();
         }
         if (delivered === 0) {
-          const goOn =
-            !limit.closingTurn && !stopRequest && iterations < iterationCap
-              ? await waitForAbortable(
-                  pipeline.beforeStop(
-                    {
-                      output,
-                      continuations: stopContinuations,
-                      continued: stopContinued,
-                    },
-                    middlewareContext()
-                  ),
-                  abortController.signal
-                )
-              : [];
+          const goOn = mayGoOn()
+            ? await waitForAbortable(
+                pipeline.beforeStop(
+                  {
+                    output,
+                    continuations: stopContinuations,
+                    continued: stopContinued,
+                  },
+                  middlewareContext()
+                ),
+                abortController.signal
+              )
+            : [];
           if (goOn.length === 0 || stopRequest) {
             stopping = false;
             await keepDurable();
@@ -5079,6 +5272,7 @@ export class Cogitator implements ToolInvoker {
       ) {
         throwIfAborted(abortController.signal);
         if (stopRequest) break;
+        if (background.ready) await deliverLate(background.take());
         const steering = queue?.takeForTurn(deliveredAtStop) ?? [];
         deliveredAtStop = false;
         if (steering.length > 0) await deliver(steering);
@@ -5485,6 +5679,11 @@ export class Cogitator implements ToolInvoker {
         }
         inputLedger.settle(limit.closingTurn ? [] : (response.toolCalls ?? []));
 
+        if (isEmptyAnswer(response) && background.pending && iterations < iterationCap) {
+          await background.news(abortController.signal, background.steered);
+          continue;
+        }
+
         if (
           isEmptyAnswer(response) &&
           emptyAnswerRetries < MAX_EMPTY_ANSWER_RETRIES &&
@@ -5589,6 +5788,7 @@ export class Cogitator implements ToolInvoker {
       queue?.close();
 
       if (pausedTurn) {
+        background.stopAll('The run that started the call paused');
         const pausedSpend = await this.keepSessionSpend(threadId, options, runBudget);
         const pausedCheckpoint = snapshot(
           {
@@ -5734,6 +5934,7 @@ export class Cogitator implements ToolInvoker {
         return paused;
       }
 
+      await endBackground(true);
       await flushContext();
       const kept = runMemory.enabled && runMemory.isOpen;
       for (const item of queue?.pending ?? []) {
@@ -5915,6 +6116,7 @@ export class Cogitator implements ToolInvoker {
       if (loopReached && !handOver && !taken) keeper?.finish();
       if (taken) {
         runMemory.seal();
+        await endBackground?.(false);
       } else if (abortController.signal.aborted) {
         const reason = error instanceof Error ? error.message : String(error);
         if (shown.text && options.saveInterruptedReply !== false && !handOver) {
@@ -5926,12 +6128,14 @@ export class Cogitator implements ToolInvoker {
             { interrupted: true }
           );
         }
+        await endBackground?.(!handOver);
         await runMemory.event(
           agent.id,
           { type: 'interrupt', event: { reason } },
           `The run was interrupted: ${reason}`
         );
       } else {
+        await endBackground?.(!handOver);
         await runMemory.settled();
       }
       const endTime = Date.now();
@@ -9363,15 +9567,37 @@ interface RunControl {
 }
 
 /** A tool call of a turn, done (`result`) or waiting for an answer it asked for (`interrupt`) */
+/** What the span of a tool call says, and how much of its result it holds */
+interface ToolCallSpan {
+  id: string;
+  start: number;
+  end: number;
+  /** The agent that made the call */
+  agentName: string;
+  maxLength: number;
+}
+
+/** What a step has of a call that goes on in the background */
+function runningResult(toolCall: ToolCall): ToolResult {
+  return {
+    callId: toolCall.id,
+    name: toolCall.name,
+    result: runningText(toolCall.id),
+    running: true,
+  };
+}
+
 type ToolOutcome = {
   toolCall: ToolCall;
   toolSpanId: string;
   toolSpanStart: number;
   toolSpanEnd: number;
 } & (
-  | { result: ToolResult; interrupt?: undefined; nested?: undefined }
+  | { result: ToolResult; interrupt?: undefined; nested?: undefined; background?: undefined }
+  | { background: true; result?: undefined; interrupt?: undefined; nested?: undefined }
   | {
       result?: undefined;
+      background?: undefined;
       interrupt: RunInterrupt;
       /** A delegate of the call that paused, its interrupts and approvals under the call's id */
       nested?: {

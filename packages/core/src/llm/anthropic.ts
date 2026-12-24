@@ -37,12 +37,18 @@ import {
   jsonOutputInstruction,
   mapClaudeStopReason,
   resolveClaudeSampling,
+  supportsAsyncTools,
   supportsForcedToolChoice,
   supportsNativeStructuredOutput,
   supportsMemoryTool,
 } from './claude-models';
 import { toClaudeStrictJsonSchema } from './claude-json-schema';
 import { claudeThinkingParams, isThinkingReplayError, toThinkingItem } from './anthropic-thinking';
+import {
+  ANTHROPIC_WAIT_TOOL,
+  withLateToolResults,
+  type SentMessage,
+} from './anthropic-async-tools';
 import { planThinkingReplay, ThinkingRecorder, type ThinkingReplay } from './thinking-replay';
 import { getLogger } from '../logger';
 
@@ -332,12 +338,13 @@ export class AnthropicBackend extends BaseLLMBackend {
       ...tools,
     ];
 
+    const conversation = withLateToolResults(request, model);
     const system = this.buildSystemPrompt(this.systemText(request.messages), systemSuffix);
     const replayed = planThinkingReplay({
       model,
       system: system ?? '',
       tools: allTools,
-      messages: request.messages,
+      messages: conversation,
       replay: replayThinking,
     });
     if (replayed.leftOut > 0) {
@@ -347,7 +354,7 @@ export class AnthropicBackend extends BaseLLMBackend {
         blocks: replayed.leftOut,
       });
     }
-    const { messages, breakpoints } = this.convertMessages(request.messages, replayed);
+    const { messages, breakpoints } = this.convertMessages(conversation, replayed);
 
     const reasoning = claudeThinkingParams(model, request.reasoning, request.maxTokens ?? 4096);
     const forcedTool = toolChoice?.type === 'tool' || toolChoice?.type === 'any';
@@ -416,7 +423,7 @@ export class AnthropicBackend extends BaseLLMBackend {
   }
 
   private convertMessages(
-    messages: Message[],
+    messages: readonly SentMessage[],
     thinking: ThinkingReplay
   ): {
     messages: Anthropic.MessageParam[];
@@ -447,6 +454,7 @@ export class AnthropicBackend extends BaseLLMBackend {
             type: 'tool_result',
             tool_use_id: m.toolCallId ?? '',
             content: this.convertToolResultContent(m.content),
+            ...(m.toolStatus && { status: m.toolStatus }),
           };
           const previous = anthropicMessages[anthropicMessages.length - 1];
           if (
@@ -706,6 +714,13 @@ interface StreamedToolUse {
 /** Anthropic's memory tool, which only some Claude models take */
 const MEMORY_TOOL_TYPE = 'memory_20250818';
 
+/** Whether `model` takes the tool type `type` of Anthropic's catalog */
+function takesToolType(type: string, model: string): boolean {
+  if (type === MEMORY_TOOL_TYPE) return supportsMemoryTool(model);
+  if (type === ANTHROPIC_WAIT_TOOL) return supportsAsyncTools(model);
+  return true;
+}
+
 /**
  * A tool as Anthropic takes it: its type in Anthropic's own catalog when it has one and the model
  * takes it, such as the memory tool on Claude 4 and later, which the model knows from its
@@ -713,7 +728,7 @@ const MEMORY_TOOL_TYPE = 'memory_20250818';
  */
 function anthropicTool(t: ToolSchema, model: string): Anthropic.ToolUnion {
   const type = t.providerTypes?.anthropic;
-  if (type !== undefined && (type !== MEMORY_TOOL_TYPE || supportsMemoryTool(model))) {
+  if (type !== undefined && takesToolType(type, model)) {
     return { type, name: t.name } as Anthropic.ToolUnion;
   }
   return {

@@ -135,6 +135,8 @@ The backend adapts each request to what the target Claude model accepts (model i
 
 The stop reasons `model_context_window_exceeded` and `pause_turn` are reported as `finishReason: 'length'`, and `refusal` as `'refusal'`.
 
+Claude Opus 4.8 and the Claude 5 models (Haiku from 5.5) take the results of [background calls](/docs/tools/background-calls) as late `tool_result` blocks, with `status` and the `wait_20261101` tool. The backend writes them by itself, older models read a notice instead.
+
 ### Google (Gemini)
 
 ```typescript

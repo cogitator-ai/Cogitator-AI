@@ -90,10 +90,15 @@ export function textOf(content: MessageContent | undefined): string {
     .join('');
 }
 
+/** Who a message is from: the result of a background call is the tool's, not the user's */
+function roleOf(entry: MemoryEntry): MemoryEntry['message']['role'] {
+  return entry.message.lateResult ? 'tool' : entry.message.role;
+}
+
 export function toThreadMessage(entry: MemoryEntry): ThreadMessage {
   return {
     entryId: entry.id,
-    role: entry.message.role,
+    role: roleOf(entry),
     text: textOf(entry.message.content),
     createdAt: entry.createdAt.toISOString(),
   };
@@ -104,7 +109,7 @@ export function toThreadLogEntry(entry: MemoryEntry): z.output<typeof ThreadLogE
   return {
     id: entry.id,
     type: entry.type ?? 'message',
-    ...((conversation || entry.type === 'tool_result') && { role: entry.message.role }),
+    ...((conversation || entry.type === 'tool_result') && { role: roleOf(entry) }),
     ...((conversation || entry.type === 'tool_result') && {
       text: textOf(entry.message.content),
     }),

@@ -142,9 +142,14 @@ function usageOf(result: RunResult): UsageInfo {
 }
 
 /** The tool calls of a run with what each returned, from its messages. */
-function toolCallsOf(result: RunResult) {
+function toolCallsOf(result: RunResult, lateContentOf: typeof CoreModule.lateContentOf) {
   const results = new Map<string, string>();
   for (const entry of result.messages) {
+    if (entry.lateResult) {
+      const late = lateContentOf(entry);
+      if (typeof late === 'string') results.set(entry.lateResult.callId, late);
+      continue;
+    }
     if (entry.role === 'tool' && entry.toolCallId && typeof entry.content === 'string') {
       results.set(entry.toolCallId, entry.content);
     }
@@ -189,7 +194,7 @@ function treeEntry(entry: MemoryEntry): TreeEntry {
     id: entry.id,
     ...(entry.parentId !== undefined && { parentId: entry.parentId }),
     type: entry.type ?? (entry.message.role === 'tool' ? 'tool_result' : 'message'),
-    role: entry.message.role,
+    role: entry.message.lateResult ? 'tool' : entry.message.role,
     text: text.length > TREE_TEXT ? `${text.slice(0, TREE_TEXT)}…` : text,
     ...(entry.toolCalls?.length && { toolCalls: entry.toolCalls.map((call) => call.name) }),
     ...(entry.event !== undefined && { event: plain(entry.event) }),
@@ -555,7 +560,7 @@ export class StudioHost {
     if (!path.success) throw new Error(path.error);
     return path.data.flatMap((entry): HistoryMessage[] => {
       const role = entry.message.role;
-      if (role !== 'user' && role !== 'assistant') return [];
+      if ((role !== 'user' && role !== 'assistant') || entry.message.lateResult) return [];
       const content = textOf(entry);
       return content ? [{ role, content }] : [];
     });
@@ -675,7 +680,7 @@ export class StudioHost {
           output: result.output,
           usage: usageOf(result),
           endedAt: Date.now(),
-          toolCalls: toolCallsOf(result),
+          toolCalls: toolCallsOf(result, this.core.lateContentOf),
         });
       },
       onRunError: (error, runId) => {
@@ -951,7 +956,7 @@ export class StudioHost {
             output: result.output,
             usage: usageOf(result),
             endedAt: Date.now(),
-            toolCalls: toolCallsOf(result),
+            toolCalls: toolCallsOf(result, this.core.lateContentOf),
             ...(steps && { steps }),
             ...(memory && { memory }),
           });

@@ -338,6 +338,7 @@ interface Tool<TParams = unknown, TResult = unknown, TDeps = unknown> {
     params: TParams,
     context: BaseToolContext<TDeps>
   ): readonly string[] | Promise<readonly string[]>;
+  background?: ToolBackground | ToolBackgroundCheck<TParams>;
   presentation?: ToolPresentation | ToolPresenter;
   onInputStart?(event: ToolInputStart): void;
   onInputDelta?(event: ToolInputDelta): void;
@@ -367,6 +368,7 @@ interface ToolConfig<TParams = unknown, TResult = unknown, TDeps = unknown> {
     params: TParams,
     context: ToolContext<TDeps>
   ) => readonly string[] | Promise<readonly string[]>;
+  background?: ToolBackground | ((params: TParams) => ToolBackground); // the run goes on meanwhile
   presentation?: ToolPresentation | ((params: TParams) => ToolPresentation);
   onInputStart?: (event: ToolInputStart) => void; // { toolCallId, toolName }
   onInputDelta?: (event: ToolInputDelta) => void; // { toolCallId, toolName, delta }
@@ -396,6 +398,8 @@ interface ToolProgress {
   presentation?: ToolPresentation;
 }
 
+type ToolBackground = boolean | { afterMs: number };
+type ToolBackgroundCheck<TParams> = (params: TParams) => ToolBackground;
 type ToolCallCheck = (params: Record<string, unknown>) => boolean;
 type ToolPresenter = (params: Record<string, unknown>) => ToolPresentation;
 
@@ -555,6 +559,8 @@ interface Message {
   name?: string;
   toolCallId?: string;
   cacheBreakpoint?: boolean; // ends a part of the prompt the next turns send again unchanged
+  running?: true; // a tool message whose call goes on in the background
+  lateResult?: { callId: string; name: string; failed?: true }; // the result of such a call
 }
 
 interface ToolCallMessage extends Message {

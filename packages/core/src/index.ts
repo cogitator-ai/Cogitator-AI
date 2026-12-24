@@ -499,6 +499,7 @@ export {
   OUTCOME_UNKNOWN,
   repairUnansweredToolCalls,
 } from './utils/tool-history';
+export { lateContentOf } from './utils/late-results';
 export { APPROVAL_RESPONSE_SCHEMA, isToolInterrupt } from './cogitator/interrupts';
 export * from './permissions/index';
 export * from './hooks/index';

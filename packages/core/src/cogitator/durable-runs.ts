@@ -16,6 +16,7 @@ import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
 import { durableFencesOf, withoutStaleDurableEntries } from '@cogitator-ai/memory';
 import { getLogger } from '../logger';
 import { addSpend } from './run-budget';
+import { callsWithoutLateResult } from '../utils/late-results';
 import { ABORTED_BEFORE_DISPATCH, OUTCOME_UNKNOWN } from '../utils/tool-history';
 
 /** How long a durable run stays held after its process last renewed it, by default */
@@ -624,6 +625,13 @@ export async function rebuildDurableRun(
       repairs.push({ toolCall: call, result: failed(call, ABORTED_BEFORE_DISPATCH) });
     }
   }
+  const lateResults = new Map(
+    (checkpoint.lateResults ?? []).map((result) => [result.callId, result])
+  );
+  for (const { id } of callsWithoutLateResult(messages)) {
+    const returned = finished.get(id);
+    if (returned && !returned.running) lateResults.set(id, returned);
+  }
   const settled = turnCalls
     .filter(
       (call) => answeredIds.has(call.id) || repairs.some((repair) => repair.toolCall === call)
@@ -662,6 +670,7 @@ export async function rebuildDurableRun(
       ...(closingTurn && { closingTurn }),
       messages,
       toolCalls,
+      ...(lateResults.size > 0 && { lateResults: [...lateResults.values()] }),
       iterations,
       ...(wokeUp && { lastToolCallSignature: '' }),
       usage: runUsage,

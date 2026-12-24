@@ -221,7 +221,7 @@ export class AgentStreamSession {
         this.emit(createToolUpdateEvent(update.callId, update));
       },
       onToolResult: (toolResult) => {
-        this.endStep();
+        this.endPart();
         this.toolCalls.set(toolResult.callId, 'settled');
         this.emit(
           createToolResultEvent(generateId('res'), toolResult.callId, toolResult.result, {
