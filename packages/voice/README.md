@@ -76,10 +76,10 @@ Connect from any WebSocket client at `ws://localhost:8080/voice` — send binary
 
 Docs: [STT providers](https://cogitator.app/docs/voice/stt-providers).
 
-| Provider      | Default Model    | Streaming           | Word Timestamps  | Notes                                                                    |
-| ------------- | ---------------- | ------------------- | ---------------- | ------------------------------------------------------------------------ |
-| `OpenAISTT`   | `gpt-transcribe` | Buffered            | `whisper-1` only | Also supports `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1` |
-| `DeepgramSTT` | `nova-3`         | Real-time WebSocket | Yes              | Interim results, endpointing, auto-punctuation                           |
+| Provider      | Default Model    | Streaming           | Word Timestamps | Notes                                          |
+| ------------- | ---------------- | ------------------- | --------------- | ---------------------------------------------- |
+| `OpenAISTT`   | `gpt-transcribe` | Buffered            | Whisper models  | `baseURL` for another server with the same API |
+| `DeepgramSTT` | `nova-3`         | Real-time WebSocket | Yes             | Interim results, endpointing, auto-punctuation |
 
 Both providers accept containerized audio (wav, mp3, ogg, flac, webm, mp4 — detected from magic bytes) or headerless PCM16 mono. Streams (`createStream()`) expect raw PCM16 at `sampleRate` (default 16kHz).
 
@@ -95,8 +95,17 @@ const stt = new OpenAISTT({
 
 const result = await stt.transcribe(audioBuffer, { language: 'en' });
 console.log(result.text);
+```
 
-const whisper = new OpenAISTT({ apiKey: process.env.OPENAI_API_KEY!, model: 'whisper-1' });
+`gpt-transcribe` returns no word timestamps, and OpenAI turns `whisper-1`, its only model that does, off on 2027-02-26, together with `gpt-4o-transcribe` and `gpt-4o-mini-transcribe`. Take them from Deepgram, or from a server that runs Whisper behind the same API:
+
+```typescript
+const whisper = new OpenAISTT({
+  apiKey: process.env.GROQ_API_KEY!,
+  baseURL: 'https://api.groq.com/openai/v1',
+  model: 'whisper-large-v3',
+});
+
 const detailed = await whisper.transcribe(audioBuffer);
 console.log(detailed.words, detailed.duration);
 ```

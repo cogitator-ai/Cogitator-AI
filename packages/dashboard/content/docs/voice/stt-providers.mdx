@@ -19,15 +19,15 @@ Both providers support batch transcription via `transcribe()` and streaming via 
 
 ## Provider Comparison
 
-| Feature          | OpenAI STT                                                 | Deepgram STT                 |
-| ---------------- | ---------------------------------------------------------- | ---------------------------- |
-| Default model    | `gpt-transcribe`                                           | `nova-3`                     |
-| Streaming        | Buffered (transcribes on close)                            | Real-time WebSocket          |
-| Interim results  | No                                                         | Yes                          |
-| Word timestamps  | `whisper-1` only                                           | Yes                          |
-| Endpointing      | No                                                         | Configurable                 |
-| Auto-punctuation | Yes                                                        | Yes                          |
-| Other models     | `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1` | `nova-2`, `enhanced`, `base` |
+| Feature          | OpenAI STT                                    | Deepgram STT                 |
+| ---------------- | --------------------------------------------- | ---------------------------- |
+| Default model    | `gpt-transcribe`                              | `nova-3`                     |
+| Streaming        | Buffered (transcribes on close)               | Real-time WebSocket          |
+| Interim results  | No                                            | Yes                          |
+| Word timestamps  | Whisper models only, see below                | Yes                          |
+| Endpointing      | No                                            | Configurable                 |
+| Auto-punctuation | Yes                                           | Yes                          |
+| Other models     | Any of a server with the same API (`baseURL`) | `nova-2`, `enhanced`, `base` |
 
 ## OpenAI STT
 
@@ -49,14 +49,27 @@ const stt = new OpenAISTT({
 ```typescript
 const result = await stt.transcribe(audioBuffer, { language: 'en' });
 console.log(result.text);
+```
 
-const whisper = new OpenAISTT({ apiKey: process.env.OPENAI_API_KEY!, model: 'whisper-1' });
-const detailed = await whisper.transcribe(audioBuffer);
-console.log(detailed.duration, detailed.words);
+For `gpt-transcribe`, `language` is sent as a `languages` list and the language the API detects is returned in `result.language`. Input can be a containerized file (wav, mp3, ogg, flac, webm, mp4 — detected from magic bytes) or headerless PCM16 mono 16kHz, which is wrapped into WAV automatically.
+
+### Word Timestamps
+
+`gpt-transcribe` returns neither word timestamps nor the duration. Whisper models do, and `OpenAISTT` asks for them whenever the model name starts with `whisper`. OpenAI turns its own, `whisper-1`, off on 2027-02-26, together with `gpt-4o-transcribe` and `gpt-4o-mini-transcribe`. From then on use a server that runs Whisper behind the same API, such as Groq, or [Deepgram](#deepgram-stt):
+
+```typescript
+const whisper = new OpenAISTT({
+  apiKey: process.env.GROQ_API_KEY!,
+  baseURL: 'https://api.groq.com/openai/v1',
+  model: 'whisper-large-v3',
+});
+
+const result = await whisper.transcribe(audioBuffer);
+console.log(result.duration, result.words);
 // [{ word: 'Hello', start: 0.0, end: 0.32, confidence: 1 }, ...]
 ```
 
-`gpt-transcribe` and `gpt-4o(-mini)-transcribe` only support the `json` response format, so word timestamps and duration are returned for `whisper-1` only. For `gpt-transcribe`, `language` is sent as a `languages` list and the language the API detects is returned in `result.language`. Input can be a containerized file (wav, mp3, ogg, flac, webm, mp4 — detected from magic bytes) or headerless PCM16 mono 16kHz, which is wrapped into WAV automatically.
+Whisper reports no confidence of its own, so `confidence` is always 1.
 
 ### Streaming
 

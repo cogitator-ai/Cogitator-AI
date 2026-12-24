@@ -1151,7 +1151,7 @@ Not part of `builtinTools`. `createAnalyzeImageTool` takes an `llm` backend; the
 | --------------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `createAnalyzeImageTool`    | `analyzeImage`    | `gpt-6.1-sol` (`defaultModel`) on the backend you pass in                                                                                                                           |
 | `createGenerateImageTool`   | `generateImage`   | `gpt-image-2.5-flare`; returns `imageBase64` (`url` only from legacy `dall-e-*` endpoints). `size` / `quality` default to `auto`; legacy `standard` / `hd` map to `medium` / `high` |
-| `createTranscribeAudioTool` | `transcribeAudio` | `gpt-transcribe`; `whisper-1` when word timestamps are requested without an explicit model                                                                                          |
+| `createTranscribeAudioTool` | `transcribeAudio` | `gpt-transcribe`, or `whisper-1` for word timestamps (off on 2027-02-26), or a Whisper server at `baseUrl`                                                                          |
 | `createGenerateSpeechTool`  | `generateSpeech`  | `gpt-realtime-2.1-mini`                                                                                                                                                             |
 
 ```typescript

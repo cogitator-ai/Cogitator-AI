@@ -120,7 +120,7 @@ Set `model` to a `dall-e-*` id only for OpenAI-compatible servers that still ser
 
 ## Audio Transcription
 
-`createTranscribeAudioTool` transcribes audio to text using OpenAI transcription models (`gpt-transcribe` by default).
+`createTranscribeAudioTool` transcribes audio to text using OpenAI transcription models (`gpt-transcribe` by default), or another server with the same API (`baseUrl`).
 
 ```typescript
 const transcribe = createTranscribeAudioTool({
@@ -143,12 +143,28 @@ const agent = new Agent({
 | ------------ | ------------------------------------------------------------------------------------ | ----------------------------------------------------- |
 | `audio`      | `string \| { data, format }`                                                         | URL or base64-encoded audio data                      |
 | `language`   | `string`                                                                             | ISO-639-1 code (`'en'`, `'es'`, `'fr'`, `'ja'`, etc.) |
-| `model`      | `'gpt-transcribe' \| 'whisper-1' \| 'gpt-4o-transcribe' \| 'gpt-4o-mini-transcribe'` | Transcription model                                   |
-| `timestamps` | `boolean`                                                                            | Include word-level timestamps (see below)             |
+| `model`      | `'gpt-transcribe' \| 'whisper-1' \| 'gpt-4o-transcribe' \| 'gpt-4o-mini-transcribe'` | Transcription model, not offered with `baseUrl`       |
+| `timestamps` | `boolean`                                                                            | Include [word timestamps](#word-timestamps)           |
 
 Supported audio formats: `mp3`, `mp4`, `mpeg`, `mpga`, `m4a`, `wav`, `webm`, `ogg`, `flac` (up to 25MB).
 
-The default model is `gpt-transcribe`. Only `whisper-1` returns word timestamps, so when `timestamps: true` is requested without an explicit `model` (and no `defaultModel` is configured), the tool uses `whisper-1`. `words` and `duration` are returned only for `whisper-1` requests with timestamps.
+The default model is `gpt-transcribe`. OpenAI turns `whisper-1`, `gpt-4o-transcribe` and `gpt-4o-mini-transcribe` off on 2027-02-26, use `gpt-transcribe` instead.
+
+### Word Timestamps
+
+With `timestamps: true` the result has `words` and `duration`. The only OpenAI model that returns them is `whisper-1`, so the tool uses it when neither the agent nor `defaultModel` names a model, and refuses the request when another one is named.
+
+After 2027-02-26 no OpenAI model returns word timestamps. Take them from a server that runs Whisper behind the same API, such as Groq:
+
+```typescript
+const transcribe = createTranscribeAudioTool({
+  apiKey: process.env.GROQ_API_KEY!,
+  baseUrl: 'https://api.groq.com/openai/v1',
+  defaultModel: 'whisper-large-v3',
+});
+```
+
+With `baseUrl` the tool does not fall back to `OPENAI_API_KEY`, and sends no `Authorization` header when `apiKey` is not set, for a server of your own. Outside of tools, [`DeepgramSTT`](/docs/voice/stt-providers#deepgram-stt) of `@cogitator-ai/voice` returns word timestamps too.
 
 ### Result
 
