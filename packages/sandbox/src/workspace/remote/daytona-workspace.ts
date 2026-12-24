@@ -8,6 +8,7 @@ import type {
   RemoteShellDriver,
   RemoteSpawnOptions,
 } from './driver';
+import { trimTrailingSlashes } from '../exec-stream';
 import {
   commandError,
   delay,
@@ -22,11 +23,16 @@ import { isEnvName, shellCommand, shellQuote } from './shell-quote';
 
 const PROVIDER = 'Daytona';
 const EXIT_CODE_POLLS = 20;
+/** The addresses of Daytona's own cloud, the only one `@daytona/sdk` 2 connects to. */
+const CLOUD_API_URLS = ['https://app.daytona.io/api', 'https://api.daytona.com'];
 
 export interface DaytonaWorkspaceOptions extends RemoteWorkspaceOptions {
   /** API key (default: `DAYTONA_API_KEY`) */
   apiKey?: string;
-  /** API URL (default: `DAYTONA_API_URL`, else Daytona's cloud) */
+  /**
+   * API URL (default: `DAYTONA_API_URL`, else Daytona's cloud). A server of your own needs
+   * `@daytona/sdk` 0.x: 2.x connects only to Daytona's cloud, so the workspace refuses to start
+   */
   apiUrl?: string;
   /** Region the sandbox runs in (default: `DAYTONA_TARGET`, else the organization's default) */
   target?: string;
@@ -58,6 +64,7 @@ export interface DaytonaWorkspaceOptions extends RemoteWorkspaceOptions {
 
 interface DaytonaCreateParams {
   name?: string;
+  target?: string;
   image?: string;
   snapshot?: string;
   envVars?: Record<string, string>;
@@ -98,13 +105,46 @@ interface DaytonaSandbox {
   delete(timeout?: number): Promise<void>;
 }
 
-/** The part of the `@daytona/sdk` package the workspace uses. */
-export interface DaytonaModule {
-  Daytona: new (config?: { apiKey?: string; apiUrl?: string; target?: string }) => {
-    create(params?: DaytonaCreateParams, options?: { timeout?: number }): Promise<DaytonaSandbox>;
-    get(sandboxIdOrName: string): Promise<DaytonaSandbox>;
-  };
+interface DaytonaClient {
+  create(params?: DaytonaCreateParams, options?: { timeout?: number }): Promise<DaytonaSandbox>;
+  get(sandboxIdOrName: string): Promise<DaytonaSandbox>;
+}
+
+interface DaytonaErrors {
   DaytonaNotFoundError: abstract new (...args: never[]) => Error;
+}
+
+/** The part of `@daytona/sdk` 0.x the workspace uses. */
+export interface DaytonaModuleV0 extends DaytonaErrors {
+  Daytona: new (config?: { apiKey?: string; apiUrl?: string }) => DaytonaClient;
+}
+
+/** The part of `@daytona/sdk` 2.x the workspace uses: the 0.x client moved to `v0`. */
+export interface DaytonaModuleV2 extends DaytonaErrors {
+  Daytona: new (config?: { apiKey?: string }) => { readonly v0: DaytonaClient };
+}
+
+export type DaytonaModule = DaytonaModuleV0 | DaytonaModuleV2;
+
+function hasNamespaces(sdk: DaytonaModule): sdk is DaytonaModuleV2 {
+  return 'v0' in sdk.Daytona.prototype;
+}
+
+function isCloud(apiUrl: string): boolean {
+  if (!URL.canParse(apiUrl)) return false;
+  return CLOUD_API_URLS.includes(trimTrailingSlashes(new URL(apiUrl).href));
+}
+
+/** The client of the Daytona platform the workspace runs on, whichever SDK is installed. */
+function daytonaClient(sdk: DaytonaModule, apiKey: string, apiUrl?: string): DaytonaClient {
+  if (!hasNamespaces(sdk)) return new sdk.Daytona({ apiKey, ...(apiUrl && { apiUrl }) });
+  if (apiUrl && !isCloud(apiUrl)) {
+    throw new WorkspaceError(
+      'UNAVAILABLE',
+      "DaytonaWorkspace cannot use your API URL (apiUrl or DAYTONA_API_URL): @daytona/sdk 2 connects only to Daytona's cloud. Install @daytona/sdk@0 for a server of your own"
+    );
+  }
+  return new sdk.Daytona({ apiKey }).v0;
 }
 
 async function loadDaytona(): Promise<DaytonaModule> {
@@ -120,7 +160,8 @@ async function loadDaytona(): Promise<DaytonaModule> {
  * A workspace in a [Daytona](https://daytona.io) sandbox: created on first use (or reused by
  * id or name with `sandbox`) and deleted by `dispose()`. The root defaults to the sandbox's
  * working directory (`/home/daytona`). Needs the `@daytona/sdk` package and an API key
- * (`DAYTONA_API_KEY`, with `DAYTONA_API_URL` and `DAYTONA_TARGET` when not on the default cloud).
+ * (`DAYTONA_API_KEY`, with `DAYTONA_TARGET` for another region). `@daytona/sdk` 0.x and 2.x both
+ * work, 2.x through its `v0` client, and `DAYTONA_API_URL` for a server of your own needs 0.x.
  * Commands run in Daytona sessions, their environment passed in a file that the command removes
  * as it starts, so the values never show in the command line Daytona records. See
  * {@link RemoteShellWorkspace} for how files and commands behave.
@@ -153,14 +194,9 @@ class DaytonaDriver implements RemoteShellDriver {
       );
     }
     const apiUrl = setting(this.options.apiUrl, 'DAYTONA_API_URL');
-    const target = setting(this.options.target, 'DAYTONA_TARGET');
     const startTimeout = this.options.startTimeout ?? 60;
     try {
-      const client = new sdk.Daytona({
-        apiKey,
-        ...(apiUrl && { apiUrl }),
-        ...(target && { target }),
-      });
+      const client = daytonaClient(sdk, apiKey, apiUrl);
       const existing = this.options.sandbox;
       let sandbox: DaytonaSandbox;
       if (existing) {
@@ -179,7 +215,9 @@ class DaytonaDriver implements RemoteShellDriver {
 
   private createParams(): DaytonaCreateParams {
     const o = this.options;
+    const target = setting(o.target, 'DAYTONA_TARGET');
     return {
+      ...(target && { target }),
       ...(o.name !== undefined && { name: o.name }),
       ...(o.image !== undefined && { image: o.image }),
       ...(o.image !== undefined && o.resources && { resources: o.resources }),

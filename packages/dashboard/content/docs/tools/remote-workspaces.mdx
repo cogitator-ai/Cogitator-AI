@@ -45,7 +45,15 @@ The sandbox is created on first use, or in `start()`, which also checks the sand
 const workspace = new DaytonaWorkspace({ sandbox: 'agent-box', onDispose: 'stop' });
 ```
 
-Without the SDK, without credentials, or when the provider cannot create the sandbox, `start()` (or the first operation) fails with a `WorkspaceError` of code `UNAVAILABLE` that says which. An SDK that is installed but fails to load (a Node.js version it does not support, a broken install) is reported with its own error. `e2b` needs 2.28.1 or later, and its releases from 2.59 need Node.js 22.19 or later, newer than the 22.12 Cogitator itself needs.
+Without the SDK, without credentials, or when the provider cannot create the sandbox, `start()` (or the first operation) fails with a `WorkspaceError` of code `UNAVAILABLE` that says which. An SDK that is installed but fails to load (a Node.js version it does not support, a broken install) is reported with its own error. The versions that work:
+
+| SDK               | Versions               | Node.js                  |
+| ----------------- | ---------------------- | ------------------------ |
+| `e2b`             | 2.x from 2.28.1        | 22.19 or later from 2.59 |
+| `@daytona/sdk`    | 2.x, or 0.x from 0.226 | 22.15 or later for 2.x   |
+| `@vercel/sandbox` | 3.x from 3.9, 4.x, 5.x | 22.19 or later from 4.0  |
+
+Cogitator itself needs Node.js 22.12.
 
 E2B and Vercel end a sandbox after a set time. `lifetime` (30 minutes by default on both) sets it, and the workspace pushes the end back while it is used: before an operation once half of it has passed, and every minute while a command runs. A connected E2B sandbox gets the same lifetime. Your plan caps how long a sandbox may live. Daytona stops an idle sandbox after `autoStopInterval` minutes instead.
 
@@ -106,19 +114,23 @@ Every remote workspace takes these:
 | `startTimeout`                 | 60                                                     | Seconds to wait for the sandbox to start            |
 | `onDispose`                    | `destroy`, `keep` with `sandbox`                       | `destroy`, `stop` or `keep`                         |
 
+The workspace runs on the Daytona platform that `@daytona/sdk` 2.x calls `v0`, where 0.x sandboxes and snapshots live, so moving to 2.x changes nothing in your code. The exception is a Daytona server of your own: 2.x connects only to Daytona's cloud. With 2.x installed and `apiUrl` or `DAYTONA_API_URL` set to another address, the workspace fails with `UNAVAILABLE` instead of sending your key to the cloud. Install `@daytona/sdk@0` for that server.
+
 Commands run in Daytona sessions, one per command (removed when it ends, kept while it has background processes to keep), and files go through the file API as bytes. Daytona records the command line of every session command, so the workspace passes `env` in a file of a private directory (mode 0700) of the temporary directory, which the command sources and removes before anything else, and the values never show in that record. Output of a kept command that arrives after `exec` returned is dropped, its log stream ends with the command.
 
 ### VercelSandboxWorkspace
 
-| Option                         | Default                                               | What it does                                            |
-| ------------------------------ | ----------------------------------------------------- | ------------------------------------------------------- |
-| `token`, `teamId`, `projectId` | `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID` | Access token triple, else the OIDC token                |
-| `name`                         | none                                                  | Reuse the sandbox of that name (resumed), or create it  |
-| `image`                        | `vercel/sandbox/universal`                            | Image, e.g. `vercel/sandbox/node:24` or your own        |
-| `runtime`                      | none                                                  | Legacy runtime such as `node24`, deprecated for `image` |
-| `lifetime`                     | 30 minutes                                            | Milliseconds the sandbox runs, extended while used      |
-| `vcpus`, `ports`               | Vercel's                                              | Size and exposed ports of a created sandbox             |
-| `onDispose`                    | `destroy`, `stop` with `name`                         | `destroy`, `stop` or `keep`                             |
+| Option                         | Default                                               | What it does                                           |
+| ------------------------------ | ----------------------------------------------------- | ------------------------------------------------------ |
+| `token`, `teamId`, `projectId` | `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID` | Access token triple, else the OIDC token               |
+| `name`                         | none                                                  | Reuse the sandbox of that name (resumed), or create it |
+| `image`                        | `vercel/sandbox/universal`                            | Image, e.g. `vercel/sandbox/node:24` or your own       |
+| `runtime`                      | none                                                  | Legacy runtime, deprecated for `image`                 |
+| `lifetime`                     | 30 minutes                                            | Milliseconds the sandbox runs, extended while used     |
+| `vcpus`, `ports`               | Vercel's                                              | Size and exposed ports of a created sandbox            |
+| `onDispose`                    | `destroy`, `stop` with `name`                         | `destroy`, `stop` or `keep`                            |
+
+`@vercel/sandbox` 5 has no runtimes. There `runtime` starts the image Vercel names as the replacement, on the same Amazon Linux: `node22`, `node24` and `node26` become `vercel/sandbox/node:al-22`, `al-24` and `al-26`, `python3.13` becomes `vercel/sandbox/python:al-3.13.1`. Any other value is refused with `UNSUPPORTED`. The Ubuntu images, such as `vercel/sandbox/node:24`, are Vercel's choice for new code.
 
 Without the token triple the SDK finds the OIDC token itself: from the `x-vercel-oidc-token` header in a Vercel Function, or from `VERCEL_OIDC_TOKEN`, which `vercel env pull` writes to `.env.local`. A sandbox created without a `name` is not persistent, so it leaves no snapshot behind, and `destroy` also deletes the snapshots only that sandbox used.
 
