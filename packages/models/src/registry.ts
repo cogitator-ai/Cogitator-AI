@@ -124,6 +124,7 @@ function mergeCatalogue(fetched: ModelInfo[]): ModelInfo[] {
       const aliases = [...new Set([...(existing.aliases ?? []), ...(model.aliases ?? [])])];
       const { priceUnknown: _earlier, ...rest } = existing;
       const priced = model.priceUnknown ? existing : model;
+      const deprecationDate = model.deprecationDate ?? existing.deprecationDate;
       modelMap.set(key, {
         ...rest,
         ...(model.catalogId !== undefined && { catalogId: model.catalogId }),
@@ -133,6 +134,7 @@ function mergeCatalogue(fetched: ModelInfo[]): ModelInfo[] {
         maxOutputTokens: model.maxOutputTokens ?? existing.maxOutputTokens,
         capabilities: mergeCapabilities(existing.capabilities, model.capabilities),
         deprecated: existing.deprecated || model.deprecated || undefined,
+        ...(deprecationDate !== undefined && { deprecationDate }),
         ...(aliases.length > 0 && { aliases }),
       });
     } else {

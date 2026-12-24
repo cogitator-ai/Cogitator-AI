@@ -228,6 +228,45 @@ describe('transformOpenRouterData', () => {
 
     expect(models.some((m) => m.id === 'google/image-only')).toBe(false);
     expect(models.find((m) => m.id === 'vendor/retired')?.deprecated).toBe(true);
+    expect(models.find((m) => m.id === 'vendor/retired')?.deprecationDate).toBe('2026-01-31');
+  });
+
+  it('sets deprecationDate for future and past YYYY-MM-DD expiration dates and omits missing or invalid ones', () => {
+    const base = {
+      context_length: 8192,
+      pricing: { prompt: '0.000001', completion: '0.000002' },
+    };
+    const entries: OpenRouterModelEntry[] = [
+      { ...base, id: 'vendor/future', expiration_date: '2027-06-15' },
+      { ...base, id: 'vendor/past', expiration_date: '2026-01-31' },
+      { ...base, id: 'vendor/missing' },
+      { ...base, id: 'vendor/null', expiration_date: null },
+      { ...base, id: 'vendor/empty', expiration_date: '' },
+      { ...base, id: 'vendor/garbage', expiration_date: 'not-a-date' },
+      { ...base, id: 'vendor/bad-calendar', expiration_date: '2026-02-30' },
+      { ...base, id: 'vendor/timestamp', expiration_date: '2026-01-31T00:00:00Z' },
+    ];
+
+    const models = transformOpenRouterData(entries, NOW);
+    const byId = new Map(models.map((m) => [m.id, m]));
+
+    expect(byId.get('vendor/future')?.deprecationDate).toBe('2027-06-15');
+    expect(byId.get('vendor/future')?.deprecated).toBe(false);
+    expect(byId.get('vendor/past')?.deprecationDate).toBe('2026-01-31');
+    expect(byId.get('vendor/past')?.deprecated).toBe(true);
+
+    for (const id of [
+      'vendor/missing',
+      'vendor/null',
+      'vendor/empty',
+      'vendor/garbage',
+      'vendor/bad-calendar',
+      'vendor/timestamp',
+    ]) {
+      const model = byId.get(id);
+      expect(model?.deprecationDate, id).toBeUndefined();
+      expect(model && 'deprecationDate' in model, id).toBe(false);
+    }
   });
 });
 

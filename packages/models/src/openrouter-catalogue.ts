@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { ModelInfo, ModelPricing } from './types';
+import { parseDeprecationDate, type ModelInfo, type ModelPricing } from './types';
 
 /** OpenRouter's public model list, served without an API key. */
 export const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
@@ -192,6 +192,7 @@ export function transformOpenRouterData(
     const contextWindow = entry.context_length ?? entry.top_provider?.context_length ?? undefined;
     const maxOutputTokens = entry.top_provider?.max_completion_tokens ?? undefined;
     const capabilities = capabilitiesOf(entry);
+    const deprecationDate = parseDeprecationDate(entry.expiration_date);
     byId.set(key, {
       id: entry.id,
       provider: 'openrouter',
@@ -202,6 +203,7 @@ export function transformOpenRouterData(
       ...(maxOutputTokens !== undefined && { maxOutputTokens }),
       ...(capabilities && { capabilities }),
       deprecated: isExpired(entry.expiration_date, now),
+      ...(deprecationDate !== undefined && { deprecationDate }),
       ...(!isOpenRouterPriced(entry) && { priceUnknown: true }),
     });
   }
