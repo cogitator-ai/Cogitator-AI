@@ -11,7 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.131.0",
+    "@anthropic-ai/sdk": "^1.25.0",
     "@cogitator-ai/a2a": "workspace:*",
     "@cogitator-ai/acp": "workspace:*",
     "@cogitator-ai/ai-sdk": "workspace:*",

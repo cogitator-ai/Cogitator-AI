@@ -75,7 +75,11 @@ describe('AnthropicBackend', () => {
         apiKey: 'test-api-key',
         maxRetries: 0,
         baseURL: 'https://gateway.example.com/anthropic',
-        defaultHeaders: { 'x-gateway-key': 'gw-secret' },
+        defaultHeaders: {
+          'X-Api-Key': 'test-api-key',
+          Authorization: null,
+          'x-gateway-key': 'gw-secret',
+        },
       });
     });
 
@@ -323,7 +327,8 @@ describe('AnthropicBackend', () => {
           top_p: 0.9,
           max_tokens: 1000,
           stop_sequences: ['END'],
-        })
+        }),
+        { headers: { 'anthropic-version': '2023-06-01' } }
       );
     });
 

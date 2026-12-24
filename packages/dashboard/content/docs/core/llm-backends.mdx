@@ -116,6 +116,8 @@ providers: {
 
 `baseUrl` puts a proxy or gateway in front of Anthropic. `loadConfig()` reads it from `COGITATOR_ANTHROPIC_BASE_URL` or `ANTHROPIC_BASE_URL`.
 
+The key goes out as `X-Api-Key`. Requests name the API version `2026-10-21`. That version has no `temperature` and `top_p`, so a request that sends one of them, to a Claude model before 4.7, names `2023-06-01`. `headers` replace `X-Api-Key`, `Authorization` and `anthropic-version` when they name them, for example `{ 'anthropic-version': '2023-06-01' }` for a gateway that does not know the new version.
+
 ```typescript
 model: 'anthropic/claude-sonnet-5-5'; // default when no model is given
 model: 'anthropic/claude-opus-5-6';
