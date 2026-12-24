@@ -11,8 +11,11 @@ import { fetchLiteLLMData } from '../packages/models/src/fetcher';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Where old models are named on purpose: a file, a folder with a trailing slash, or '' for all. */
-const EXPECTED: readonly { path: string; models?: RegExp; reason: string }[] = [
+/**
+ * Where old models are named on purpose: a file, a folder with a trailing slash, or '' for all.
+ * With `until` only before that day, when the old model has to go from there.
+ */
+const EXPECTED: readonly { path: string; models?: RegExp; reason: string; until?: string }[] = [
   { path: 'scripts/check-model-dates.ts', reason: 'this list' },
   { path: 'packages/models/', reason: 'the catalogue itself, which keeps retired models priced' },
   { path: 'docs/plans/', reason: 'plans name what they replace' },
@@ -34,11 +37,6 @@ const EXPECTED: readonly { path: string; models?: RegExp; reason: string }[] = [
     models: /^(?:o\d|gpt-4|claude-sonnet-4-5)/,
     reason: 'the list of retired models',
   },
-  {
-    path: 'packages/dashboard/content/docs/voice/stt-providers.mdx',
-    models: /^gpt-4o$/,
-    reason: 'the start of gpt-4o(-mini)-transcribe',
-  },
   { path: '', models: /^gpt-realtime$/, reason: 'the prefix the Realtime models are told by' },
   ...[
     'packages/core/src/tools/audio-generate.ts',
@@ -50,6 +48,20 @@ const EXPECTED: readonly { path: string; models?: RegExp; reason: string }[] = [
     path,
     models: /^(?:tts-1(?:-hd)?|gpt-4o-mini-tts)$/,
     reason: 'speech over /audio/speech, for OpenAI until 2027-01-06 and for servers with its API',
+  })),
+  ...[
+    'packages/core/src/tools/audio-transcribe.ts',
+    'packages/voice/src/stt/openai-stt.ts',
+    'packages/core/README.md',
+    'packages/voice/README.md',
+    'packages/dashboard/content/docs/core/vision-and-audio.mdx',
+    'packages/dashboard/content/docs/tools/built-in.mdx',
+    'packages/dashboard/content/docs/voice/stt-providers.mdx',
+  ].map((path) => ({
+    path,
+    models: /^(?:whisper-1|gpt-4o(?:-mini)?-transcribe)$/,
+    reason: 'marked as going off, the last OpenAI model with word timestamps among them',
+    until: '2027-02-26',
   })),
 ];
 
@@ -106,8 +118,10 @@ if (ending.size === 0) {
 
 const found: string[] = [];
 for (const file of trackedFiles()) {
-  const expected = EXPECTED.filter(({ path }) =>
-    path === '' || path.endsWith('/') ? file.startsWith(path) : file === path
+  const expected = EXPECTED.filter(
+    ({ path, until }) =>
+      (path === '' || path.endsWith('/') ? file.startsWith(path) : file === path) &&
+      (!until || today < Date.parse(until))
   );
   if (expected.some(({ models }) => !models)) continue;
   readFileSync(file, 'utf8')
