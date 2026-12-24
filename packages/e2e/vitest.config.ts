@@ -5,6 +5,7 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     include: ['src/__tests__/**/*.e2e.ts'],
+    globalSetup: ['src/helpers/ollama-cloud-credits.ts'],
     testTimeout: 120000,
     hookTimeout: 60000,
     fileParallelism: false,
