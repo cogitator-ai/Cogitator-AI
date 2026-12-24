@@ -82,6 +82,25 @@ describe('Zod schemas', () => {
       });
       expect(result.success).toBe(false);
     });
+
+    it('accepts a YYYY-MM-DD deprecationDate and rejects invalid dates', () => {
+      const base = {
+        id: 'test',
+        provider: 'test',
+        displayName: 'Test',
+        pricing: { input: 0, output: 0 },
+        contextWindow: 4096,
+      };
+
+      expect(ModelInfoSchema.safeParse({ ...base, deprecationDate: '2027-06-15' }).success).toBe(
+        true
+      );
+      for (const bad of ['', 'not-a-date', '2026-02-30', '2026-13-01', '2026-06-15T00:00:00Z']) {
+        expect(ModelInfoSchema.safeParse({ ...base, deprecationDate: bad }).success, bad).toBe(
+          false
+        );
+      }
+    });
   });
 
   describe('ProviderInfoSchema', () => {

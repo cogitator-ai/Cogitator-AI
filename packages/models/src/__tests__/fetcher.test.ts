@@ -246,6 +246,45 @@ describe('transformLiteLLMData', () => {
     expect(result[0].deprecated).toBe(false);
   });
 
+  it('sets deprecationDate for future and past YYYY-MM-DD dates', () => {
+    const data: LiteLLMModelData = {
+      'retiring-soon': {
+        max_tokens: 4096,
+        deprecation_date: '2099-06-15',
+      },
+      'already-retired': {
+        max_tokens: 4096,
+        deprecation_date: '2020-01-31',
+      },
+    };
+
+    const result = transformLiteLLMData(data);
+    const future = result.find((m) => m.id === 'retiring-soon');
+    const past = result.find((m) => m.id === 'already-retired');
+
+    expect(future?.deprecationDate).toBe('2099-06-15');
+    expect(future?.deprecated).toBe(false);
+    expect(past?.deprecationDate).toBe('2020-01-31');
+    expect(past?.deprecated).toBe(true);
+  });
+
+  it('omits deprecationDate when missing or not a valid YYYY-MM-DD date', () => {
+    const data: LiteLLMModelData = {
+      'no-date': { max_tokens: 4096 },
+      'empty-date': { max_tokens: 4096, deprecation_date: '' },
+      'invalid-text': { max_tokens: 4096, deprecation_date: 'not-a-date' },
+      'invalid-calendar': { max_tokens: 4096, deprecation_date: '2026-02-30' },
+      'iso-timestamp': { max_tokens: 4096, deprecation_date: '2020-01-31T00:00:00Z' },
+    };
+
+    const result = transformLiteLLMData(data);
+
+    for (const model of result) {
+      expect(model.deprecationDate, model.id).toBeUndefined();
+      expect('deprecationDate' in model, model.id).toBe(false);
+    }
+  });
+
   it('normalizes provider names', () => {
     const data: LiteLLMModelData = {
       'claude-3': { max_tokens: 200000, litellm_provider: 'anthropic' },

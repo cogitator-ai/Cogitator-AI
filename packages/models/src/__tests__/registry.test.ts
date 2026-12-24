@@ -381,6 +381,79 @@ describe('ModelRegistry initialization', () => {
     const gpt4oEntries = openai?.models.filter((id) => id.toLowerCase() === 'gpt-4o') ?? [];
     expect(gpt4oEntries).toHaveLength(1);
   });
+
+  it('carries deprecationDate from the catalogue onto a built-in model', async () => {
+    globalThis.fetch = vi.fn((input: string | URL) => {
+      const url = String(input);
+      if (url === OPENROUTER_MODELS_URL) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              data: [
+                {
+                  id: 'vendor/preserve-date',
+                  context_length: 8192,
+                  pricing: { prompt: '0.000001', completion: '0.000002' },
+                  expiration_date: null,
+                },
+                {
+                  id: 'vendor/override-date',
+                  context_length: 8192,
+                  pricing: { prompt: '0.000001', completion: '0.000002' },
+                  expiration_date: '2099-09-01',
+                },
+              ],
+              links: { next: null },
+            }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            'gpt-4o': {
+              max_input_tokens: 128000,
+              max_output_tokens: 16384,
+              input_cost_per_token: 0.0000025,
+              output_cost_per_token: 0.00001,
+              litellm_provider: 'openai',
+              deprecation_date: '2099-06-01',
+            },
+            'openrouter/vendor/preserve-date': {
+              max_tokens: 8192,
+              input_cost_per_token: 0.000001,
+              output_cost_per_token: 0.000002,
+              litellm_provider: 'openrouter',
+              deprecation_date: '2099-03-01',
+            },
+            'openrouter/vendor/override-date': {
+              max_tokens: 8192,
+              input_cost_per_token: 0.000001,
+              output_cost_per_token: 0.000002,
+              litellm_provider: 'openrouter',
+              deprecation_date: '2099-03-01',
+            },
+          }),
+      });
+    }) as unknown as typeof fetch;
+
+    const reg = new ModelRegistry({
+      fallbackToBuiltin: true,
+      cache: { ttl: 60_000, storage: 'memory' },
+    });
+    await reg.initialize();
+
+    const gpt4o = reg.getModel('gpt-4o');
+    expect(gpt4o?.deprecationDate).toBe('2099-06-01');
+    expect(gpt4o?.deprecated).toBeFalsy();
+    expect(
+      reg.listModels({ provider: 'openai', excludeDeprecated: true }).map((m) => m.id)
+    ).toContain('gpt-4o');
+
+    expect(reg.getModel('openrouter/vendor/preserve-date')?.deprecationDate).toBe('2099-03-01');
+    expect(reg.getModel('openrouter/vendor/override-date')?.deprecationDate).toBe('2099-09-01');
+  });
 });
 
 describe('ModelRegistry filters', () => {
