@@ -211,8 +211,8 @@ importers:
         specifier: ^2.1.6
         version: 2.1.13(hono@5.0.5)
       '@koa/router':
-        specifier: ^15.7.0
-        version: 15.7.0(koa@3.3.1)(supports-color@10.2.2)
+        specifier: ^16.0.0
+        version: 16.0.0(koa@3.3.1)(supports-color@10.2.2)
       '@tetsujs/core':
         specifier: ^0.6.1
         version: 0.6.1
@@ -1007,8 +1007,8 @@ importers:
         specifier: ^2.1.6
         version: 2.1.13(hono@5.0.5)
       '@koa/router':
-        specifier: ^15.7.0
-        version: 15.7.0(koa@3.3.1)(supports-color@10.2.2)
+        specifier: ^16.0.0
+        version: 16.0.0(koa@3.3.1)(supports-color@10.2.2)
       '@tetsujs/core':
         specifier: ^0.6.1
         version: 0.6.1
@@ -1341,8 +1341,8 @@ importers:
         specifier: ^2.1.6
         version: 2.1.13(hono@5.0.5)
       '@koa/router':
-        specifier: ^15.7.0
-        version: 15.7.0(koa@3.3.1)(supports-color@10.2.2)
+        specifier: ^16.0.0
+        version: 16.0.0(koa@3.3.1)(supports-color@10.2.2)
       '@qdrant/js-client-rest':
         specifier: ^1.19.0
         version: 1.19.0(typescript@6.0.3)
@@ -1480,8 +1480,11 @@ importers:
         version: link:../types
     devDependencies:
       '@koa/router':
-        specifier: ^15.7.0
-        version: 15.7.0(koa@3.3.1)(supports-color@10.2.2)
+        specifier: ^16.0.0
+        version: 16.0.0(koa@3.3.1)(supports-color@10.2.2)
+      '@koa/router-v15':
+        specifier: npm:@koa/router@^15.7.2
+        version: '@koa/router@15.7.2(koa@3.3.1)(supports-color@10.2.2)'
       '@types/koa':
         specifier: ^3.0.3
         version: 3.0.3
@@ -3450,10 +3453,15 @@ packages:
   '@keyv/serialize@1.1.1':
     resolution: {integrity: sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==}
 
-  '@koa/router@15.7.0':
-    resolution: {integrity: sha512-WaAlk4TOl/O0rhTpOR0l052gz03syPMmI6Pe2gd7v3ubjfv5UcSGcnb0Y/J5NNC/ln+5FiUqPJTc/a15I+XqAA==}
-    engines: {node: '>= 20'}
-    deprecated: 'Security: before 15.7.2, middleware added with router.use() (such as an auth check) can be skipped by a router prefix, a route path, or the case or percent-encoding of a request, and a nested router ignores its host option. Upgrade to 15.7.2 or later: https://github.com/koajs/router/security/advisories'
+  '@koa/router@15.7.2':
+    resolution: {integrity: sha512-YN+6mf/K1IWf9x9xCLU1WDSisg76l0SWiRK9GFUuwTbPlgQv5ZyGAwCsPJmqB4ktekFgF1jmGwKObeplUpHs3Q==}
+    engines: {node: '>= 18'}
+    peerDependencies:
+      koa: ^2.0.0 || ^3.0.0
+
+  '@koa/router@16.0.0':
+    resolution: {integrity: sha512-IGdtvtgC7+uug+74o2DrPXLd25IQxAB0qeQCTox3RFYMlEAmcADLQNmZIusCMfvFLdoGxtcEHUwFF+jHCvZ9tg==}
+    engines: {node: '>= 22'}
     peerDependencies:
       koa: ^2.0.0 || ^3.0.0
 
@@ -10460,7 +10468,17 @@ snapshots:
 
   '@keyv/serialize@1.1.1': {}
 
-  '@koa/router@15.7.0(koa@3.3.1)(supports-color@10.2.2)':
+  '@koa/router@15.7.2(koa@3.3.1)(supports-color@10.2.2)':
+    dependencies:
+      debug: 4.4.3(supports-color@10.2.2)
+      http-errors: 2.0.1
+      koa: 3.3.1
+      koa-compose: 4.1.0
+      path-to-regexp: 8.4.2
+    transitivePeerDependencies:
+      - supports-color
+
+  '@koa/router@16.0.0(koa@3.3.1)(supports-color@10.2.2)':
     dependencies:
       debug: 4.4.3(supports-color@10.2.2)
       http-errors: 2.0.1
