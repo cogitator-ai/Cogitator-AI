@@ -11,7 +11,7 @@ pnpm add @cogitator-ai/memory
 pnpm add ioredis  # For Redis adapter
 pnpm add pg       # For PostgreSQL adapter and graph adapter
 pnpm add better-sqlite3  # For SQLite adapter, SQLite graph adapter and CoreFactsStore
-pnpm add mongodb  # For MongoDB adapter
+pnpm add mongodb  # For MongoDB adapter: 6, 7 or 8 (8 needs Node.js 22.24)
 pnpm add @qdrant/js-client-rest  # For Qdrant embedding adapter
 ```
 

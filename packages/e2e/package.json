@@ -61,7 +61,7 @@
     "fastify": "^5.12.6",
     "hono": "^5.0.5",
     "koa": "^3.2.1",
-    "mongodb": "^7.9.0",
+    "mongodb": "^8.0.0",
     "zod": "^4.6.6"
   },
   "devDependencies": {
