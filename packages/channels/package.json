@@ -65,7 +65,7 @@
     "@whiskeysockets/baileys": "7.0.0-rc14",
     "better-sqlite3": "^13.0.3",
     "imapflow": "^2.7.0",
-    "nodemailer": "^10.1.4",
+    "nodemailer": "^11.1.0",
     "postal-mime": "^4.1.2",
     "typescript": "^6.0.3",
     "vitest": "^5.1.1",
@@ -88,7 +88,7 @@
     "ws": ">=8.0.0",
     "@atproto/api": ">=0.24.0",
     "imapflow": ">=2.0.0",
-    "nodemailer": "^6.0.0 || ^7.0.0 || ^8.0.0 || ^9.0.0 || ^10.0.0",
+    "nodemailer": "^6.0.0 || ^7.0.0 || ^8.0.0 || ^9.0.0 || ^10.0.0 || ^11.0.0",
     "postal-mime": ">=4.0.0"
   },
   "peerDependenciesMeta": {
