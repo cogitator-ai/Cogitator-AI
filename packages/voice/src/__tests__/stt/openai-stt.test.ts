@@ -173,6 +173,29 @@ describe('OpenAISTT', () => {
     expect(args.timestamp_granularities).toContain('word');
   });
 
+  it('returns the words of a Whisper model on another server', async () => {
+    mockCreate.mockResolvedValue({
+      text: 'hello',
+      language: 'English',
+      duration: 0.5,
+      words: [{ word: 'hello', start: 0, end: 0.4 }],
+    });
+    stt = new OpenAISTT({
+      apiKey: 'groq-key',
+      baseURL: 'https://api.groq.com/openai/v1',
+      model: 'whisper-large-v3',
+    });
+
+    const result = await stt.transcribe(Buffer.from('fake-audio'));
+
+    expect(mockCreate.mock.calls[0][0]).toMatchObject({
+      model: 'whisper-large-v3',
+      response_format: 'verbose_json',
+      timestamp_granularities: ['word'],
+    });
+    expect(result.words).toEqual([{ word: 'hello', start: 0, end: 0.4, confidence: 1 }]);
+  });
+
   it('requests plain json for gpt-transcribe (verbose_json is unsupported)', async () => {
     await stt.transcribe(Buffer.from('fake-audio'), { language: 'de' });
 

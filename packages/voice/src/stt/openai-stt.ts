@@ -17,7 +17,12 @@ import type {
 
 export interface OpenAISTTConfig {
   apiKey: string;
+  /**
+   * `gpt-transcribe` by default. Only Whisper models return `words` and `duration`: `whisper-1`
+   * until OpenAI turns it off on 2027-02-26, or one of another server with `baseURL`
+   */
   model?: string;
+  /** A server with the transcription API of OpenAI, such as `https://api.groq.com/openai/v1` */
   baseURL?: string;
 }
 
