@@ -212,6 +212,7 @@ pnpm lint         # lint package sources
   | Variable                                              | Enables                                   |
   | ----------------------------------------------------- | ----------------------------------------- |
   | `TEST_OLLAMA=true`, `TEST_MODEL`                      | Local Ollama runs (default `gpt-oss:20b`) |
+  | `OLLAMA_API_KEY`                                      | Ollama Cloud runs on a large model        |
   | `GOOGLE_API_KEY`, `OPENAI_API_KEY`                    | Hosted provider runs                      |
   | `TEST_REDIS=true`, `TEST_POSTGRES_URL`                | Redis and Postgres adapters               |
   | `TEST_DOCKER=true`                                    | Docker sandbox and deployment             |
@@ -220,6 +221,8 @@ pnpm lint         # lint package sources
   | `E2B_API_KEY`, `DAYTONA_API_KEY`, `VERCEL_OIDC_TOKEN` | Remote workspaces (paid sandboxes)        |
 
   The Ollama suites run only when Ollama answers at `OLLAMA_URL` (default `http://localhost:11434`) and `TEST_MODEL` is pulled. Otherwise they are skipped and the reason is printed, for example `model qwen2.5:0.5b is not pulled, run: ollama pull qwen2.5:0.5b`. In CI (`CI=true`) that run fails instead, so a job that sets up Ollama cannot pass with those suites skipped.
+
+  Before the tests start, one short request checks that the Ollama Cloud account still has credits. When it answers 402, the suites that need `OLLAMA_API_KEY` are skipped with a warning (an annotation on the run in GitHub Actions). Any other failure of the key or the service still fails them.
 
 - Use `@cogitator-ai/test-utils` (`MockLLMBackend`, `MockMemoryAdapter`, fixtures) instead of calling real providers in unit tests.
 - Regression tests for every bug fix; describe behaviour in the test name.
