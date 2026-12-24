@@ -50,13 +50,25 @@ interface AnthropicConfig {
   apiKey: string;
   /** The API base (default `https://api.anthropic.com`, or `ANTHROPIC_BASE_URL` when set). */
   baseUrl?: string;
-  /** Headers sent with every request. */
+  /**
+   * Headers sent with every request, on top of the key in `X-Api-Key`. They replace that header,
+   * `Authorization` and `anthropic-version` when they name them.
+   */
   headers?: Record<string, string>;
   /** Retries the provider's SDK makes on its own; leave unset for the SDK default. The runtime passes 0 and retries itself. */
   maxRetries?: number;
 }
 
 const JSON_RESPONSE_TOOL = '__json_response';
+
+/** The last API version that takes `temperature` and `top_p`, on the Claude models before 4.7 */
+const SAMPLING_API_VERSION = '2023-06-01';
+
+/** The SDK types only the current API version, which has no sampling parameters */
+type SampledParams = Anthropic.MessageCreateParamsNonStreaming & {
+  temperature?: number;
+  top_p?: number;
+};
 
 interface AnthropicToolInput {
   type: 'object';
@@ -78,7 +90,7 @@ export class AnthropicBackend extends BaseLLMBackend {
       apiKey: config.apiKey,
       maxRetries: config.maxRetries,
       ...(config.baseUrl && { baseURL: config.baseUrl }),
-      ...(config.headers && { defaultHeaders: config.headers }),
+      defaultHeaders: { 'X-Api-Key': config.apiKey, Authorization: null, ...config.headers },
     });
   }
 
@@ -90,9 +102,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     const send = (replayThinking: boolean) => {
       const { params, thinking } = this.buildParams(request, model, replayThinking);
       recorder = thinking.recorder();
-      return request.signal
-        ? this.client.messages.create(params, { signal: request.signal })
-        : this.client.messages.create(params);
+      return this.client.messages.create(params, ...requestOptions(request, params));
     };
 
     let response: Anthropic.Message;
@@ -155,9 +165,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     const open = (replayThinking: boolean) => {
       const { params, thinking } = this.buildParams(request, model, replayThinking);
       recorder = thinking.recorder();
-      return request.signal
-        ? this.client.messages.stream(params, { signal: request.signal })
-        : this.client.messages.stream(params);
+      return this.client.messages.stream(params, ...requestOptions(request, params));
     };
 
     const id = this.generateId();
@@ -313,7 +321,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     request: ChatRequest,
     model: string,
     replayThinking: boolean
-  ): { params: Anthropic.MessageCreateParamsNonStreaming; thinking: ThinkingReplay } {
+  ): { params: SampledParams; thinking: ThinkingReplay } {
     const { tools, toolChoice, systemSuffix, outputConfig } = this.prepareJsonMode(request, model);
 
     const allTools: Anthropic.ToolUnion[] = [
@@ -357,7 +365,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     if (cacheMarks) {
       for (const at of breakpoints) markCacheEnd(messages[at], cacheMarks.control);
     }
-    const params: Anthropic.MessageCreateParamsNonStreaming = {
+    const params: SampledParams = {
       model,
       system: this.systemParam(system, cacheMarks),
       messages,
@@ -551,7 +559,7 @@ export class AnthropicBackend extends BaseLLMBackend {
   private buildSamplingParams(
     model: string,
     request: ChatRequest
-  ): Pick<Anthropic.MessageCreateParams, 'temperature' | 'top_p'> {
+  ): Pick<SampledParams, 'temperature' | 'top_p'> {
     const { temperature, topP } = resolveClaudeSampling(model, {
       temperature: request.temperature,
       topP: request.topP,
@@ -665,6 +673,21 @@ export class AnthropicBackend extends BaseLLMBackend {
   private wrapAnthropicError(error: unknown, ctx: LLMErrorContext): LLMError {
     return wrapSDKError(error, ctx);
   }
+}
+
+/** The SDK options of a request, if any: its signal and the API version sampling parameters need */
+function requestOptions(
+  request: ChatRequest,
+  params: SampledParams
+): [options?: Anthropic.RequestOptions] {
+  const sampled = params.temperature !== undefined || params.top_p !== undefined;
+  if (!request.signal && !sampled) return [];
+  return [
+    {
+      ...(request.signal && { signal: request.signal }),
+      ...(sampled && { headers: { 'anthropic-version': SAMPLING_API_VERSION } }),
+    },
+  ];
 }
 
 /** A `tool_use` block of a stream, kept as raw JSON until the turn's stop reason is known. */
