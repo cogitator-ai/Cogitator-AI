@@ -125,4 +125,11 @@ describe('AnthropicBackend on the wire', () => {
     };
     for (const { headers } of await send({}, custom)) expect(headers).toMatchObject(custom);
   });
+
+  it('keeps the version of the config on a request with a sampling parameter', async () => {
+    const sampled = { model: 'claude-sonnet-4-6', temperature: 0.2 };
+    for (const { headers } of await send(sampled, { 'Anthropic-Version': '2025-01-01' })) {
+      expect(headers['anthropic-version']).toBe('2025-01-01');
+    }
+  });
 });
