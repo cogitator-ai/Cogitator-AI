@@ -50,7 +50,8 @@
     "@types/koa": "^3.0.3",
     "@types/ws": "^8.18.2",
     "koa": "^3.2.1",
-    "@koa/router": "^15.7.0",
+    "@koa/router": "^16.0.0",
+    "@koa/router-v15": "npm:@koa/router@^15.7.2",
     "typescript": "^6.0.3",
     "ws": "^8.23.0"
   },

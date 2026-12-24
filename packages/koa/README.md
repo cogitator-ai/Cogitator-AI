@@ -8,6 +8,8 @@ Koa server adapter for Cogitator AI runtime. Exposes agents, workflows, swarms, 
 pnpm add @cogitator-ai/koa @cogitator-ai/core koa @koa/router
 ```
 
+Use `@koa/router` 15.7.2 or later. Older versions can skip the middleware of `router.use()` while the route still answers ([GHSA-78g3-5m3v-3pq3](https://github.com/koajs/router/security/advisories/GHSA-78g3-5m3v-3pq3), [GHSA-cqcx-fqf2-6364](https://github.com/koajs/router/security/advisories/GHSA-cqcx-fqf2-6364)). The routes of the adapter check `auth` themselves and stay protected, routes and middleware of your own do not.
+
 ## Quick Start
 
 ```typescript

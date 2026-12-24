@@ -52,7 +52,7 @@
     "@cogitator-ai/worker": "workspace:*",
     "@cogitator-ai/workflows": "workspace:*",
     "@hono/node-server": "^2.1.6",
-    "@koa/router": "^15.7.0",
+    "@koa/router": "^16.0.0",
     "@tetsujs/core": "^0.6.1",
     "@tetsujs/sse": "^0.6.1",
     "ai": "^7.0.127",
