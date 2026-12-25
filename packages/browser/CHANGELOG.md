@@ -1,5 +1,11 @@
 # @cogitator-ai/browser
 
+## 0.4.80
+
+### Patch Changes
+
+- [#441](https://github.com/cogitator-ai/Cogitator-AI/pull/441) [`6eca1e4`](https://github.com/cogitator-ai/Cogitator-AI/commit/6eca1e48fc2ce8980fc7c8e0bb8899ade44a3ecd) - Stealth sessions no longer name `HeadlessChrome` in client hints. The `Sec-CH-UA` headers and `navigator.userAgentData` of Chromium now say the same as the user agent, Chrome or Edge, in tabs, popups from their first request, cross-site frames and workers. `applyClientHints` does this for a Playwright context of your own.
+
 ## 0.4.79
 
 ### Patch Changes
