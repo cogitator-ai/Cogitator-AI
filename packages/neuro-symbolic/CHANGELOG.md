@@ -1,5 +1,11 @@
 # @cogitator-ai/neuro-symbolic
 
+## 17.1.53
+
+### Patch Changes
+
+- [#439](https://github.com/cogitator-ai/Cogitator-AI/pull/439) [`8ab4bfc`](https://github.com/cogitator-ai/Cogitator-AI/commit/8ab4bfcc7b344e18505d596bc03f9d2db50ee0aa) - Graph query strings read lists in parentheses: `FILTER(?p.name in ("Alice", "Bob"))` used to keep only the first value and match nothing. A single value after `in` or `notIn` counts as a list of one. The header of `formatProofTree` is a straight box again. The README of `self-modifying` shows the `payload` the default constraints check, without it `ModificationValidator` rejects every tool request.
+
 ## 17.1.52
 
 ### Patch Changes
