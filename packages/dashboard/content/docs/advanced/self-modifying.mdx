@@ -8,7 +8,7 @@ description: Build agents that generate new tools at runtime, adapt reasoning st
 The `@cogitator-ai/self-modifying` package provides agents that evolve at runtime. They detect capability gaps and generate new tools, monitor their own reasoning to switch strategies, and optimize architecture parameters using bandit algorithms.
 
 ```bash
-pnpm add @cogitator-ai/self-modifying
+pnpm add @cogitator-ai/self-modifying @cogitator-ai/core
 ```
 
 ## Quick Start
@@ -308,10 +308,11 @@ const result = await validator.validate({
   target: 'tools',
   changes: { name: 'new-tool', code: '...' },
   reason: 'User requested capability',
+  payload: { sandboxExecution: true, linesOfCode: 12, complexity: 12, modificationDepth: 1 },
 });
 ```
 
-The default safety constraints carry `appliesTo: ['tool_generation', 'tool_creation']`, so configuration changes are not checked against tool-only rules. Rules support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, numbers, booleans, `null` and quoted strings.
+The default safety constraints carry `appliesTo: ['tool_generation', 'tool_creation']`, so configuration changes are not checked against tool-only rules. Rules support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, numbers, booleans, `null` and quoted strings. A rule whose field is missing from the `payload` fails, so a tool request checked by the default constraints needs `sandboxExecution`, `linesOfCode` and `modificationDepth`. `SelfModifyingAgent` fills them in by itself.
 
 ### Rollback Manager
 

@@ -8,7 +8,7 @@ Self-modifying agents for Cogitator. Agents that evolve at runtime — generatin
 pnpm add @cogitator-ai/self-modifying @cogitator-ai/core
 ```
 
-The package depends only on `@cogitator-ai/types`; agents and LLM backends come from `@cogitator-ai/core`. Website docs: [Self-Modifying Agents](https://cogitator.app/docs/advanced/self-modifying).
+Agents and LLM backends come from `@cogitator-ai/core`, which the package also uses to run tool calls. Website docs: [Self-Modifying Agents](https://cogitator.app/docs/advanced/self-modifying).
 
 ## Quick Start
 
@@ -447,7 +447,7 @@ import {
 // - default_resource_limits: maxTokensPerRun 100000, maxCostPerRun 1.0, maxToolsActive 20
 ```
 
-Safety rules are expressions over the request `payload` (`=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, numbers, `true`/`false`/`null` and quoted strings). Set `appliesTo` to restrict a constraint to specific modification types; without it the constraint applies to every request.
+Safety rules are expressions over the request `payload` (`=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, numbers, `true`/`false`/`null` and quoted strings). Set `appliesTo` to restrict a constraint to specific modification types; without it the constraint applies to every request. A rule whose field is missing from the `payload` fails, so a tool request checked by the default constraints needs `sandboxExecution`, `linesOfCode` and `modificationDepth`. `SelfModifyingAgent` fills them in by itself.
 
 ### Modification Validator
 
@@ -475,6 +475,7 @@ const result = await validator.validate({
   target: 'tools',
   changes: { name: 'new-tool', code: '...' },
   reason: 'User requested capability',
+  payload: { sandboxExecution: true, linesOfCode: 12, complexity: 12, modificationDepth: 1 },
 });
 
 console.log('Valid:', result.valid);
