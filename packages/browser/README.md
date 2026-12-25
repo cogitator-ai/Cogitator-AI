@@ -141,7 +141,7 @@ What stealth mode does:
 - Spoofs WebGL vendor/renderer (Intel Iris)
 - Injects `window.chrome` runtime stubs
 - Overrides `Permissions.query` for notifications
-- Rotates desktop User-Agent strings per browser type
+- Picks a desktop User-Agent for the browser type, with the version of the browser that really runs
 - Adds human-like typing delays (50-150ms per character)
 - Moves the mouse along bezier curves for `browser_click`, `browser_click_by_description`, `browser_hover`, and wheels in small steps for `browser_scroll`
 
@@ -364,8 +364,8 @@ await humanLikeClick(page, page.getByRole('button', { name: 'Buy' }), { clickCou
 await humanLikeHover(page, '#menu');
 await humanLikeScroll(page, 'down', 500); // up | down | left | right
 
-// get a random desktop UA for a browser type
-const ua = getRandomUserAgent('chromium');
+// get a random desktop UA for a browser type, pass the version of your browser so they agree
+const ua = getRandomUserAgent('chromium', browser.version());
 
 // evasion scripts consistent with that user agent and locale
 const scripts = getEvasionScripts({ userAgent: ua, locale: 'de-DE' });

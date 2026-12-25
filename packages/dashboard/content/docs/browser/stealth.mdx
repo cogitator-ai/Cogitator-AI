@@ -126,14 +126,16 @@ await humanLikeScroll(page, 'down', 500);
 
 ## User Agent Rotation
 
-When stealth is enabled and no custom `userAgent` is set, a random user agent is selected from a curated pool that matches the browser type. The pool includes recent desktop Chrome, Edge, Firefox, and Safari user agents across Windows, macOS, and Linux, matching the desktop viewport the session uses. The platform evasion keeps `navigator.platform` consistent with the chosen user agent.
+When stealth is enabled and no custom `userAgent` is set, a random user agent is selected that matches the browser type: desktop Chrome or Edge, Firefox, or Safari, across Windows, macOS, and Linux where the browser exists there. Its version is the version of the browser that really runs, so the user agent agrees with the client hints the browser sends. With `persistentContext` the session first starts a short-lived browser to ask for that version. The platform evasion keeps `navigator.platform` consistent with the chosen user agent.
 
 ```typescript
 import { getRandomUserAgent, getAllUserAgents } from '@cogitator-ai/browser';
 
-const ua = getRandomUserAgent('chromium');
+const ua = getRandomUserAgent('chromium', browser.version());
 const all = getAllUserAgents(); // { chromium: [...], firefox: [...], webkit: [...] }
 ```
+
+Without a version `getRandomUserAgent`, `getStealthLaunchOptions` and `getAllUserAgents` use the browser versions known when the package was released.
 
 ## Stealth for Your Own Playwright Context
 
@@ -144,12 +146,11 @@ import { chromium } from 'playwright';
 import { applyStealthToContext, getStealthLaunchOptions } from '@cogitator-ai/browser';
 
 const stealth = { blockWebDriver: true, fingerprintRandomization: true };
-const launchOptions = getStealthLaunchOptions(stealth, 'chromium'); // { userAgent }
-
 const browser = await chromium.launch();
-const context = await browser.newContext(launchOptions);
+const contextOptions = getStealthLaunchOptions(stealth, 'chromium', browser.version()); // { userAgent }
+const context = await browser.newContext(contextOptions);
 await applyStealthToContext(context, stealth, {
-  userAgent: typeof launchOptions.userAgent === 'string' ? launchOptions.userAgent : undefined,
+  userAgent: typeof contextOptions.userAgent === 'string' ? contextOptions.userAgent : undefined,
   locale: 'en-US',
 });
 ```

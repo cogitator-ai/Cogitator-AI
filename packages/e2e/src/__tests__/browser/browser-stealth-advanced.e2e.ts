@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import http from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import {
   BrowserSession,
@@ -89,6 +92,33 @@ describeIfBrowser('Browser Stealth Advanced E2E', () => {
 
     expect(dataUrl).toMatch(/^data:image\/png;base64,/);
     expect(dataUrl.length).toBeGreaterThan(50);
+  });
+
+  it('user agent and client hints name the same version', { timeout: 60_000 }, async () => {
+    const versions = async (page: BrowserSession['page']) => {
+      const response = await page.goto(baseUrl);
+      const headers = (await response?.request().allHeaders()) ?? {};
+      return {
+        script: await page.evaluate(() => /Chrome\/(\d+)/.exec(navigator.userAgent)?.[1]),
+        header: /Chrome\/(\d+)/.exec(headers['user-agent'])?.[1],
+        hints: /"Chromium";v="(\d+)"/.exec(headers['sec-ch-ua'])?.[1],
+      };
+    };
+
+    const running = session.browser?.version().split('.')[0];
+    expect(running).toMatch(/^\d+$/);
+    const expected = { script: running, header: running, hints: running };
+    expect(await versions(session.page)).toEqual(expected);
+
+    const profile = await mkdtemp(join(tmpdir(), 'cogitator-stealth-profile-'));
+    const persistent = new BrowserSession({ stealth: true, persistentContext: profile });
+    try {
+      await persistent.start();
+      expect(await versions(persistent.page)).toEqual(expected);
+    } finally {
+      await persistent.close();
+      await rm(profile, { recursive: true, force: true });
+    }
   });
 
   it('navigator.languages set', { timeout: 30_000 }, async () => {
