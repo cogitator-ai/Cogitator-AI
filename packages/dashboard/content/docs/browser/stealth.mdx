@@ -137,22 +137,26 @@ const all = getAllUserAgents(); // { chromium: [...], firefox: [...], webkit: [.
 
 Without a version `getRandomUserAgent`, `getStealthLaunchOptions` and `getAllUserAgents` use the browser versions known when the package was released.
 
+### Client Hints
+
+Chromium also names itself in client hints: the `Sec-CH-UA` headers and `navigator.userAgentData`. A headless browser says `HeadlessChrome` there whatever its user agent is. With stealth on, the hints say the same as the user agent: `Google Chrome` or `Microsoft Edge` with its version and platform. This covers tabs, popups from their first request, cross-site frames and workers, and your own `userAgent` too if it is one of Chrome or Edge. `fingerprintRandomization: false` leaves the hints alone.
+
+An Edge user agent carries the build number of the Chromium that runs, as Edge numbers its own builds differently. Set a Chrome `userAgent` if a site compares full versions.
+
 ## Stealth for Your Own Playwright Context
 
 The building blocks are exported, so you can apply the same evasions to a context you manage yourself:
 
 ```typescript
 import { chromium } from 'playwright';
-import { applyStealthToContext, getStealthLaunchOptions } from '@cogitator-ai/browser';
+import { applyClientHints, applyStealthToContext, getRandomUserAgent } from '@cogitator-ai/browser';
 
 const stealth = { blockWebDriver: true, fingerprintRandomization: true };
 const browser = await chromium.launch();
-const contextOptions = getStealthLaunchOptions(stealth, 'chromium', browser.version()); // { userAgent }
-const context = await browser.newContext(contextOptions);
-await applyStealthToContext(context, stealth, {
-  userAgent: typeof contextOptions.userAgent === 'string' ? contextOptions.userAgent : undefined,
-  locale: 'en-US',
-});
+const userAgent = getRandomUserAgent('chromium', browser.version());
+const context = await browser.newContext({ userAgent, locale: 'en-US' });
+await applyClientHints(context, { userAgent, locale: 'en-US' }); // before pages open
+await applyStealthToContext(context, stealth, { userAgent, locale: 'en-US' });
 ```
 
 `getEvasionScripts({ blockWebDriver, fingerprintRandomization, userAgent, locale })` returns the raw init scripts if you want to inject them another way.

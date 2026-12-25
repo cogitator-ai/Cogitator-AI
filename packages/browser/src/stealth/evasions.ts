@@ -44,7 +44,9 @@ function createLanguagesEvasion(locale?: string): string {
 }`;
 }
 
-function platformForUserAgent(userAgent: string): { platform: string; uaPlatform: string } | null {
+export function platformForUserAgent(
+  userAgent: string
+): { platform: string; uaPlatform: string } | null {
   if (userAgent.includes('iPhone')) return { platform: 'iPhone', uaPlatform: 'iOS' };
   if (userAgent.includes('iPad')) return { platform: 'iPad', uaPlatform: 'iOS' };
   if (userAgent.includes('Windows')) return { platform: 'Win32', uaPlatform: 'Windows' };
