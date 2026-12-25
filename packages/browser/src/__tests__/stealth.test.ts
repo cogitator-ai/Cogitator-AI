@@ -616,6 +616,7 @@ describe('BrowserSession stealth integration', () => {
       addInitScript: vi.fn().mockResolvedValue(undefined),
       setDefaultNavigationTimeout: vi.fn(),
       setDefaultTimeout: vi.fn(),
+      browser: vi.fn().mockReturnValue(null),
     };
 
     const mockBrowser = {

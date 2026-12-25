@@ -1,6 +1,8 @@
 import type { BrowserContext } from 'playwright';
 import type { StealthConfig } from '@cogitator-ai/types';
-import { getEvasionScripts } from './evasions';
+import { clientHintsFor, clientHintsScript } from './client-hints';
+import { getEvasionScripts, platformForUserAgent } from './evasions';
+import { overrideUserAgent } from './user-agent-override';
 import { getRandomUserAgent } from './user-agents';
 
 export interface StealthContextOptions {
@@ -44,6 +46,30 @@ export function getStealthLaunchOptions(
     return {};
   }
   return { userAgent: getRandomUserAgent(browser, version) };
+}
+
+/**
+ * Makes the client hints of a Chromium context tell the same as its user agent, in headers and in
+ * scripts. Pass the user agent the context was created with, and call it before pages open. Does
+ * nothing in Firefox and WebKit, or for a user agent of a browser without client hints.
+ */
+export async function applyClientHints(
+  context: BrowserContext,
+  options: { userAgent: string; locale?: string }
+): Promise<void> {
+  const browser = context.browser();
+  if (browser?.browserType().name() !== 'chromium') return;
+
+  const { userAgent, locale } = options;
+  const userAgentMetadata = clientHintsFor(userAgent, browser.version());
+  if (!userAgentMetadata) return;
+  await context.addInitScript(clientHintsScript(userAgentMetadata));
+  await overrideUserAgent(browser, context, {
+    userAgent,
+    userAgentMetadata,
+    platform: platformForUserAgent(userAgent)?.platform,
+    acceptLanguage: locale,
+  });
 }
 
 export { getEvasionScripts } from './evasions';

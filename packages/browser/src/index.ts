@@ -116,6 +116,7 @@ export type {
 } from './utils/schemas';
 
 export {
+  applyClientHints,
   applyStealthToContext,
   getStealthLaunchOptions,
   getEvasionScripts,

@@ -12,7 +12,7 @@ import type {
   LaunchOptions,
   Page,
 } from 'playwright';
-import { applyStealthToContext, getStealthLaunchOptions } from './stealth';
+import { applyClientHints, applyStealthToContext, getStealthLaunchOptions } from './stealth';
 
 declare global {
   interface SymbolConstructor {
@@ -315,9 +315,13 @@ export class BrowserSession {
       }
 
       if (stealth) {
+        const { userAgent, locale } = contextOptions;
+        if (userAgent && stealth.fingerprintRandomization !== false) {
+          await applyClientHints(context, { userAgent, locale });
+        }
         await applyStealthToContext(context, stealth, {
-          userAgent: contextOptions.userAgent,
-          locale: contextOptions.locale,
+          userAgent,
+          locale,
         });
       }
 
