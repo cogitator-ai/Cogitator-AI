@@ -24,10 +24,10 @@ export function formatProofTree(tree: ProofTree, options: ProofTreeOptions = {})
   lines.push('╔════════════════════════════════════════════════════════════════╗');
   lines.push('║                        PROOF TREE                              ║');
   lines.push('╠════════════════════════════════════════════════════════════════╣');
-  lines.push(`║ Solutions: ${tree.solutions.length}`.padEnd(67) + '║');
-  lines.push(`║ Explored nodes: ${tree.exploredNodes}`.padEnd(67) + '║');
-  lines.push(`║ Max depth: ${tree.maxDepth}`.padEnd(67) + '║');
-  lines.push(`║ Duration: ${tree.duration}ms`.padEnd(67) + '║');
+  lines.push(`║ Solutions: ${tree.solutions.length}`.padEnd(65) + '║');
+  lines.push(`║ Explored nodes: ${tree.exploredNodes}`.padEnd(65) + '║');
+  lines.push(`║ Max depth: ${tree.maxDepth}`.padEnd(65) + '║');
+  lines.push(`║ Duration: ${tree.duration}ms`.padEnd(65) + '║');
   lines.push('╚════════════════════════════════════════════════════════════════╝');
   lines.push('');
 

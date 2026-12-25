@@ -657,6 +657,10 @@ const FILTER_OPERATORS: Record<string, QueryOperator> = {
   notin: 'notIn',
 };
 
+function isListOperator(operator: QueryOperator | undefined): boolean {
+  return operator === 'in' || operator === 'notIn';
+}
+
 const QUERY_TOKEN = /[{}()[\],]|!=|>=|<=|==|[<>=]|[^\s{}()[\],<>=!"']+/y;
 const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
 
@@ -798,39 +802,52 @@ export function parseQueryString(queryString: string): GraphQuery {
     flush();
   };
 
+  const parseList = (depth: number): unknown[] => {
+    const close = tokens[pos++] === '(' ? ')' : ']';
+    const items: unknown[] = [];
+    while (pos < tokens.length) {
+      const token = tokens[pos];
+      if (depth === 0 && (isKeyword(token) || token === '}')) break;
+      pos++;
+      if (token === close) break;
+      if (token !== ',') items.push(parseLiteral(token));
+    }
+    return items;
+  };
+
   const parseFilter = (): void => {
     let depth = 0;
+    let operator: QueryOperator | undefined;
+    let list: unknown[] | undefined;
     const expression: string[] = [];
     while (pos < tokens.length) {
       const token = tokens[pos];
+      if (depth === 0 && (isKeyword(token) || token === '}')) break;
+      if (expression.length === 2 && !list) {
+        operator = FILTER_OPERATORS[expression[1].toLowerCase()];
+        if (token === '[' || (token === '(' && isListOperator(operator))) {
+          list = parseList(depth);
+          if (depth === 0) break;
+          continue;
+        }
+      }
+      pos++;
       if (token === '(') {
         depth++;
-        pos++;
         continue;
       }
       if (token === ')') {
         depth--;
-        pos++;
         if (depth <= 0) break;
         continue;
       }
-      if (depth === 0 && (isKeyword(token) || token === '}')) break;
       expression.push(token);
-      pos++;
-      if (depth === 0 && expression.length >= 3 && (expression[2] !== '[' || token === ']')) {
-        break;
-      }
+      if (depth === 0 && expression.length >= 3) break;
     }
 
-    if (expression.length < 3) return;
-    const operator = FILTER_OPERATORS[expression[1].toLowerCase()];
-    if (!operator) return;
-
-    const rawValue = expression.slice(2);
-    const value =
-      rawValue[0] === '['
-        ? rawValue.filter((t) => t !== '[' && t !== ']' && t !== ',').map(parseLiteral)
-        : parseLiteral(rawValue[0]);
+    if (!operator || (!list && expression.length < 3)) return;
+    const literal = list ?? parseLiteral(expression[2]);
+    const value = isListOperator(operator) && !list ? [literal] : literal;
 
     query.filters ??= [];
     query.filters.push({ field: fieldReference(expression[0]), operator, value });

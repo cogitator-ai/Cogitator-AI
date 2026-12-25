@@ -133,6 +133,15 @@ describe('Neuro-Symbolic: knowledge graph queries', () => {
     expect(people).toEqual(['Bob', 'Alice']);
   });
 
+  it('filters by a list in parentheses', async () => {
+    const result = await ns.queryGraph(
+      parseQueryString(
+        'SELECT ?p WHERE { ?p works_at Acme } FILTER(?p.name in ("Alice", "Bob")) ORDER BY ?p.name'
+      )
+    );
+    expect(result.data!.bindings.map((b) => (b.p as GraphNode).name)).toEqual(['Alice', 'Bob']);
+  });
+
   it('answers natural language questions', async () => {
     const result = await ns.askGraph('Who works at "Acme"?');
     expect(result.success).toBe(true);
