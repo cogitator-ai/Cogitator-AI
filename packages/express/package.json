@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/express",
-  "version": "0.16.16",
+  "version": "0.16.17",
   "description": "Express.js server adapter for Cogitator AI runtime",
   "type": "module",
   "exports": {

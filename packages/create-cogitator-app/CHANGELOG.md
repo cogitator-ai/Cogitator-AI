@@ -1,5 +1,14 @@
 # create-cogitator-app
 
+## 0.15.2
+
+### Patch Changes
+
+- [#438](https://github.com/cogitator-ai/Cogitator-AI/pull/438) [`536f945`](https://github.com/cogitator-ai/Cogitator-AI/commit/536f945387bcd95e176111649d49da31d799b93a) - Try the downloads of `--example` and `--template` again when GitHub fails for a moment. One 5xx answer or a dropped connection used to end the whole command, now there are two more attempts within the same time limit. A missing repository, a refused token and an archive that is too large still fail at once.
+- Updated dependencies []:
+  - @cogitator-ai/config@0.36.10
+  - @cogitator-ai/deploy@0.7.23
+
 ## 0.15.1
 
 ### Patch Changes

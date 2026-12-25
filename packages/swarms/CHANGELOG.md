@@ -1,5 +1,14 @@
 # @cogitator-ai/swarms
 
+## 0.16.7
+
+### Patch Changes
+
+- Updated dependencies [[`c0ceee6`](https://github.com/cogitator-ai/Cogitator-AI/commit/c0ceee65bacb508fc45558c724ffd6f2664325fe)]:
+  - @cogitator-ai/types@0.93.0
+  - @cogitator-ai/core@0.86.0
+  - @cogitator-ai/workflows@0.15.20
+
 ## 0.16.6
 
 ### Patch Changes

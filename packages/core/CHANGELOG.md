@@ -1,5 +1,25 @@
 # @cogitator-ai/core
 
+## 0.86.0
+
+### Minor Changes
+
+- [#437](https://github.com/cogitator-ai/Cogitator-AI/pull/437) [`c0ceee6`](https://github.com/cogitator-ai/Cogitator-AI/commit/c0ceee65bacb508fc45558c724ffd6f2664325fe) - Model turns can wait in OpenAI's queue for a cheaper answer: `completionWindow: '2h'` costs 30% less, `'8h'` 40% less, on a run or an agent.
+
+  - The window is per model turn. A run whose model has no windows fails with `CONFIGURATION_ERROR` before it asks, fallback models answer at once at their usual price.
+  - Such a run has no default timeout, and `stepMs`, `chunkMs` and `llm.retry.requestTimeout` do not hold for it. `timeouts.totalMs` does.
+  - Costs and budgets count the discount (`usage.discount` of a model response).
+  - With `durable` the answer is stored at OpenAI (`store: true`) and its id kept in the journal, so a recovered run fetches it instead of ordering it again. Everything else keeps `store: false`.
+  - Backends of your own offer this with `supportsCompletionWindow` and `ChatRequest.queued`.
+  - `openai` is now `^7.82.1`.
+
+### Patch Changes
+
+- Updated dependencies [[`c0ceee6`](https://github.com/cogitator-ai/Cogitator-AI/commit/c0ceee65bacb508fc45558c724ffd6f2664325fe)]:
+  - @cogitator-ai/types@0.93.0
+  - @cogitator-ai/memory@0.29.13
+  - @cogitator-ai/sandbox@0.11.2
+
 ## 0.85.1
 
 ### Patch Changes
