@@ -67,6 +67,19 @@ describe('clientHintsFor', () => {
     expect(hintsFor(userAgent, VERSION)).toMatchObject(expected);
   });
 
+  it.each([
+    ['Windows NT 10.0; Win64; x64', 'x86', '64'],
+    ['Windows NT 10.0; ARM64', 'arm', '64'],
+    ['Windows NT 10.0; Win64; ARM64', 'arm', '64'],
+    ['Windows NT 10.0; ARM', 'arm', '32'],
+    ['Macintosh; Intel Mac OS X 10_15_7', 'x86', '64'],
+    ['X11; Linux aarch64', 'arm', '64'],
+    ['X11; Linux armv7l', 'arm', '32'],
+    ['X11; Linux i686', 'x86', '32'],
+  ])('reads the processor of %s', (platform, architecture, bitness) => {
+    expect(hintsFor(chrome(platform), VERSION)).toMatchObject({ architecture, bitness });
+  });
+
   it('has none for browsers without client hints', () => {
     const { firefox, webkit } = getAllUserAgents();
     const ios =

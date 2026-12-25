@@ -36,9 +36,16 @@ const BRAND_ORDERS = [
   [2, 1, 0],
 ] as const;
 
+function processorOf(userAgent: string): Pick<ClientHints, 'architecture' | 'bitness'> {
+  if (/\b(?:ARM64|aarch64|armv8l)\b/i.test(userAgent))
+    return { architecture: 'arm', bitness: '64' };
+  if (/\barm(?:v\d+l?)?\b/i.test(userAgent)) return { architecture: 'arm', bitness: '32' };
+  return { architecture: 'x86', bitness: /\bi[3-6]86\b/.test(userAgent) ? '32' : '64' };
+}
+
 function hintedPlatform(userAgent: string): HintedPlatform | null {
   if (userAgent.includes('Windows')) {
-    return { platform: 'Windows', platformVersion: '19.0.0', architecture: 'x86', bitness: '64' };
+    return { platform: 'Windows', platformVersion: '19.0.0', ...processorOf(userAgent) };
   }
   const android = /Android (\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(userAgent);
   if (android) {
@@ -51,10 +58,10 @@ function hintedPlatform(userAgent: string): HintedPlatform | null {
     };
   }
   if (userAgent.includes('Macintosh')) {
-    return { platform: 'macOS', platformVersion: '15.6.0', architecture: 'x86', bitness: '64' };
+    return { platform: 'macOS', platformVersion: '15.6.0', ...processorOf(userAgent) };
   }
   if (/Linux|X11/.test(userAgent)) {
-    return { platform: 'Linux', platformVersion: '', architecture: 'x86', bitness: '64' };
+    return { platform: 'Linux', platformVersion: '', ...processorOf(userAgent) };
   }
   return null;
 }
