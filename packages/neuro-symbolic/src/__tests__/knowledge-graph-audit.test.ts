@@ -203,6 +203,31 @@ describe('parseQueryString', () => {
     expect(query.filters).toEqual([{ field: 'x.name', operator: 'in', value: ['Alice', 'Carol'] }]);
     expect(query.orderBy).toEqual([{ field: 'x.confidence', direction: 'desc' }]);
   });
+
+  it.each([
+    ['FILTER(?x.name in ("Alice", "Carol"))', 'in', ['Alice', 'Carol']],
+    ['FILTER ?x.name in ("Alice", "Carol")', 'in', ['Alice', 'Carol']],
+    ['FILTER(?x.name in ["Alice", "Carol"])', 'in', ['Alice', 'Carol']],
+    ['FILTER(?x.age notIn (30, 40))', 'notIn', [30, 40]],
+    ['FILTER(?x.type in (order, limit))', 'in', ['order', 'limit']],
+    ['FILTER(?x.name in ())', 'in', []],
+    ['FILTER(?x.name in "Alice")', 'in', ['Alice']],
+    ['FILTER(?x.name = ("Alice"))', 'eq', 'Alice'],
+  ])('reads the value of %s', (filter, operator, value) => {
+    const query = parseQueryString(`SELECT ?x WHERE { ?x knows Bob } ${filter} LIMIT 3`);
+    expect(query.filters).toEqual([
+      { field: expect.stringMatching(/^x\./) as string, operator, value },
+    ]);
+    expect(query.limit).toBe(3);
+  });
+
+  it('goes on after a list filter inside the braces', () => {
+    const query = parseQueryString(
+      'SELECT ?x WHERE { ?x knows ?y FILTER(?x.name in ("Alice", "Carol")) ?y works_at Acme }'
+    );
+    expect(query.patterns).toHaveLength(2);
+    expect(query.filters).toHaveLength(1);
+  });
 });
 
 describe('natural language queries', () => {

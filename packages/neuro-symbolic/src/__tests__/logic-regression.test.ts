@@ -15,6 +15,7 @@ import {
   getBuiltinList,
   isControlConstruct,
   executeBuiltin,
+  formatProofTree,
 } from '../logic';
 
 function solve(program: string, query: string, maxSolutions = 50): string {
@@ -302,6 +303,14 @@ describe('resolver: control constructs', () => {
 });
 
 describe('resolver: reporting', () => {
+  it('draws the proof tree header as a closed box', () => {
+    const kb = createKnowledgeBase('p(1).');
+    const resolver = createResolver(kb, { traceExecution: true });
+    const tree = resolver.query(parseQuery('p(X)').value!).proofTree!;
+    const box = formatProofTree(tree).split('\n').slice(0, 8);
+    expect(new Set(box.map((line) => line.length))).toEqual(new Set([66]));
+  });
+
   it('does not report anonymous or underscore variables', () => {
     const kb = createKnowledgeBase('p(1, a). p(2, b).');
     const result = queryKnowledgeBase(kb, 'p(_, X), p(_Ignored, _)');

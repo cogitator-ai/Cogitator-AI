@@ -200,7 +200,7 @@ const parsed = parseQueryString(`
 `);
 ```
 
-Supported filter operators: `= != > >= < <= contains startsWith endsWith regex in notIn`.
+Supported filter operators: `= != > >= < <= contains startsWith endsWith regex in notIn`. `in` and `notIn` take a list in parentheses or brackets: `FILTER(?p.name in ("Alice", "Bob"))`.
 
 ### Natural Language Queries
 
