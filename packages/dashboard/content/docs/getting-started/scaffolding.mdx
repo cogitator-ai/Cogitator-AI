@@ -121,6 +121,8 @@ It merges into files you changed where it can (package.json, cogitator.yml, dock
 
 `--template github:owner/repo/path#ref` copies a repository or a directory of one. Only regular files are extracted, `workspace:` ranges of `@cogitator-ai/*` become the released versions, and a template that depends on its own monorepo is refused before anything is installed. `GITHUB_TOKEN` reaches private repositories.
 
+Both downloads are tried again twice when GitHub answers with a 5xx or the connection fails.
+
 ## Programmatic API
 
 ```ts
