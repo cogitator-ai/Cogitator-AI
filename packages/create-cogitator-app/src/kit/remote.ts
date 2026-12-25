@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { extract } from 'tar';
+import { download } from './download.js';
 import { CodedError } from './errors.js';
 import { LOCKFILES } from './package-manager.js';
 import { PACKAGE_MANAGERS, type PackageManager } from './spec.js';
@@ -50,25 +51,15 @@ export interface DownloadResult {
   skipped: string[];
 }
 
-/**
- * Downloads `template` and extracts it, or its `path` inside the repository,
- * into `directory`. Only regular files and directories are written, none
- * outside `directory`.
- */
-export async function downloadTemplate(
+async function readArchive(
+  response: Response,
   template: RemoteTemplate,
-  directory: string,
-  options: { fetch?: typeof fetch; token?: string } = {}
-): Promise<DownloadResult> {
-  const { url, headers } = templateArchive(template, options.token);
-  const response = await (options.fetch ?? fetch)(url, {
-    headers,
-    signal: AbortSignal.timeout(120_000),
-  });
+  token?: string
+): Promise<Buffer> {
   if (response.status === 404) {
     throw new CodedError(
       'HTTP_404',
-      `${describeTemplate(template)} was not found: check the repository and the ref${options.token ? '' : ', and set GITHUB_TOKEN for a private repository'}`
+      `${describeTemplate(template)} was not found: check the repository and the ref${token ? '' : ', and set GITHUB_TOKEN for a private repository'}`
     );
   }
   if (!response.ok) {
@@ -91,6 +82,29 @@ export async function downloadTemplate(
       `${describeTemplate(template)} is larger than ${MAX_ARCHIVE_BYTES / 1024 / 1024} MB`
     );
   }
+  return archive;
+}
+
+/**
+ * Downloads `template` and extracts it, or its `path` inside the repository,
+ * into `directory`. Only regular files and directories are written, none
+ * outside `directory`.
+ */
+export async function downloadTemplate(
+  template: RemoteTemplate,
+  directory: string,
+  options: { fetch?: typeof fetch; token?: string } = {}
+): Promise<DownloadResult> {
+  const { url, headers } = templateArchive(template, options.token);
+  const archive = await download(
+    url,
+    (response) => readArchive(response, template, options.token),
+    {
+      fetch: options.fetch,
+      headers,
+      timeoutMs: 120_000,
+    }
+  );
 
   const prefix = template.path ? template.path.split('/').filter(Boolean) : [];
   const files: string[] = [];

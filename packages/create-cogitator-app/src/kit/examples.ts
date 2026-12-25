@@ -1,3 +1,4 @@
+import { download } from './download.js';
 import { pnpmWorkspaceYaml, wantsYarnrc, YARN_GITIGNORE, YARNRC_YML } from './emit.js';
 import { CodedError } from './errors.js';
 import type { GeneratedFile } from './project.js';
@@ -335,20 +336,23 @@ export async function fetchExampleFiles(
   return Promise.all(
     plan.remoteFiles.map(async (path) => {
       const url = exampleFileUrl(plan.ref, path);
-      const response = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) });
-      if (response.status === 404) {
-        throw new CodedError(
-          'HTTP_404',
-          `examples/${path} is not at ${plan.ref} of ${EXAMPLES_REPO.owner}/${EXAMPLES_REPO.repo}. Pass --example ${plan.example.name}#main for the main branch.`
-        );
-      }
-      if (!response.ok) {
-        throw new CodedError(
-          `HTTP_${response.status}`,
-          `Could not download ${url}: HTTP ${response.status}`
-        );
-      }
-      return { path: exampleTarget(path), content: await response.text() };
+      const read = async (response: Response): Promise<string> => {
+        if (response.status === 404) {
+          throw new CodedError(
+            'HTTP_404',
+            `examples/${path} is not at ${plan.ref} of ${EXAMPLES_REPO.owner}/${EXAMPLES_REPO.repo}. Pass --example ${plan.example.name}#main for the main branch.`
+          );
+        }
+        if (!response.ok) {
+          throw new CodedError(
+            `HTTP_${response.status}`,
+            `Could not download ${url}: HTTP ${response.status}`
+          );
+        }
+        return response.text();
+      };
+      const content = await download(url, read, { fetch: fetchImpl, timeoutMs: 30_000 });
+      return { path: exampleTarget(path), content };
     })
   );
 }

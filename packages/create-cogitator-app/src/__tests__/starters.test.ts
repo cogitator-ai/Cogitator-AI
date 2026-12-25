@@ -52,6 +52,17 @@ function rawGithub(requests: string[] = []): typeof fetch {
   };
 }
 
+/** `fetcher` behind a GitHub that answers the first request for every URL with a 503. */
+function flaky(fetcher: typeof fetch): typeof fetch {
+  const seen = new Set<string>();
+  return async (input, init) => {
+    const url = String(input);
+    if (seen.has(url)) return fetcher(input, init);
+    seen.add(url);
+    return new Response('Service Unavailable', { status: 503 });
+  };
+}
+
 describe('the examples index', () => {
   it('covers the runnable examples of the repo with their files and packages', () => {
     const index = examples();
@@ -179,6 +190,22 @@ describe('--example', () => {
     expect(result.nextSteps.map((step) => step.command)).toContain('pnpm dev');
   });
 
+  it('downloads the example when GitHub fails for a moment', async () => {
+    const directory = join(tempRoot(), 'tutor');
+    const plan = resolveExample('core/basic-agent', { name: 'tutor', packageManager: 'pnpm' });
+    await createFromExample(plan, {
+      directory,
+      name: 'tutor',
+      packageManager: 'pnpm',
+      install: false,
+      git: false,
+      fetch: flaky(rawGithub()),
+    });
+    expect(readFileSync(join(directory, 'src/core/01-basic-agent.ts'), 'utf-8')).toBe(
+      readFileSync(join(EXAMPLES_DIR, 'core/01-basic-agent.ts'), 'utf-8')
+    );
+  });
+
   it('explains a ref that has no such example', async () => {
     const plan = resolveExample('core/basic-agent#v0.0.1', {
       name: 'tutor',
@@ -256,6 +283,16 @@ describe('github: templates', () => {
     expect(manifest.name).toBe('bot');
     expect(manifest.dependencies['@cogitator-ai/core']).toMatch(/^\^\d/);
     expect(prepared.rewritten).toEqual(['@cogitator-ai/core']);
+  });
+
+  it('downloads the archive when GitHub fails for a moment', async () => {
+    const body = await archive((root) => write(root, 'package.json', '{}'));
+    const { files } = await downloadTemplate(
+      { owner: 'acme', repo: 'templates' },
+      join(tempRoot(), 'bot'),
+      { fetch: flaky(serve(body)) }
+    );
+    expect(files).toEqual(['package.json']);
   });
 
   it('fails on an archive that is cut short instead of keeping part of a template', async () => {
