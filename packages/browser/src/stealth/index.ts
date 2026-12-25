@@ -31,14 +31,19 @@ export async function applyStealthToContext(
   }
 }
 
+/**
+ * Context options for a stealth context. Pass `browser.version()` as `version` so the user agent
+ * names the version that really runs.
+ */
 export function getStealthLaunchOptions(
   config: StealthConfig,
-  browser?: 'chromium' | 'firefox' | 'webkit'
+  browser?: 'chromium' | 'firefox' | 'webkit',
+  version?: string
 ): Record<string, unknown> {
   if (config.fingerprintRandomization === false) {
     return {};
   }
-  return { userAgent: getRandomUserAgent(browser) };
+  return { userAgent: getRandomUserAgent(browser, version) };
 }
 
 export { getEvasionScripts } from './evasions';

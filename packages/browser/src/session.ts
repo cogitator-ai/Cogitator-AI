@@ -8,6 +8,7 @@ import type {
   Browser,
   BrowserContext,
   BrowserContextOptions,
+  BrowserType,
   LaunchOptions,
   Page,
 } from 'playwright';
@@ -280,21 +281,36 @@ export class BrowserSession {
     }
     if (this._config.userAgent) {
       contextOptions.userAgent = this._config.userAgent;
-    } else if (stealth) {
-      Object.assign(contextOptions, getStealthLaunchOptions(stealth, browserType));
     }
+    const stealthUserAgent =
+      stealth && stealth.fingerprintRandomization !== false && !this._config.userAgent
+        ? stealth
+        : null;
 
     let browser: Browser | null = null;
     let context: BrowserContext | null = null;
 
     try {
       if (this._config.persistentContext) {
+        if (stealthUserAgent) {
+          const version = await this._probeVersion(launcher, launchOptions);
+          Object.assign(
+            contextOptions,
+            getStealthLaunchOptions(stealthUserAgent, browserType, version)
+          );
+        }
         context = await launcher.launchPersistentContext(this._config.persistentContext, {
           ...launchOptions,
           ...contextOptions,
         });
       } else {
         browser = await launcher.launch(launchOptions);
+        if (stealthUserAgent) {
+          Object.assign(
+            contextOptions,
+            getStealthLaunchOptions(stealthUserAgent, browserType, browser.version())
+          );
+        }
         context = await browser.newContext(contextOptions);
       }
 
@@ -351,6 +367,19 @@ export class BrowserSession {
         await context.close().catch(() => undefined);
       }
       throw error;
+    }
+  }
+
+  /**
+   * A persistent context takes its user agent at launch, before its browser can tell the version,
+   * so a short-lived browser without the profile is asked first.
+   */
+  private async _probeVersion(launcher: BrowserType, options: LaunchOptions): Promise<string> {
+    const probe = await launcher.launch(options);
+    try {
+      return probe.version();
+    } finally {
+      await probe.close();
     }
   }
 

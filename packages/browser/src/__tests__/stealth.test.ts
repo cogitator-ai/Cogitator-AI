@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import { Script } from 'node:vm';
 import { getEvasionScripts } from '../stealth/evasions';
 import { getRandomUserAgent, getAllUserAgents } from '../stealth/user-agents';
@@ -156,9 +159,49 @@ describe('user-agents', () => {
     expect(Object.keys(all)).toContain('chromium');
     expect(Object.keys(all)).toContain('firefox');
     expect(Object.keys(all)).toContain('webkit');
-    expect(all.chromium.length).toBeGreaterThanOrEqual(10);
-    expect(all.firefox.length).toBeGreaterThanOrEqual(5);
-    expect(all.webkit.length).toBeGreaterThanOrEqual(5);
+    for (const agents of Object.values(all)) {
+      expect(agents.length).toBeGreaterThan(0);
+      expect(new Set(agents).size).toBe(agents.length);
+    }
+  });
+
+  it.each([
+    ['chromium', '161.0.9001.7', /Chrome\/161\.0\.0\.0 Safari\/537\.36( Edg\/161\.0\.0\.0)?$/],
+    ['firefox', '162.0.1', /; rv:162\.0\) Gecko\/20100101 Firefox\/162\.0$/],
+    ['webkit', '27.1', / Version\/27\.1 Safari\/605\.1\.15$/],
+    ['webkit', '27', / Version\/27\.0 Safari\/605\.1\.15$/],
+  ] as const)('names the given %s version %s', (browser, version, expected) => {
+    for (let i = 0; i < 30; i++) {
+      expect(getRandomUserAgent(browser, version)).toMatch(expected);
+    }
+  });
+
+  it.each(['', 'unknown'])('falls back to the default version for %j', (version) => {
+    expect(getAllUserAgents().chromium).toContain(getRandomUserAgent('chromium', version));
+  });
+
+  it('keeps the default versions close to the browsers Playwright installs', () => {
+    const fromHere = createRequire(import.meta.url);
+    const fromPlaywright = createRequire(fromHere.resolve('playwright/package.json'));
+    const core = dirname(fromPlaywright.resolve('playwright-core/package.json'));
+    const { browsers } = JSON.parse(readFileSync(join(core, 'browsers.json'), 'utf-8')) as {
+      browsers: Array<{ name: string; browserVersion?: string }>;
+    };
+
+    const patterns = {
+      chromium: /Chrome\/(\d+)/,
+      firefox: /Firefox\/(\d+)/,
+      webkit: /Version\/(\d+)/,
+    };
+    for (const browser of ['chromium', 'firefox', 'webkit'] as const) {
+      const installed = parseInt(
+        browsers.find((entry) => entry.name === browser)?.browserVersion ?? '',
+        10
+      );
+      const named = Number(patterns[browser].exec(getRandomUserAgent(browser))?.[1]);
+      expect(installed - named).toBeLessThanOrEqual(10);
+      expect(named).toBeLessThanOrEqual(installed);
+    }
   });
 
   it('getAllUserAgents returns copies that do not affect internal data', () => {
@@ -541,6 +584,11 @@ describe('getStealthLaunchOptions', () => {
     expect(opts.userAgent as string).toContain('Safari');
   });
 
+  it('names the given browser version', () => {
+    const opts = getStealthLaunchOptions({}, 'chromium', '161.0.9001.7');
+    expect(opts.userAgent).toContain('Chrome/161.0.0.0');
+  });
+
   it('returns empty object when fingerprintRandomization is false', () => {
     const opts = getStealthLaunchOptions({ fingerprintRandomization: false });
     expect(opts).toEqual({});
@@ -573,12 +621,17 @@ describe('BrowserSession stealth integration', () => {
     const mockBrowser = {
       newContext: vi.fn().mockResolvedValue(mockContext),
       close: vi.fn().mockResolvedValue(undefined),
+      version: vi.fn().mockReturnValue('161.0.9001.7'),
     };
 
-    const launcher = { launch: vi.fn().mockResolvedValue(mockBrowser) };
+    const launcher = {
+      launch: vi.fn().mockResolvedValue(mockBrowser),
+      launchPersistentContext: vi.fn().mockResolvedValue(mockContext),
+    };
 
     return {
       module: { chromium: launcher, firefox: launcher, webkit: launcher },
+      launcher,
       mockBrowser,
       mockContext,
       mockPage,
@@ -624,8 +677,40 @@ describe('BrowserSession stealth integration', () => {
     await session.start();
 
     const ctxCall = pw.mockBrowser.newContext.mock.calls[0][0];
-    expect(ctxCall.userAgent).toBeDefined();
-    expect(ctxCall.userAgent).toContain('Mozilla');
+    expect(ctxCall.userAgent).toContain('Chrome/161.0.0.0');
+  });
+
+  it('asks a separate browser for the version before a persistent context starts', async () => {
+    const { BrowserSession } = await import('../session');
+    const session = new BrowserSession({
+      stealth: true,
+      persistentContext: '/tmp/profile',
+      proxy: 'http://proxy:8080',
+    });
+    await session.start();
+
+    expect(pw.launcher.launch).toHaveBeenCalledTimes(1);
+    expect(pw.mockBrowser.close).toHaveBeenCalledTimes(1);
+    expect(pw.mockBrowser.close.mock.invocationCallOrder[0]).toBeLessThan(
+      pw.launcher.launchPersistentContext.mock.invocationCallOrder[0]
+    );
+    const [profile, options] = pw.launcher.launchPersistentContext.mock.calls[0];
+    expect(profile).toBe('/tmp/profile');
+    expect(options.userAgent).toContain('Chrome/161.0.0.0');
+    expect(session.browser).toBeNull();
+  });
+
+  it.each([
+    ['a custom user agent', { stealth: true, userAgent: 'MyCustomAgent/1.0' }],
+    ['no fingerprint randomization', { stealth: { fingerprintRandomization: false } }],
+  ])('starts a persistent context without the extra browser with %s', async (_name, config) => {
+    const { BrowserSession } = await import('../session');
+    const session = new BrowserSession({ ...config, persistentContext: '/tmp/profile' });
+    await session.start();
+
+    expect(pw.launcher.launch).not.toHaveBeenCalled();
+    const [, options] = pw.launcher.launchPersistentContext.mock.calls[0];
+    expect(options.userAgent).toBe('userAgent' in config ? config.userAgent : undefined);
   });
 
   it('preserves custom userAgent even with stealth enabled', async () => {
