@@ -1,492 +1,378 @@
-import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from 'vitest';
-import http from 'node:http';
-import {
+import { describe, it, expect, vi, beforeEach, beforeAll, afterAll, afterEach } from 'vitest';
+import type { MockInstance } from 'vitest';
+import type { A2ATask, PushNotificationConfig, TaskPushNotificationConfig } from '../types';
+import { expectResponse, userMessage } from './helpers';
+import { echoCogitator, listen, mockAgent } from './v1-helpers';
+
+const dnsOverrides = vi.hoisted(() => new Map<string, string[]>());
+
+vi.mock('node:dns', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:dns')>();
+  const lookup = ((
+    hostname: string,
+    options: import('node:dns').LookupAllOptions,
+    callback: (
+      err: NodeJS.ErrnoException | null,
+      addresses: import('node:dns').LookupAddress[]
+    ) => void
+  ) => {
+    const override = dnsOverrides.get(hostname);
+    if (override) {
+      callback(
+        null,
+        override.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }))
+      );
+      return;
+    }
+    actual.lookup(hostname, options, callback);
+  }) as typeof actual.lookup;
+  return { ...actual, lookup, default: { ...actual, lookup } };
+});
+
+const { A2AServer } = await import('../server');
+const {
   InMemoryPushNotificationStore,
   PushNotificationSender,
+  isPrivateAddress,
   validateWebhookUrl,
-} from '../push-notifications';
-import { A2AServer } from '../server';
-import type { Agent, AgentConfig } from '@cogitator-ai/types';
-import type {
-  A2ATask,
-  PushNotificationConfig,
-  TaskPushNotificationConfig,
-  CogitatorLike,
-  AgentRunResult,
-} from '../types';
-import { expectResponse, userMessage } from './helpers';
+} = await import('../push-notifications');
 
-function createMockAgent(name: string): Agent {
-  const config: AgentConfig = {
-    name,
-    model: 'test-model',
-    instructions: 'test',
-    description: `${name} agent`,
-  };
-  return {
-    id: `agent_${name}`,
-    name,
-    config,
-    model: config.model,
-    instructions: config.instructions,
-    tools: [],
-    clone: vi.fn() as Agent['clone'],
-    serialize: vi.fn() as Agent['serialize'],
-  };
-}
+describe('addresses a webhook may not reach', () => {
+  it.each([
+    ['0.0.0.0', '0.255.255.255', '1.0.0.0'],
+    ['10.0.0.0', '10.255.255.255', '11.0.0.0'],
+    ['100.64.0.0', '100.127.255.255', '100.128.0.0'],
+    ['127.0.0.0', '127.255.255.255', '128.0.0.0'],
+    ['169.254.0.0', '169.254.255.255', '169.255.0.0'],
+    ['172.16.0.0', '172.31.255.255', '172.32.0.0'],
+    ['192.0.0.0', '192.0.0.255', '192.0.1.0'],
+    ['192.0.2.0', '192.0.2.255', '192.0.3.0'],
+    ['192.168.0.0', '192.168.255.255', '192.169.0.0'],
+    ['198.18.0.0', '198.19.255.255', '198.20.0.0'],
+    ['198.51.100.0', '198.51.100.255', '198.51.101.0'],
+    ['203.0.113.0', '203.0.113.255', '203.0.114.0'],
+    ['224.0.0.0', '255.255.255.255', '223.255.255.255'],
+  ])('are %s to %s, and not %s', (first, last, outside) => {
+    expect(isPrivateAddress(first)).toBe(true);
+    expect(isPrivateAddress(last)).toBe(true);
+    expect(isPrivateAddress(outside)).toBe(false);
+  });
 
-function createMockCogitator(output: string = 'test output'): CogitatorLike {
-  const result: AgentRunResult = {
-    output,
-    runId: 'run_1',
-    agentId: 'agent_1',
-    threadId: 'thread_1',
-    usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30, cost: 0.001, duration: 100 },
-    toolCalls: [],
-  };
-  return { run: vi.fn().mockResolvedValue(result) };
-}
+  it.each([
+    '::',
+    '::1',
+    '::7f00:1',
+    '::ffff:127.0.0.1',
+    '::ffff:7f00:1',
+    '0:0:0:0:0:ffff:10.0.0.1',
+    '64:ff9b::7f00:1',
+    'fc00::1',
+    'fdff:ffff::1',
+    'fe80::1',
+    'fe80::1%en0',
+    'febf::1',
+    'ff02::1',
+    '2001:db8::1',
+    'example.com',
+    '',
+  ])('include %j', (address) => {
+    expect(isPrivateAddress(address)).toBe(true);
+  });
 
-function taskOf(id: string, state: A2ATask['status']['state'] = 'completed'): A2ATask {
-  return {
-    kind: 'task',
-    id,
-    contextId: 'ctx_1',
-    status: { state, timestamp: new Date().toISOString() },
-  };
-}
+  it.each([
+    '2606:4700:4700::1111',
+    '::ffff:8.8.8.8',
+    '64:ff9b::808:808',
+    'fbff::1',
+    '2001:db9::1',
+    '2606:db8::1',
+    '::1:0:0:0:1',
+  ])('do not include %s', (address) => {
+    expect(isPrivateAddress(address)).toBe(false);
+  });
+
+  it.each([
+    'http://localhost:3000',
+    'http://LOCALHOST./hook',
+    'http://api.localhost/hook',
+    'http://myhost.local/hook',
+    'http://metadata.internal/hook',
+    'http://127.1/hook',
+    'http://2130706433/hook',
+    'http://[::1]:8080',
+    'http://[::ffff:127.0.0.1]/hook',
+    'ftp://example.com/hook',
+    'file:///etc/passwd',
+    'not-a-url',
+  ])('are refused in the webhook URL %s', (url) => {
+    expect(() => validateWebhookUrl(url)).toThrow(/private\/internal/);
+  });
+
+  it.each([
+    'https://hooks.example.com/a',
+    'https://local.example.com/a',
+    'http://8.8.8.8/hook',
+    'https://[2606:4700::1111]/x',
+  ])('leave the webhook URL %s alone', (url) => {
+    expect(() => validateWebhookUrl(url)).not.toThrow();
+  });
+});
 
 describe('InMemoryPushNotificationStore', () => {
-  let store: InMemoryPushNotificationStore;
-
-  beforeEach(() => {
-    store = new InMemoryPushNotificationStore();
-  });
-
-  it('should create a push notification config with generated id', async () => {
-    const config: PushNotificationConfig = { url: 'https://example.com/webhook' };
-    const created = await store.create('task_1', config);
-    expect(created.id).toMatch(/^pnc_/);
-    expect(created).toEqual({ url: 'https://example.com/webhook', id: created.id });
-  });
-
-  it('should preserve provided id', async () => {
-    const created = await store.create('task_1', {
-      url: 'https://example.com/webhook',
-      id: 'custom_id',
-    });
-    expect(created.id).toBe('custom_id');
-  });
-
-  it('should get a config by taskId and configId', async () => {
-    const created = await store.create('task_1', { url: 'https://example.com/hook' });
-    const retrieved = await store.get('task_1', created.id!);
-    expect(retrieved).toEqual(created);
-  });
-
-  it('should return null for non-existent config', async () => {
-    expect(await store.get('task_1', 'nonexistent')).toBeNull();
-    expect(await store.get('nonexistent_task', 'nonexistent')).toBeNull();
-  });
-
-  it('should list all configs for a task', async () => {
-    await store.create('task_1', { url: 'https://example.com/hook1' });
-    await store.create('task_1', { url: 'https://example.com/hook2' });
-    await store.create('task_2', { url: 'https://example.com/hook3' });
-
-    expect(await store.list('task_1')).toHaveLength(2);
-    expect(await store.list('nonexistent_task')).toEqual([]);
-  });
-
-  it('should delete a config', async () => {
-    const created = await store.create('task_1', { url: 'https://example.com/hook' });
-    await store.delete('task_1', created.id!);
-    expect(await store.get('task_1', created.id!)).toBeNull();
-    await expect(store.delete('task_1', 'nonexistent')).resolves.not.toThrow();
-  });
-
-  it('should store the token and authentication info', async () => {
-    const created = await store.create('task_1', {
+  it('keeps the configs of each task apart, by the given id or a new one', async () => {
+    const store = new InMemoryPushNotificationStore();
+    const config: PushNotificationConfig = {
       url: 'https://example.com/hook',
       token: 'tok',
       authentication: { schemes: ['Bearer'], credentials: 'secret-token' },
-    });
-    const retrieved = await store.get('task_1', created.id!);
-    expect(retrieved?.token).toBe('tok');
-    expect(retrieved?.authentication).toEqual({ schemes: ['Bearer'], credentials: 'secret-token' });
+    };
+    const first = await store.create('t1', config);
+    const second = await store.create('t1', { ...config, id: 'mine' });
+    await store.create('t2', config);
+
+    expect(first).toEqual({ ...config, id: expect.stringMatching(/^pnc_/) });
+    expect(second.id).toBe('mine');
+    expect(await store.get('t1', 'mine')).toEqual(second);
+    expect(await store.get('t2', 'mine')).toBeNull();
+    expect(await store.list('t1')).toEqual([first, second]);
+
+    await store.delete('t1', 'mine');
+    expect(await store.list('t1')).toEqual([first]);
+    store.cleanup('t1');
+    expect(await store.list('t1')).toEqual([]);
+    expect(await store.get('t1', 'mine')).toBeNull();
+    await expect(store.delete('t1', 'mine')).resolves.toBeUndefined();
+    expect(await store.list('t2')).toHaveLength(1);
   });
 });
 
-describe('PushNotificationSender', () => {
-  let webhookServer: http.Server;
-  let webhookUrl: string;
-  let receivedRequests: { body: string; headers: http.IncomingHttpHeaders }[];
+describe('webhook deliveries', () => {
+  interface Delivery {
+    url: string | undefined;
+    task: A2ATask;
+    token: unknown;
+    authorization: string | undefined;
+  }
+  let hook: Awaited<ReturnType<typeof listen>>;
+  let deliveries: Delivery[];
+  let stderr: MockInstance<typeof process.stderr.write>;
 
   beforeAll(async () => {
-    receivedRequests = [];
-    webhookServer = http.createServer((req, res) => {
+    hook = await listen((req, res) => {
       let body = '';
       req.on('data', (chunk) => (body += chunk));
       req.on('end', () => {
-        receivedRequests.push({ body, headers: req.headers });
-        res.writeHead(200);
-        res.end();
-      });
-    });
-
-    await new Promise<void>((resolve) => {
-      webhookServer.listen(0, () => {
-        const addr = webhookServer.address() as { port: number };
-        webhookUrl = `http://localhost:${addr.port}`;
-        resolve();
-      });
-    });
-  });
-
-  afterAll(() => {
-    webhookServer.close();
-  });
-
-  beforeEach(() => {
-    receivedRequests = [];
-  });
-
-  it('should POST the task to the registered url', async () => {
-    const store = new InMemoryPushNotificationStore();
-    await store.create('task_1', { url: webhookUrl });
-    const sender = new PushNotificationSender(store, true);
-
-    await sender.notify(taskOf('task_1'));
-    expect(receivedRequests).toHaveLength(1);
-
-    const parsed = JSON.parse(receivedRequests[0].body);
-    expect(parsed).toMatchObject({ kind: 'task', id: 'task_1', status: { state: 'completed' } });
-  });
-
-  it('should send to multiple webhooks', async () => {
-    const store = new InMemoryPushNotificationStore();
-    await store.create('task_1', { url: `${webhookUrl}/hook1` });
-    await store.create('task_1', { url: `${webhookUrl}/hook2` });
-    const sender = new PushNotificationSender(store, true);
-
-    await sender.notify(taskOf('task_1', 'working'));
-    expect(receivedRequests).toHaveLength(2);
-  });
-
-  it('should send the token in X-A2A-Notification-Token', async () => {
-    const store = new InMemoryPushNotificationStore();
-    await store.create('task_1', { url: webhookUrl, token: 'client-token' });
-    const sender = new PushNotificationSender(store, true);
-
-    await sender.notify(taskOf('task_1'));
-
-    expect(receivedRequests[0].headers['x-a2a-notification-token']).toBe('client-token');
-  });
-
-  it('should send bearer credentials', async () => {
-    const store = new InMemoryPushNotificationStore();
-    await store.create('task_1', {
-      url: webhookUrl,
-      authentication: { schemes: ['Bearer'], credentials: 'my-secret-token' },
-    });
-    const sender = new PushNotificationSender(store, true);
-
-    await sender.notify(taskOf('task_1'));
-
-    expect(receivedRequests[0].headers.authorization).toBe('Bearer my-secret-token');
-  });
-
-  it('should send basic credentials', async () => {
-    const store = new InMemoryPushNotificationStore();
-    const credentials = Buffer.from('user:pass').toString('base64');
-    await store.create('task_1', {
-      url: webhookUrl,
-      authentication: { schemes: ['Basic'], credentials },
-    });
-    const sender = new PushNotificationSender(store, true);
-
-    await sender.notify(taskOf('task_1'));
-
-    expect(receivedRequests[0].headers.authorization).toBe(`Basic ${credentials}`);
-  });
-
-  it('should not throw when webhook fails', async () => {
-    const store = new InMemoryPushNotificationStore();
-    await store.create('task_1', { url: 'http://localhost:1' });
-    const sender = new PushNotificationSender(store, true);
-
-    await expect(sender.notify(taskOf('task_1'))).resolves.not.toThrow();
-  });
-
-  it('should do nothing when no configs exist', async () => {
-    const sender = new PushNotificationSender(new InMemoryPushNotificationStore(), true);
-    await expect(sender.notify(taskOf('task_1'))).resolves.not.toThrow();
-    expect(receivedRequests).toHaveLength(0);
-  });
-});
-
-describe('A2AServer push notification config methods', () => {
-  let server: A2AServer;
-  let pushStore: InMemoryPushNotificationStore;
-
-  beforeEach(() => {
-    pushStore = new InMemoryPushNotificationStore();
-    server = new A2AServer({
-      agents: { researcher: createMockAgent('researcher') },
-      cogitator: createMockCogitator(),
-      pushNotificationStore: pushStore,
-    });
-  });
-
-  async function sendTask(): Promise<string> {
-    const sent = expectResponse(
-      await server.handleJsonRpc({
-        jsonrpc: '2.0',
-        method: 'message/send',
-        params: { message: userMessage('Hello') },
-        id: 0,
-      })
-    );
-    return (sent.result as { id: string }).id;
-  }
-
-  async function call(method: string, params: unknown) {
-    return expectResponse(await server.handleJsonRpc({ jsonrpc: '2.0', method, params, id: 1 }));
-  }
-
-  it('should set a config with tasks/pushNotificationConfig/set', async () => {
-    const taskId = await sendTask();
-    const response = await call('tasks/pushNotificationConfig/set', {
-      taskId,
-      pushNotificationConfig: { url: 'https://example.com/webhook', token: 't' },
-    });
-
-    expect(response.error).toBeUndefined();
-    const result = response.result as TaskPushNotificationConfig;
-    expect(result.taskId).toBe(taskId);
-    expect(result.pushNotificationConfig.id).toMatch(/^pnc_/);
-    expect(result.pushNotificationConfig.url).toBe('https://example.com/webhook');
-    expect(await pushStore.list(taskId)).toHaveLength(1);
-  });
-
-  it('should get a config by id, or the first one without an id', async () => {
-    const taskId = await sendTask();
-    const created = await pushStore.create(taskId, { url: 'https://example.com/webhook' });
-
-    const byId = await call('tasks/pushNotificationConfig/get', {
-      id: taskId,
-      pushNotificationConfigId: created.id,
-    });
-    expect(byId.result).toEqual({ taskId, pushNotificationConfig: created });
-
-    const first = await call('tasks/pushNotificationConfig/get', { id: taskId });
-    expect(first.result).toEqual({ taskId, pushNotificationConfig: created });
-
-    const missing = await call('tasks/pushNotificationConfig/get', {
-      id: taskId,
-      pushNotificationConfigId: 'nope',
-    });
-    expect(missing.error?.code).toBe(-32602);
-  });
-
-  it('should list configs', async () => {
-    const taskId = await sendTask();
-    await pushStore.create(taskId, { url: 'https://example.com/hook1' });
-    await pushStore.create(taskId, { url: 'https://example.com/hook2' });
-
-    const response = await call('tasks/pushNotificationConfig/list', { id: taskId });
-
-    const result = response.result as TaskPushNotificationConfig[];
-    expect(result).toHaveLength(2);
-    expect(result.every((entry) => entry.taskId === taskId)).toBe(true);
-  });
-
-  it('should delete a config and answer null', async () => {
-    const taskId = await sendTask();
-    const created = await pushStore.create(taskId, { url: 'https://example.com/hook' });
-
-    const response = await call('tasks/pushNotificationConfig/delete', {
-      id: taskId,
-      pushNotificationConfigId: created.id,
-    });
-
-    expect(response.error).toBeUndefined();
-    expect(response.result).toBeNull();
-    expect(await pushStore.list(taskId)).toHaveLength(0);
-  });
-
-  it('should reject configs for unknown tasks', async () => {
-    const response = await call('tasks/pushNotificationConfig/set', {
-      taskId: 'task_missing',
-      pushNotificationConfig: { url: 'https://example.com/webhook' },
-    });
-    expect(response.error!.code).toBe(-32001);
-  });
-
-  it('should reject a config without taskId or url as invalid params', async () => {
-    const noTask = await call('tasks/pushNotificationConfig/set', {
-      pushNotificationConfig: { url: 'https://example.com' },
-    });
-    expect(noTask.error!.code).toBe(-32602);
-
-    const noUrl = await call('tasks/pushNotificationConfig/set', {
-      taskId: 'task_1',
-      pushNotificationConfig: {},
-    });
-    expect(noUrl.error!.code).toBe(-32602);
-  });
-
-  it('should no longer answer the pre-v0.3 method names', async () => {
-    const response = await call('tasks/pushNotification/create', {
-      taskId: 'task_1',
-      config: { webhookUrl: 'https://example.com' },
-    });
-    expect(response.error!.code).toBe(-32601);
-  });
-
-  it('should announce push notifications on the card', () => {
-    expect(server.getAgentCard().capabilities.pushNotifications).toBe(true);
-  });
-});
-
-describe('validateWebhookUrl', () => {
-  it('should reject localhost', () => {
-    expect(() => validateWebhookUrl('http://localhost:3000')).toThrow('private/internal');
-  });
-
-  it('should reject 127.0.0.1', () => {
-    expect(() => validateWebhookUrl('http://127.0.0.1/hook')).toThrow('private/internal');
-  });
-
-  it('should reject IPv6 loopback ::1', () => {
-    expect(() => validateWebhookUrl('http://[::1]:8080')).toThrow('private/internal');
-  });
-
-  it('should reject 10.x.x.x private range', () => {
-    expect(() => validateWebhookUrl('http://10.0.0.1/hook')).toThrow('private/internal');
-  });
-
-  it('should reject 192.168.x.x private range', () => {
-    expect(() => validateWebhookUrl('http://192.168.1.1/hook')).toThrow('private/internal');
-  });
-
-  it('should reject 172.16-31.x.x private range', () => {
-    expect(() => validateWebhookUrl('http://172.16.0.1/hook')).toThrow('private/internal');
-    expect(() => validateWebhookUrl('http://172.31.255.255/hook')).toThrow('private/internal');
-  });
-
-  it('should reject 169.254.x.x link-local', () => {
-    expect(() => validateWebhookUrl('http://169.254.1.1/hook')).toThrow('private/internal');
-  });
-
-  it('should reject .local suffix', () => {
-    expect(() => validateWebhookUrl('http://myhost.local/hook')).toThrow('private/internal');
-  });
-
-  it('should reject .internal suffix', () => {
-    expect(() => validateWebhookUrl('http://service.internal/hook')).toThrow('private/internal');
-  });
-
-  it('should reject invalid URLs', () => {
-    expect(() => validateWebhookUrl('not-a-url')).toThrow('private/internal');
-  });
-
-  it('should reject non-http protocols', () => {
-    expect(() => validateWebhookUrl('ftp://example.com/hook')).toThrow('private/internal');
-  });
-
-  it('should accept valid public URLs', () => {
-    expect(() => validateWebhookUrl('https://example.com/webhook')).not.toThrow();
-    expect(() => validateWebhookUrl('https://hooks.slack.com/services/abc')).not.toThrow();
-  });
-});
-
-describe('InMemoryPushNotificationStore.cleanup', () => {
-  it('should remove all configs for a task', async () => {
-    const store = new InMemoryPushNotificationStore();
-    await store.create('task_1', { url: 'https://example.com/a' });
-    await store.create('task_1', { url: 'https://example.com/b' });
-    await store.create('task_2', { url: 'https://example.com/c' });
-
-    store.cleanup('task_1');
-
-    expect(await store.list('task_1')).toEqual([]);
-    expect(await store.list('task_2')).toHaveLength(1);
-  });
-
-  it('should handle cleanup of non-existent task', () => {
-    const store = new InMemoryPushNotificationStore();
-    expect(() => store.cleanup('nonexistent')).not.toThrow();
-  });
-});
-
-describe('Webhook receives the task on every status change', () => {
-  let webhookServer: http.Server;
-  let webhookUrl: string;
-  let received: { task: A2ATask; token: string | undefined }[];
-
-  beforeAll(async () => {
-    received = [];
-    webhookServer = http.createServer((req, res) => {
-      let body = '';
-      req.on('data', (chunk) => (body += chunk));
-      req.on('end', () => {
-        received.push({
+        deliveries.push({
+          url: req.url,
           task: JSON.parse(body) as A2ATask,
-          token: req.headers['x-a2a-notification-token'] as string | undefined,
+          token: req.headers['x-a2a-notification-token'],
+          authorization: req.headers.authorization,
         });
-        res.writeHead(200);
+        if (req.url === '/redirect') res.writeHead(302, { Location: '/target' });
         res.end();
       });
     });
-
-    await new Promise<void>((resolve) => {
-      webhookServer.listen(0, () => {
-        const addr = webhookServer.address() as { port: number };
-        webhookUrl = `http://localhost:${addr.port}`;
-        resolve();
-      });
-    });
   });
 
-  afterAll(() => {
-    webhookServer.close();
-  });
+  afterAll(() => hook.close());
 
   beforeEach(() => {
-    received = [];
+    deliveries = [];
+    stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
   });
 
-  it('should deliver the completed task to a webhook registered with the message', async () => {
+  afterEach(() => {
+    stderr.mockRestore();
+    dnsOverrides.clear();
+  });
+
+  const task: A2ATask = {
+    kind: 'task',
+    id: 't1',
+    contextId: 'c1',
+    status: { state: 'completed', timestamp: '2026-01-01T00:00:00.000Z' },
+  };
+  const reported = () => stderr.mock.calls.map(([line]) => String(line)).join('');
+
+  async function notify(allowPrivate: boolean, ...configs: PushNotificationConfig[]) {
+    const store = new InMemoryPushNotificationStore();
+    for (const config of configs) await store.create('t1', config);
+    await new PushNotificationSender(store, allowPrivate).notify(task);
+  }
+
+  it('reach the other webhooks of the task when one fails', async () => {
+    await notify(
+      true,
+      { url: 'http://127.0.0.1:1' },
+      { url: `${hook.url}/a`, token: 'client-token' },
+      { url: `${hook.url}/b` }
+    );
+
+    expect(deliveries.map((delivery) => delivery.url).sort()).toEqual(['/a', '/b']);
+    expect(deliveries.find((delivery) => delivery.url === '/a')).toEqual({
+      url: '/a',
+      task,
+      token: 'client-token',
+      authorization: undefined,
+    });
+    expect(reported()).toContain('Webhook delivery failed for task t1');
+  });
+
+  it.each([
+    [['Bearer'], 'Bearer c'],
+    [['OAuth2', 'bearer'], 'Bearer c'],
+    [['Basic'], 'Basic c'],
+    [['OAuth2'], undefined],
+  ])('carry the credentials under the first known scheme of %j', async (schemes, authorization) => {
+    await notify(true, { url: hook.url, authentication: { schemes, credentials: 'c' } });
+
+    expect(deliveries[0].authorization).toBe(authorization);
+  });
+
+  it('carry no credentials under a 1.0 scheme that would break out of the header', async () => {
+    await notify(true, {
+      url: hook.url,
+      protocolVersion: '1.0',
+      authentication: { schemes: ['Bearer x,Basic'], credentials: 'c' },
+    });
+
+    expect(deliveries[0].authorization).toBeUndefined();
+  });
+
+  it.each([[['127.0.0.1']], [['8.8.8.8', '10.0.0.1']], [[]]])(
+    'are refused when the host resolves to %j at connect time',
+    async (addresses) => {
+      dnsOverrides.set('rebind.example.com', addresses);
+
+      await notify(false, { url: `http://rebind.example.com:${new URL(hook.url).port}/hook` });
+
+      expect(deliveries).toEqual([]);
+      expect(reported()).toContain('resolves to a private/internal address');
+    }
+  );
+
+  it('are refused for a stored private URL', async () => {
+    await notify(false, { url: `${hook.url}/hook` });
+
+    expect(deliveries).toEqual([]);
+    expect(reported()).toContain('private/internal');
+  });
+
+  it('give up on a receiver that never answers', async () => {
+    let reached!: () => void;
+    const request = new Promise<void>((resolve) => (reached = resolve));
+    const silent = await listen(() => reached());
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const notified = notify(true, { url: silent.url }, { url: hook.url });
+      await request;
+      vi.advanceTimersByTime(9_999);
+      expect(reported()).toBe('');
+      vi.advanceTimersByTime(1);
+      await notified;
+
+      expect(reported()).toContain('timed out after 10000ms');
+      expect(deliveries).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      await silent.close();
+    }
+  });
+
+  it('do not follow redirects', async () => {
+    await notify(true, { url: `${hook.url}/redirect` });
+
+    expect(deliveries.map((delivery) => delivery.url)).toEqual(['/redirect']);
+    expect(reported()).toContain('HTTP 302');
+  });
+
+  it('send the task on every status change to a webhook registered with the message', async () => {
     const server = new A2AServer({
-      agents: { helper: createMockAgent('helper') },
-      cogitator: createMockCogitator('done'),
+      agents: { helper: mockAgent('helper') },
+      cogitator: echoCogitator(),
       allowPrivateUrls: true,
     });
-
-    const sendResponse = expectResponse(
+    const sent = expectResponse(
       await server.handleJsonRpc({
         jsonrpc: '2.0',
         method: 'message/send',
         params: {
           message: userMessage('Hello'),
-          configuration: { pushNotificationConfig: { url: webhookUrl, token: 'tok' } },
+          configuration: { pushNotificationConfig: { url: hook.url, token: 'tok' } },
         },
         id: 1,
       })
     );
-    const taskId = (sendResponse.result as { id: string }).id;
+    const { id } = sent.result as A2ATask;
 
-    await vi.waitFor(
-      () => {
-        const completed = received.find(
-          (r) => r.task.id === taskId && r.task.status.state === 'completed'
-        );
-        expect(completed?.task.kind).toBe('task');
-        expect(completed?.token).toBe('tok');
-        expect(completed?.task.metadata).toBeUndefined();
-      },
-      { timeout: 5000, interval: 20 }
+    await vi.waitFor(() =>
+      expect(deliveries.some(({ task: seen }) => seen.status.state === 'completed')).toBe(true)
     );
+    for (const { task: seen, token } of deliveries) {
+      expect(seen).toMatchObject({ kind: 'task', id });
+      expect(seen).not.toHaveProperty('metadata');
+      expect(token).toBe('tok');
+    }
+  });
+});
+
+describe('push notification config methods of A2A 0.3', () => {
+  async function setup(allowPrivateUrls = false) {
+    const server = new A2AServer({
+      agents: { helper: mockAgent('helper') },
+      cogitator: echoCogitator(),
+      allowPrivateUrls,
+    });
+    const call = async (method: string, params: unknown) =>
+      expectResponse(await server.handleJsonRpc({ jsonrpc: '2.0', method, params, id: 1 }));
+    const sent = await call('message/send', { message: userMessage('Hello') });
+    const taskId = (sent.result as A2ATask).id;
+    const config = (action: string, params: unknown) =>
+      call(`tasks/pushNotificationConfig/${action}`, params);
+    return { taskId, config, call };
+  }
+
+  it('get a config by id, or the first one without an id', async () => {
+    const { taskId, config } = await setup();
+    const set = async (id: string) =>
+      config('set', {
+        taskId,
+        pushNotificationConfig: { id, url: `https://example.com/${id}` },
+      });
+    await set('c1');
+    await set('c2');
+    const get = async (extra: object) => config('get', { id: taskId, ...extra });
+    const url = (response: Awaited<ReturnType<typeof get>>) =>
+      (response.result as TaskPushNotificationConfig).pushNotificationConfig.url;
+
+    expect(url(await get({}))).toBe('https://example.com/c1');
+    expect(url(await get({ pushNotificationConfigId: 'c2' }))).toBe('https://example.com/c2');
+    expect((await get({ pushNotificationConfigId: 'nope' })).error?.code).toBe(-32602);
+  });
+
+  it('refuse a private webhook unless the server allows them', async () => {
+    const params = (taskId: string) => ({
+      taskId,
+      pushNotificationConfig: { url: 'http://localhost:8080/hook' },
+    });
+    const strict = await setup();
+    const open = await setup(true);
+
+    const refused = await strict.config('set', params(strict.taskId));
+    expect(refused.error).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining('private/internal'),
+    });
+    expect((await strict.config('list', { id: strict.taskId })).result).toEqual([]);
+    expect((await open.config('set', params(open.taskId))).error).toBeUndefined();
+  });
+
+  it.each([
+    [{ taskId: 'task_missing', pushNotificationConfig: { url: 'https://example.com' } }, -32001],
+    [{ pushNotificationConfig: { url: 'https://example.com' } }, -32602],
+    [{ taskId: 'task_1', pushNotificationConfig: {} }, -32602],
+  ])('refuse to set %j', async (params, code) => {
+    const { config } = await setup();
+    expect((await config('set', params)).error?.code).toBe(code);
   });
 });

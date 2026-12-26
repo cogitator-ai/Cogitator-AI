@@ -1,446 +1,306 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { Cogitator } from '@cogitator-ai/core';
-import type { SwarmConfig, SwarmCoordinatorInterface, IStrategy } from '@cogitator-ai/types';
-import type { SwarmCoordinator } from '../coordinator';
-import { createMockAgent } from './strategies/__mocks__/mock-helpers';
+import { describe, it, expect } from 'vitest';
+import { Agent as CoreAgent } from '@cogitator-ai/core';
+import type { SwarmConfig, SwarmStrategy } from '@cogitator-ai/types';
+import { Swarm, SwarmBuilder, swarm } from '../swarm';
+import { getDefaultStrategyConfig } from '../strategies';
+import { createMockAgent, createMockCogitator } from './strategies/__mocks__/mock-helpers';
 
-const mockEvents = {
-  emit: vi.fn(),
-  on: vi.fn(() => () => {}),
-  off: vi.fn(),
-  once: vi.fn(() => () => {}),
-  removeAllListeners: vi.fn(),
-  listeners: vi.fn(() => []),
-} as unknown as SwarmCoordinatorInterface['events'];
+const { cogitator } = createMockCogitator();
+const agents = (...names: string[]) => names.map((name) => createMockAgent(name));
+const negotiation = { maxRounds: 5, onDeadlock: 'escalate' } as const;
+const consensus = {
+  threshold: 0.5,
+  maxRounds: 3,
+  resolution: 'majority',
+  onNoConsensus: 'fail',
+} as const;
 
-type MockedCoordinatorFields = Pick<
-  SwarmCoordinatorInterface,
-  'messageBus' | 'blackboard' | 'events'
-> &
-  Pick<
-    SwarmCoordinator,
-    | 'runAgent'
-    | 'getAgents'
-    | 'getAgent'
-    | 'getSwarmId'
-    | 'pause'
-    | 'resume'
-    | 'abort'
-    | 'isPaused'
-    | 'isAborted'
-    | 'reset'
-  >;
-
-const mockCoordinatorFields: MockedCoordinatorFields = {
-  messageBus: {} as SwarmCoordinatorInterface['messageBus'],
-  blackboard: {} as SwarmCoordinatorInterface['blackboard'],
-  events: mockEvents,
-  runAgent: vi.fn(),
-  getAgents: vi.fn(() => []),
-  getAgent: vi.fn(),
-  getSwarmId: vi.fn(() => 'swarm_test123'),
-  pause: vi.fn(),
-  resume: vi.fn(),
-  abort: vi.fn(),
-  isPaused: vi.fn(() => false),
-  isAborted: vi.fn(() => false),
-  reset: vi.fn(),
-};
-
-class MockSwarmCoordinator implements MockedCoordinatorFields {
-  messageBus = mockCoordinatorFields.messageBus;
-  blackboard = mockCoordinatorFields.blackboard;
-  events = mockCoordinatorFields.events;
-  runAgent = mockCoordinatorFields.runAgent;
-  getAgents = mockCoordinatorFields.getAgents;
-  getAgent = mockCoordinatorFields.getAgent;
-  getSwarmId = mockCoordinatorFields.getSwarmId;
-  pause = mockCoordinatorFields.pause;
-  resume = mockCoordinatorFields.resume;
-  abort = mockCoordinatorFields.abort;
-  isPaused = mockCoordinatorFields.isPaused;
-  isAborted = mockCoordinatorFields.isAborted;
-  reset = mockCoordinatorFields.reset;
-
-  setSaveHistory = vi.fn();
-  getResourceUsage = vi.fn(() => ({
-    totalTokens: 0,
-    totalCost: 0,
-    elapsedTime: 0,
-    agentUsage: new Map(),
-  }));
-}
-
-const mockStrategy: IStrategy = {
-  execute: vi.fn(),
-};
-
-vi.mock('../coordinator.js', () => ({
-  SwarmCoordinator: MockSwarmCoordinator,
-}));
-
-vi.mock('../strategies/index.js', () => ({
-  createStrategy: vi.fn().mockReturnValue(mockStrategy),
-}));
-
-vi.mock('../distributed/index.js', () => ({
-  DistributedSwarmCoordinator: vi.fn(),
-}));
-
-vi.mock('../assessor/index.js', () => ({
-  createAssessor: vi.fn(),
-}));
-
-const mockCogitator = {} as Cogitator;
-
-describe('Swarm', () => {
-  let Swarm: typeof import('../swarm').Swarm;
-
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    const mod = await import('../swarm');
-    Swarm = mod.Swarm;
-  });
-
-  describe('validateConfig', () => {
-    it('should accept "negotiation" as a valid strategy', () => {
-      const config: SwarmConfig = {
-        name: 'test-swarm',
-        strategy: 'negotiation',
-        agents: [
-          createMockAgent('alice').config,
-          createMockAgent('bob').config,
-        ] as SwarmConfig['agents'],
-        negotiation: {
-          maxRounds: 5,
-          onDeadlock: 'escalate',
-        },
-      };
-
-      const swarm = new Swarm(mockCogitator, config);
-      expect(swarm.strategyType).toBe('negotiation');
-    });
-
-    it('should accept all valid strategies', () => {
-      const strategies = [
-        'hierarchical',
-        'round-robin',
-        'consensus',
-        'auction',
-        'pipeline',
-        'debate',
-        'negotiation',
-      ] as const;
-
-      for (const strategy of strategies) {
-        let config: SwarmConfig;
-
-        switch (strategy) {
-          case 'hierarchical':
-            config = {
-              name: 'test',
-              strategy,
-              supervisor: createMockAgent('supervisor'),
-            };
-            break;
-          case 'round-robin':
-            config = { name: 'test', strategy };
-            break;
-          case 'consensus':
-            config = {
-              name: 'test',
-              strategy,
-              agents: [createMockAgent('a'), createMockAgent('b')],
-              consensus: {
-                threshold: 0.5,
-                maxRounds: 3,
-                resolution: 'majority',
-                onNoConsensus: 'fail',
-              },
-            };
-            break;
-          case 'auction':
-            config = {
-              name: 'test',
-              strategy,
-              auction: { bidding: 'capability-match', selection: 'highest-bid' },
-            };
-            break;
-          case 'pipeline':
-            config = {
-              name: 'test',
-              strategy,
-              pipeline: { stages: [{ name: 's1', agent: createMockAgent('p1') }] },
-            };
-            break;
-          case 'debate':
-            config = {
-              name: 'test',
-              strategy,
-              debate: { rounds: 3, format: 'structured' },
-            };
-            break;
-          case 'negotiation':
-            config = {
-              name: 'test',
-              strategy,
-              agents: [createMockAgent('a'), createMockAgent('b')],
-              negotiation: { maxRounds: 5, onDeadlock: 'escalate' },
-            };
-            break;
-        }
-
-        expect(() => new Swarm(mockCogitator, config)).not.toThrow();
-      }
-    });
-
-    it('should throw on invalid strategy', () => {
-      const config = {
-        name: 'test',
-        strategy: 'invalid-strategy' as SwarmConfig['strategy'],
-      } as SwarmConfig;
-
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        /Invalid swarm strategy: invalid-strategy/
-      );
-    });
-
-    it('should throw when negotiation strategy is missing negotiation config', () => {
-      const config: SwarmConfig = {
-        name: 'test',
-        strategy: 'negotiation',
-        agents: [createMockAgent('a'), createMockAgent('b')],
-      };
-
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        'Negotiation strategy requires negotiation configuration'
-      );
-    });
-
-    it('should throw when negotiation strategy has fewer than 2 agents', () => {
-      const config: SwarmConfig = {
-        name: 'test',
-        strategy: 'negotiation',
-        agents: [createMockAgent('solo')],
-        negotiation: { maxRounds: 5, onDeadlock: 'escalate' },
-      };
-
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        'Negotiation strategy requires at least 2 agents'
-      );
-    });
-
-    it('should throw when negotiation strategy has no agents', () => {
-      const config: SwarmConfig = {
-        name: 'test',
-        strategy: 'negotiation',
-        negotiation: { maxRounds: 5, onDeadlock: 'escalate' },
-      };
-
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        'Negotiation strategy requires at least 2 agents'
-      );
-    });
-
-    it('should throw when hierarchical strategy is missing supervisor', () => {
-      const config: SwarmConfig = {
-        name: 'test',
-        strategy: 'hierarchical',
-      };
-
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        'Hierarchical strategy requires a supervisor agent'
-      );
-    });
-
-    it('should throw when pipeline strategy has no stages', () => {
-      const config: SwarmConfig = {
-        name: 'test',
+describe('Swarm configuration', () => {
+  it.each<[string, Partial<SwarmConfig>, string]>([
+    [
+      'an unknown strategy',
+      { strategy: 'chaos' as SwarmStrategy },
+      'Invalid swarm strategy: chaos. Valid strategies: hierarchical, round-robin',
+    ],
+    [
+      'hierarchical without a supervisor',
+      { strategy: 'hierarchical' },
+      'Hierarchical strategy requires a supervisor agent',
+    ],
+    [
+      'pipeline without stages',
+      { strategy: 'pipeline' },
+      'Pipeline strategy requires at least one stage',
+    ],
+    [
+      'pipeline with two lists of stages',
+      {
         strategy: 'pipeline',
-      };
+        stages: [{ name: 'draft', agent: createMockAgent('writer') }],
+        pipeline: { stages: [{ name: 'review', agent: createMockAgent('editor') }] },
+      },
+      'configured twice',
+    ],
+    [
+      'consensus without its configuration',
+      { strategy: 'consensus', agents: agents('a', 'b') },
+      'Consensus strategy requires consensus configuration',
+    ],
+    [
+      'consensus with one agent',
+      { strategy: 'consensus', agents: agents('solo'), consensus },
+      'Consensus strategy requires at least 2 agents',
+    ],
+    [
+      'debate without its configuration',
+      { strategy: 'debate' },
+      'Debate strategy requires debate configuration',
+    ],
+    [
+      'auction without its configuration',
+      { strategy: 'auction' },
+      'Auction strategy requires auction configuration',
+    ],
+    [
+      'negotiation without its configuration',
+      { strategy: 'negotiation', agents: agents('a', 'b') },
+      'Negotiation strategy requires negotiation configuration',
+    ],
+    [
+      'negotiation with one agent',
+      { strategy: 'negotiation', agents: agents('solo'), negotiation },
+      'Negotiation strategy requires at least 2 agents',
+    ],
+    [
+      'negotiation without agents',
+      { strategy: 'negotiation', negotiation },
+      'Negotiation strategy requires at least 2 agents',
+    ],
+    ['a team without a lead', { strategy: 'team', workers: agents('a') }, 'requires a lead'],
+    [
+      'a team without members',
+      { strategy: 'team', supervisor: createMockAgent('lead'), workers: [] },
+      'requires at least one member',
+    ],
+    [
+      'a team without messages',
+      {
+        strategy: 'team',
+        supervisor: createMockAgent('lead'),
+        workers: agents('a'),
+        messaging: { enabled: false },
+      },
+      'Team strategy needs the message bus: messaging.enabled is false',
+    ],
+    [
+      'a team without a blackboard',
+      {
+        strategy: 'team',
+        supervisor: createMockAgent('lead'),
+        workers: agents('a'),
+        blackboard: { enabled: false, sections: {} },
+      },
+      'Team strategy needs the blackboard: blackboard.enabled is false',
+    ],
+    [
+      'messaging tools without messages',
+      { agentTools: { messaging: true }, messaging: { enabled: false } },
+      'agentTools.messaging needs the message bus: messaging.enabled is false',
+    ],
+    [
+      'blackboard tools without a blackboard',
+      { agentTools: { blackboard: true }, blackboard: { enabled: false, sections: {} } },
+      'agentTools.blackboard needs the blackboard: blackboard.enabled is false',
+    ],
+    [
+      'agent tools in a distributed swarm',
+      { agentTools: { messaging: true }, distributed: { enabled: true } },
+      'agentTools are not available in distributed swarms',
+    ],
+    ...(['hierarchical', 'negotiation', 'team'] as const).map(
+      (strategy): [string, Partial<SwarmConfig>, string] => [
+        `a distributed ${strategy} swarm, whose tools only exist in this process`,
+        {
+          strategy,
+          supervisor: createMockAgent('lead'),
+          workers: agents('w'),
+          negotiation,
+          distributed: { enabled: true },
+        },
+        `The ${strategy} strategy cannot run distributed`,
+      ]
+    ),
+  ])('should refuse %s', (_name, config, message) => {
+    const build = () => new Swarm(cogitator, { name: 'test', strategy: 'round-robin', ...config });
 
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        'Pipeline strategy requires at least one stage'
-      );
-    });
-
-    it('should throw when consensus strategy is missing consensus config', () => {
-      const config: SwarmConfig = {
-        name: 'test',
-        strategy: 'consensus',
-        agents: [createMockAgent('a'), createMockAgent('b')],
-      };
-
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        'Consensus strategy requires consensus configuration'
-      );
-    });
-
-    it('should throw when consensus strategy has fewer than 2 agents', () => {
-      const config: SwarmConfig = {
-        name: 'test',
-        strategy: 'consensus',
-        agents: [createMockAgent('solo')],
-        consensus: { threshold: 0.5, maxRounds: 3, resolution: 'majority', onNoConsensus: 'fail' },
-      };
-
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        'Consensus strategy requires at least 2 agents'
-      );
-    });
-
-    it('should throw when debate strategy is missing debate config', () => {
-      const config: SwarmConfig = {
-        name: 'test',
-        strategy: 'debate',
-      };
-
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        'Debate strategy requires debate configuration'
-      );
-    });
-
-    it('should throw when auction strategy is missing auction config', () => {
-      const config: SwarmConfig = {
-        name: 'test',
-        strategy: 'auction',
-      };
-
-      expect(() => new Swarm(mockCogitator, config)).toThrow(
-        'Auction strategy requires auction configuration'
-      );
-    });
+    expect(build).toThrow(message);
   });
 
-  describe('constructor', () => {
-    it('should expose name from config', () => {
+  it.each<SwarmStrategy>(['pipeline', 'round-robin', 'consensus', 'debate', 'auction'])(
+    'should take a distributed %s swarm without connecting to Redis',
+    (strategy) => {
       const config: SwarmConfig = {
-        name: 'my-swarm',
-        strategy: 'round-robin',
+        ...getDefaultStrategyConfig(strategy),
+        name: 'remote',
+        strategy,
+        agents: agents('a', 'b'),
+        ...(strategy === 'pipeline' && {
+          pipeline: { stages: [{ name: 'one', agent: createMockAgent('one') }] },
+        }),
+        distributed: { enabled: true },
       };
 
-      const swarm = new Swarm(mockCogitator, config);
-      expect(swarm.name).toBe('my-swarm');
+      expect(new Swarm(cogitator, config).isDistributed).toBe(true);
+    }
+  );
+
+  it.each<SwarmStrategy>([
+    'hierarchical',
+    'round-robin',
+    'consensus',
+    'auction',
+    'pipeline',
+    'debate',
+    'negotiation',
+    'team',
+  ])('should give a default configuration that works for %s', (strategy) => {
+    const { pipeline, ...defaults } = getDefaultStrategyConfig(strategy);
+    const stages = [{ name: 'one', agent: createMockAgent('one') }];
+
+    const built = new Swarm(cogitator, {
+      name: 'defaults',
+      strategy,
+      supervisor: createMockAgent('lead'),
+      workers: agents('w'),
+      agents: agents('a', 'b'),
+      ...defaults,
+      ...(pipeline && { pipeline: { ...pipeline, stages } }),
     });
 
-    it('should expose strategyType from config', () => {
-      const config: SwarmConfig = {
-        name: 'test',
-        strategy: 'round-robin',
-      };
+    expect(built.strategyType).toBe(strategy);
+    expect(built.isDistributed).toBe(false);
+  });
+});
 
-      const swarm = new Swarm(mockCogitator, config);
-      expect(swarm.strategyType).toBe('round-robin');
-    });
+describe('getDefaultStrategyConfig', () => {
+  it('should keep workers apart, rotate without sticky sessions and leave the stages out', () => {
+    expect(getDefaultStrategyConfig('hierarchical').hierarchical?.workerCommunication).toBe(false);
+    expect(getDefaultStrategyConfig('round-robin').roundRobin?.sticky).toBe(false);
+    expect(getDefaultStrategyConfig('pipeline').pipeline?.stages).toEqual([]);
   });
 });
 
 describe('SwarmBuilder', () => {
-  let SwarmBuilder: typeof import('../swarm').SwarmBuilder;
-  let swarmFn: typeof import('../swarm').swarm;
-
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    const mod = await import('../swarm');
-    SwarmBuilder = mod.SwarmBuilder;
-    swarmFn = mod.swarm;
+  it('should need a name and a strategy', () => {
+    expect(() => new SwarmBuilder('').strategy('round-robin').build(cogitator)).toThrow(
+      'Swarm name is required'
+    );
+    expect(() => swarm('test').build(cogitator)).toThrow('Swarm strategy is required');
   });
 
-  describe('build', () => {
-    it('should throw when name is missing', () => {
-      const builder = new SwarmBuilder('');
-      builder.strategy('round-robin');
+  it('should put agents into the slot they were given for', () => {
+    const built = swarm('slots')
+      .strategy('round-robin')
+      .supervisor(createMockAgent('boss'))
+      .workers(agents('w'))
+      .agents(agents('a'))
+      .moderator(createMockAgent('mod'))
+      .router(createMockAgent('rtr'))
+      .agentMetadata({ a: { role: 'critic' } })
+      .agentMetadata({ w: { weight: 3 } })
+      .build(cogitator);
 
-      expect(() => builder.build(mockCogitator)).toThrow('Swarm name is required');
-    });
-
-    it('should throw when strategy is missing', () => {
-      const builder = new SwarmBuilder('test-swarm');
-
-      expect(() => builder.build(mockCogitator)).toThrow('Swarm strategy is required');
-    });
-
-    it('should build a valid swarm', () => {
-      const builder = new SwarmBuilder('test-swarm');
-      builder.strategy('round-robin');
-
-      const swarm = builder.build(mockCogitator);
-      expect(swarm.name).toBe('test-swarm');
-      expect(swarm.strategyType).toBe('round-robin');
-    });
-
-    it('should pass strategy-specific config through to Swarm', () => {
-      const builder = new SwarmBuilder('nego-swarm');
-      builder
-        .strategy('negotiation')
-        .agents([createMockAgent('alice'), createMockAgent('bob')])
-        .negotiation({ maxRounds: 8, onDeadlock: 'majority-rules' });
-
-      const swarm = builder.build(mockCogitator);
-      expect(swarm.strategyType).toBe('negotiation');
-    });
+    expect(built.name).toBe('slots');
+    expect(built.getAgents().map((a) => [a.agent.name, a.metadata.role])).toEqual([
+      ['boss', 'supervisor'],
+      ['w', 'worker'],
+      ['a', 'critic'],
+      ['mod', 'moderator'],
+      ['rtr', 'router'],
+    ]);
+    expect(built.getAgent('w')?.metadata.weight).toBe(3);
   });
 
-  describe('negotiation()', () => {
-    it('should set negotiation config and return builder for chaining', () => {
-      const builder = new SwarmBuilder('test');
-      const result = builder.negotiation({ maxRounds: 5, onDeadlock: 'escalate' });
+  it('should pass the configuration of every strategy on', () => {
+    const base = () => swarm('test').agents(agents('a', 'b'));
+    const ready = [
+      base().strategy('consensus').consensus(consensus),
+      base().strategy('auction').auction({ bidding: 'capability-match', selection: 'highest-bid' }),
+      base()
+        .strategy('pipeline')
+        .pipeline({ stages: [{ name: 'one', agent: createMockAgent('one') }] }),
+      base().strategy('debate').debate({ rounds: 3, format: 'structured' }),
+      base().strategy('negotiation').negotiation(negotiation),
+    ];
 
-      expect(result).toBe(builder);
-    });
-
-    it('should work end-to-end via builder chain', () => {
-      const swarm = new SwarmBuilder('deal-maker')
-        .strategy('negotiation')
-        .agents([createMockAgent('buyer'), createMockAgent('seller')])
-        .negotiation({ maxRounds: 10, onDeadlock: 'arbitrate' })
-        .build(mockCogitator);
-
-      expect(swarm.name).toBe('deal-maker');
-      expect(swarm.strategyType).toBe('negotiation');
-    });
+    for (const builder of ready) expect(() => builder.build(cogitator)).not.toThrow();
   });
 
-  describe('swarm() factory', () => {
-    it('should create a SwarmBuilder with the given name', () => {
-      const builder = swarmFn('factory-swarm');
-      expect(builder).toBeInstanceOf(SwarmBuilder);
+  it('should pass the options of the swarm on', async () => {
+    const { cogitator: runtime, run } = createMockCogitator((agent) =>
+      agent.name === 'broken' ? Promise.reject(new Error('down')) : `${agent.name} done`
+    );
+    const core = (name: string) =>
+      new CoreAgent({ name, model: 'ollama/test', instructions: 'x', tools: [] });
+    const built = swarm('options')
+      .strategy('round-robin')
+      .agents([core('a'), core('b')])
+      .roundRobin({ sticky: true, rotation: 'sequential', stickyKey: () => 'same' })
+      .blackboardConfig({ enabled: true, sections: { plan: { step: 1 } } })
+      .messaging({ enabled: true, protocol: 'direct', maxMessagesPerTurn: 1 })
+      .agentTools({ messaging: true })
+      .resources({ perAgent: { timeout: 77 } })
+      .build(runtime);
 
-      builder.strategy('round-robin');
-      const swarm = builder.build(mockCogitator);
-      expect(swarm.name).toBe('factory-swarm');
-    });
+    await built.run({ input: 'one', threadId: 't' });
+    await built.run({ input: 'two', threadId: 't' });
+
+    expect(run.mock.calls.map(([agent, options]) => [agent.name, options.timeout])).toEqual([
+      ['a', 77],
+      ['a', 77],
+    ]);
+    expect(run.mock.calls[0][0].tools.map((t) => t.name)).toContain('send_message');
+    expect(built.blackboard.read('plan')).toEqual({ step: 1 });
+    const hello = {
+      swarmId: 's',
+      from: 'b',
+      to: 'a',
+      type: 'request',
+      content: 'hi',
+    } as const;
+    await built.messageBus.send(hello);
+    await expect(built.messageBus.send(hello)).rejects.toThrow('max messages per turn');
+
+    const tolerant = swarm('tolerant')
+      .strategy('round-robin')
+      .agents(agents('broken'))
+      .errorHandling({ onAgentFailure: 'skip' })
+      .build(runtime);
+    expect((await tolerant.run({ input: 'x' })).output).toBe('');
+    expect(
+      swarm('remote').strategy('round-robin').distributed({ enabled: true }).build(cogitator)
+        .isDistributed
+    ).toBe(true);
   });
 
-  describe('fluent API', () => {
-    it('should support chaining all builder methods', () => {
-      const builder = new SwarmBuilder('chain-test');
-      const result = builder
-        .strategy('round-robin')
-        .agents([createMockAgent('a')])
-        .supervisor(createMockAgent('sup'))
-        .workers([createMockAgent('w1')])
-        .moderator(createMockAgent('mod'))
-        .router(createMockAgent('rtr'))
-        .hierarchical({ maxDelegationDepth: 5 })
-        .roundRobin({ sticky: true })
-        .consensus({
-          threshold: 0.7,
-          maxRounds: 5,
-          resolution: 'unanimous',
-          onNoConsensus: 'escalate',
-        })
-        .auction({ bidding: 'capability-match', selection: 'highest-bid' })
-        .pipeline({ stages: [] })
-        .debate({ rounds: 3, format: 'structured' })
-        .negotiation({ maxRounds: 5, onDeadlock: 'escalate' })
-        .messaging({ enabled: true, protocol: 'direct' })
-        .blackboardConfig({ enabled: true, sections: {} })
-        .resources({ tokenBudget: 10000 })
-        .errorHandling({ onAgentFailure: 'retry', retry: { maxRetries: 3, backoff: 'constant' } })
-        .distributed({ enabled: false });
+  it('should pass the assessor and hierarchical configuration on', async () => {
+    const { cogitator: runtime, run } = createMockCogitator((agent) => `${agent.name} done`);
+    const assessed = swarm('assessed')
+      .strategy('round-robin')
+      .agents(agents('a'))
+      .withAssessor({ enabledProviders: [], preferLocal: false })
+      .build(runtime);
+    const plan = await assessed.dryRun({ input: 'x' });
+    expect(plan.assignments.map((a) => a.agentName)).toEqual(['a']);
+    expect(run).not.toHaveBeenCalled();
 
-      expect(result).toBe(builder);
-    });
+    const team = swarm('hierarchy')
+      .strategy('hierarchical')
+      .supervisor(createMockAgent('boss'))
+      .workers(agents('w'))
+      .hierarchical({ maxDelegationDepth: 7 })
+      .build(runtime);
+    await team.run({ input: 'x' });
+    expect(team.blackboard.read('hierarchy')).toMatchObject({ maxDelegationDepth: 7 });
   });
 });

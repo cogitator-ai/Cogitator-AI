@@ -10,8 +10,9 @@ vi.mock('ioredis', () => {
     constructor(readonly options: Record<string, unknown>) {
       created.redis.push(options);
     }
-    async scan(_cursor: string, _match: string, pattern: string): Promise<[string, string[]]> {
-      return ['0', [`${String(this.options.host)}:${pattern}`]];
+    async scan(cursor: string, _match: string, pattern: string): Promise<[string, string[]]> {
+      const key = `${String(this.options.host)}:${pattern}:${cursor}`;
+      return [cursor === '0' ? '7' : '0', [key]];
     }
   }
   class Cluster {
@@ -38,7 +39,15 @@ describe('distributed swarm connections', () => {
       tls: {},
     });
     expect(resolveRedisOptions()).toEqual({ host: 'localhost', port: 6379 });
+    expect(resolveRedisOptions({ url: 'redis://cache/3', host: 'other', tls: true })).toEqual({
+      host: 'other',
+      port: 6379,
+      db: 3,
+      tls: {},
+    });
+    expect(resolveRedisOptions({ url: 'rediss://cache', tls: false })).not.toHaveProperty('tls');
     expect(() => resolveRedisOptions({ url: 'http://cache' })).toThrow('redis://');
+    expect(() => resolveRedisOptions({ url: 'redis://cache/main' })).toThrow('must be a number');
   });
 
   it('connects to a cluster through its nodes with the credentials of the config', async () => {
@@ -62,7 +71,37 @@ describe('distributed swarm connections', () => {
     expect(() => createSwarmRedis({ cluster: { nodes: [] } })).toThrow('at least one node');
   });
 
-  it('scans every master of a cluster', async () => {
+  it('connects to one server on first use, a blocking client without a retry limit', async () => {
+    const { createSwarmRedis } = await import('../../distributed/redis-connection');
+    created.redis.length = 0;
+
+    createSwarmRedis({ host: 'cache', port: 6380 });
+    createSwarmRedis({ host: 'cache', port: 6380 }, { blocking: true });
+
+    const server = { host: 'cache', port: 6380, lazyConnect: true };
+    expect(created.redis).toEqual([
+      { ...server, maxRetriesPerRequest: undefined },
+      { ...server, maxRetriesPerRequest: null },
+    ]);
+  });
+
+  it('closes a client by its state, dropping a connection that cannot quit', async () => {
+    const { closeSwarmRedis } = await import('../../distributed/redis-connection');
+    const close = async (status: string, quit = vi.fn().mockResolvedValue('OK')) => {
+      const client = { status, quit, disconnect: vi.fn() };
+      await closeSwarmRedis(client as unknown as Parameters<typeof closeSwarmRedis>[0]);
+      return [quit.mock.calls.length, client.disconnect.mock.calls.length];
+    };
+
+    expect(await close('end')).toEqual([0, 0]);
+    expect(await close('wait')).toEqual([0, 1]);
+    expect(await close('ready')).toEqual([1, 0]);
+    expect(await close('reconnecting', vi.fn().mockRejectedValue(new Error('gone')))).toEqual([
+      1, 1,
+    ]);
+  });
+
+  it('scans every page of every master of a cluster', async () => {
     const { createSwarmRedis, scanSwarmKeys } = await import('../../distributed/redis-connection');
 
     const keys = await scanSwarmKeys(
@@ -70,7 +109,12 @@ describe('distributed swarm connections', () => {
       'swarm:{s}:*'
     );
 
-    expect(keys).toEqual(['m1:swarm:{s}:*', 'm2:swarm:{s}:*']);
+    expect(keys).toEqual([
+      'm1:swarm:{s}:*:0',
+      'm1:swarm:{s}:*:7',
+      'm2:swarm:{s}:*:0',
+      'm2:swarm:{s}:*:7',
+    ]);
   });
 
   it('keeps the queue, the lists of running turns and the heartbeats under one hash tag', async () => {

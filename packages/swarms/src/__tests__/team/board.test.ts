@@ -73,17 +73,47 @@ describe('TeamTaskBoard', () => {
       expect(assigned).toMatchObject({ assignee: 'alice', by: 'lead', task: { owner: 'alice' } });
     });
 
+    it.each([
+      [{ title: 'x'.repeat(300) }, undefined],
+      [{ title: 'x'.repeat(301) }, 'at most 300 characters'],
+      [{ title: 'x', id: 'a.B_1-'.padEnd(64, 'x') }, undefined],
+      [{ title: 'x', id: 'x'.repeat(65) }, 'is not valid'],
+      [{ title: 'x', id: '../x' }, 'is not valid'],
+    ])('checks the size and form of %j', (input, error) => {
+      const create = () => board.createTask(input, 'lead');
+      if (error) expect(create).toThrow(error);
+      else expect(create()).toMatchObject(input);
+    });
+
+    it('trims what a task says and cuts it to 20000 characters', () => {
+      const task = board.createTask(
+        { title: '  Long ', description: ` ${'d'.repeat(20_001)} `, dependsOn: [] },
+        'lead'
+      );
+      const noted = board.updateTask('task-1', { note: 'n'.repeat(20_001) }, 'lead');
+
+      expect(task.title).toBe('Long');
+      expect(task.description).toBe(`${'d'.repeat(20_000)}...`);
+      expect(noted.note).toBe(`${'n'.repeat(20_000)}...`);
+      expect(board.createTask({ title: 'Empty', description: '  ' }, 'lead')).not.toHaveProperty(
+        'description'
+      );
+    });
+
+    it('waits for a task named twice as a dependency once', () => {
+      board.createTask({ title: 'One' }, 'lead');
+      board.createTask({ title: 'Two', dependsOn: ['task-1', 'task-1'] }, 'lead');
+
+      expect(board.blockers('task-2')).toEqual(['task-1']);
+    });
+
     it('puts the tasks of the options on the list, created by system', () => {
-      const { board: seeded } = (() => {
-        const blackboard = new InMemoryBlackboard({ enabled: true, sections: {} });
-        return {
-          board: TeamTaskBoard.initialize(blackboard, undefined, {
-            lead: 'lead',
-            members: ['alice'],
-            tasks: [{ title: 'Seeded', assignee: 'alice' }],
-          }),
-        };
-      })();
+      const seeded = TeamTaskBoard.initialize(
+        new InMemoryBlackboard({ enabled: true, sections: {} }),
+        undefined,
+        { lead: 'lead', members: ['alice'], tasks: [{ title: 'Seeded', assignee: 'alice' }] }
+      );
+
       expect(seeded.listTasks()).toEqual([
         expect.objectContaining({ id: 'task-1', createdBy: 'system', owner: 'alice' }),
       ]);
@@ -223,6 +253,29 @@ describe('TeamTaskBoard', () => {
       expect(() => board.assignTask('task-1', 'bob', 'alice')).toThrow('Only the lead');
     });
 
+    it('tells who lost a task that is assigned to another member', () => {
+      board.createTask({ title: 'Moved', assignee: 'alice' }, 'lead');
+      board.assignTask('task-1', 'alice', 'lead');
+      board.assignTask('task-1', 'bob', 'lead');
+
+      const assigned = events.getEventsByType('team:task-assigned').map((event) => event.data);
+      expect(assigned.map((data) => (data as { previousOwner?: string }).previousOwner)).toEqual([
+        undefined,
+        undefined,
+        'alice',
+      ]);
+      expect(board.claimableBy('alice')).toEqual([]);
+      expect(() => board.assignTask('task-1', 'carol', 'lead')).toThrow('not a member of the team');
+    });
+
+    it('refuses to complete an assigned task that was not started', () => {
+      board.createTask({ title: 'Mine', assignee: 'alice' }, 'lead');
+
+      expect(() => board.updateTask('task-1', { status: 'completed' }, 'alice')).toThrow(
+        'Claim the task task-1 before you complete it'
+      );
+    });
+
     it('releases every unfinished task of a member that stopped', () => {
       board.createTask({ title: 'Working' }, 'lead');
       board.createTask({ title: 'Assigned', assignee: 'alice' }, 'lead');
@@ -242,6 +295,19 @@ describe('TeamTaskBoard', () => {
   });
 
   describe('state', () => {
+    it('filters tasks by status and owner', () => {
+      board.createTask({ title: 'One', assignee: 'alice' }, 'lead');
+      board.createTask({ title: 'Two', assignee: 'alice' }, 'lead');
+      board.createTask({ title: 'Three' }, 'lead');
+      board.claimTask('alice', 'task-1');
+      const ids = (...filter: Parameters<typeof board.listTasks>) =>
+        board.listTasks(...filter).map((task) => task.id);
+
+      expect(ids({ status: 'pending' })).toEqual(['task-2', 'task-3']);
+      expect(ids({ owner: 'alice' })).toEqual(['task-1', 'task-2']);
+      expect(ids({ owner: 'alice', status: 'pending' })).toEqual(['task-2']);
+    });
+
     it('is complete once it has tasks and every one is completed', () => {
       expect(board.isComplete()).toBe(false);
       board.createTask({ title: 'One' }, 'lead');
@@ -264,6 +330,8 @@ describe('TeamTaskBoard', () => {
       blackboard.write(TEAM_SECTION, { tasks: 'oops' }, 'alice');
       expect(() => other.listTasks()).toThrow(TeamBoardError);
       expect(TeamTaskBoard.exists(blackboard)).toBe(false);
+      blackboard.delete(TEAM_SECTION);
+      expect(() => other.listTasks()).toThrow('the swarm does not run a team');
     });
 
     it('refuses a lead that is also a member', () => {

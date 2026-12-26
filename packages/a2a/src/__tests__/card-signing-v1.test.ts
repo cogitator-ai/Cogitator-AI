@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { generateKeyPairSync, type KeyObject } from 'node:crypto';
 import {
   canonicalizeAgentCard as sdkCanonicalize,
@@ -13,6 +13,7 @@ import {
   canonicalizeAgentCard,
   legacyCoverageProblem,
   verifyAgentCardJws,
+  type AgentCardVerificationOptions,
 } from '../card-signing';
 import type { AgentCardSigningAlgorithm, AgentCardSigningConfig } from '../types';
 import type { V1AgentCard } from '../v1/types';
@@ -99,6 +100,13 @@ describe('Agent Card signing keys', () => {
     );
   });
 
+  it('refuses an unknown algorithm and an empty kid', () => {
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const alg = 'HS512' as AgentCardSigningAlgorithm;
+    expect(() => new AgentCardSigner({ alg, privateKey, kid: 'k' })).toThrow(/unsupported alg/);
+    expect(() => new AgentCardSigner({ alg: 'EdDSA', privateKey, kid: '' })).toThrow(/needs a kid/);
+  });
+
   it('canonicalizes exactly as the official SDK', () => {
     const card: V1AgentCard = {
       name: 'Example Agent',
@@ -137,6 +145,79 @@ describe('Agent Card signing keys', () => {
       skills: [{ id: 's', name: 'S', description: 'd', tags: ['t'], examples: [] }],
     };
     expect(canonicalizeAgentCard(card)).toBe(sdkCanonicalize(card as unknown as SdkAgentCard));
+  });
+});
+
+describe('verifying a signed card', () => {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jku = 'https://keys.example/jwks.json';
+  const card = signedServer({ alg: 'ES256', privateKey, kid: 'k', jku }).getV1AgentCard();
+  const [signature] = card.signatures!;
+  const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'k' };
+  const encode = (header: unknown) => Buffer.from(JSON.stringify(header)).toString('base64url');
+
+  it.each<[string, AgentCardVerificationOptions['keys']]>([
+    ['a PEM key', { k: publicKey.export({ format: 'pem', type: 'spki' }).toString() }],
+    ['a JWKS', { keys: [{ ...jwk, kid: 'other', x: 'AAAA' }, jwk] }],
+  ])('takes %s', async (_form, keys) => {
+    expect(await verifyAgentCardJws(card, { keys })).toBe(true);
+    expect(await verifyAgentCardJws({ ...card, description: 'changed' }, { keys })).toBe(false);
+  });
+
+  it.each<[string, AgentCardVerificationOptions['keys']]>([
+    ['another key', { k: generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey }],
+    ['a JWKS without the kid', { keys: [{ ...jwk, kid: 'other' }] }],
+  ])('fails with %s', async (_what, keys) => {
+    expect(await verifyAgentCardJws(card, { keys })).toBe(false);
+  });
+
+  it('fails without a signature, whatever the keys', async () => {
+    const { signatures: _signatures, ...unsigned } = card;
+    expect(await verifyAgentCardJws(unsigned, { keys: { k: publicKey } })).toBe(false);
+    expect(await verifyAgentCardJws({ ...card, signatures: [] }, { keys: { k: publicKey } })).toBe(
+      false
+    );
+  });
+
+  it.each([
+    ['no JSON', Buffer.from('{').toString('base64url')],
+    ['no object', encode('ES256')],
+    ['the algorithm none', encode({ alg: 'none', kid: 'k' })],
+  ])('passes over a signature whose header is %s', async (_what, header) => {
+    const forged = { ...signature, protected: header };
+    const options = { keys: { k: publicKey } };
+
+    expect(await verifyAgentCardJws({ ...card, signatures: [forged] }, options)).toBe(false);
+    expect(await verifyAgentCardJws({ ...card, signatures: [forged, signature] }, options)).toBe(
+      true
+    );
+  });
+
+  it.each<[string, () => Promise<Response>, boolean]>([
+    ['a JWKS', async () => Response.json({ keys: [jwk] }), true],
+    ['an HTTP error', async () => Response.json({ keys: [jwk] }, { status: 500 }), false],
+    ['nothing', () => Promise.reject(new Error('unreachable')), false],
+  ])('asks a trusted jku that answers with %s', async (_what, answer, verified) => {
+    const fetched = vi.fn<typeof fetch>(answer);
+
+    expect(await verifyAgentCardJws(card, { trustJku: [jku], fetch: fetched })).toBe(verified);
+    expect(fetched).toHaveBeenCalledWith(jku, expect.objectContaining({ redirect: 'error' }));
+  });
+
+  it('never asks a jku that is not trusted', async () => {
+    const fetched = vi.fn<typeof fetch>();
+    const untrusted: AgentCardVerificationOptions[] = [
+      {},
+      { cardUrl: 'https://agents.example/card.json' },
+      { cardUrl: 'not a url' },
+      { trustJku: [] },
+      { trustJku: ['http://keys.example', 'https://keys.example.evil.example'] },
+    ];
+
+    for (const options of untrusted) {
+      expect(await verifyAgentCardJws(card, { ...options, fetch: fetched })).toBe(false);
+    }
+    expect(fetched).not.toHaveBeenCalled();
   });
 });
 

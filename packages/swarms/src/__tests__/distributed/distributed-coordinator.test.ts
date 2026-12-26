@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { z } from 'zod';
 import {
   Agent,
@@ -7,348 +7,226 @@ import {
   newTraceId,
   withTraceContext,
 } from '@cogitator-ai/core';
-import type { DistributedSwarmConfig } from '@cogitator-ai/types';
-import { DistributedSwarmCoordinator } from '../../distributed/distributed-coordinator';
-import type { SwarmAgentJobPayload } from '../../distributed/distributed-coordinator';
+import type { DistributedSwarmConfig, SwarmConfig } from '@cogitator-ai/types';
+import {
+  DistributedSwarmCoordinator,
+  type SwarmAgentJobPayload,
+  type SwarmAgentJobResult,
+} from '../../distributed/distributed-coordinator';
 import { createMockAgent } from '../strategies/__mocks__/mock-helpers';
+import { FakeRedisServer, redisIdle } from './__mocks__/fake-redis';
 
-type JobHandler = (job: SwarmAgentJobPayload, attempt: number) => { error?: string };
-
-const redisState = vi.hoisted(() => ({
-  keys: new Set<string>(),
-  expirations: new Map<string, number>(),
-  jobs: [] as unknown[],
-  queue: [] as string[],
-  sets: new Map<string, Set<string>>(),
-  strings: new Map<string, string>(),
-  deleted: [] as string[],
-  failDeletes: 0,
-  instances: [] as { emit(event: string): boolean; listenerCount(event: string): number }[],
-  channels: new Map<string, Set<(channel: string, message: string) => void>>(),
-  handler: undefined as ((job: unknown) => void) | undefined,
-}));
+const redis = vi.hoisted(() => ({ server: undefined as unknown }));
 
 vi.mock('ioredis', async () => {
-  const { EventEmitter } = await import('node:events');
-
-  class FakeRedis extends EventEmitter {
-    status = 'wait';
-
+  const { FakeRedis } = await import('./__mocks__/fake-redis');
+  class Redis extends FakeRedis {
     constructor() {
-      super();
-      redisState.instances.push(this);
-    }
-
-    private ready(): void {
-      this.status = 'ready';
-    }
-
-    duplicate(): FakeRedis {
-      return new FakeRedis();
-    }
-
-    async subscribe(channel: string): Promise<void> {
-      this.ready();
-      let listeners = redisState.channels.get(channel);
-      if (!listeners) {
-        listeners = new Set();
-        redisState.channels.set(channel, listeners);
-      }
-      listeners.add((ch, message) => this.emit('message', ch, message));
-    }
-
-    async psubscribe(): Promise<void> {
-      this.ready();
-    }
-
-    async unsubscribe(): Promise<void> {}
-
-    async punsubscribe(): Promise<void> {}
-
-    async publish(channel: string, message: string): Promise<number> {
-      this.ready();
-      const listeners = redisState.channels.get(channel) ?? new Set();
-      for (const listener of listeners) listener(channel, message);
-      return listeners.size;
-    }
-
-    async eval(_script: string, numKeys: number, ...args: string[]): Promise<number> {
-      this.ready();
-      for (const key of args.slice(0, numKeys)) redisState.keys.add(key);
-      return 1;
-    }
-
-    async rpush(key: string, value: string): Promise<number> {
-      this.ready();
-      redisState.keys.add(key);
-      if (key.includes(':jobs:')) {
-        redisState.jobs.push(JSON.parse(value));
-        if (redisState.handler) redisState.handler(JSON.parse(value));
-        else redisState.queue.push(value);
-      }
-      return 1;
-    }
-
-    async get(key: string): Promise<string | null> {
-      return redisState.strings.get(key) ?? null;
-    }
-
-    async del(key: string): Promise<number> {
-      if (redisState.failDeletes > 0) {
-        redisState.failDeletes--;
-        throw new Error('redis down');
-      }
-      redisState.deleted.push(key);
-      return redisState.strings.delete(key) ? 1 : 0;
-    }
-
-    async lrem(_key: string, _count: number, value: string): Promise<number> {
-      const before = redisState.queue.length;
-      redisState.queue = redisState.queue.filter((item) => item !== value);
-      return before - redisState.queue.length;
-    }
-
-    async scan(_cursor: string, _match: string, pattern: string): Promise<[string, string[]]> {
-      this.ready();
-      const prefix = pattern.replace(/\*$/, '');
-      return ['0', [...redisState.keys].filter((key) => key.startsWith(prefix))];
-    }
-
-    pipeline() {
-      const commands: (() => void)[] = [];
-      const pipeline = {
-        pexpire: (key: string, ms: number) => {
-          commands.push(() => redisState.expirations.set(key, ms));
-          return pipeline;
-        },
-        lrem: (_key: string, _count: number, value: string) => {
-          commands.push(() => {
-            redisState.queue = redisState.queue.filter((item) => item !== value);
-          });
-          return pipeline;
-        },
-        sadd: (key: string, member: string) => {
-          commands.push(() => {
-            redisState.keys.add(key);
-            const set = redisState.sets.get(key) ?? new Set<string>();
-            set.add(member);
-            redisState.sets.set(key, set);
-          });
-          return pipeline;
-        },
-        exec: async () => {
-          for (const command of commands) command();
-          return [];
-        },
-      };
-      return pipeline;
-    }
-
-    async quit(): Promise<string> {
-      this.status = 'end';
-      return 'OK';
-    }
-
-    disconnect(): void {
-      this.status = 'end';
+      super(redis.server as FakeRedisServer);
     }
   }
-
-  class FakeCluster extends FakeRedis {}
-
-  return { default: FakeRedis, Redis: FakeRedis, Cluster: FakeCluster };
+  return { Redis, Cluster: class Cluster extends Redis {} };
 });
 
-function onJobs(handler: JobHandler): void {
-  const attempts = new Map<string, number>();
-  redisState.handler = (raw) => {
-    const job = raw as SwarmAgentJobPayload;
-    const attempt = (attempts.get(job.agentName) ?? 0) + 1;
-    attempts.set(job.agentName, attempt);
-    const { error } = handler(job, attempt);
-    const result = {
+const QUEUE = 'swarm:jobs:{swarm-agent-jobs}';
+
+describe('DistributedSwarmCoordinator', () => {
+  let server: FakeRedisServer;
+  let jobs: SwarmAgentJobPayload[];
+  const open: DistributedSwarmCoordinator[] = [];
+
+  beforeEach(() => {
+    server = new FakeRedisServer();
+    redis.server = server;
+    jobs = [];
+    server.onPush = (key, raw) => {
+      if (key === QUEUE) jobs.push(JSON.parse(raw) as SwarmAgentJobPayload);
+    };
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    for (const coordinator of open.splice(0)) await coordinator.close();
+  });
+
+  function coordinator(
+    distributed: Partial<DistributedSwarmConfig> = {},
+    config: Partial<SwarmConfig> = {}
+  ) {
+    const created = new DistributedSwarmCoordinator({
+      config: {
+        name: 'remote',
+        strategy: 'round-robin',
+        agents: [createMockAgent('worker')],
+        ...config,
+      },
+      distributed: { enabled: true, ...distributed },
+    });
+    open.push(created);
+    return created;
+  }
+
+  const resultOf = (job: SwarmAgentJobPayload, outcome: Partial<SwarmAgentJobResult> = {}) =>
+    JSON.stringify({
       jobId: job.jobId,
       swarmId: job.swarmId,
       agentName: job.agentName,
-      output: error ? '' : `${job.agentName} done`,
+      output: outcome.error === undefined ? `${job.agentName} done` : '',
       toolCalls: [],
       tokenUsage: { prompt: 1, completion: 1, total: 2 },
-      ...(error !== undefined && { error }),
+      ...outcome,
+    });
+
+  /** A worker that takes every job off the queue at once and does `work` with it */
+  function onJob(work: (job: SwarmAgentJobPayload, attempt: number) => void) {
+    server.onPush = (key, raw) => {
+      if (key !== QUEUE) return;
+      server.lists.set(key, []);
+      const job = JSON.parse(raw) as SwarmAgentJobPayload;
+      work(job, jobs.push(job));
     };
-    for (const listener of redisState.channels.get(job.stateKeys.results) ?? []) {
-      listener(job.stateKeys.results, JSON.stringify(result));
-    }
-  };
-}
+  }
 
-function coordinator(distributed: Partial<DistributedSwarmConfig> = {}) {
-  return new DistributedSwarmCoordinator({
-    config: { name: 'remote', strategy: 'round-robin', agents: [createMockAgent('worker')] },
-    distributed: { enabled: true, ...distributed },
-  });
-}
+  const publish = (job: SwarmAgentJobPayload, outcome?: Partial<SwarmAgentJobResult>) =>
+    server.publish(job.stateKeys.results, resultOf(job, outcome));
 
-describe('DistributedSwarmCoordinator jobs', () => {
-  beforeEach(() => {
-    redisState.keys.clear();
-    redisState.expirations.clear();
-    redisState.jobs.length = 0;
-    redisState.queue = [];
-    redisState.sets.clear();
-    redisState.strings.clear();
-    redisState.channels.clear();
-    redisState.handler = undefined;
-  });
+  const answer = (outcome?: Partial<SwarmAgentJobResult>) => onJob((job) => publish(job, outcome));
 
-  it('re-dispatches a failed job per distributed.retry', async () => {
-    onJobs((_job, attempt) => (attempt < 3 ? { error: 'worker crashed' } : {}));
-    const coord = coordinator({ retry: { maxRetries: 2, backoff: 'constant', initialDelay: 1 } });
+  const keep = (job: SwarmAgentJobPayload, outcome?: Partial<SwarmAgentJobResult>) =>
+    server.strings.set(job.stateKeys.result!, resultOf(job, outcome));
 
-    const result = await coord.runAgent('worker', 'go');
+  const cancelledIds = (coord: DistributedSwarmCoordinator) => [
+    ...(server.sets.get(`swarm:{${coord.getSwarmId()}}:cancelled`) ?? []),
+  ];
 
-    expect(result.output).toBe('worker done');
-    expect(redisState.jobs).toHaveLength(3);
-    await coord.close();
-  });
+  describe('jobs', () => {
+    it('queues a turn with its input, context, options and the keys of the swarm', async () => {
+      answer();
+      const coord = coordinator({}, { agentTools: { messaging: true, blackboard: true } });
 
-  it('gives up after maxRetries re-dispatches', async () => {
-    onJobs(() => ({ error: 'worker crashed' }));
-    const coord = coordinator({ retry: { maxRetries: 1, initialDelay: 1 } });
+      coord.setSaveHistory(false);
+      coord.beginRun({ threadId: 't-1', userId: 'u-1' });
 
-    await expect(coord.runAgent('worker', 'go')).rejects.toThrow('worker crashed');
-    expect(redisState.jobs).toHaveLength(2);
-    await coord.close();
-  });
+      await coord.runAgent('worker', 'go', { plan: 'b' }, { timeout: 900 });
 
-  it('does not retry failed jobs without distributed.retry', async () => {
-    onJobs(() => ({ error: 'worker crashed' }));
-    const coord = coordinator();
-
-    await expect(coord.runAgent('worker', 'go')).rejects.toThrow('worker crashed');
-    expect(redisState.jobs).toHaveLength(1);
-    await coord.close();
-  });
-
-  it('expires the swarm state in Redis cleanupAfter ms after close', async () => {
-    onJobs(() => ({}));
-    const coord = coordinator({ cleanupAfter: 60000 });
-
-    await coord.runAgent('worker', 'go');
-    await coord.close();
-
-    const swarmKeys = [...redisState.keys].filter((key) =>
-      key.startsWith(`swarm:{${coord.getSwarmId()}}:`)
-    );
-    expect(swarmKeys.length).toBeGreaterThan(0);
-    for (const key of swarmKeys) {
-      expect(redisState.expirations.get(key)).toBe(60000);
-    }
-  });
-
-  it('sends each agent model so the worker routes it like the agent in-process', async () => {
-    onJobs(() => ({}));
-    const custom = createMockAgent('custom', { model: 'openrouter/deepseek/deepseek-v4-pro' });
-    const proxied = createMockAgent('proxied', { model: 'openai/gpt-4o' });
-    proxied.config.provider = 'openrouter';
-    const coord = new DistributedSwarmCoordinator({
-      config: { name: 'remote', strategy: 'round-robin', agents: [custom, proxied] },
-      distributed: { enabled: true },
+      const base = `swarm:{${coord.getSwarmId()}}`;
+      expect(jobs).toEqual([
+        {
+          type: 'swarm-agent',
+          jobId: expect.stringMatching(/^job_/),
+          swarmId: coord.getSwarmId(),
+          agentName: 'worker',
+          agentConfig: expect.objectContaining({ name: 'worker', tools: [] }),
+          input: 'go',
+          context: expect.objectContaining({ plan: 'b' }),
+          runOptions: { threadId: 't-1:worker', userId: 'u-1', timeout: 900, saveHistory: false },
+          stateKeys: {
+            blackboard: `${base}:blackboard`,
+            messages: `${base}:messages`,
+            results: `${base}:results`,
+            cancelled: `${base}:cancelled`,
+            result: `${base}:result:${jobs[0].jobId}`,
+          },
+          resultTtl: 3_600_000,
+        },
+      ]);
     });
 
-    await coord.runAgent('custom', 'go');
-    await coord.runAgent('proxied', 'go');
-    await coord.close();
+    it('uses the queue and the key prefix of the configuration', async () => {
+      const pushed: string[] = [];
+      server.onPush = (key, raw) => {
+        pushed.push(key);
+        if (key.includes(':jobs:')) publish(JSON.parse(raw) as SwarmAgentJobPayload);
+      };
+      const coord = coordinator({ queue: 'gpu', redis: { keyPrefix: 'acme' } });
 
-    const configs = (redisState.jobs as SwarmAgentJobPayload[]).map((job) => job.agentConfig);
-    expect(configs[0].model).toBe('openrouter/deepseek/deepseek-v4-pro');
-    expect(configs[0]).not.toHaveProperty('provider');
-    expect(configs[1]).toMatchObject({
-      model: 'openrouter/openai/gpt-4o',
-      provider: 'openrouter',
-    });
-  });
+      await coord.runAgent('worker', 'go');
 
-  it("sends the swarm's trace with each job and reports results in it", async () => {
-    onJobs(() => ({}));
-    const coord = new DistributedSwarmCoordinator({
-      config: { name: 'remote', strategy: 'round-robin', agents: [createMockAgent('writer')] },
-      distributed: { enabled: true },
-    });
-    const trace = { traceId: newTraceId(), parentSpanId: newSpanId() };
-
-    const result = await withTraceContext(trace, () => coord.runAgent('writer', 'go'));
-    await coord.close();
-
-    const [job] = redisState.jobs as SwarmAgentJobPayload[];
-    expect(job.runOptions?.trace).toEqual(trace);
-    expect(result.trace.traceId).toBe(trace.traceId);
-  });
-
-  it('keeps the swarm state for an hour by default', async () => {
-    onJobs(() => ({}));
-    const coord = coordinator();
-
-    await coord.runAgent('worker', 'go');
-    await coord.close();
-
-    const eventsKey = `swarm:{${coord.getSwarmId()}}:events`;
-    expect(redisState.expirations.get(eventsKey)).toBe(3600000);
-  });
-});
-
-describe('DistributedSwarmCoordinator agent transport', () => {
-  beforeEach(() => {
-    redisState.keys.clear();
-    redisState.expirations.clear();
-    redisState.jobs.length = 0;
-    redisState.queue = [];
-    redisState.sets.clear();
-    redisState.channels.clear();
-    redisState.handler = undefined;
-  });
-
-  it('sends the whole agent configuration to the worker', async () => {
-    onJobs(() => ({}));
-    const Verdict = z.object({ verdict: z.enum(['run', 'hold']) });
-    const chief = new Agent({
-      name: 'chief',
-      model: 'openai/gpt-6.1-sol',
-      instructions: 'Decide.',
-      topP: 0.7,
-      stopSequences: ['END'],
-      reasoning: { effort: 'high' },
-      responseFormat: { type: 'json_schema', schema: Verdict },
-      onIterationLimit: 'stop',
-      timeout: 600000,
-    });
-    const coord = new DistributedSwarmCoordinator({
-      config: { name: 'remote', strategy: 'round-robin', agents: [chief] },
-      distributed: { enabled: true },
+      expect(pushed).toContain('acme:jobs:{gpu}');
     });
 
-    await coord.runAgent('chief', 'go');
-    await coord.close();
+    it('sends the whole agent configuration to the worker', async () => {
+      answer();
+      const chief = new Agent({
+        name: 'chief',
+        model: 'openai/gpt-6.1-sol',
+        instructions: 'Decide.',
+        topP: 0.7,
+        stopSequences: ['END'],
+        reasoning: { effort: 'high' },
+        responseFormat: {
+          type: 'json_schema',
+          schema: z.object({ verdict: z.enum(['run', 'hold']) }),
+        },
+        onIterationLimit: 'stop',
+        timeout: 600000,
+      });
 
-    const [job] = redisState.jobs as SwarmAgentJobPayload[];
-    expect(job.agentConfig).toMatchObject({
-      topP: 0.7,
-      stopSequences: ['END'],
-      reasoning: { effort: 'high' },
-      responseFormat: { type: 'json_schema', schema: { type: 'object' } },
-      onIterationLimit: 'stop',
-      timeout: 600000,
+      await coordinator({}, { agents: [chief] }).runAgent('chief', 'go');
+
+      expect(jobs[0].agentConfig).toMatchObject({
+        topP: 0.7,
+        stopSequences: ['END'],
+        reasoning: { effort: 'high' },
+        responseFormat: { type: 'json_schema', schema: { type: 'object' } },
+        onIterationLimit: 'stop',
+        timeout: 600000,
+      });
+    });
+
+    it('sends each agent model so the worker routes it like the agent in-process', async () => {
+      answer();
+      const custom = createMockAgent('custom', { model: 'openrouter/deepseek/deepseek-v4-pro' });
+      const proxied = createMockAgent('proxied', { model: 'openai/gpt-4o' });
+      proxied.config.provider = 'openrouter';
+      const coord = coordinator({}, { agents: [custom, proxied] });
+
+      await coord.runAgent('custom', 'go');
+      await coord.runAgent('proxied', 'go');
+
+      const [first, second] = jobs.map((job) => job.agentConfig);
+      expect(first.model).toBe('openrouter/deepseek/deepseek-v4-pro');
+      expect(first).not.toHaveProperty('provider');
+      expect(second).toMatchObject({ model: 'openrouter/openai/gpt-4o', provider: 'openrouter' });
+    });
+
+    it('resolves the model of an agent that sets none, or refuses to run it', async () => {
+      answer();
+      const config: SwarmConfig = {
+        name: 'remote',
+        strategy: 'round-robin',
+        agents: [new Agent({ name: 'plain', instructions: 'Work.' })],
+      };
+      await expect(coordinator({}, config).runAgent('plain', 'go')).rejects.toThrow(
+        'Agent "plain" has no model'
+      );
+
+      const resolving = new DistributedSwarmCoordinator({
+        config,
+        distributed: { enabled: true },
+        resolveModel: () => 'openai/gpt-6-luna',
+      });
+      open.push(resolving);
+      await resolving.runAgent('plain', 'go');
+
+      expect(jobs.map((job) => job.agentConfig.model)).toEqual(['openai/gpt-6-luna']);
+    });
+
+    it("sends the swarm's trace with each job and reports results in it", async () => {
+      answer();
+      const trace = { traceId: newTraceId(), parentSpanId: newSpanId() };
+
+      const result = await withTraceContext(trace, () => coordinator().runAgent('worker', 'go'));
+
+      expect(jobs[0].runOptions?.trace).toEqual(trace);
+      expect(result.trace.traceId).toBe(trace.traceId);
     });
   });
 
-  it('reports the cost, duration and flags the worker measured', async () => {
-    redisState.handler = (raw) => {
-      const job = raw as SwarmAgentJobPayload;
-      const result = {
-        jobId: job.jobId,
-        swarmId: job.swarmId,
-        agentName: job.agentName,
-        output: 'cut',
-        toolCalls: [],
+  describe('results', () => {
+    it('reports the cost, duration and flags the worker measured', async () => {
+      answer({
         usage: {
           inputTokens: 100,
           outputTokens: 40,
@@ -358,279 +236,333 @@ describe('DistributedSwarmCoordinator agent transport', () => {
           reasoningTokens: 30,
         },
         truncated: true,
-        tokenUsage: { prompt: 100, completion: 40, total: 140 },
-      };
-      for (const listener of redisState.channels.get(job.stateKeys.results) ?? []) {
-        listener(job.stateKeys.results, JSON.stringify(result));
-      }
-    };
-    const coord = coordinator();
+      });
+      const coord = coordinator();
 
-    const result = await coord.runAgent('worker', 'go');
+      const result = await coord.runAgent('worker', 'go');
 
-    expect(result.usage).toMatchObject({ cost: 0.25, duration: 900, reasoningTokens: 30 });
-    expect(result.truncated).toBe(true);
-    expect(coord.getResourceUsage().totalCost).toBeCloseTo(0.25);
-    await coord.close();
-  });
-});
+      expect(result.output).toBe('worker done');
+      expect(result.usage).toMatchObject({ cost: 0.25, duration: 900, reasoningTokens: 30 });
+      expect(result.truncated).toBe(true);
+      expect(coord.getResourceUsage()).toMatchObject({ totalTokens: 140, totalCost: 0.25 });
+    });
 
-describe('DistributedSwarmCoordinator paused turns', () => {
-  beforeEach(() => {
-    redisState.channels.clear();
-    redisState.handler = undefined;
-  });
+    it('counts the tokens of a worker that only reports tokenUsage', async () => {
+      answer({ tokenUsage: { prompt: 7, completion: 3, total: 10 } });
 
-  it('fails a turn the worker reports as paused for approval', async () => {
-    redisState.handler = (raw) => {
-      const job = raw as SwarmAgentJobPayload;
-      const result = {
-        jobId: job.jobId,
-        swarmId: job.swarmId,
-        agentName: job.agentName,
-        output: 'Let me refund that.',
-        toolCalls: [],
+      const result = await coordinator().runAgent('worker', 'go');
+
+      expect(result.usage).toMatchObject({
+        inputTokens: 7,
+        outputTokens: 3,
+        totalTokens: 10,
+        cost: 0,
+      });
+    });
+
+    it('fails a turn the worker reports as paused for approval', async () => {
+      answer({
         status: 'paused',
         pendingApprovals: [
           { toolCallId: 'c1', toolName: 'refund', arguments: {}, description: 'Refund' },
         ],
         threadId: 'thread-9',
-        tokenUsage: { prompt: 1, completion: 1, total: 2 },
+      });
+
+      const error = await coordinator()
+        .runAgent('worker', 'go')
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(AgentRunPausedError);
+      expect(error).toMatchObject({
+        threadId: 'thread-9',
+        pendingApprovals: [expect.objectContaining({ toolName: 'refund' })],
+      });
+    });
+
+    it('waits on for its own result through broken messages and results of other jobs', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      onJob((job) => {
+        for (const message of ['{oops', 'null', '{"jobId":1}']) {
+          server.publish(job.stateKeys.results, message);
+        }
+        publish({ ...job, jobId: 'job_other' }, { output: 'not yours' });
+        publish(job, { output: 'yours' });
+        publish(job, { output: 'too late' });
+      });
+
+      expect((await coordinator().runAgent('worker', 'go')).output).toBe('yours');
+    });
+  });
+
+  describe('retries', () => {
+    it.each([
+      ['as often as maxRetries says', { maxRetries: 2 }, 3],
+      ['three times by default', {}, 4],
+      ['never without distributed.retry', undefined, 1],
+    ])('dispatches a failing turn again %s', async (_name, retry, attempts) => {
+      answer({ error: 'worker crashed' });
+      const coord = coordinator({ retry: retry && { ...retry, initialDelay: 1 } });
+
+      await expect(coord.runAgent('worker', 'go')).rejects.toThrow('worker crashed');
+
+      expect(jobs).toHaveLength(attempts);
+      expect(new Set(jobs.map((job) => job.jobId)).size).toBe(1);
+    });
+
+    it('returns the result of the attempt that worked', async () => {
+      onJob((job, attempt) => publish(job, attempt < 3 ? { error: 'worker crashed' } : {}));
+      const coord = coordinator({ retry: { maxRetries: 2, initialDelay: 1 } });
+
+      expect((await coord.runAgent('worker', 'go')).output).toBe('worker done');
+    });
+
+    it('waits the backoff between attempts, which an abort cuts short', async () => {
+      vi.useFakeTimers();
+      answer({ error: 'worker crashed' });
+      const coord = coordinator({ retry: { maxRetries: 5, initialDelay: 500 } });
+
+      const running = coord.runAgent('worker', 'go').catch((e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(jobs).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(jobs).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(jobs).toHaveLength(2);
+
+      coord.abort();
+
+      expect(await running).toContain('aborted');
+      expect(jobs).toHaveLength(2);
+    });
+
+    it('fails a turn Redis does not take', async () => {
+      server.failing.set('rpush', 1);
+
+      await expect(coordinator().runAgent('worker', 'go')).rejects.toThrow('redis cannot rpush');
+    });
+
+    it('drops the result an earlier attempt left before it dispatches the turn again', async () => {
+      const leftOver: boolean[] = [];
+      onJob((job, attempt) => {
+        leftOver.push(server.strings.has(job.stateKeys.result!));
+        const outcome = attempt === 1 ? { error: 'worker crashed' } : {};
+        keep(job, outcome);
+        publish(job, outcome);
+      });
+      const coord = coordinator({ retry: { maxRetries: 1, initialDelay: 1 } });
+
+      expect((await coord.runAgent('worker', 'go')).output).toBe('worker done');
+      expect(leftOver).toEqual([false, false]);
+      expect(server.deleted).toEqual([jobs[0].stateKeys.result]);
+    });
+
+    it('fails an attempt that cannot drop the old result and tries the turn again', async () => {
+      onJob((job, attempt) => publish(job, attempt === 1 ? { error: 'worker crashed' } : {}));
+      server.failing.set('del', 1);
+      const coord = coordinator({
+        retry: { maxRetries: 2, backoff: 'constant', initialDelay: 1 },
+      });
+
+      expect((await coord.runAgent('worker', 'go')).output).toBe('worker done');
+      expect(jobs).toHaveLength(2);
+      expect(server.deleted).toHaveLength(1);
+    });
+  });
+
+  describe('abandoned turns', () => {
+    it('retries a turn under one job id and never queues it twice', async () => {
+      const queued: number[] = [];
+      server.onPush = (key, raw) => {
+        if (key !== QUEUE) return;
+        jobs.push(JSON.parse(raw) as SwarmAgentJobPayload);
+        queued.push(server.list(QUEUE).length);
       };
-      for (const listener of redisState.channels.get(job.stateKeys.results) ?? []) {
-        listener(job.stateKeys.results, JSON.stringify(result));
-      }
-    };
-    const coord = coordinator();
+      const coord = coordinator({
+        timeout: 5,
+        retry: { maxRetries: 2, backoff: 'constant', initialDelay: 1 },
+      });
 
-    const error = await coord.runAgent('worker', 'go').catch((e: unknown) => e);
+      await expect(coord.runAgent('worker', 'go')).rejects.toThrow(
+        "Job timeout for agent 'worker' after 5ms"
+      );
 
-    expect(error).toBeInstanceOf(AgentRunPausedError);
-    expect((error as AgentRunPausedError).threadId).toBe('thread-9');
-    expect((error as AgentRunPausedError).pendingApprovals.map((p) => p.toolName)).toEqual([
-      'refund',
-    ]);
-    await coord.close();
-  });
-});
-
-describe('DistributedSwarmCoordinator abandoned turns', () => {
-  beforeEach(() => {
-    redisState.keys.clear();
-    redisState.expirations.clear();
-    redisState.jobs.length = 0;
-    redisState.queue = [];
-    redisState.sets.clear();
-    redisState.channels.clear();
-    redisState.handler = undefined;
-  });
-
-  function cancelledIds(coord: DistributedSwarmCoordinator): string[] {
-    return [...(redisState.sets.get(`swarm:{${coord.getSwarmId()}}:cancelled`) ?? [])];
-  }
-
-  it('retries a turn under one job id and never queues it twice', async () => {
-    const coord = coordinator({
-      timeout: 20,
-      retry: { maxRetries: 2, backoff: 'constant', initialDelay: 1 },
+      expect(new Set(jobs.map((job) => job.jobId)).size).toBe(1);
+      expect(queued).toEqual([1, 1, 1]);
+      expect(server.list(QUEUE)).toEqual([]);
+      expect(cancelledIds(coord)).toEqual([]);
     });
 
-    await expect(coord.runAgent('worker', 'go')).rejects.toThrow('Job timeout');
+    it('cancels a turn a worker took but never answered', async () => {
+      onJob(() => {});
+      const coord = coordinator({ timeout: 5, cleanupAfter: 50 });
 
-    const jobs = redisState.jobs as SwarmAgentJobPayload[];
-    expect(jobs).toHaveLength(3);
-    expect(new Set(jobs.map((job) => job.jobId)).size).toBe(1);
-    expect(redisState.queue).toHaveLength(0);
-    await coord.close();
-  });
+      await expect(coord.runAgent('worker', 'go')).rejects.toThrow('Job timeout');
 
-  it('cancels a turn a worker took but never answered', async () => {
-    redisState.handler = () => {};
-    const coord = coordinator({ timeout: 20 });
-
-    await expect(coord.runAgent('worker', 'go')).rejects.toThrow('Job timeout');
-
-    const [job] = redisState.jobs as SwarmAgentJobPayload[];
-    expect(job.stateKeys.cancelled).toBe(`swarm:{${coord.getSwarmId()}}:cancelled`);
-    expect(cancelledIds(coord)).toEqual([job.jobId]);
-    await coord.close();
-  });
-
-  it('takes the turn off the queue and cancels it when the run is aborted', async () => {
-    const coord = coordinator();
-
-    const running = coord.runAgent('worker', 'go');
-    await vi.waitFor(() => expect(redisState.queue).toHaveLength(1));
-    coord.abort();
-
-    await expect(running).rejects.toThrow('aborted');
-    await vi.waitFor(() => expect(redisState.queue).toHaveLength(0));
-    expect(cancelledIds(coord)).toEqual([(redisState.jobs[0] as SwarmAgentJobPayload).jobId]);
-    await coord.close();
-  });
-
-  it('takes the turns still waiting off the queue on close', async () => {
-    const coord = coordinator();
-
-    const running = coord.runAgent('worker', 'go');
-    await vi.waitFor(() => expect(redisState.queue).toHaveLength(1));
-    await coord.close();
-
-    await expect(running).rejects.toThrow('closed');
-    expect(redisState.queue).toHaveLength(0);
-    expect(cancelledIds(coord)).toHaveLength(1);
-  });
-});
-
-describe('DistributedSwarmCoordinator results kept by workers', () => {
-  beforeEach(() => {
-    redisState.keys.clear();
-    redisState.expirations.clear();
-    redisState.jobs.length = 0;
-    redisState.queue = [];
-    redisState.sets.clear();
-    redisState.strings.clear();
-    redisState.deleted.length = 0;
-    redisState.failDeletes = 0;
-    redisState.instances.length = 0;
-    redisState.channels.clear();
-    redisState.handler = undefined;
-  });
-
-  const kept = (job: SwarmAgentJobPayload, error?: string) =>
-    JSON.stringify({
-      jobId: job.jobId,
-      swarmId: job.swarmId,
-      agentName: job.agentName,
-      output: error ? '' : `${job.agentName} kept`,
-      toolCalls: [],
-      tokenUsage: { prompt: 1, completion: 1, total: 2 },
-      ...(error !== undefined && { error }),
+      expect(cancelledIds(coord)).toEqual([jobs[0].jobId]);
+      expect(server.expirations.get(jobs[0].stateKeys.cancelled!)).toBe(50);
     });
 
-  it('names a result key in the swarm and how long the worker keeps the result', async () => {
-    redisState.handler = (raw) => {
-      const job = raw as SwarmAgentJobPayload;
-      redisState.strings.set(job.stateKeys.result!, kept(job));
-    };
-    const coord = coordinator({ timeout: 30 });
+    it('takes the turn off the queue and cancels it when the run is aborted', async () => {
+      const coord = coordinator();
+      const running = coord.runAgent('worker', 'go').catch((e: Error) => e.message);
+      await redisIdle();
+      expect(server.list(QUEUE)).toHaveLength(1);
 
-    await coord.runAgent('worker', 'go');
+      coord.abort();
 
-    const [job] = redisState.jobs as SwarmAgentJobPayload[];
-    expect(job.stateKeys.result).toBe(`swarm:{${coord.getSwarmId()}}:result:${job.jobId}`);
-    expect(job.resultTtl).toBe(3_600_000);
-    await coord.close();
+      expect(await running).toContain('aborted');
+      expect(server.list(QUEUE)).toEqual([]);
+      expect(cancelledIds(coord)).toEqual([jobs[0].jobId]);
+    });
+
+    it('takes the turns still waiting off the queue on close', async () => {
+      const coord = coordinator();
+      const running = coord.runAgent('worker', 'go').catch((e: Error) => e.message);
+      await redisIdle();
+
+      await coord.close();
+
+      expect(await running).toBe('Distributed swarm coordinator closed');
+      expect(server.list(QUEUE)).toEqual([]);
+      expect(cancelledIds(coord)).toEqual([jobs[0].jobId]);
+    });
+
+    it('fails the waiting turns on reset', async () => {
+      const coord = coordinator();
+      const running = coord.runAgent('worker', 'go').catch((e: Error) => e.message);
+      await redisIdle();
+
+      await coord.reset();
+
+      expect(await running).toBe('Swarm was reset');
+    });
   });
 
-  it('reads the result a worker kept when the published one never came', async () => {
-    redisState.handler = (raw) => {
-      const job = raw as SwarmAgentJobPayload;
-      redisState.strings.set(job.stateKeys.result!, kept(job));
-    };
-    const coord = coordinator({ timeout: 30 });
+  describe('results kept by workers', () => {
+    it('reads the result a worker kept when the published one never came', async () => {
+      onJob((job) => keep(job, { output: 'kept' }));
 
-    const result = await coord.runAgent('worker', 'go');
+      expect((await coordinator({ timeout: 5 }).runAgent('worker', 'go')).output).toBe('kept');
+    });
 
-    expect(result.output).toBe('worker kept');
-    await coord.close();
+    it.each([
+      ['its subscriber', 1],
+      ['its connection', 0],
+    ])('reads the kept results of waiting turns once %s is back', async (_name, fromEnd) => {
+      onJob((job) => keep(job, { output: 'kept' }));
+      const coord = coordinator();
+      const running = coord.runAgent('worker', 'go');
+      await redisIdle();
+
+      const own = server.clients.filter((client) => client.listenerCount('ready') > 0);
+      expect(own).toHaveLength(2);
+      own[fromEnd].emit('ready');
+
+      expect((await running).output).toBe('kept');
+    });
+
+    it.each([
+      ['a quarter of the timeout', 1000, 250],
+      ['100 ms for a short timeout', 300, 100],
+      ['5 s for a long one', 600_000, 5000],
+    ])('looks for kept results every %s', async (_name, timeout, interval) => {
+      vi.useFakeTimers();
+      onJob(() => {});
+      let output: string | undefined;
+      void coordinator({ timeout })
+        .runAgent('worker', 'go')
+        .then((result) => (output = result.output));
+      await vi.advanceTimersByTimeAsync(0);
+      keep(jobs[0], { output: 'kept' });
+
+      await vi.advanceTimersByTimeAsync(interval - 1);
+      expect(output).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(output).toBe('kept');
+    });
+
+    it('times a turn out when what is kept under its result key is not a result', async () => {
+      onJob((job) => server.strings.set(job.stateKeys.result!, 'not json'));
+
+      await expect(coordinator({ timeout: 5 }).runAgent('worker', 'go')).rejects.toThrow(
+        'Job timeout'
+      );
+    });
+
+    it('times a turn out when Redis cannot say whether a result is kept', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      onJob((job) => {
+        keep(job);
+        server.failing.set('get', 1);
+      });
+
+      await expect(coordinator({ timeout: 5 }).runAgent('worker', 'go')).rejects.toThrow(
+        'Job timeout'
+      );
+    });
   });
 
-  it('reads the kept results of waiting turns once its subscriber reconnects', async () => {
-    redisState.handler = (raw) => {
-      const job = raw as SwarmAgentJobPayload;
-      redisState.strings.set(job.stateKeys.result!, kept(job));
-    };
-    const coord = coordinator({ timeout: 60_000 });
-    const started = Date.now();
+  describe('lifecycle', () => {
+    it.each([
+      ['an hour after close by default', undefined, 3_600_000],
+      ['cleanupAfter ms after close', 60_000, 60_000],
+    ])('expires the state of the swarm %s', async (_name, cleanupAfter, ttl) => {
+      answer();
+      server.strings.set('swarm:{other}:events', 'x');
+      const coord = coordinator({ cleanupAfter });
+      await coord.runAgent('worker', 'go');
 
-    const running = coord.runAgent('worker', 'go');
-    await vi.waitFor(() => expect(redisState.strings.size).toBe(1));
-    for (const instance of redisState.instances) instance.emit('ready');
+      await coord.close();
 
-    expect((await running).output).toBe('worker kept');
-    expect(Date.now() - started).toBeLessThan(5_000);
-    await coord.close();
-  });
+      const own = server.keys().filter((key) => key.startsWith(`swarm:{${coord.getSwarmId()}}:`));
+      expect(own).toContain(`swarm:{${coord.getSwarmId()}}:events`);
+      expect(Object.fromEntries(server.expirations)).toEqual(
+        Object.fromEntries(own.map((key) => [key, ttl]))
+      );
+      expect(server.clients.every((client) => client.status === 'end')).toBe(true);
+      expect(server.commands.filter((command) => command === 'quit')).toHaveLength(
+        server.clients.length
+      );
+    });
 
-  it('drops the result an earlier attempt left before it dispatches the turn again', async () => {
-    const seenBefore: boolean[] = [];
-    redisState.handler = (raw) => {
-      const job = raw as SwarmAgentJobPayload;
-      const key = job.stateKeys.result!;
-      seenBefore.push(redisState.strings.has(key));
-      const value = kept(job, seenBefore.length === 1 ? 'worker crashed' : undefined);
-      redisState.strings.set(key, value);
-      for (const listener of redisState.channels.get(job.stateKeys.results) ?? []) {
-        listener(job.stateKeys.results, value);
-      }
-    };
-    const coord = coordinator({ retry: { maxRetries: 1, backoff: 'constant', initialDelay: 1 } });
+    it('works as a local swarm state before it connects, and refuses to connect once closed', async () => {
+      const coord = coordinator();
+      const heard = vi.fn();
+      coord.events.on('swarm:start', heard);
+      expect(coord.blackboard.has('anything')).toBe(false);
+      expect(coord.messageBus.getAllMessages()).toEqual([]);
 
-    const result = await coord.runAgent('worker', 'go');
+      await coord.close();
+      expect(server.commands).toEqual([]);
+      expect(server.clients.every((client) => client.status === 'end')).toBe(true);
 
-    expect(result.output).toBe('worker kept');
-    expect(seenBefore).toEqual([false, false]);
-    const [job] = redisState.jobs as SwarmAgentJobPayload[];
-    expect(redisState.deleted).toEqual([job.stateKeys.result]);
-    await coord.close();
-  });
+      await expect(coord.initialize()).rejects.toThrow(
+        'Distributed swarm coordinator has been closed'
+      );
+      await expect(coord.runAgent('worker', 'go')).rejects.toThrow();
+      expect(jobs).toEqual([]);
+    });
 
-  it('fails an attempt that cannot drop the old result and tries the turn again', async () => {
-    let attempts = 0;
-    redisState.handler = (raw) => {
-      const job = raw as SwarmAgentJobPayload;
-      attempts++;
-      const value = kept(job, attempts === 1 ? 'worker crashed' : undefined);
-      redisState.strings.set(job.stateKeys.result!, value);
-      for (const listener of redisState.channels.get(job.stateKeys.results) ?? []) {
-        listener(job.stateKeys.results, value);
-      }
-    };
-    redisState.failDeletes = 1;
-    const coord = coordinator({ retry: { maxRetries: 2, backoff: 'constant', initialDelay: 1 } });
+    it('connects again after a failed connection', async () => {
+      answer();
+      server.failing.set('psubscribe', 1);
+      const coord = coordinator();
 
-    const result = await coord.runAgent('worker', 'go');
+      await expect(coord.initialize()).rejects.toThrow('redis cannot psubscribe');
 
-    expect(result.output).toBe('worker kept');
-    expect(attempts).toBe(2);
-    expect(redisState.deleted).toHaveLength(1);
-    await coord.close();
-  });
+      expect((await coord.runAgent('worker', 'go')).output).toBe('worker done');
+    });
 
-  it('reads kept results now and then even when no connection comes back', async () => {
-    redisState.handler = (raw) => {
-      const job = raw as SwarmAgentJobPayload;
-      redisState.strings.set(job.stateKeys.result!, kept(job));
-    };
-    const coord = coordinator({ timeout: 2_000 });
-    const started = Date.now();
+    it('starts no recovery when it is closed while it connects', async () => {
+      const coord = coordinator();
 
-    expect((await coord.runAgent('worker', 'go')).output).toBe('worker kept');
-    expect(Date.now() - started).toBeLessThan(1_500);
-    await coord.close();
-  });
+      const connecting = coord.initialize();
+      await coord.close();
+      await connecting;
 
-  it('times a turn out when what is kept under its result key is not a result', async () => {
-    redisState.handler = (raw) => {
-      const job = raw as SwarmAgentJobPayload;
-      redisState.strings.set(job.stateKeys.result!, 'not json');
-    };
-    const coord = coordinator({ timeout: 30 });
-
-    await expect(coord.runAgent('worker', 'go')).rejects.toThrow('Job timeout');
-    await coord.close();
-  });
-
-  it('starts no recovery when it is closed while it connects', async () => {
-    const coord = coordinator({ timeout: 100 });
-
-    const connecting = coord.initialize().catch(() => undefined);
-    await coord.close();
-    await connecting;
-
-    expect(redisState.instances.every((instance) => instance.listenerCount('ready') === 0)).toBe(
-      true
-    );
+      expect(server.clients.every((client) => client.listenerCount('ready') === 0)).toBe(true);
+    });
   });
 });

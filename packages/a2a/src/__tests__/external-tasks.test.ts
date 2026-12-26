@@ -4,16 +4,9 @@ import type { TaskEvent } from '../task-manager';
 import { A2AError } from '../errors';
 import { messageText } from '../protocol';
 import { TASK_AGENT_KEY } from '../ownership';
-import type { A2AMessage, AgentRunResult, CogitatorLike } from '../types';
-
-function userMessage(text: string): A2AMessage {
-  return {
-    kind: 'message',
-    messageId: crypto.randomUUID(),
-    role: 'user',
-    parts: [{ kind: 'text', text }],
-  };
-}
+import type { AgentRunResult, CogitatorLike } from '../types';
+import { userMessage } from './helpers';
+import { runResult } from './v1-helpers';
 
 describe('tasks carried out outside the manager', () => {
   let manager: TaskManager;
@@ -70,16 +63,6 @@ describe('tasks carried out outside the manager', () => {
   });
 
   describe('advanceTask', () => {
-    it('takes a submitted task into work', async () => {
-      const task = await manager.createTask(userMessage('Do it'));
-
-      const working = await manager.advanceTask(task.id, { state: 'working' });
-
-      expect(working.status.state).toBe('working');
-      expect(working.status.message).toBeUndefined();
-      expect(working.history).toHaveLength(1);
-    });
-
     it('asks for input with a question the client then answers', async () => {
       const task = await manager.createTask(userMessage('Write the tests'));
       await manager.advanceTask(task.id, { state: 'working' });
@@ -132,14 +115,7 @@ describe('tasks carried out outside the manager', () => {
 
       await expect(manager.advanceTask(task.id, { state: 'completed' })).rejects.toThrow(A2AError);
 
-      release({
-        output: 'From the run',
-        runId: 'run_1',
-        agentId: 'agent_1',
-        threadId: 'thread_1',
-        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cost: 0, duration: 1 },
-        toolCalls: [],
-      });
+      release(runResult('From the run'));
       const finished = await running;
       expect(messageText(finished.status.message)).toBe('From the run');
     });
@@ -193,18 +169,13 @@ describe('tasks carried out outside the manager', () => {
     it('does not move a task a paused run of the manager waits on', async () => {
       const task = await manager.createTask(userMessage('Delete the folder'));
       const cogitator: CogitatorLike = {
-        run: async () => ({
-          output: '',
-          status: 'paused',
-          pendingApprovals: [
-            { toolCallId: 'call_1', toolName: 'rm', arguments: {}, description: 'Delete it' },
-          ],
-          runId: 'run_1',
-          agentId: 'agent_1',
-          threadId: 'thread_1',
-          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cost: 0, duration: 1 },
-          toolCalls: [],
-        }),
+        run: async () =>
+          runResult('', {
+            status: 'paused',
+            pendingApprovals: [
+              { toolCallId: 'call_1', toolName: 'rm', arguments: {}, description: 'Delete it' },
+            ],
+          }),
       };
       const paused = await manager.executeTask(
         task,
@@ -218,10 +189,6 @@ describe('tasks carried out outside the manager', () => {
         jsonRpcError: { data: { taskId: task.id, state: 'input-required' } },
       });
       expect((await manager.getTask(task.id)).status.state).toBe('input-required');
-    });
-
-    it('throws taskNotFound for an unknown task', async () => {
-      await expect(manager.advanceTask('nope', { state: 'working' })).rejects.toThrow(A2AError);
     });
 
     it('emits a status update, final for a state the stream ends on', async () => {
@@ -243,11 +210,12 @@ describe('tasks carried out outside the manager', () => {
       ]);
     });
 
-    it('ignores an empty message', async () => {
+    it.each([undefined, []])('says nothing for the message %j', async (message) => {
       const task = await manager.createTask(userMessage('Do it'));
 
-      const working = await manager.advanceTask(task.id, { state: 'working', message: [] });
+      const working = await manager.advanceTask(task.id, { state: 'working', message });
 
+      expect(working.status.state).toBe('working');
       expect(working.status.message).toBeUndefined();
       expect(working.history).toHaveLength(1);
     });

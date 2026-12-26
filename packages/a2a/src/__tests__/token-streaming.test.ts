@@ -1,43 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { A2AServer } from '../server';
-import type { Agent, AgentConfig } from '@cogitator-ai/types';
-import type {
-  A2AStreamEvent,
-  TaskArtifactUpdateEvent,
-  CogitatorLike,
-  AgentRunResult,
-} from '../types';
+import type { A2AStreamEvent, TaskArtifactUpdateEvent, CogitatorLike } from '../types';
 import { collectEvents, userMessage } from './helpers';
-
-function createMockAgent(name: string): Agent {
-  const config: AgentConfig = {
-    name,
-    model: 'test-model',
-    instructions: 'test',
-    description: `${name} agent`,
-  };
-  return {
-    id: `agent_${name}`,
-    name,
-    config,
-    model: config.model,
-    instructions: config.instructions,
-    tools: [],
-    clone: vi.fn() as Agent['clone'],
-    serialize: vi.fn() as Agent['serialize'],
-  };
-}
-
-function createMockRunResult(output: string): AgentRunResult {
-  return {
-    output,
-    runId: 'run_1',
-    agentId: 'agent_1',
-    threadId: 'thread_1',
-    usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30, cost: 0.001, duration: 100 },
-    toolCalls: [],
-  };
-}
+import { mockAgent, runResult } from './v1-helpers';
 
 function createStreamingCogitator(tokens: string[], finalOutput: string): CogitatorLike {
   return {
@@ -47,14 +12,14 @@ function createStreamingCogitator(tokens: string[], finalOutput: string): Cogita
           options.onToken(token);
         }
       }
-      return createMockRunResult(finalOutput);
+      return runResult(finalOutput);
     }),
   };
 }
 
 async function streamWith(cogitator: CogitatorLike, text: string): Promise<A2AStreamEvent[]> {
   const server = new A2AServer({
-    agents: { streamer: createMockAgent('streamer') },
+    agents: { streamer: mockAgent('streamer') },
     cogitator,
   });
   return collectEvents(
@@ -124,7 +89,7 @@ describe('Token-level Streaming', () => {
 
   it('keeps the streamed artifact id in the stored task', async () => {
     const server = new A2AServer({
-      agents: { streamer: createMockAgent('streamer') },
+      agents: { streamer: mockAgent('streamer') },
       cogitator: createStreamingCogitator(['Hel', 'lo'], 'Hello'),
     });
     const events = await collectEvents(

@@ -1,23 +1,22 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { IncomingHttpHeaders } from 'node:http';
 import { InMemoryPushNotificationStore, PushNotificationSender } from '../push-notifications';
 import { A2AServer } from '../server';
 import type { A2ATask } from '../types';
 import { expectResponse, userMessage } from './helpers';
-import { echoCogitator, mockAgent, v1UserMessage } from './v1-helpers';
+import { echoCogitator, listen, mockAgent, v1UserMessage, type Listening } from './v1-helpers';
 
 interface Delivery {
-  headers: http.IncomingHttpHeaders;
+  headers: IncomingHttpHeaders;
   body: Record<string, unknown>;
 }
 
 const deliveries: Delivery[] = [];
-let hook: http.Server;
+let hook: Listening;
 let hookUrl: string;
 
 beforeAll(async () => {
-  hook = http.createServer((req, res) => {
+  hook = await listen((req, res) => {
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
@@ -28,13 +27,10 @@ beforeAll(async () => {
       res.writeHead(200).end();
     });
   });
-  await new Promise<void>((resolve) => hook.listen(0, '127.0.0.1', resolve));
-  hookUrl = `http://127.0.0.1:${(hook.address() as AddressInfo).port}/hook`;
+  hookUrl = `${hook.url}/hook`;
 });
 
-afterAll(async () => {
-  await new Promise<void>((resolve) => hook.close(() => resolve()));
-});
+afterAll(() => hook.close());
 
 beforeEach(() => {
   deliveries.length = 0;

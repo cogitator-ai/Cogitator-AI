@@ -1,241 +1,144 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import type { HierarchicalConfig, ToolContext } from '@cogitator-ai/types';
 import { HierarchicalStrategy } from '../../strategies/hierarchical';
+import { createDelegationTools } from '../../tools/delegation';
 import { MockCoordinator } from './__mocks__/mock-coordinator';
-import { createMockSwarmAgent } from './__mocks__/mock-helpers';
+import { createMockRunResult, createMockSwarmAgent } from './__mocks__/mock-helpers';
+
+const ctx: ToolContext = { agentId: 'a', runId: 'r', signal: new AbortController().signal };
 
 describe('HierarchicalStrategy', () => {
   let coordinator: MockCoordinator;
 
   beforeEach(() => {
     coordinator = new MockCoordinator();
-  });
-
-  describe('initialization', () => {
-    it('should throw when no supervisor exists', async () => {
-      coordinator.addAgent(createMockSwarmAgent('worker-1', { role: 'worker' }));
-      const strategy = new HierarchicalStrategy(coordinator as any);
-
-      await expect(strategy.execute({ input: 'test' })).rejects.toThrow(
-        'Hierarchical strategy requires a supervisor agent'
-      );
-    });
-
-    it('should apply default config values', () => {
-      coordinator.addAgent(createMockSwarmAgent('supervisor', { role: 'supervisor' }));
-      coordinator.setAgentResponse('supervisor', 'Done');
-
-      const strategy = new HierarchicalStrategy(coordinator as any);
-      expect(strategy).toBeDefined();
-    });
-
-    it('should use provided config overrides', () => {
-      coordinator.addAgent(createMockSwarmAgent('supervisor', { role: 'supervisor' }));
-      coordinator.setAgentResponse('supervisor', 'Done');
-
-      const strategy = new HierarchicalStrategy(coordinator as any, {
-        maxDelegationDepth: 5,
-        workerCommunication: true,
-      });
-      expect(strategy).toBeDefined();
-    });
-  });
-
-  describe('execution', () => {
-    beforeEach(() => {
-      const supervisor = createMockSwarmAgent('supervisor', { role: 'supervisor' });
-      const worker1 = createMockSwarmAgent('worker-1', {
+    coordinator.addAgent(createMockSwarmAgent('boss', { role: 'supervisor' }));
+    coordinator.addAgent(
+      createMockSwarmAgent('coder', {
         role: 'worker',
-        expertise: ['coding', 'review'],
-        instructions: 'I am a coding expert',
-      });
-      const worker2 = createMockSwarmAgent('worker-2', {
-        role: 'worker',
-        expertise: ['testing'],
-        instructions: 'I am a testing expert',
-      });
-
-      coordinator.addAgent(supervisor);
-      coordinator.addAgent(worker1);
-      coordinator.addAgent(worker2);
-
-      coordinator.setAgentResponse('supervisor', 'Supervisor completed the task');
-      coordinator.setAgentResponse('worker-1', 'Worker 1 output');
-      coordinator.setAgentResponse('worker-2', 'Worker 2 output');
-    });
-
-    it('should run supervisor with available workers list', async () => {
-      const strategy = new HierarchicalStrategy(coordinator as any);
-
-      await strategy.execute({ input: 'Do something' });
-
-      const call = coordinator.getLastCallFor('supervisor');
-      expect(call).toBeDefined();
-      expect(call?.context?.availableWorkers).toBeDefined();
-      expect(call?.context?.availableWorkers).toHaveLength(2);
-    });
-
-    it('should pass workerInfo with name, description, expertise', async () => {
-      const strategy = new HierarchicalStrategy(coordinator as any);
-
-      await strategy.execute({ input: 'Do something' });
-
-      const call = coordinator.getLastCallFor('supervisor');
-      const workers = call?.context?.availableWorkers as any[];
-
-      expect(workers[0]).toMatchObject({
-        name: 'worker-1',
-        expertise: ['coding', 'review'],
-      });
-      expect(workers[1]).toMatchObject({
-        name: 'worker-2',
-        expertise: ['testing'],
-      });
-    });
-
-    it('should include delegationInstructions in supervisor context', async () => {
-      const strategy = new HierarchicalStrategy(coordinator as any);
-
-      await strategy.execute({ input: 'Do something' });
-
-      const call = coordinator.getLastCallFor('supervisor');
-      expect(call?.context?.delegationInstructions).toBeDefined();
-      expect(call?.context?.delegationInstructions).toContain('Available workers:');
-      expect(call?.context?.delegationInstructions).toContain('worker-1');
-      expect(call?.context?.delegationInstructions).toContain('worker-2');
-    });
-
-    it('should include hierarchyConfig with maxDelegationDepth', async () => {
-      const strategy = new HierarchicalStrategy(coordinator as any, {
-        maxDelegationDepth: 5,
-      });
-
-      await strategy.execute({ input: 'Do something' });
-
-      const call = coordinator.getLastCallFor('supervisor');
-      expect(call?.context?.hierarchyConfig).toMatchObject({
-        maxDelegationDepth: 5,
-      });
-    });
-
-    it('should return supervisor output as final result', async () => {
-      const strategy = new HierarchicalStrategy(coordinator as any);
-
-      const result = await strategy.execute({ input: 'Do something' });
-
-      expect(result.output).toBe('Supervisor completed the task');
-    });
+        expertise: ['python', 'review'],
+        description: 'Writes code',
+      })
+    );
+    coordinator.addAgent(
+      createMockSwarmAgent('tester', { role: 'worker', instructions: 'I test. '.repeat(50) })
+    );
+    coordinator.setAgentResponse('coder', 'code written');
+    coordinator.setAgentResponse('tester', 'tests written');
   });
 
-  describe('worker info building', () => {
-    it('should extract worker descriptions from instructions', async () => {
-      const supervisor = createMockSwarmAgent('supervisor', { role: 'supervisor' });
-      const worker = createMockSwarmAgent('worker', {
-        role: 'worker',
-        instructions: 'I specialize in data analysis and visualization',
-      });
-
-      coordinator.addAgent(supervisor);
-      coordinator.addAgent(worker);
-      coordinator.setAgentResponse('supervisor', 'Done');
-
-      const strategy = new HierarchicalStrategy(coordinator as any);
-      await strategy.execute({ input: 'test' });
-
-      const call = coordinator.getLastCallFor('supervisor');
-      const workers = call?.context?.availableWorkers as any[];
-      expect(workers[0].description).toContain('I specialize in data analysis');
+  const run = (config?: HierarchicalConfig) =>
+    new HierarchicalStrategy(coordinator, config).execute({
+      input: 'build it',
+      context: { tenant: 'acme' },
     });
 
-    it('should include expertise from metadata', async () => {
-      const supervisor = createMockSwarmAgent('supervisor', { role: 'supervisor' });
-      const worker = createMockSwarmAgent('worker', {
-        role: 'worker',
-        expertise: ['python', 'machine-learning'],
-      });
+  const delegate = (worker: string, from = 'boss') =>
+    createDelegationTools(coordinator, coordinator.blackboard, from).delegateTask.execute(
+      { worker, task: 'work' },
+      ctx
+    );
 
-      coordinator.addAgent(supervisor);
-      coordinator.addAgent(worker);
-      coordinator.setAgentResponse('supervisor', 'Done');
+  it('should throw when no supervisor exists', async () => {
+    coordinator.reset();
+    coordinator.addAgent(createMockSwarmAgent('coder', { role: 'worker' }));
 
-      const strategy = new HierarchicalStrategy(coordinator as any);
-      await strategy.execute({ input: 'test' });
-
-      const call = coordinator.getLastCallFor('supervisor');
-      const workers = call?.context?.availableWorkers as any[];
-      expect(workers[0].expertise).toEqual(['python', 'machine-learning']);
-    });
-
-    it('should handle workers without expertise', async () => {
-      const supervisor = createMockSwarmAgent('supervisor', { role: 'supervisor' });
-      const worker = createMockSwarmAgent('worker', { role: 'worker' });
-
-      coordinator.addAgent(supervisor);
-      coordinator.addAgent(worker);
-      coordinator.setAgentResponse('supervisor', 'Done');
-
-      const strategy = new HierarchicalStrategy(coordinator as any);
-      await strategy.execute({ input: 'test' });
-
-      const call = coordinator.getLastCallFor('supervisor');
-      const workers = call?.context?.availableWorkers as any[];
-      expect(workers[0].expertise).toEqual([]);
-    });
+    await expect(run()).rejects.toThrow('Hierarchical strategy requires a supervisor agent');
   });
 
-  describe('blackboard initialization', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('supervisor', { role: 'supervisor' }));
-      coordinator.setAgentResponse('supervisor', 'Done');
+  it('should give the task to the supervisor with the roster of its workers', async () => {
+    coordinator.setAgentResponse(
+      'boss',
+      createMockRunResult('shipped', { structured: { ok: true } })
+    );
+
+    const result = await run();
+
+    expect(result).toMatchObject({ output: 'shipped', structured: { ok: true } });
+    expect([...result.agentResults.keys()]).toEqual(['boss']);
+    const [call] = coordinator.getCalls();
+    expect(call).toMatchObject({ agent: 'boss', input: 'build it' });
+    expect(call.context).toMatchObject({
+      tenant: 'acme',
+      availableWorkers: [
+        { name: 'coder', description: 'Writes code', expertise: ['python', 'review'] },
+        { name: 'tester', description: 'I test. '.repeat(25), expertise: [] },
+      ],
+      hierarchyConfig: {
+        maxDelegationDepth: 3,
+        workerCommunication: false,
+        routeThrough: 'supervisor',
+        visibility: 'full',
+      },
     });
-
-    it('should write empty tasks array', async () => {
-      const strategy = new HierarchicalStrategy(coordinator as any);
-      await strategy.execute({ input: 'test' });
-
-      const tasks = coordinator.blackboard.read('tasks');
-      expect(tasks).toEqual([]);
-    });
-
-    it('should write empty workerResults object', async () => {
-      const strategy = new HierarchicalStrategy(coordinator as any);
-      await strategy.execute({ input: 'test' });
-
-      const workerResults = coordinator.blackboard.read('workerResults');
-      expect(workerResults).toEqual({});
-    });
+    const instructions = call.context?.delegationInstructions as string;
+    expect(instructions).toContain('- coder: Writes code (expertise: python, review)');
+    expect(instructions).toMatch(/- tester: I test\.(?!.*expertise)/);
+    expect(instructions).toContain('limited to 3 level(s)');
   });
 
-  describe('result structure', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('supervisor', { role: 'supervisor' }));
-      coordinator.setAgentResponse('supervisor', 'Final output');
+  it.each<[string, HierarchicalConfig, string]>([
+    ['work apart', {}, "Workers cannot see each other's outputs"],
+    ['talk through it', { workerCommunication: true }, 'Workers may only message you'],
+    [
+      'talk directly',
+      { workerCommunication: true, routeThrough: 'direct' },
+      'Workers may message each other directly',
+    ],
+  ])('should tell the supervisor that workers %s', async (_name, config, expected) => {
+    await run(config);
+
+    expect(coordinator.getLastCallFor('boss')?.context?.delegationInstructions).toContain(expected);
+  });
+
+  it('should collect results of workers that ran during the supervisor turn', async () => {
+    await coordinator.runAgent('tester', 'an earlier run');
+    coordinator.setAgentResponse('boss', async () => {
+      await delegate('coder');
+      return 'shipped';
     });
 
-    it('should include supervisor result in agentResults', async () => {
-      const strategy = new HierarchicalStrategy(coordinator as any);
-      const result = await strategy.execute({ input: 'test' });
+    const result = await run();
 
-      expect(result.agentResults.has('supervisor')).toBe(true);
-      expect(result.agentResults.get('supervisor')?.output).toBe('Final output');
+    expect([...result.agentResults].map(([name, r]) => [name, r.output])).toEqual([
+      ['boss', 'shipped'],
+      ['coder', 'code written'],
+    ]);
+  });
+
+  it('should bind the delegation tools to its limits', async () => {
+    const outcomes: unknown[] = [];
+    coordinator.setAgentResponse('coder', async () => {
+      outcomes.push(await delegate('tester', 'coder'));
+      outcomes.push(await delegate('boss', 'coder'));
+      return 'code';
+    });
+    coordinator.setAgentResponse('boss', async () => {
+      outcomes.push(await delegate('coder'));
+      return 'done';
     });
 
-    it('should return structured output if present', async () => {
-      coordinator.setAgentResponse('supervisor', {
-        output: 'Output',
-        structured: { key: 'value' },
-        runId: 'run1',
-        agentId: 'agent1',
-        threadId: 'thread1',
-        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, duration: 0 },
-        toolCalls: [],
-        messages: [],
-        trace: { traceId: 'trace1', spans: [] },
-      });
+    await run({ maxDelegationDepth: 1, visibility: 'none' });
 
-      const strategy = new HierarchicalStrategy(coordinator as any);
-      const result = await strategy.execute({ input: 'test' });
+    expect(outcomes).toMatchObject([
+      { success: false, error: 'Maximum delegation depth (1) reached' },
+      { success: false, error: 'Tasks cannot be delegated to the supervisor' },
+      { success: true, output: undefined },
+    ]);
+  });
 
-      expect(result.structured).toEqual({ key: 'value' });
+  it('should start every run without the tasks of the last one', async () => {
+    coordinator.setAgentResponse('boss', async () => {
+      await delegate('coder');
+      return 'done';
     });
+    await run();
+    expect(coordinator.blackboard.read('tasks')).toHaveLength(1);
+
+    coordinator.setAgentResponse('boss', 'done');
+    await run();
+
+    expect(coordinator.blackboard.read('tasks')).toEqual([]);
+    expect(coordinator.blackboard.read('workerResults')).toEqual({});
   });
 });

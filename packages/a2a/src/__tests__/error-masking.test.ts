@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, afterEach, type MockInstance } from 'vitest';
-import type { Agent, AgentConfig } from '@cogitator-ai/types';
 import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
 import { A2AServer } from '../server';
 import { taskNotFound } from '../errors';
@@ -7,36 +6,12 @@ import { InMemoryTaskStore } from '../task-store';
 import { InMemoryPushNotificationStore } from '../push-notifications';
 import { a2aHono } from '../adapters/hono';
 import { collect, expectResponse, userMessage } from './helpers';
+import { mockAgent, runResult } from './v1-helpers';
 import { messageText } from '../protocol';
 import type { JsonRpcResponse } from '../json-rpc';
-import type { AgentRunResult, TaskStore } from '../types';
+import type { TaskStore } from '../types';
 
 const SECRET = 'connect ECONNREFUSED 10.0.0.5:6379';
-
-function mockAgent(name = 'helper'): Agent {
-  const config: AgentConfig = { name, model: 'test', instructions: 'test', description: name };
-  return {
-    id: `agent_${name}`,
-    name,
-    config,
-    model: config.model,
-    instructions: config.instructions,
-    tools: [],
-    clone: vi.fn() as Agent['clone'],
-    serialize: vi.fn() as Agent['serialize'],
-  };
-}
-
-function runResult(output: string): AgentRunResult {
-  return {
-    output,
-    runId: 'run',
-    agentId: 'agent',
-    threadId: 'thread',
-    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cost: 0, duration: 1 },
-    toolCalls: [],
-  };
-}
 
 function rpc(method: string, params: unknown) {
   return { jsonrpc: '2.0' as const, method, params, id: 1 };
@@ -79,7 +54,7 @@ describe('JSON-RPC error masking', () => {
   it('answers a failing task store with a bare internal error and logs it', async () => {
     const logged = silenceConsole();
     const server = new A2AServer({
-      agents: { helper: mockAgent() },
+      agents: { helper: mockAgent('helper') },
       cogitator: { run: async () => runResult('x') },
       taskStore: failingStore('get'),
     });
@@ -93,7 +68,7 @@ describe('JSON-RPC error masking', () => {
 
   it('keeps A2A errors as they are', async () => {
     const server = new A2AServer({
-      agents: { helper: mockAgent() },
+      agents: { helper: mockAgent('helper') },
       cogitator: { run: async () => runResult('x') },
     });
 
@@ -105,7 +80,7 @@ describe('JSON-RPC error masking', () => {
   it('masks an auth validator that throws, on requests and on streams', async () => {
     silenceConsole();
     const server = new A2AServer({
-      agents: { helper: mockAgent() },
+      agents: { helper: mockAgent('helper') },
       cogitator: { run: async () => runResult('x') },
       auth: {
         type: 'bearer',
@@ -126,7 +101,7 @@ describe('JSON-RPC error masking', () => {
 
   it('passes the message of a CogitatorError through', async () => {
     const server = new A2AServer({
-      agents: { helper: mockAgent() },
+      agents: { helper: mockAgent('helper') },
       cogitator: { run: async () => runResult('x') },
       taskStore: {
         ...failingStore('get'),
@@ -146,7 +121,7 @@ describe('stream error masking', () => {
   it('reports a task that cannot be created as an internal error', async () => {
     silenceConsole();
     const server = new A2AServer({
-      agents: { helper: mockAgent() },
+      agents: { helper: mockAgent('helper') },
       cogitator: { run: async () => runResult('x') },
       taskStore: failingStore('create'),
     });
@@ -161,7 +136,7 @@ describe('stream error masking', () => {
   it('reports a failed agent run without the text of the error', async () => {
     silenceConsole();
     const server = new A2AServer({
-      agents: { helper: mockAgent() },
+      agents: { helper: mockAgent('helper') },
       cogitator: {
         run: async () => {
           throw new Error(SECRET);
@@ -182,7 +157,7 @@ describe('stream error masking', () => {
     const pushNotificationStore = new InMemoryPushNotificationStore();
     vi.spyOn(pushNotificationStore, 'create').mockRejectedValue(new Error(SECRET));
     const server = new A2AServer({
-      agents: { helper: mockAgent() },
+      agents: { helper: mockAgent('helper') },
       cogitator: { run: async () => runResult('x') },
       pushNotificationStore,
       allowPrivateUrls: true,
@@ -206,7 +181,7 @@ describe('stream error masking', () => {
   it('ends an adapter SSE stream that breaks with a masked error response', async () => {
     silenceConsole();
     const server = new A2AServer({
-      agents: { helper: mockAgent() },
+      agents: { helper: mockAgent('helper') },
       cogitator: { run: async () => runResult('x') },
     });
     vi.spyOn(server, 'handleJsonRpcStream').mockImplementation(async function* () {
@@ -228,7 +203,7 @@ describe('stream error masking', () => {
   it('answers an adapter-level failure with a bare internal error', async () => {
     silenceConsole();
     const server = new A2AServer({
-      agents: { helper: mockAgent() },
+      agents: { helper: mockAgent('helper') },
       cogitator: { run: async () => runResult('x') },
     });
     vi.spyOn(server, 'handleJsonRpc').mockRejectedValue(new Error(SECRET));

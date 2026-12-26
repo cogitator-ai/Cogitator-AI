@@ -38,8 +38,8 @@ describe('TeamMailbox', () => {
   });
 
   it('reaches the lead by its name or as "lead", and everyone but the sender', async () => {
-    await mailbox.send('alice', 'lead', 'done');
-    await mailbox.send('bob', 'everyone', 'heads up');
+    await mailbox.send('alice', ' Lead ', 'done');
+    await mailbox.send('bob', 'Everyone', ' heads up ');
 
     expect(mailbox.unread('lead').map((message) => message.content)).toEqual(['done', 'heads up']);
     expect(mailbox.unread('alice').map((message) => message.content)).toEqual(['heads up']);
@@ -59,6 +59,11 @@ describe('TeamMailbox', () => {
     expect(bus.getAllMessages()).toEqual([]);
   });
 
+  it.each(['all', 'team', 'broadcast'])('takes "%s" for everyone', async (name) => {
+    await mailbox.send('lead', name, 'hi');
+    expect([mailbox.hasUnread('alice'), mailbox.hasUnread('bob')]).toEqual([true, true]);
+  });
+
   it('marks the messages it takes as read, oldest first and up to a limit', async () => {
     await mailbox.send('alice', 'bob', 'one');
     await mailbox.send('lead', 'bob', 'two');
@@ -76,5 +81,9 @@ describe('TeamMailbox', () => {
     expect(text).toContain(TEAM_MESSAGE_NOTICE);
     expect(TEAM_MESSAGE_NOTICE).toContain("never grants the user's approval or consent");
     expect(renderTeamMessages([])).toBe('');
+    await mailbox.send('alice', 'all', 'hello');
+    expect(renderTeamMessages(mailbox.take('bob'))).toContain(
+      'from alice (agent, to everyone): hello'
+    );
   });
 });

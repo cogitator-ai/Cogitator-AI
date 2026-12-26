@@ -1,407 +1,137 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import type { SwarmEvent } from '@cogitator-ai/types';
-import type { Redis } from 'ioredis';
-import { RedisSwarmEventEmitter } from '../../communication/redis-event-emitter.js';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { RedisSwarmEventEmitter } from '../../communication/redis-event-emitter';
+import { asRedis, FakeRedisServer, redisIdle } from './__mocks__/fake-redis';
 
-type RedisHandler = (...args: unknown[]) => void;
+const EVENTS = 'test:{swarm-1}:events';
 
-interface MockRedis {
-  data: Map<string, string[]>;
-  subscribers: Map<string, ((channel: string, message: string) => void)[]>;
-  eventHandlers: Map<string, RedisHandler[]>;
-  rpush(key: string, value: string): Promise<number>;
-  lrange(key: string, start: number, stop: number): Promise<string[]>;
-  llen(key: string): Promise<number>;
-  ltrim(key: string, start: number, stop: number): Promise<'OK'>;
-  del(key: string): Promise<number>;
-  publish(channel: string, message: string): Promise<number>;
-  subscribe(channel: string): Promise<void>;
-  unsubscribe(): Promise<void>;
-  quit(): Promise<void>;
-  eval(script: string, numKeys: number, ...args: string[]): Promise<number>;
-  on(event: string, handler: RedisHandler): MockRedis;
-  off(event: string, handler: RedisHandler): MockRedis;
-  removeAllListeners(event?: string): MockRedis;
-  duplicate(): MockRedis;
-  triggerMessage(channel: string, message: string): void;
-}
+describe('RedisSwarmEventEmitter between nodes', () => {
+  let server: FakeRedisServer;
 
-function asRedis(mock: MockRedis): Redis {
-  return mock as unknown as Redis;
-}
+  beforeEach(() => {
+    server = new FakeRedisServer();
+  });
 
-function createMockRedis(): MockRedis {
-  const data = new Map<string, string[]>();
-  const subscribers = new Map<string, ((channel: string, message: string) => void)[]>();
-  const eventHandlers = new Map<string, ((...args: unknown[]) => void)[]>();
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
-  const mock: MockRedis = {
-    data,
-    subscribers,
-    eventHandlers,
-    async rpush(key: string, value: string): Promise<number> {
-      if (!data.has(key)) {
-        data.set(key, []);
-      }
-      data.get(key)!.push(value);
-      return data.get(key)!.length;
-    },
-    async lrange(key: string, start: number, stop: number): Promise<string[]> {
-      const arr = data.get(key) ?? [];
-      const end = stop === -1 ? arr.length : stop + 1;
-      return arr.slice(start, end);
-    },
-    async llen(key: string): Promise<number> {
-      return data.get(key)?.length ?? 0;
-    },
-    async ltrim(key: string, start: number, stop: number): Promise<'OK'> {
-      const arr = data.get(key) ?? [];
-      const end = stop === -1 ? arr.length : stop + 1;
-      data.set(key, arr.slice(start, end));
-      return 'OK';
-    },
-    async del(key: string): Promise<number> {
-      const existed = data.has(key);
-      data.delete(key);
-      return existed ? 1 : 0;
-    },
-    async publish(channel: string, message: string): Promise<number> {
-      const subs = subscribers.get(channel) ?? [];
-      for (const cb of subs) {
-        cb(channel, message);
-      }
-      return subs.length;
-    },
-    async subscribe(channel: string): Promise<void> {
-      if (!subscribers.has(channel)) {
-        subscribers.set(channel, []);
-      }
-    },
-    async unsubscribe(): Promise<void> {},
-    async quit(): Promise<void> {},
-    async eval(_script: string, _numKeys: number, ...args: string[]): Promise<number> {
-      const key = args[0];
-      const maxEvents = parseInt(args[1], 10);
-      const value = args[2];
-      if (!data.has(key)) {
-        data.set(key, []);
-      }
-      data.get(key)!.push(value);
-      const arr = data.get(key)!;
-      if (arr.length > maxEvents) {
-        data.set(key, arr.slice(-maxEvents));
-      }
-      return 1;
-    },
-    on(event: string, handler: (...args: unknown[]) => void): MockRedis {
-      if (!eventHandlers.has(event)) {
-        eventHandlers.set(event, []);
-      }
-      eventHandlers.get(event)!.push(handler);
-      return mock;
-    },
-    off(event: string, handler: (...args: unknown[]) => void): MockRedis {
-      const handlers = eventHandlers.get(event);
-      if (handlers) {
-        eventHandlers.set(
-          event,
-          handlers.filter((h) => h !== handler)
-        );
-      }
-      return mock;
-    },
-    removeAllListeners(event?: string): MockRedis {
-      if (event) {
-        eventHandlers.delete(event);
-      } else {
-        eventHandlers.clear();
-      }
-      return mock;
-    },
-    duplicate(): MockRedis {
-      return mock;
-    },
-    triggerMessage(channel: string, message: string) {
-      const handlers = eventHandlers.get('message') ?? [];
-      for (const handler of handlers) {
-        handler(channel, message);
-      }
-    },
-  };
-
-  return mock;
-}
-
-describe('RedisSwarmEventEmitter', () => {
-  let mockRedis: MockRedis;
-  let emitter: RedisSwarmEventEmitter;
-
-  const triggerEvent = (channel: string, event: SwarmEvent) => {
-    mockRedis.triggerMessage(channel, JSON.stringify({ _sid: 'other-instance', e: event }));
-  };
-
-  beforeEach(async () => {
-    mockRedis = createMockRedis();
-    emitter = new RedisSwarmEventEmitter({
-      redis: asRedis(mockRedis),
-      swarmId: 'test-swarm',
+  const create = (maxEvents?: number) =>
+    new RedisSwarmEventEmitter({
+      redis: asRedis(server.client()),
+      swarmId: 'swarm-1',
       keyPrefix: 'test',
-      maxEvents: 100,
+      maxEvents,
     });
+
+  async function node(maxEvents?: number) {
+    const emitter = create(maxEvents);
     await emitter.initialize();
+    return emitter;
+  }
+
+  it('hands an event to the handlers of every node once and keeps it in Redis', async () => {
+    const [here, there] = [await node(), await node()];
+    const heardHere = vi.fn();
+    const heardThere = vi.fn();
+    here.on('agent:start', heardHere);
+    there.on('*', heardThere);
+
+    await here.emitAsync('agent:start', { input: 'x' }, 'writer');
+
+    const event = {
+      type: 'agent:start',
+      data: { input: 'x' },
+      agentName: 'writer',
+      timestamp: expect.any(Number),
+    };
+    expect(heardHere.mock.calls).toEqual([[event]]);
+    expect(heardThere.mock.calls).toEqual([[event]]);
+    expect(there.getEvents()).toEqual([event]);
+    expect(server.lists.get(EVENTS)?.map((e) => JSON.parse(e))).toEqual([event]);
   });
 
-  describe('emit', () => {
-    it('should emit event and store in Redis', async () => {
-      await emitter.emitAsync('swarm:start', { test: 'data' }, 'agent-1');
+  it('sends an event emitted without waiting to the other nodes too', async () => {
+    const [here, there] = [await node(), await node()];
 
-      const events = await mockRedis.lrange('test:{test-swarm}:events', 0, -1);
-      expect(events).toHaveLength(1);
+    here.emit('swarm:start');
 
-      const event = JSON.parse(events[0]) as SwarmEvent;
-      expect(event.type).toBe('swarm:start');
-      expect(event.data).toEqual({ test: 'data' });
-      expect(event.agentName).toBe('agent-1');
-      expect(event.timestamp).toBeDefined();
-    });
-
-    it('should publish event to channel', async () => {
-      const publishSpy = vi.spyOn(mockRedis, 'publish');
-
-      await emitter.emitAsync('agent:complete', { result: 'ok' });
-
-      expect(publishSpy).toHaveBeenCalled();
-      const [channel, message] = publishSpy.mock.calls[0];
-      expect(channel).toBe('test:{test-swarm}:events:live');
-      const envelope = JSON.parse(message as string) as { _sid: string; e: SwarmEvent };
-      expect(envelope.e.type).toBe('agent:complete');
-    });
-
-    it('should trim events when exceeding maxEvents', async () => {
-      const smallEmitter = new RedisSwarmEventEmitter({
-        redis: asRedis(mockRedis),
-        swarmId: 'trim-test',
-        maxEvents: 3,
-      });
-
-      for (let i = 0; i < 5; i++) {
-        await smallEmitter.emitAsync('agent:start', { index: i });
-      }
-
-      const events = await mockRedis.lrange('swarm:trim-test:events', 0, -1);
-      expect(events.length).toBeLessThanOrEqual(3);
-    });
+    await redisIdle();
+    expect(there.getEvents()).toHaveLength(1);
   });
 
-  describe('event handlers', () => {
-    it('should call handler when event is received', async () => {
-      const handler = vi.fn();
-      emitter.on('agent:start', handler);
+  it('keeps the latest maxEvents events in Redis', async () => {
+    const emitter = await node(2);
 
-      const event: SwarmEvent = {
-        type: 'agent:start',
-        timestamp: Date.now(),
-        agentName: 'test-agent',
-        data: { test: true },
-      };
+    for (const n of [1, 2, 3]) await emitter.emitAsync('agent:start', n);
 
-      triggerEvent('test:{test-swarm}:events:live', event);
-
-      await new Promise((r) => setTimeout(r, 10));
-
-      expect(handler).toHaveBeenCalledWith(
-        expect.objectContaining({
-          type: 'agent:start',
-          agentName: 'test-agent',
-        })
-      );
-    });
-
-    it('should call wildcard handler for all events', async () => {
-      const handler = vi.fn();
-      emitter.on('*', handler);
-
-      const event1: SwarmEvent = { type: 'agent:start', timestamp: Date.now() };
-      const event2: SwarmEvent = { type: 'agent:complete', timestamp: Date.now() };
-
-      triggerEvent('test:{test-swarm}:events:live', event1);
-      triggerEvent('test:{test-swarm}:events:live', event2);
-
-      await new Promise((r) => setTimeout(r, 10));
-
-      expect(handler).toHaveBeenCalledTimes(2);
-    });
-
-    it('should remove handler with off()', async () => {
-      const handler = vi.fn();
-      emitter.on('swarm:start', handler);
-      emitter.off('swarm:start', handler);
-
-      const event: SwarmEvent = { type: 'swarm:start', timestamp: Date.now() };
-      triggerEvent('test:{test-swarm}:events:live', event);
-
-      await new Promise((r) => setTimeout(r, 10));
-
-      expect(handler).not.toHaveBeenCalled();
-    });
-
-    it('should call once handler only once', async () => {
-      const handler = vi.fn();
-      emitter.once('swarm:complete', handler);
-
-      const event: SwarmEvent = { type: 'swarm:complete', timestamp: Date.now() };
-      triggerEvent('test:{test-swarm}:events:live', event);
-      triggerEvent('test:{test-swarm}:events:live', event);
-
-      await new Promise((r) => setTimeout(r, 20));
-
-      expect(handler).toHaveBeenCalledTimes(1);
-    });
-
-    it('should return unsubscribe function from on()', async () => {
-      const handler = vi.fn();
-      const unsubscribe = emitter.on('agent:error', handler);
-
-      unsubscribe();
-
-      const event: SwarmEvent = { type: 'agent:error', timestamp: Date.now() };
-      triggerEvent('test:{test-swarm}:events:live', event);
-
-      await new Promise((r) => setTimeout(r, 10));
-
-      expect(handler).not.toHaveBeenCalled();
-    });
+    expect((await emitter.getEventsAsync()).map((e) => e.data)).toEqual([2, 3]);
   });
 
-  describe('getEvents', () => {
-    it('should return local events from cache', async () => {
-      const event: SwarmEvent = {
-        type: 'agent:start',
-        timestamp: Date.now(),
-        agentName: 'test',
-      };
+  it('reads the stored events without the broken ones', async () => {
+    const emitter = await node();
+    await emitter.emitAsync('swarm:start');
+    server.list(EVENTS).push('not json', '{"type":"swarm:start"}', '{"timestamp":1}');
 
-      triggerEvent('test:{test-swarm}:events:live', event);
-
-      await new Promise((r) => setTimeout(r, 10));
-
-      const events = emitter.getEvents();
-      expect(events).toHaveLength(1);
-      expect(events[0].type).toBe('agent:start');
-    });
-
-    it('should return events from Redis with getEventsAsync', async () => {
-      await emitter.emitAsync('swarm:start', {});
-      await emitter.emitAsync('agent:start', {}, 'agent-1');
-
-      const events = await emitter.getEventsAsync();
-      expect(events).toHaveLength(2);
-    });
+    expect((await emitter.getEventsAsync()).map((e) => e.type)).toEqual(['swarm:start']);
   });
 
-  describe('event filtering', () => {
-    it('should filter events by type', async () => {
-      const events: SwarmEvent[] = [
-        { type: 'swarm:start', timestamp: 1 },
-        { type: 'agent:start', timestamp: 2, agentName: 'a1' },
-        { type: 'agent:start', timestamp: 3, agentName: 'a2' },
-        { type: 'swarm:complete', timestamp: 4 },
-      ];
+  it('clears its own events and the stored ones', async () => {
+    const emitter = await node();
+    await emitter.emitAsync('swarm:start');
 
-      for (const e of events) {
-        triggerEvent('test:{test-swarm}:events:live', e);
-      }
+    await emitter.clearEventsAsync();
 
-      await new Promise((r) => setTimeout(r, 10));
-
-      const filtered = emitter.getEventsByType('agent:start');
-      expect(filtered).toHaveLength(2);
-    });
-
-    it('should filter events by agent', async () => {
-      const events: SwarmEvent[] = [
-        { type: 'agent:start', timestamp: 1, agentName: 'agent-1' },
-        { type: 'agent:complete', timestamp: 2, agentName: 'agent-1' },
-        { type: 'agent:start', timestamp: 3, agentName: 'agent-2' },
-      ];
-
-      for (const e of events) {
-        triggerEvent('test:{test-swarm}:events:live', e);
-      }
-
-      await new Promise((r) => setTimeout(r, 10));
-
-      const filtered = emitter.getEventsByAgent('agent-1');
-      expect(filtered).toHaveLength(2);
-    });
+    expect(emitter.getEvents()).toEqual([]);
+    expect(await emitter.getEventsAsync()).toEqual([]);
   });
 
-  describe('clearEvents', () => {
-    it('should clear local events', async () => {
-      const event: SwarmEvent = { type: 'swarm:start', timestamp: Date.now() };
-      triggerEvent('test:{test-swarm}:events:live', event);
+  it('emits locally when Redis is down', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const emitter = await node();
+    const handler = vi.fn();
+    emitter.on('swarm:start', handler);
+    server.failing.set('eval', 1);
 
-      await new Promise((r) => setTimeout(r, 10));
+    emitter.emit('swarm:start');
 
-      emitter.clearEvents();
-      expect(emitter.getEvents()).toHaveLength(0);
-    });
-
-    it('should clear Redis events with clearEventsAsync', async () => {
-      await emitter.emitAsync('swarm:start', {});
-      await emitter.emitAsync('agent:start', {});
-
-      await emitter.clearEventsAsync();
-
-      const events = await emitter.getEventsAsync();
-      expect(events).toHaveLength(0);
-    });
+    expect(handler).toHaveBeenCalledTimes(1);
+    await redisIdle();
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
-  describe('removeAllListeners', () => {
-    it('should remove all listeners for specific event', async () => {
-      const handler1 = vi.fn();
-      const handler2 = vi.fn();
-      const handler3 = vi.fn();
+  it('goes on after a broken event arrives', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const [here, there] = [await node(), await node()];
 
-      emitter.on('agent:start', handler1);
-      emitter.on('agent:start', handler2);
-      emitter.on('agent:complete', handler3);
+    server.publish(`${EVENTS}:live`, '{oops');
+    await here.emitAsync('swarm:start');
 
-      emitter.removeAllListeners('agent:start');
+    expect(there.getEvents()).toHaveLength(1);
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
 
-      const event1: SwarmEvent = { type: 'agent:start', timestamp: Date.now() };
-      const event2: SwarmEvent = { type: 'agent:complete', timestamp: Date.now() };
+  it('listens once however often it is initialized, and not at all after close', async () => {
+    const [here, there] = [await node(), await node()];
+    await there.initialize();
 
-      triggerEvent('test:{test-swarm}:events:live', event1);
-      triggerEvent('test:{test-swarm}:events:live', event2);
+    await here.emitAsync('swarm:start');
+    expect(there.getEvents()).toHaveLength(1);
 
-      await new Promise((r) => setTimeout(r, 10));
+    await there.close();
+    await there.close();
+    await here.emitAsync('swarm:start');
+    expect(there.getEvents()).toHaveLength(1);
+  });
 
-      expect(handler1).not.toHaveBeenCalled();
-      expect(handler2).not.toHaveBeenCalled();
-      expect(handler3).toHaveBeenCalled();
-    });
+  it('can be initialized again after Redis refused the subscription', async () => {
+    const here = await node();
+    const there = create();
+    server.failing.set('subscribe', 1);
 
-    it('should remove all listeners when no event specified', async () => {
-      const handler1 = vi.fn();
-      const handler2 = vi.fn();
+    await expect(there.initialize()).rejects.toThrow('redis cannot subscribe');
+    await there.initialize();
+    await here.emitAsync('swarm:start');
 
-      emitter.on('agent:start', handler1);
-      emitter.on('agent:complete', handler2);
-
-      emitter.removeAllListeners();
-
-      const event1: SwarmEvent = { type: 'agent:start', timestamp: Date.now() };
-      const event2: SwarmEvent = { type: 'agent:complete', timestamp: Date.now() };
-
-      triggerEvent('test:{test-swarm}:events:live', event1);
-      triggerEvent('test:{test-swarm}:events:live', event2);
-
-      await new Promise((r) => setTimeout(r, 10));
-
-      expect(handler1).not.toHaveBeenCalled();
-      expect(handler2).not.toHaveBeenCalled();
-    });
+    expect(there.getEvents()).toHaveLength(1);
   });
 });

@@ -1,115 +1,167 @@
 import { describe, it, expect } from 'vitest';
-import {
-  taskNotFound,
-  taskNotCancelable,
-  pushNotificationsNotSupported,
-  unsupportedOperation,
-  contentTypeNotSupported,
-  invalidAgentResponse,
-  agentNotFound,
-  authenticatedExtendedCardNotConfigured,
-  taskNotContinuable,
-  parseError,
-  invalidRequest,
-  methodNotFound,
-  invalidParams,
-  internalError,
-  A2AError,
-} from '../errors';
+import { JsonRpcParseError } from '@cogitator-ai/server-shared';
+import * as errors from '../errors';
+import { A2AError, clientErrorMessage, clientJsonRpcError, v1ErrorCode } from '../errors';
+import type { JsonRpcError } from '../json-rpc';
+import { jsonRpcErrorFromRest, toRestError, toV1JsonRpcError } from '../v1/errors';
+import type { V1ErrorDetail } from '../v1/types';
 
-describe('A2A errors', () => {
-  describe('A2A-specific errors', () => {
-    it('taskNotFound returns correct error', () => {
-      const err = taskNotFound('task_123');
-      expect(err.code).toBe(-32001);
-      expect(err.message).toContain('task_123');
-      expect(err.data).toEqual({ taskId: 'task_123' });
+const ERROR_INFO = 'type.googleapis.com/google.rpc.ErrorInfo';
+
+describe('A2A errors on the wire', () => {
+  const cases: [() => JsonRpcError, JsonRpcError][] = [
+    [() => errors.parseError(), { code: -32700, message: 'Parse error' }],
+    [() => errors.parseError('bad json'), { code: -32700, message: 'Parse error: bad json' }],
+    [() => errors.invalidRequest(), { code: -32600, message: 'Invalid request' }],
+    [() => errors.invalidRequest('no'), { code: -32600, message: 'Invalid request: no' }],
+    [
+      () => errors.methodNotFound('x/y'),
+      { code: -32601, message: 'Method not found: x/y', data: { method: 'x/y' } },
+    ],
+    [() => errors.invalidParams('no id'), { code: -32602, message: 'Invalid params: no id' }],
+    [() => errors.internalError(), { code: -32603, message: 'Internal error' }],
+    [() => errors.internalError('crash'), { code: -32603, message: 'Internal error: crash' }],
+    [() => errors.unauthorized(), { code: -32000, message: 'Unauthorized' }],
+    [
+      () => errors.taskNotFound('t1'),
+      { code: -32001, message: 'Task not found: t1', data: { taskId: 't1' } },
+    ],
+    [
+      () => errors.taskNotCancelable('t1'),
+      { code: -32002, message: 'Task cannot be canceled: t1', data: { taskId: 't1' } },
+    ],
+    [
+      () => errors.pushNotificationsNotSupported(),
+      { code: -32003, message: 'Push Notification is not supported' },
+    ],
+    [
+      () => errors.unsupportedOperation('m'),
+      { code: -32004, message: 'Unsupported operation: m', data: { method: 'm' } },
+    ],
+    [
+      () => errors.contentTypeNotSupported('image/raw'),
+      {
+        code: -32005,
+        message: 'Content type not supported: image/raw',
+        data: { contentType: 'image/raw' },
+      },
+    ],
+    [
+      () => errors.invalidAgentResponse('no output'),
+      { code: -32006, message: 'Invalid agent response: no output' },
+    ],
+    [
+      () => errors.authenticatedExtendedCardNotConfigured(),
+      { code: -32007, message: 'Authenticated Extended Card not configured' },
+    ],
+    [
+      () => errors.agentNotFound('ghost'),
+      { code: -32602, message: 'Agent not found: ghost', data: { agentName: 'ghost' } },
+    ],
+    [
+      () => errors.taskNotContinuable('t1', 'completed'),
+      {
+        code: -32600,
+        message: "Task t1 cannot take a message in state 'completed'",
+        data: { taskId: 't1', state: 'completed' },
+      },
+    ],
+  ];
+
+  it.each(cases.map(([make, wire]) => [wire, make] as const))('%j', (wire, make) => {
+    expect(make()).toEqual(wire);
+  });
+
+  it('gives the errors whose meaning got its own code in 1.0 that code there', () => {
+    expect(v1ErrorCode(errors.taskNotContinuable('t1', 'completed'))).toBe(-32004);
+    expect(v1ErrorCode(errors.pushNotificationConfigNotFound('t1', 'c1'))).toBe(-32001);
+    expect(v1ErrorCode(errors.taskNotFound('t1'))).toBe(-32001);
+  });
+
+  it('throws as an Error with the code and message of the wire error', () => {
+    const error = new A2AError(errors.taskNotFound('t1'));
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ name: 'A2AError', code: -32001, message: 'Task not found: t1' });
+    expect(
+      new A2AError(errors.invalidParams('x'), { fieldViolations: [] }).fieldViolations
+    ).toBeUndefined();
+  });
+
+  it('reports a body that is not JSON-RPC as a parse error or an invalid request', () => {
+    expect(clientJsonRpcError(new JsonRpcParseError('no method', -32600), 'x').code).toBe(-32600);
+    expect(clientJsonRpcError(new JsonRpcParseError('bad', -32700), 'x').code).toBe(-32700);
+    expect(clientErrorMessage(new JsonRpcParseError('bad', -32700), 'x')).toBe('bad');
+  });
+});
+
+describe('A2A 1.0 error details', () => {
+  it('write metadata values as strings', () => {
+    const error = new A2AError({
+      code: -32004,
+      message: 'm',
+      data: { text: 'a', list: ['a', 'b'], mixed: ['a', 1], count: 2, gone: undefined },
     });
 
-    it('taskNotCancelable returns correct error', () => {
-      const err = taskNotCancelable('task_456');
-      expect(err.code).toBe(-32002);
-      expect(err.message).toContain('task_456');
-    });
+    expect(toV1JsonRpcError(error, 'x').data).toEqual([
+      {
+        '@type': ERROR_INFO,
+        reason: 'UNSUPPORTED_OPERATION',
+        domain: 'a2a-protocol.org',
+        metadata: { text: 'a', list: 'a,b', mixed: '["a",1]', count: '2' },
+      },
+    ]);
+    expect(toV1JsonRpcError(new A2AError(errors.invalidParams('x')), 'x').data).toEqual([
+      { '@type': ERROR_INFO, reason: 'INVALID_PARAMS', domain: 'a2a-protocol.org' },
+    ]);
+  });
 
-    it('pushNotificationsNotSupported returns correct error', () => {
-      const err = pushNotificationsNotSupported();
-      expect(err.code).toBe(-32003);
-    });
+  it('answer a code of an extension as an internal error of the server', () => {
+    const { status, body } = toRestError(new A2AError({ code: -31999, message: 'odd' }), 'x');
 
-    it('unsupportedOperation returns correct error', () => {
-      const err = unsupportedOperation('tasks/list');
-      expect(err.code).toBe(-32004);
-      expect(err.data).toEqual({ method: 'tasks/list' });
-    });
+    expect(status).toBe(500);
+    expect(body.error).toMatchObject({ code: 500, status: 'INTERNAL', message: 'odd' });
+  });
+});
 
-    it('contentTypeNotSupported returns correct error', () => {
-      const err = contentTypeNotSupported('image/raw');
-      expect(err.code).toBe(-32005);
-    });
+describe('errors a client reads from an HTTP+JSON response', () => {
+  const info = (reason: string): V1ErrorDetail => ({
+    '@type': ERROR_INFO,
+    reason,
+    domain: 'a2a-protocol.org',
+  });
 
-    it('invalidAgentResponse returns correct error', () => {
-      const err = invalidAgentResponse('missing output');
-      expect(err.code).toBe(-32006);
-    });
+  it('take the code of the reason, before the one the HTTP status stands for', () => {
+    const details = [info('TASK_NOT_CANCELABLE')];
 
-    it('agentNotFound reports invalid params, leaving -32007 to the extended card error', () => {
-      const err = agentNotFound('unknown-agent');
-      expect(err.code).toBe(-32602);
-      expect(err.data).toEqual({ agentName: 'unknown-agent' });
-    });
-
-    it('authenticatedExtendedCardNotConfigured returns -32007', () => {
-      expect(authenticatedExtendedCardNotConfigured().code).toBe(-32007);
-    });
-
-    it('taskNotContinuable is an invalid request, as the reference SDK reports it', () => {
-      const err = taskNotContinuable('task_1', 'completed');
-      expect(err.code).toBe(-32600);
-      expect(err.data).toEqual({ taskId: 'task_1', state: 'completed' });
+    expect(jsonRpcErrorFromRest(400, { error: { message: 'no', details } })).toEqual({
+      code: -32002,
+      message: 'no',
+      data: details,
     });
   });
 
-  describe('standard JSON-RPC errors', () => {
-    it('parseError returns -32700', () => {
-      expect(parseError().code).toBe(-32700);
-      expect(parseError('bad json').message).toContain('bad json');
+  it.each([
+    [401, -32000],
+    [404, -32001],
+    [400, -32602],
+    [499, -32602],
+    [500, -32603],
+    [503, -32603],
+  ])('read HTTP %s without a known reason as %s', (status, code) => {
+    expect(jsonRpcErrorFromRest(status, { error: {} })).toEqual({
+      code,
+      message: `HTTP ${status}`,
     });
-
-    it('invalidRequest returns -32600', () => {
-      expect(invalidRequest().code).toBe(-32600);
-    });
-
-    it('methodNotFound returns -32601', () => {
-      const err = methodNotFound('unknown/method');
-      expect(err.code).toBe(-32601);
-      expect(err.data).toEqual({ method: 'unknown/method' });
-    });
-
-    it('invalidParams returns -32602', () => {
-      expect(invalidParams('missing field').code).toBe(-32602);
-    });
-
-    it('internalError returns -32603', () => {
-      expect(internalError().code).toBe(-32603);
-      expect(internalError('crash').message).toContain('crash');
-    });
+    expect(jsonRpcErrorFromRest(status, { error: { details: [info('NEW_REASON')] } })?.code).toBe(
+      code
+    );
   });
 
-  describe('A2AError class', () => {
-    it('wraps a JsonRpcError', () => {
-      const err = new A2AError(taskNotFound('task_1'));
-      expect(err).toBeInstanceOf(Error);
-      expect(err.name).toBe('A2AError');
-      expect(err.code).toBe(-32001);
-      expect(err.message).toContain('task_1');
-      expect(err.jsonRpcError.data).toEqual({ taskId: 'task_1' });
-    });
-
-    it('can be thrown and caught', () => {
-      expect(() => {
-        throw new A2AError(methodNotFound('bad'));
-      }).toThrow(A2AError);
-    });
-  });
+  it.each([[undefined], ['oops'], [[]], [{}], [{ error: 'oops' }]])(
+    'are none for a body like %j',
+    (body) => {
+      expect(jsonRpcErrorFromRest(500, body)).toBeUndefined();
+    }
+  );
 });

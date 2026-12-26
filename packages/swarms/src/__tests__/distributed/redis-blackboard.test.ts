@@ -1,287 +1,200 @@
-/**
- * Tests for RedisBlackboard
- */
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import type { BlackboardConfig } from '@cogitator-ai/types';
+import { RedisBlackboard } from '../../communication/redis-blackboard';
+import { asRedis, FakeRedisServer, redisIdle } from './__mocks__/fake-redis';
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { RedisBlackboard } from '../../communication/redis-blackboard.js';
+const PLAN = 'test:{swarm-1}:blackboard:plan';
+const CHANGES = 'test:{swarm-1}:blackboard:changes';
 
-const createMockRedis = () => {
-  const data = new Map<string, string>();
-  const lists = new Map<string, string[]>();
-  const subscriptions = new Map<string, (channel: string, message: string) => void>();
+describe('RedisBlackboard between nodes', () => {
+  let server: FakeRedisServer;
 
-  const mock = {
-    duplicate: vi.fn(),
-    subscribe: vi.fn().mockResolvedValue(undefined),
-    unsubscribe: vi.fn().mockResolvedValue(undefined),
-    quit: vi.fn().mockResolvedValue(undefined),
-    off: vi.fn(),
-    removeAllListeners: vi.fn(),
-    get: vi.fn().mockImplementation((key: string) => Promise.resolve(data.get(key) ?? null)),
-    set: vi.fn().mockImplementation((key: string, value: string) => {
-      data.set(key, value);
-      return Promise.resolve('OK');
-    }),
-    del: vi.fn().mockImplementation((key: string) => {
-      data.delete(key);
-      lists.delete(key);
-      return Promise.resolve(1);
-    }),
-    rpush: vi.fn().mockImplementation((key: string, value: string) => {
-      if (!lists.has(key)) lists.set(key, []);
-      lists.get(key)!.push(value);
-      return Promise.resolve(lists.get(key)!.length);
-    }),
-    lrange: vi.fn().mockImplementation((key: string) => Promise.resolve(lists.get(key) ?? [])),
-    keys: vi.fn().mockImplementation((pattern: string) => {
-      const prefix = pattern.replaceAll('*', '');
-      const matchingKeys = Array.from(data.keys()).filter((k) => k.startsWith(prefix));
-      return Promise.resolve(matchingKeys);
-    }),
-    publish: vi.fn().mockResolvedValue(1),
-    eval: vi.fn().mockImplementation((_script: string, _numKeys: number, ...args: string[]) => {
-      const sectionKey = args[0];
-      const historyKey = args[1];
-      const channel = args[2];
-      const sectionJson = args[3];
-      const notificationJson = args[4];
-      const historyEntryJson = args[5];
-      const senderId = args[7];
+  beforeEach(() => {
+    server = new FakeRedisServer();
+  });
 
-      const section = JSON.parse(sectionJson) as Record<string, unknown>;
-      const current = data.get(sectionKey);
-      let version = 1;
-      if (current) {
-        version = ((JSON.parse(current) as Record<string, unknown>).version as number) + 1;
-      }
-      section.version = version;
-      data.set(sectionKey, JSON.stringify(section));
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
-      if (historyEntryJson) {
-        const entry = JSON.parse(historyEntryJson) as Record<string, unknown>;
-        entry.version = version;
-        if (!lists.has(historyKey)) lists.set(historyKey, []);
-        lists.get(historyKey)!.push(JSON.stringify(entry));
-      }
-
-      const notification = JSON.parse(notificationJson) as Record<string, unknown>;
-      notification.version = version;
-      notification._sid = senderId;
-      const handler = subscriptions.get('message');
-      if (handler) handler(channel, JSON.stringify(notification));
-
-      return Promise.resolve(version);
-    }),
-    on: vi
-      .fn()
-      .mockImplementation((event: string, handler: (channel: string, message: string) => void) => {
-        if (event === 'message') {
-          subscriptions.set('message', handler);
-        }
-      }),
-    _emit: (channel: string, message: string) => {
-      const handler = subscriptions.get('message');
-      if (handler) handler(channel, message);
-    },
-    _data: data,
-  };
-
-  mock.duplicate.mockReturnValue(mock);
-
-  return mock;
-};
-
-describe('RedisBlackboard', () => {
-  let blackboard: RedisBlackboard;
-  let mockRedis: ReturnType<typeof createMockRedis>;
-
-  beforeEach(async () => {
-    mockRedis = createMockRedis();
-    blackboard = new RedisBlackboard(
-      { enabled: true, sections: { results: [] }, trackHistory: true },
-      { redis: mockRedis as any, swarmId: 'test-swarm', keyPrefix: 'test' }
+  const create = (config: Partial<BlackboardConfig> = {}) =>
+    new RedisBlackboard(
+      { enabled: true, sections: {}, trackHistory: true, ...config },
+      { redis: asRedis(server.client()), swarmId: 'swarm-1', keyPrefix: 'test' }
     );
-    await blackboard.initialize();
+
+  async function node(config: Partial<BlackboardConfig> = {}) {
+    const board = create(config);
+    await board.initialize();
+    return board;
+  }
+
+  const stored = (key: string) => JSON.parse(server.strings.get(key) ?? 'null') as unknown;
+
+  it('shows a write on every node, with who wrote it and its history', async () => {
+    const [here, there] = [await node(), await node()];
+    const handler = vi.fn();
+    const listener = vi.fn();
+    there.subscribe('plan', handler);
+    there.onWrite(listener);
+
+    here.write('plan', { step: 1 }, 'a');
+    await redisIdle();
+    expect(there.has('plan')).toBe(true);
+
+    expect(there.getSection('plan')).toEqual(here.getSection('plan'));
+    expect(there.getHistory('plan')).toEqual(here.getHistory('plan'));
+    expect(handler.mock.calls).toEqual([[{ step: 1 }, 'a']]);
+    expect(listener.mock.calls).toEqual([
+      [{ section: 'plan', data: { step: 1 }, agentName: 'a', version: 1 }],
+    ]);
+    expect(stored(PLAN)).toMatchObject({ name: 'plan', data: { step: 1 }, version: 1 });
+    expect(server.lists.get(`${PLAN}:history`)).toHaveLength(1);
   });
 
-  describe('read', () => {
-    it('should read initial section data from cache', () => {
-      const results = blackboard.read<unknown[]>('results');
-      expect(results).toEqual([]);
-    });
+  it('keeps the last 1000 history entries of a section', async () => {
+    const board = await node();
+    for (let i = 1; i <= 1002; i++) board.write('plan', i, 'a');
 
-    it('should throw for non-existent section', () => {
-      expect(() => blackboard.read('nonexistent')).toThrow(
-        "Blackboard section 'nonexistent' not found"
-      );
-    });
+    const history = board.getHistory('plan');
+
+    expect(history).toHaveLength(1000);
+    expect([history[0].value, history.at(-1)?.value]).toEqual([3, 1002]);
   });
 
-  describe('write', () => {
-    it('should write data to section', () => {
-      blackboard.write('results', ['item1', 'item2'], 'agent1');
+  it('does not hear its own writes twice', async () => {
+    const board = await node();
+    const handler = vi.fn();
+    board.subscribe('plan', handler);
 
-      const results = blackboard.read<string[]>('results');
-      expect(results).toEqual(['item1', 'item2']);
-    });
+    board.write('plan', 1, 'a');
+    await redisIdle();
+    expect(server.strings.has(PLAN)).toBe(true);
 
-    it('should persist to redis', () => {
-      blackboard.write('results', ['data'], 'agent1');
-
-      expect(mockRedis.eval).toHaveBeenCalled();
-    });
-
-    it('should publish change notification', () => {
-      blackboard.write('results', ['data'], 'agent1');
-
-      expect(mockRedis.eval).toHaveBeenCalled();
-    });
-
-    it('should increment version on each write', () => {
-      blackboard.write('results', ['v1'], 'agent1');
-      blackboard.write('results', ['v2'], 'agent1');
-
-      const section = blackboard.getSection('results');
-      expect(section?.version).toBe(3);
-    });
-
-    it('should throw when disabled', () => {
-      const disabledBB = new RedisBlackboard(
-        { enabled: false, sections: {} },
-        { redis: mockRedis as any, swarmId: 'test' }
-      );
-
-      expect(() => disabledBB.write('test', 'data', 'agent')).toThrow('Blackboard is not enabled');
-    });
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(board.getHistory('plan')).toHaveLength(1);
   });
 
-  describe('append', () => {
-    it('should append item to array section', () => {
-      blackboard.append('results', 'item1', 'agent1');
-      blackboard.append('results', 'item2', 'agent1');
+  it('takes the version Redis gave a write that raced with another node', async () => {
+    const [here, there] = [await node(), await node()];
 
-      const results = blackboard.read<string[]>('results');
-      expect(results).toEqual(['item1', 'item2']);
-    });
+    here.write('plan', 'here', 'a');
+    there.write('plan', 'there', 'b');
 
-    it('should create new array section if not exists', () => {
-      blackboard.append('newSection', 'first', 'agent1');
-
-      const section = blackboard.read<string[]>('newSection');
-      expect(section).toEqual(['first']);
-    });
-
-    it('should throw if section is not array', () => {
-      blackboard.write('stringSection', 'not an array', 'agent1');
-
-      expect(() => blackboard.append('stringSection', 'item', 'agent1')).toThrow('is not an array');
-    });
+    await redisIdle();
+    expect(there.getSection('plan')?.version).toBe(2);
+    expect(stored(PLAN)).toMatchObject({ data: 'there', version: 2 });
+    expect(here.getSection('plan')).toMatchObject({ data: 'there', version: 2 });
   });
 
-  describe('has', () => {
-    it('should return true for existing section', () => {
-      expect(blackboard.has('results')).toBe(true);
-    });
+  it('joins with the sections another node already changed instead of its initial ones', async () => {
+    const sections = { plan: 'draft' };
+    const early = await node({ sections });
+    early.write('plan', 'final', 'a');
+    await redisIdle();
+    expect(stored(PLAN)).toMatchObject({ version: 2 });
 
-    it('should return false for non-existing section', () => {
-      expect(blackboard.has('nonexistent')).toBe(false);
-    });
+    const late = await node({ sections });
+
+    expect(late.getSection('plan')).toMatchObject({ data: 'final', modifiedBy: 'a', version: 2 });
   });
 
-  describe('delete', () => {
-    it('should remove section from cache', () => {
-      blackboard.delete('results');
+  it('uses the initial section when the stored one is broken', async () => {
+    server.strings.set(PLAN, 'not json');
 
-      expect(blackboard.has('results')).toBe(false);
-    });
+    const board = await node({ sections: { plan: 'draft' } });
 
-    it('should delete from redis', () => {
-      blackboard.delete('results');
-
-      expect(mockRedis.del).toHaveBeenCalled();
-    });
+    expect(board.read('plan')).toBe('draft');
   });
 
-  describe('getSections', () => {
-    it('should return list of section names', () => {
-      blackboard.write('another', 'data', 'agent1');
+  it('removes a deleted section on every node and in Redis', async () => {
+    const [here, there] = [await node(), await node()];
+    here.write('plan', 1, 'a');
+    await redisIdle();
+    expect(there.has('plan')).toBe(true);
+    const listener = vi.fn();
+    there.onWrite(listener);
 
-      const sections = blackboard.getSections();
-      expect(sections).toContain('results');
-      expect(sections).toContain('another');
-    });
+    here.delete('plan');
+    await redisIdle();
+    expect(there.has('plan')).toBe(false);
+
+    expect(there.getHistory('plan')).toEqual([]);
+    expect(listener).toHaveBeenCalledWith(
+      expect.objectContaining({ section: 'plan', deleted: true, version: 1 })
+    );
+    expect(server.keys()).not.toContain(PLAN);
+    expect(server.keys()).not.toContain(`${PLAN}:history`);
   });
 
-  describe('getSection', () => {
-    it('should return full section metadata', () => {
-      blackboard.write('results', ['data'], 'agent1');
+  it('clears every section in Redis too', async () => {
+    const board = await node({ sections: { plan: 1, notes: 2 } });
 
-      const section = blackboard.getSection('results');
-      expect(section).toBeDefined();
-      expect(section?.name).toBe('results');
-      expect(section?.data).toEqual(['data']);
-      expect(section?.modifiedBy).toBe('agent1');
-      expect(section?.version).toBeGreaterThan(0);
-      expect(section?.lastModified).toBeGreaterThan(0);
-    });
+    board.clear();
 
-    it('should return undefined for non-existing section', () => {
-      expect(blackboard.getSection('nonexistent')).toBeUndefined();
-    });
+    await redisIdle();
+    expect(server.keys()).toEqual([]);
   });
 
-  describe('getHistory', () => {
-    it('should return history when trackHistory enabled', () => {
-      blackboard.write('results', ['v1'], 'agent1');
-      blackboard.write('results', ['v2'], 'agent2');
+  it('loads the stored sections on sync, without histories, broken or foreign ones', async () => {
+    const early = await node();
+    early.write('plan', 'v1', 'a');
+    await redisIdle();
+    expect(server.strings.has(PLAN)).toBe(true);
+    server.strings.set('test:{swarm-1}:blackboard:broken', '{oops');
+    server.strings.set('test:{swarm-1}:blackboard:alias', server.strings.get(PLAN)!);
 
-      const history = blackboard.getHistory('results');
-      expect(history.length).toBeGreaterThanOrEqual(2);
-    });
+    const late = await node();
+    expect(late.has('plan')).toBe(false);
+    await late.syncFromRedis();
+
+    expect(late.getSections()).toEqual(['plan']);
+    expect(late.read('plan')).toBe('v1');
   });
 
-  describe('subscribe', () => {
-    it('should call handler on section change', () => {
-      const changes: unknown[] = [];
+  it('keeps a write locally when Redis is down', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const board = await node();
+    server.failing.set('eval', 1);
 
-      blackboard.subscribe('results', (data) => {
-        changes.push(data);
-      });
+    board.write('plan', 1, 'a');
 
-      blackboard.write('results', ['changed'], 'agent1');
-
-      expect(changes).toContainEqual(['changed']);
-    });
-
-    it('should allow unsubscription', () => {
-      const changes: unknown[] = [];
-
-      const unsub = blackboard.subscribe('results', (data) => {
-        changes.push(data);
-      });
-
-      blackboard.write('results', ['first'], 'agent1');
-      unsub();
-      blackboard.write('results', ['second'], 'agent1');
-
-      expect(changes).toHaveLength(1);
-    });
+    expect(board.read('plan')).toBe(1);
+    await redisIdle();
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
-  describe('clear', () => {
-    it('should clear all sections', () => {
-      blackboard.write('another', 'data', 'agent1');
-      blackboard.clear();
+  it('goes on after a broken change arrives', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const [here, there] = [await node(), await node()];
 
-      expect(blackboard.getSections()).toHaveLength(0);
-    });
+    server.publish(CHANGES, '{oops');
+    here.write('plan', 1, 'a');
+
+    await redisIdle();
+    expect(there.read('plan')).toBe(1);
   });
 
-  describe('close', () => {
-    it('should unsubscribe and quit', async () => {
-      await blackboard.close();
+  it('hears nothing after close and can start again after a refused subscription', async () => {
+    const [here, there] = [await node(), await node()];
+    await there.close();
+    await there.close();
+    here.write('plan', 1, 'a');
+    await redisIdle();
+    expect(server.strings.has(PLAN)).toBe(true);
+    expect(there.has('plan')).toBe(false);
 
-      expect(mockRedis.unsubscribe).toHaveBeenCalled();
-    });
+    const retried = create();
+    server.failing.set('subscribe', 1);
+    await expect(retried.initialize()).rejects.toThrow('redis cannot subscribe');
+    await retried.initialize();
+    await retried.initialize();
+    const heard = vi.fn();
+    retried.onWrite(heard);
+    here.write('plan', 2, 'a');
+
+    await redisIdle();
+    expect(retried.has('plan')).toBe(true);
+    expect(heard).toHaveBeenCalledTimes(1);
   });
 });
