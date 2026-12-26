@@ -418,6 +418,21 @@ describe('SQLiteGraphAdapter', () => {
       expect(await path(alone)).toBeNull();
       expect(await path(a)).toMatchObject({ nodes: [{ name: 'A' }], edges: [], length: 0 });
     });
+
+    it('follows an edge against its direction only when it goes both ways', async () => {
+      const [alice, acme, bob] = [await node('Alice'), await node('Acme'), await node('Bob')];
+      await edge(alice, acme);
+      await edge(bob, acme);
+      const path = async (from: GraphNode, to: GraphNode) =>
+        ok(await adapter.findShortestPath('agent1', from.id, to.id));
+
+      expect(await path(acme, alice)).toBeNull();
+      expect(await path(alice, bob)).toBeNull();
+
+      await edge(bob, alice, { bidirectional: true });
+      expect(names((await path(alice, bob))!.nodes)).toEqual(['Alice', 'Bob']);
+      expect(names((await path(bob, alice))!.nodes)).toEqual(['Bob', 'Alice']);
+    });
   });
 
   it('ranks nodes of the agent by how close their embedding is, from 0.7 by default', async () => {

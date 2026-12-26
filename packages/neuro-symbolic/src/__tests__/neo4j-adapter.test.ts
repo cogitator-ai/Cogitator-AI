@@ -113,7 +113,46 @@ async function run(query: string, params: Properties = {}) {
       ],
     };
   }
+  if (query.includes('s.id IN $frontier')) return { records: nextLevel(query, params) };
   return { records: [] };
+}
+
+/** The edges out of the frontier, against their direction only as far as the query allows it */
+function nextLevel(query: string, params: Properties) {
+  const frontier = params.frontier as string[];
+  const visited = params.visited as string[];
+  const reverse = query.includes('(startNode(r) = s OR r.bidirectional = true)');
+  const steps = [...store.edges.values()].flatMap(({ properties, sourceId, targetId }) => [
+    { properties, sourceId, targetId, fromId: sourceId, toId: targetId, allowed: true },
+    {
+      properties,
+      sourceId,
+      targetId,
+      fromId: targetId,
+      toId: sourceId,
+      allowed: !reverse || properties.bidirectional === true,
+    },
+  ]);
+  return steps
+    .filter(({ properties, fromId, toId, allowed }) => {
+      const node = store.nodes.get(toId);
+      return (
+        allowed &&
+        frontier.includes(fromId) &&
+        !visited.includes(toId) &&
+        properties.agentId === params.agentId &&
+        node?.agentId === params.agentId
+      );
+    })
+    .map(({ properties, sourceId, targetId, fromId, toId }) =>
+      record({
+        r: { properties },
+        t: { properties: store.nodes.get(toId) },
+        fromId,
+        sourceId,
+        targetId,
+      })
+    );
 }
 
 vi.mock('neo4j-driver', () => ({
@@ -258,5 +297,73 @@ describe('Neo4jGraphAdapter evidence', () => {
 
     expect(merged).not.toHaveProperty('evidence');
     expect(store.nodes.get(target.id)).not.toHaveProperty('evidence');
+  });
+});
+
+describe('Neo4jGraphAdapter findShortestPath', () => {
+  let adapter: Neo4jGraphAdapter;
+  let ids: Record<string, string>;
+
+  const link = async (from: string, to: string, options: Partial<GraphEdge> = {}) =>
+    unwrap(await adapter.addEdge({ ...newEdge(ids[from], ids[to]), ...options }));
+
+  const path = async (from: string, to: string, maxDepth?: number) =>
+    unwrap(await adapter.findShortestPath('agent', ids[from], ids[to], maxDepth));
+
+  const route = async (from: string, to: string, maxDepth?: number) =>
+    (await path(from, to, maxDepth))?.nodes.map(({ name }) => name) ?? null;
+
+  beforeEach(async () => {
+    store.nodes.clear();
+    store.edges.clear();
+    adapter = new Neo4jGraphAdapter({ uri: 'bolt://localhost:7687', username: 'u', password: 'p' });
+    expect((await adapter.connect()).success).toBe(true);
+    ids = {};
+    for (const name of ['A', 'B', 'C', 'D']) {
+      ids[name] = unwrap(await adapter.addNode(newNode(name))).id;
+    }
+    store.queries = [];
+  });
+
+  it('finds the path with the fewest edges, within the depth given', async () => {
+    const ab = await link('A', 'B', { weight: 1 });
+    await link('B', 'C', { weight: 2 });
+    await link('C', 'D');
+    const bd = await link('B', 'D', { weight: 7 });
+
+    const found = await path('A', 'D');
+    expect(found?.nodes.map(({ name }) => name)).toEqual(['A', 'B', 'D']);
+    expect(found?.edges.map(({ id }) => id)).toEqual([ab.id, bd.id]);
+    expect(found).toMatchObject({ totalWeight: 8, length: 2 });
+    expect(await route('A', 'D', 1)).toBeNull();
+    expect(await path('A', 'A')).toMatchObject({ nodes: [{ name: 'A' }], edges: [], length: 0 });
+  });
+
+  it('follows an edge against its direction only when it goes both ways', async () => {
+    await link('A', 'B');
+    const cb = await link('C', 'B', { bidirectional: true });
+
+    expect(await route('B', 'A')).toBeNull();
+    expect(await route('C', 'A')).toBeNull();
+    expect(await route('A', 'C')).toEqual(['A', 'B', 'C']);
+    expect((await path('A', 'C'))?.edges[1]).toMatchObject({
+      id: cb.id,
+      sourceNodeId: ids.C,
+      targetNodeId: ids.B,
+    });
+  });
+
+  it('stays within the agent and asks once for each level', async () => {
+    await link('A', 'B');
+    await link('A', 'C');
+    await link('B', 'D', { agentId: 'other' });
+    store.queries = [];
+
+    expect(await route('A', 'D')).toBeNull();
+    expect(store.queries.filter(({ query }) => query.includes('$frontier'))).toHaveLength(2);
+    expect(await adapter.findShortestPath('other', ids.A, ids.B)).toEqual({
+      success: false,
+      error: 'Start node not found',
+    });
   });
 });

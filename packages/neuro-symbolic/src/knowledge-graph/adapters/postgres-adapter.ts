@@ -821,7 +821,7 @@ export class PostgresGraphAdapter implements GraphAdapter {
 
       if (current.path.length >= maxDepth) continue;
 
-      const neighbors = await this.getNeighbors(current.nodeId, 'both');
+      const neighbors = await this.getNeighbors(current.nodeId, 'outgoing');
       if (!neighbors.success) continue;
 
       for (const { node, edge } of neighbors.data) {

@@ -265,7 +265,7 @@ console.log(traversal.visitedNodes.length, traversal.visitedEdges.length);
 
 ### Shortest Path
 
-Find the shortest path between two nodes (the last argument is the maximum depth):
+Find the path with the fewest edges from one node to another (the last argument is the maximum depth). An edge is followed from its source to its target, and the other way only when it is `bidirectional`. Without a path the result is `null`:
 
 ```typescript
 const path = unwrap(await graph.findShortestPath('agent-1', alice.id, acme.id, 5));

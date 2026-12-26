@@ -769,7 +769,7 @@ export class SQLiteGraphAdapter implements GraphAdapter {
         const current = queue.shift()!;
         if (current.pathEdgeIds.length >= maxDepth) continue;
 
-        const neighbors = unwrap(await this.getNeighbors(current.nodeId, 'both'));
+        const neighbors = unwrap(await this.getNeighbors(current.nodeId, 'outgoing'));
 
         for (const { node, edge } of neighbors) {
           if (visited.has(node.id) || edge.agentId !== agentId) continue;

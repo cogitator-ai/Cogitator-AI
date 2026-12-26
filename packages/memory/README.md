@@ -1396,6 +1396,8 @@ console.log('Paths found:', result.paths);
 
 ### Shortest Path
 
+The path with the fewest edges from one node to another, or `null`. An edge is followed from its source to its target, and the other way only when it is `bidirectional`.
+
 ```typescript
 const path = unwrap(await graph.findShortestPath('agent-1', person.id, company.id, 5));
 if (path) {
