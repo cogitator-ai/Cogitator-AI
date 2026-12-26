@@ -120,6 +120,8 @@ describe('browser_find_by_description', () => {
     'link "Home (new)"',
     `'button "Checkout: 2 items"'`,
     'paragraph: Shipping is free over $50',
+    'button "Отправить"',
+    'button "提交订单"',
   ];
 
   it.each([
@@ -127,7 +129,10 @@ describe('browser_find_by_description', () => {
     ['SHIPPING IS', ['Shipping is free over $50']],
     ['the submit button', ['Submit']],
     ['resubmit it', []],
-    ['go to home (new)', []],
+    ['go to home (new)', ['Home (new)']],
+    ['кнопка отправить, пожалуйста', ['Отправить']],
+    ['переотправить', []],
+    ['请点击提交订单按钮', ['提交订单']],
     ['link', ['OK', 'Home (new)']],
     ['li', []],
     ['the ok one', []],

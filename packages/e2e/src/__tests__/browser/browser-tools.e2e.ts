@@ -252,6 +252,43 @@ describeIfBrowser('Browser Tools E2E', () => {
       expect((result as { text: string }).text).toBe('Submitted: testuser');
     });
 
+    it('fills fields by their labels, whole words only', async () => {
+      const page = await session.newTab();
+      try {
+        await page.setContent(`
+          <div aria-label="Name section">about you</div>
+          <label>Username <input id="user"></label>
+          <label for="name">Name *</label><input id="name">
+          <label for="mail">Email address</label><input id="mail">
+          <label><span>Город</span><input id="city"></label>
+          <label>Country <select id="country"><option value="de">Germany</option>
+            <option value="fr">France</option></select></label>
+          <label><input type="checkbox" id="terms"> I agree to the terms</label>`);
+        const result = await findTool(tools, 'browser_fill_form').execute(
+          {
+            fields: {
+              Name: 'Ann',
+              Email: 'ann@example.com',
+              город: 'Berlin',
+              Country: ['fr'],
+              'I agree': true,
+              User: 'nobody',
+            },
+          },
+          ctx
+        );
+        expect(result).toMatchObject({ skipped: ['User'], errors: [] });
+        expect(await page.inputValue('#user')).toBe('');
+        expect(await page.inputValue('#name')).toBe('Ann');
+        expect(await page.inputValue('#mail')).toBe('ann@example.com');
+        expect(await page.inputValue('#city')).toBe('Berlin');
+        expect(await page.inputValue('#country')).toBe('fr');
+        expect(await page.isChecked('#terms')).toBe(true);
+      } finally {
+        await page.close();
+      }
+    });
+
     it('types text into input field', async () => {
       const navigate = findTool(tools, 'browser_navigate');
       await navigate.execute({ url: baseUrl }, ctx);

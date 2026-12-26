@@ -59,6 +59,7 @@ export class BrowserSession {
   private _pages: Page[] = [];
   private _activePageIndex = 0;
   private _starting: Promise<void> | null = null;
+  private _opening: Promise<unknown> = Promise.resolve();
   private _startListeners = new Set<BrowserStartListener>();
 
   constructor(config?: BrowserSessionConfig) {
@@ -151,6 +152,30 @@ export class BrowserSession {
   }
 
   async newTab(url?: string): Promise<Page> {
+    const opened = this._opening.then(() => this._openTab());
+    this._opening = opened.catch(() => undefined);
+    const { page, previous } = await opened;
+
+    if (url) {
+      try {
+        await this.assertRobotsAllow(url);
+        await page.goto(url, { timeout: this._config.timeout });
+      } catch (error) {
+        const wasActive = this._pages[this._activePageIndex] === page;
+        this._untrackPage(page);
+        if (wasActive && previous && this._pages.includes(previous)) {
+          this._activePageIndex = this._pages.indexOf(previous);
+        }
+        await page.close().catch(() => undefined);
+        throw error;
+      }
+    }
+
+    return page;
+  }
+
+  /** Opens tabs one after another, so tabs opened at the same time keep to `pool.maxPages` */
+  private async _openTab(): Promise<{ page: Page; previous: Page | undefined }> {
     if (!this._context) {
       throw new Error('BrowserSession not started');
     }
@@ -160,22 +185,11 @@ export class BrowserSession {
       throw new Error(`Tab limit reached: pool.maxPages is ${maxPages}`);
     }
 
+    const previous: Page | undefined = this._pages[this._activePageIndex];
     const page = await this._context.newPage();
     this._trackPage(page);
     this._activePageIndex = this._pages.indexOf(page);
-
-    if (url) {
-      try {
-        await this.assertRobotsAllow(url);
-        await page.goto(url, { timeout: this._config.timeout });
-      } catch (error) {
-        this._untrackPage(page);
-        await page.close().catch(() => undefined);
-        throw error;
-      }
-    }
-
-    return page;
+    return { page, previous };
   }
 
   /**
@@ -223,10 +237,17 @@ export class BrowserSession {
     await this._context.addCookies(toPlaywrightCookies(cookies));
   }
 
+  /** Writes the cookies to a file only its owner can read: they sign in whoever has them */
   async saveCookies(filePath: string): Promise<void> {
-    const { writeFile } = await import('node:fs/promises');
+    const { open } = await import('node:fs/promises');
     const cookies = await this.getCookies();
-    await writeFile(filePath, JSON.stringify(cookies, null, 2), 'utf-8');
+    const file = await open(filePath, 'w', 0o600);
+    try {
+      await file.chmod(0o600);
+      await file.writeFile(JSON.stringify(cookies, null, 2), 'utf-8');
+    } finally {
+      await file.close();
+    }
   }
 
   async loadCookies(filePath: string): Promise<void> {

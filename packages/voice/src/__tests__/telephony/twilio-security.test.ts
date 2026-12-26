@@ -131,6 +131,15 @@ describe('Twilio request signatures', () => {
       }
     });
 
+    it.each(['constructor', 'toString', '__proto__'])('takes %s for a parameter', (name) => {
+      const url = 'https://x.test/a';
+      const signature = createHmac('sha1', AUTH_TOKEN).update(`${url}${name}1`).digest('base64');
+      const check = (body: string) =>
+        validateTwilioWebhook({ authToken: AUTH_TOKEN, signature, url, body });
+      expect(check(`${name}=1`)).toBe(true);
+      expect(check(`${name}=2`)).toBe(false);
+    });
+
     it('refuses a URL it cannot read, whatever the signature', () => {
       const url = '/voice';
       const signature = twilioSignature(AUTH_TOKEN, url);

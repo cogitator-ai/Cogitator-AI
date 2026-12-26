@@ -89,6 +89,21 @@ describe('WAV', () => {
     expect(wavToPcm(file).samples).toHaveLength(3);
   });
 
+  it('finds fmt after another chunk, and what follows a chunk of odd length', () => {
+    const odd = Buffer.concat([chunk('JUNK', Buffer.from('abc')), Buffer.alloc(1)]);
+    const file = Buffer.concat([
+      wav.subarray(0, 12),
+      odd,
+      wav.subarray(12, 36),
+      odd,
+      wav.subarray(36),
+    ]);
+    expect(wavToPcm(file)).toEqual(wavToPcm(wav));
+    expect(() => wavToPcm(Buffer.concat([wav.subarray(0, 12), wav.subarray(36), wav]))).toThrow(
+      'missing fmt chunk'
+    );
+  });
+
   it('reads to the end of a stream whose header was written before its size was known', () => {
     expect(wavToPcm(patched(40, 0xffffffff, 4)).samples).toHaveLength(3);
   });
@@ -145,11 +160,22 @@ describe('calculateRMS', () => {
   });
 });
 
+/** Two MP3 frames with this header, the second one `length` bytes after the first */
+function mp3(header: number[], length: number): Buffer {
+  const frames = Buffer.alloc(length * 2);
+  frames.set(header, 0);
+  frames.set(header, length);
+  return frames;
+}
+
 describe('detectAudioFormat', () => {
   it.each([
     ['wav', pcmToWav(Buffer.alloc(4), 16000)],
     ['mp3', Buffer.concat([Buffer.from('ID3'), Buffer.alloc(8)])],
     ['mp3', Buffer.from([0xff, 0xfb, 0x90, 0x00])],
+    ['mp3', mp3([0xff, 0xfb, 0x92, 0x00], 418)],
+    ['mp3', mp3([0xff, 0xf3, 0x40, 0xc0], 104)],
+    ['mp3', mp3([0xff, 0xe3, 0x40, 0xc0], 208)],
     ['ogg', Buffer.from('OggS')],
     ['flac', Buffer.from('fLaC')],
     ['webm', Buffer.from([0x1a, 0x45, 0xdf, 0xa3])],
@@ -163,6 +189,8 @@ describe('detectAudioFormat', () => {
     ['fewer than 4 bytes', Buffer.from('ID3')],
     ['an ADTS AAC frame', Buffer.from([0xff, 0xf1, 0x50, 0x80])],
     ['a quiet negative sample', Buffer.from([0xff, 0x1b, 0x00, 0x00])],
+    ['a loud sample like an MP3 frame', mp3([0xff, 0xfb, 0x90, 0x00], 500)],
+    ['samples of -1', Buffer.alloc(64, 0xff)],
     ['a RIFF file that is not WAVE', Buffer.from('RIFF\0\0\0\0AVI ')],
     ['part of the WebM magic', Buffer.from([0x1a, 0x45, 0xdf, 0x00])],
   ])('returns null for %s', (_name, data) => {

@@ -112,6 +112,7 @@ describe.each(providers)(
       const { log, ws } = await connected();
       ws.emit('error', new Error('reset'));
       ws.emit('message', Buffer.from('{oops'));
+      ws.receive(null);
       expect(log).toEqual([
         ['error', 'reset'],
         ['error', 'Failed to parse WebSocket message'],

@@ -274,6 +274,24 @@ describe('PipelineSession with μ-law input', () => {
     expect(total).toBeLessThanOrEqual(2 * 160 * 10);
   });
 
+  it('ends a turn whose playback mark never came back', async () => {
+    const playback = new FakePlayback();
+    const agent = { run: async () => ({ content: 'the answer' }) };
+    const session = new PipelineSession(
+      { stt: fakeSTT().stt, tts: echoTTS(), agent },
+      { playback }
+    );
+    const ended = vi.fn();
+    session.on('turn_end', ended);
+    const turn = session.sendText('hi');
+    await until(() => expect(playback.marks).toHaveLength(1));
+    expect(session.currentState).toBe('speaking');
+    playback.marks[0]!.resolve(false);
+    await turn;
+    expect(session.currentState).toBe('idle');
+    expect(ended).toHaveBeenCalledOnce();
+  });
+
   it('opens the STT stream without options when no input format is given', () => {
     const { stt, options } = fakeSTT();
     new PipelineSession({ stt, tts: echoTTS(), agent: streamingRunner().runner }).pushAudio(
