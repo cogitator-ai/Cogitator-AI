@@ -22,8 +22,13 @@ const store = {
   queries: [] as { query: string; params: Properties }[],
   transaction: [] as { query: string; params?: Properties }[],
   sessions: { opened: 0, closed: 0 },
+  drivers: { opened: 0, closed: 0 },
+  plainIntegers: false,
   answer: null as ((query: string) => Values[] | undefined) | null,
 };
+
+/** The driver hands out integers as objects unless it is told not to */
+const integer = (value: number) => (store.plainIntegers ? value : { low: value, high: 0 });
 
 const normalize = (text: string) => text.replace(/\s+/g, ' ').trim();
 
@@ -138,25 +143,31 @@ async function run(text: string, params: Properties = {}) {
 vi.mock('neo4j-driver', () => ({
   default: {
     auth: { basic: () => ({}) },
-    driver: () => ({
-      session: () => {
-        store.sessions.opened++;
-        return {
-          run,
-          executeWrite: async (work: (tx: { run: typeof run }) => Promise<unknown>) =>
-            work({
-              run: async (query, params) => {
-                store.transaction.push({ query: normalize(query), params });
-                return { records: [] };
-              },
-            }),
-          close: async () => {
-            store.sessions.closed++;
-          },
-        };
-      },
-      close: async () => undefined,
-    }),
+    driver: (_uri: string, _auth: unknown, config?: { disableLosslessIntegers?: boolean }) => {
+      store.drivers.opened++;
+      store.plainIntegers = config?.disableLosslessIntegers === true;
+      return {
+        session: () => {
+          store.sessions.opened++;
+          return {
+            run,
+            executeWrite: async (work: (tx: { run: typeof run }) => Promise<unknown>) =>
+              work({
+                run: async (query, params) => {
+                  store.transaction.push({ query: normalize(query), params });
+                  return { records: [] };
+                },
+              }),
+            close: async () => {
+              store.sessions.closed++;
+            },
+          };
+        },
+        close: async () => {
+          store.drivers.closed++;
+        },
+      };
+    },
   },
 }));
 
@@ -177,6 +188,7 @@ beforeEach(() => {
     queries: [],
     transaction: [],
     sessions: { opened: 0, closed: 0 },
+    drivers: { opened: 0, closed: 0 },
     answer: null,
   });
 });
@@ -197,6 +209,17 @@ describe('Neo4jGraphAdapter connection', () => {
       success: false,
       error: 'Neo4j connection failed: ServiceUnavailable',
     });
+    expect(store.sessions.closed).toBe(1);
+  });
+
+  it('is not connected after a failed attempt', async () => {
+    const adapter = newAdapter();
+    store.answer = () => {
+      throw new Error('ServiceUnavailable');
+    };
+    await adapter.connect();
+    expect(await adapter.getNode('x')).toEqual({ success: false, error: 'Not connected' });
+    expect(store.drivers).toEqual({ opened: 1, closed: 1 });
   });
 
   it('connects when it may not create constraints and indexes', async () => {
@@ -342,10 +365,10 @@ describe('Neo4jGraphAdapter storage', () => {
       success: false,
       error: 'Source node x or target node y not found',
     });
-    store.answer = (query) => (query.includes('DELETE') ? [{ deleted: 0 }] : undefined);
+    store.answer = (query) => (query.includes('DELETE') ? [{ deleted: integer(0) }] : undefined);
     expect(await adapter.deleteNode('x')).toEqual(missing('Node'));
     expect(await adapter.deleteEdge('x')).toEqual(missing('Edge'));
-    store.answer = (query) => (query.includes('DELETE') ? [{ deleted: 1 }] : undefined);
+    store.answer = (query) => (query.includes('DELETE') ? [{ deleted: integer(1) }] : undefined);
     expect((await adapter.deleteNode('x')).success).toBe(true);
     expect((await adapter.deleteEdge('x')).success).toBe(true);
   });
@@ -368,7 +391,12 @@ describe('Neo4jGraphAdapter storage', () => {
     [
       { types: ['person'], minConfidence: 0, namePattern: 'A.*', limit: 5 },
       ' AND n.type IN $types AND n.confidence >= $minConfidence AND (n.name =~ $namePattern OR any(a IN n.aliases WHERE a =~ $namePattern)) RETURN n LIMIT toInteger($queryLimit)',
-      { types: ['person'], minConfidence: 0, namePattern: '(?i)A.*', queryLimit: 5 },
+      {
+        types: ['person'],
+        minConfidence: 0,
+        namePattern: '(?i)[\\s\\S]*(?:A.*)[\\s\\S]*',
+        queryLimit: 5,
+      },
     ],
   ])('asks for the nodes of %j', async (query, where, params) => {
     unwrap(await adapter.queryNodes({ agentId: AGENT, ...query }));
@@ -450,11 +478,11 @@ describe('Neo4jGraphAdapter storage', () => {
     store.answer = (query) =>
       query.includes('RELATION')
         ? [
-            { type: 'knows', count: { low: 5, high: 0 } },
+            { type: 'knows', count: integer(5) },
             { type: 'likes', count: 1 },
           ]
         : [
-            { type: 'person', count: { low: 3, high: 0 } },
+            { type: 'person', count: integer(3) },
             { type: 'robot', count: 1 },
           ];
     const stats = unwrap(await adapter.getGraphStats(AGENT));
@@ -612,10 +640,13 @@ describe('Neo4jGraphAdapter evidence and merging', () => {
       [ali, plain, last].flatMap((sourceId) => [
         { sourceId, targetId: target },
         { sourceId, targetId: target },
+        { sourceId, targetId: target },
         { sourceId },
       ])
     );
-    const [outgoing, incoming, remove] = store.transaction.map(({ query }) => query);
+    const [own, outgoing, incoming, remove] = store.transaction.map(({ query }) => query);
+    expect(own).toContain('MATCH (s:GraphNode {id: $sourceId})-[r:RELATION]->(s)');
+    expect(own).toContain('CREATE (target)-[r2:RELATION]->(target) SET r2 = properties(r)');
     expect(outgoing).toContain('WHERE t.id <> $targetId');
     expect(outgoing).toContain('CREATE (target)-[r2:RELATION]->(t) SET r2 = properties(r)');
     expect(incoming).toContain('WHERE s.id <> $targetId');

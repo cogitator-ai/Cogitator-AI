@@ -122,11 +122,16 @@ export function createGraphTools(graphAdapter: GraphAdapter, options: GraphTools
             nodes.map(async (node) => {
               const neighborsResult = await graphAdapter.getNeighbors(node.id, 'both');
               if (!neighborsResult.success) return [];
-              return neighborsResult.data.map(({ node: neighbor, edge }) => ({
-                direction: edge.sourceNodeId === node.id ? 'outgoing' : 'incoming',
-                type: edge.type as string,
-                targetNode: neighbor.name,
-              }));
+              return neighborsResult.data
+                .filter(
+                  ({ node: neighbor, edge }) =>
+                    neighbor.agentId === node.agentId && edge.agentId === node.agentId
+                )
+                .map(({ node: neighbor, edge }) => ({
+                  direction: edge.sourceNodeId === node.id ? 'outgoing' : 'incoming',
+                  type: edge.type as string,
+                  targetNode: neighbor.name,
+                }));
             })
           )
         : undefined;

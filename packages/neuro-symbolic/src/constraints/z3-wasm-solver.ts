@@ -6,6 +6,7 @@ import type {
   ConstraintModel,
   ConstraintSolverConfig,
 } from '@cogitator-ai/types';
+import { DEFAULT_BIT_WIDTH } from './expression';
 
 export interface Z3SolverConfig extends ConstraintSolverConfig {
   logLevel?: 'off' | 'error' | 'warn' | 'info' | 'debug';
@@ -84,8 +85,10 @@ interface Z3Solver {
 
 interface Z3Optimize extends Z3Solver {
   addSoft(expr: Z3Bool, weight: number): void;
-  minimize(expr: Z3Arith): void;
-  maximize(expr: Z3Arith): void;
+  minimize(expr: Z3Arith): number;
+  maximize(expr: Z3Arith): number;
+  getLower(objective: number): Z3Expr;
+  getUpper(objective: number): Z3Expr;
 }
 
 interface Z3Context {
@@ -529,7 +532,7 @@ function declareVariable(ctx: Z3Context, variable: ConstraintVariable): Translat
     case 'real':
       return { kind: 'real', expr: ctx.Real.const(variable.name) };
     case 'bitvec': {
-      const bits = variable.bitWidth ?? 32;
+      const bits = variable.bitWidth ?? DEFAULT_BIT_WIDTH;
       return { kind: 'bitvec', bits, expr: ctx.BitVec.const(variable.name, bits) };
     }
     default:
@@ -638,12 +641,15 @@ export class Z3WASMSolver {
         ? translator.toArith(translator.translate(problem.objective.expression), 'objective')
         : undefined;
 
+      let optimum: (() => Z3Expr) | undefined;
       if (optimizeObjective && objective && problem.objective) {
         const optimizer = solver as Z3Optimize;
         if (problem.objective.type === 'minimize') {
-          optimizer.minimize(objective);
+          const index = optimizer.minimize(objective);
+          optimum = () => optimizer.getLower(index);
         } else {
-          optimizer.maximize(objective);
+          const index = optimizer.maximize(objective);
+          optimum = () => optimizer.getUpper(index);
         }
       }
 
@@ -657,6 +663,13 @@ export class Z3WASMSolver {
           return { status: 'timeout' };
         }
         return { status: 'unknown', reason: reason || 'Solver returned unknown' };
+      }
+
+      if (optimum && /\boo\b/.test(optimum().sexpr())) {
+        return {
+          status: 'unknown',
+          reason: `The objective has no ${problem.objective?.type === 'minimize' ? 'minimum' : 'maximum'}: the constraints do not bound it`,
+        };
       }
 
       const model = solver.model();

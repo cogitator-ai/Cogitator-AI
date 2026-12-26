@@ -141,7 +141,7 @@ export class MemoryGraphAdapter implements GraphAdapter {
       const node = this.nodes.get(nodeId);
       if (!node) continue;
 
-      if (query.types && !query.types.includes(node.type)) continue;
+      if (query.types?.length && !query.types.includes(node.type)) continue;
       if (query.minConfidence && node.confidence < query.minConfidence) continue;
       if (query.namePattern) {
         if (query.namePattern.length > 200) continue;
@@ -313,7 +313,7 @@ export class MemoryGraphAdapter implements GraphAdapter {
       if (!edge) continue;
       if (query.sourceNodeId && edge.sourceNodeId !== query.sourceNodeId) continue;
       if (query.targetNodeId && edge.targetNodeId !== query.targetNodeId) continue;
-      if (query.types && !query.types.includes(edge.type)) continue;
+      if (query.types?.length && !query.types.includes(edge.type)) continue;
       if (query.minWeight && edge.weight < query.minWeight) continue;
       if (query.minConfidence && edge.confidence < query.minConfidence) continue;
       if (query.bidirectionalOnly && !edge.bidirectional) continue;
@@ -517,20 +517,21 @@ export class MemoryGraphAdapter implements GraphAdapter {
 
       const edgesToRepoint: Omit<GraphEdge, 'id' | 'createdAt' | 'updatedAt'>[] = [];
 
-      const sourceEdges = [...(this.edgesBySource.get(sourceId) ?? [])];
-      for (const edgeId of sourceEdges) {
+      const merged = (nodeId: string) => (nodeId === sourceId ? targetNodeId : nodeId);
+      const edgeIds = new Set([
+        ...(this.edgesBySource.get(sourceId) ?? []),
+        ...(this.edgesByTarget.get(sourceId) ?? []),
+      ]);
+      for (const edgeId of edgeIds) {
         const edge = this.edges.get(edgeId);
-        if (edge && edge.targetNodeId !== targetNodeId) {
-          edgesToRepoint.push({ ...edge, sourceNodeId: targetNodeId });
+        if (!edge || edge.sourceNodeId === targetNodeId || edge.targetNodeId === targetNodeId) {
+          continue;
         }
-      }
-
-      const incomingEdges = [...(this.edgesByTarget.get(sourceId) ?? [])];
-      for (const edgeId of incomingEdges) {
-        const edge = this.edges.get(edgeId);
-        if (edge && edge.sourceNodeId !== targetNodeId) {
-          edgesToRepoint.push({ ...edge, targetNodeId: targetNodeId });
-        }
+        edgesToRepoint.push({
+          ...edge,
+          sourceNodeId: merged(edge.sourceNodeId),
+          targetNodeId: merged(edge.targetNodeId),
+        });
       }
 
       await this.deleteNode(sourceId);

@@ -24,6 +24,19 @@ const builtins = new Map<string, BuiltinHandler>();
 
 let builtinVarCounter = 0;
 
+const MAX_TERM_SIZE = 100_000;
+
+/** Fresh variables. A term of any size could be asked for, and a query cannot stop while it is built */
+function freshVariables(prefix: string, count: number): Term[] {
+  if (count > MAX_TERM_SIZE) {
+    throw new RangeError(`a term with ${count} elements, the limit is ${MAX_TERM_SIZE}`);
+  }
+  return Array.from({ length: count }, () => ({
+    type: 'variable' as const,
+    name: `${prefix}${builtinVarCounter++}`,
+  }));
+}
+
 function registerBuiltin(name: string, arity: number, handler: BuiltinHandler): void {
   builtins.set(`${name}/${arity}`, handler);
 }
@@ -106,6 +119,20 @@ function roundHalfAwayFromZero(x: number): number {
   return Math.sign(x) * Math.round(Math.abs(x));
 }
 
+/** JavaScript's own operators cut their operands to 32 bits */
+function bitwise(
+  operator: string,
+  x: number,
+  y: number,
+  combine: (a: bigint, b: bigint) => bigint
+): number {
+  return Number(combine(BigInt(requireInteger(x, operator)), BigInt(requireInteger(y, operator))));
+}
+
+function lookup<T>(table: Record<string, T>, name: string): T | undefined {
+  return Object.hasOwn(table, name) ? table[name] : undefined;
+}
+
 type ArithmeticFunction = (args: number[]) => number;
 
 const UNARY_FUNCTIONS: Record<string, (x: number) => number> = {
@@ -131,7 +158,7 @@ const UNARY_FUNCTIONS: Record<string, (x: number) => number> = {
   float: (x) => x,
   float_integer_part: Math.trunc,
   float_fractional_part: (x) => x - Math.trunc(x),
-  '\\': (x) => ~requireInteger(x, '\\'),
+  '\\': (x) => -requireInteger(x, '\\') - 1,
   msb: (x) => Math.floor(Math.log2(requireInteger(x, 'msb'))),
 };
 
@@ -167,9 +194,9 @@ const BINARY_FUNCTIONS: Record<string, (x: number, y: number) => number> = {
     while (b !== 0) [a, b] = [b, a % b];
     return a;
   },
-  '/\\': (x, y) => requireInteger(x, '/\\') & requireInteger(y, '/\\'),
-  '\\/': (x, y) => requireInteger(x, '\\/') | requireInteger(y, '\\/'),
-  xor: (x, y) => requireInteger(x, 'xor') ^ requireInteger(y, 'xor'),
+  '/\\': (x, y) => bitwise('/\\', x, y, (a, b) => a & b),
+  '\\/': (x, y) => bitwise('\\/', x, y, (a, b) => a | b),
+  xor: (x, y) => bitwise('xor', x, y, (a, b) => a ^ b),
   '<<': (x, y) => requireInteger(x, '<<') * 2 ** requireInteger(y, '<<'),
   '>>': (x, y) => Math.floor(requireInteger(x, '>>') / 2 ** requireInteger(y, '>>')),
 };
@@ -196,18 +223,18 @@ function evaluateArithmetic(term: Term, subst: Substitution): number {
   }
 
   if (isAtom(t)) {
-    const constant = ARITHMETIC_CONSTANTS[t.value];
+    const constant = lookup(ARITHMETIC_CONSTANTS, t.value);
     if (!constant) throw new Error(`Cannot evaluate arithmetic expression: ${t.value}`);
     return constant();
   }
 
   if (isCompound(t)) {
     if (t.args.length === 0) {
-      const constant = ARITHMETIC_CONSTANTS[t.functor];
+      const constant = lookup(ARITHMETIC_CONSTANTS, t.functor);
       if (constant) return constant();
     }
 
-    const fn = ARITHMETIC[t.args.length]?.[t.functor];
+    const fn = lookup(ARITHMETIC[t.args.length] ?? {}, t.functor);
     if (!fn) {
       throw new Error(`Unknown arithmetic function: ${t.functor}/${t.args.length}`);
     }
@@ -336,7 +363,7 @@ function listToArray(list: Term, subst: Substitution): Term[] | null {
   if (t.tail) {
     const tailElements = listToArray(t.tail, subst);
     if (tailElements === null) return null;
-    elements.push(...tailElements);
+    return elements.concat(tailElements);
   }
 
   return elements;
@@ -374,74 +401,41 @@ registerBuiltin('member', 2, (goal, subst) => {
 registerBuiltin('append', 3, (goal, subst) => {
   const [list1, list2, result] = goal.args.map((a) => applySubstitution(a, subst));
 
-  if (isList(list1) && isList(list2)) {
-    const elements1 = listToArray(list1, subst);
-    const elements2 = listToArray(list2, subst);
-    if (!elements1 || !elements2) return failure();
-
-    const combined = arrayToList([...elements1, ...elements2]);
-    const unifyResult = unify(result, combined, subst);
+  const elements1 = listToArray(list1, subst);
+  if (elements1) {
+    const combined: Term =
+      elements1.length > 0 ? { type: 'list', elements: elements1, tail: list2 } : list2;
+    const unifyResult = unify(result, applySubstitution(combined, subst), subst);
     return unifyResult ? success(unifyResult) : failure();
   }
 
-  if (isList(result)) {
-    const resultElements = listToArray(result, subst);
-    if (!resultElements) return failure();
+  const whole = listToArray(result, subst);
+  if (!whole) return failure();
 
-    const substitutions: Substitution[] = [];
-
-    for (let i = 0; i <= resultElements.length; i++) {
-      const prefix = arrayToList(resultElements.slice(0, i));
-      const suffix = arrayToList(resultElements.slice(i));
-
-      let current = subst;
-      const r1 = unify(list1, prefix, current);
-      if (!r1) continue;
-      current = r1;
-
-      const r2 = unify(list2, suffix, current);
-      if (!r2) continue;
-
-      substitutions.push(r2);
-    }
-
-    return multiSuccess(substitutions);
+  const substitutions: Substitution[] = [];
+  for (let i = 0; i <= whole.length; i++) {
+    const withFirst = unify(list1, arrayToList(whole.slice(0, i)), subst);
+    if (!withFirst) continue;
+    const withBoth = unify(list2, arrayToList(whole.slice(i)), withFirst);
+    if (withBoth) substitutions.push(withBoth);
   }
-
-  if (isList(list1)) {
-    const elements1 = listToArray(list1, subst);
-    if (!elements1) return failure();
-
-    const combined: ListTerm = {
-      type: 'list',
-      elements: elements1,
-      tail: list2,
-    };
-    const unifyResult = unify(result, combined, subst);
-    return unifyResult ? success(unifyResult) : failure();
-  }
-
-  return failure();
+  return multiSuccess(substitutions);
 });
 
 registerBuiltin('length', 2, (goal, subst) => {
   const list = applySubstitution(goal.args[0], subst);
   const len = applySubstitution(goal.args[1], subst);
 
-  if (isList(list)) {
-    const elements = listToArray(list, subst);
-    if (!elements) return failure();
-
+  const elements = listToArray(list, subst);
+  if (elements) {
     const result = unify(len, { type: 'number', value: elements.length }, subst);
     return result ? success(result) : failure();
   }
 
-  if (isNumber(len) && Number.isInteger(len.value) && len.value >= 0) {
-    const elements: Term[] = [];
-    for (let i = 0; i < len.value; i++) {
-      elements.push({ type: 'variable', name: `_E${builtinVarCounter++}` });
-    }
-    const result = unify(list, arrayToList(elements), subst);
+  const known = isList(list) ? list.elements.length : 0;
+  const open = isList(list) ? list.tail! : list;
+  if (isVariable(open) && isNumber(len) && Number.isInteger(len.value) && len.value >= known) {
+    const result = unify(open, arrayToList(freshVariables('_E', len.value - known)), subst);
     return result ? success(result) : failure();
   }
 
@@ -480,6 +474,29 @@ function termOrder(t: Term): number {
   return 5;
 }
 
+/** Lists are compared element by element, the empty list comes before any other */
+function compareLists(a: ListTerm, b: ListTerm): number {
+  const shared = Math.min(a.elements.length, b.elements.length);
+  for (let i = 0; i < shared; i++) {
+    const cmp = compareTerms(a.elements[i], b.elements[i]);
+    if (cmp !== 0) return cmp;
+  }
+  const [restA, restB] = [a, b].map((list): Term | undefined => {
+    const elements = list.elements.slice(shared);
+    return elements.length > 0 ? { type: 'list', elements, tail: list.tail } : list.tail;
+  });
+  if (restA && restB) return isList(restA) && isList(restB) ? 0 : compareTerms(restA, restB);
+  if (restA) return isVariable(restA) ? -1 : 1;
+  if (restB) return isVariable(restB) ? 1 : -1;
+  return 0;
+}
+
+/** A list with elements is a term of a head and a tail */
+function shapeOf(term: CompoundTerm | ListTerm): { arity: number; functor: string } {
+  if (term.type === 'compound') return { arity: term.args.length, functor: term.functor };
+  return { arity: term.elements.length > 0 ? 2 : 0, functor: '[|]' };
+}
+
 function compareTerms(a: Term, b: Term): number {
   const oa = termOrder(a);
   const ob = termOrder(b);
@@ -496,9 +513,13 @@ function compareTerms(a: Term, b: Term): number {
     }
     return 0;
   }
-  const sa = termToString(a);
-  const sb = termToString(b);
-  return sa < sb ? -1 : sa > sb ? 1 : 0;
+  if (isList(a) && isList(b)) return compareLists(a, b);
+  if ((isCompound(a) || isList(a)) && (isCompound(b) || isList(b))) {
+    const [left, right] = [shapeOf(a), shapeOf(b)];
+    return left.arity - right.arity || (left.functor < right.functor ? -1 : 1);
+  }
+  if (isVariable(a) && isVariable(b)) return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  return 0;
 }
 
 function compareGoal(goal: CompoundTerm, subst: Substitution): number {
@@ -633,14 +654,22 @@ registerBuiltin('sum_list', 2, (goal, subst) => {
 registerBuiltin('max_list', 2, (goal, subst) => {
   const values = numericList(goal.args[0], subst);
   return values && values.length > 0
-    ? unifyNumber(goal.args[1], Math.max(...values), subst)
+    ? unifyNumber(
+        goal.args[1],
+        values.reduce((a, b) => Math.max(a, b)),
+        subst
+      )
     : failure();
 });
 
 registerBuiltin('min_list', 2, (goal, subst) => {
   const values = numericList(goal.args[0], subst);
   return values && values.length > 0
-    ? unifyNumber(goal.args[1], Math.min(...values), subst)
+    ? unifyNumber(
+        goal.args[1],
+        values.reduce((a, b) => Math.min(a, b)),
+        subst
+      )
     : failure();
 });
 
@@ -725,10 +754,7 @@ registerBuiltin('functor', 3, (goal, subst) => {
       return result ? success(result) : failure();
     }
 
-    const args: Term[] = [];
-    for (let i = 0; i < a.value; i++) {
-      args.push({ type: 'variable', name: `_A${builtinVarCounter++}` });
-    }
+    const args = freshVariables('_A', a.value);
 
     const compound: CompoundTerm = {
       type: 'compound',
@@ -748,7 +774,7 @@ registerBuiltin('arg', 3, (goal, subst) => {
   const term = applySubstitution(goal.args[1], subst);
   const arg = goal.args[2];
 
-  if (!isNumber(n) || !isCompound(term)) return failure();
+  if (!isNumber(n) || !Number.isInteger(n.value) || !isCompound(term)) return failure();
 
   const index = n.value - 1;
   if (index < 0 || index >= term.args.length) return failure();
@@ -906,6 +932,16 @@ export function isControlConstruct(functor: string, arity: number): boolean {
 
 export function isBuiltin(functor: string, arity: number): boolean {
   return builtins.has(`${functor}/${arity}`);
+}
+
+const NEVER_REDEFINED = new Set(['true', 'false', 'fail', 'is', 'compare', 'copy_term', 'ground']);
+
+/**
+ * Whether clauses of a program answer where this builtin has no answer: `length(amazon, 6400)` is a
+ * fact about a river. Operators and the words that steer a proof always keep their own meaning.
+ */
+export function yieldsToClauses(functor: string, arity: number): boolean {
+  return isBuiltin(functor, arity) && /^[a-z]\w*$/.test(functor) && !NEVER_REDEFINED.has(functor);
 }
 
 export function executeBuiltin(goal: CompoundTerm, subst: Substitution): BuiltinResult {

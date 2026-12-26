@@ -140,109 +140,73 @@ export function composeSubstitutions(s1: Substitution, s2: Substitution): Substi
   return result;
 }
 
-function unifyVariable(
-  variable: VariableTerm,
-  term: Term,
-  subst: Substitution
-): Substitution | null {
-  const varName = variable.name;
-
-  if (subst.has(varName)) {
-    return unify(subst.get(varName)!, term, subst);
+/** What a variable stands for so far, and the open end of a list whose elements are used up */
+function walk(term: Term, bindings: Substitution): Term {
+  let current = term;
+  for (;;) {
+    if (current.type === 'variable') {
+      const bound = bindings.get(current.name);
+      if (!bound) return current;
+      current = bound;
+    } else if (current.type === 'list' && current.elements.length === 0 && current.tail) {
+      current = current.tail;
+    } else {
+      return current;
+    }
   }
-
-  if (isVariable(term) && subst.has(term.name)) {
-    return unify(variable, subst.get(term.name)!, subst);
-  }
-
-  if (occursIn(variable, term)) {
-    return null;
-  }
-
-  const newSubst = new Map(subst);
-  newSubst.set(varName, term);
-  return newSubst;
 }
 
+function listFrom(list: ListTerm, start: number): ListTerm {
+  const elements = list.elements.slice(start);
+  return list.tail ? { type: 'list', elements, tail: list.tail } : { type: 'list', elements };
+}
+
+/** Works through the terms with a list of what is left instead of recursion, so long lists fit. */
 export function unify(
   term1: Term,
   term2: Term,
   subst: Substitution = new Map()
 ): Substitution | null {
-  const t1 = applySubstitution(term1, subst);
-  const t2 = applySubstitution(term2, subst);
+  const pending: [Term, Term][] = [
+    [applySubstitution(term1, subst), applySubstitution(term2, subst)],
+  ];
+  let bindings = subst;
 
-  if (termsEqual(t1, t2)) {
-    return subst;
-  }
+  for (let pair = pending.pop(); pair; pair = pending.pop()) {
+    const left = walk(pair[0], bindings);
+    const right = walk(pair[1], bindings);
 
-  if (isVariable(t1)) {
-    return unifyVariable(t1, t2, subst);
-  }
-
-  if (isVariable(t2)) {
-    return unifyVariable(t2, t1, subst);
-  }
-
-  if (isCompound(t1) && isCompound(t2)) {
-    if (t1.functor !== t2.functor) return null;
-    if (t1.args.length !== t2.args.length) return null;
-
-    let currentSubst = subst;
-    for (let i = 0; i < t1.args.length; i++) {
-      const result = unify(t1.args[i], t2.args[i], currentSubst);
-      if (result === null) return null;
-      currentSubst = result;
+    if (isVariable(left) || isVariable(right)) {
+      const [variable, value] = isVariable(left) ? [left, right] : [right as VariableTerm, left];
+      if (isVariable(value) && value.name === variable.name) continue;
+      const resolved = applySubstitution(value, bindings);
+      if (occursIn(variable, resolved)) return null;
+      if (bindings === subst) bindings = new Map(subst);
+      bindings.set(variable.name, resolved);
+      continue;
     }
-    return currentSubst;
-  }
 
-  if (isList(t1) && isList(t2)) {
-    if (t1.elements.length === 0 && t2.elements.length === 0) {
-      if (t1.tail && t2.tail) {
-        return unify(t1.tail, t2.tail, subst);
+    if (isCompound(left) && isCompound(right)) {
+      if (left.functor !== right.functor || left.args.length !== right.args.length) return null;
+      for (let i = left.args.length - 1; i >= 0; i--) pending.push([left.args[i], right.args[i]]);
+      continue;
+    }
+
+    if (isList(left) && isList(right)) {
+      const shared = Math.min(left.elements.length, right.elements.length);
+      if (shared === 0) {
+        if (left.elements.length !== right.elements.length) return null;
+        continue;
       }
-      if (!t1.tail && !t2.tail) {
-        return subst;
-      }
-      if (t1.tail && !t2.tail) {
-        return unify(t1.tail, { type: 'list', elements: [] }, subst);
-      }
-      if (!t1.tail && t2.tail) {
-        return unify({ type: 'list', elements: [] }, t2.tail, subst);
-      }
+      pending.push([listFrom(left, shared), listFrom(right, shared)]);
+      for (let i = shared - 1; i >= 0; i--) pending.push([left.elements[i], right.elements[i]]);
+      continue;
     }
 
-    if (t1.elements.length > 0 && t2.elements.length > 0) {
-      const headResult = unify(t1.elements[0], t2.elements[0], subst);
-      if (headResult === null) return null;
-
-      const tail1: ListTerm = {
-        type: 'list',
-        elements: t1.elements.slice(1),
-        tail: t1.tail,
-      };
-      const tail2: ListTerm = {
-        type: 'list',
-        elements: t2.elements.slice(1),
-        tail: t2.tail,
-      };
-
-      return unify(tail1, tail2, headResult);
-    }
-
-    if (t1.elements.length === 0 && t2.elements.length > 0 && t1.tail) {
-      return unify(t1.tail, t2, subst);
-    }
-
-    if (t2.elements.length === 0 && t1.elements.length > 0 && t2.tail) {
-      return unify(t1, t2.tail, subst);
-    }
-
-    return null;
+    if (!termsEqual(left, right)) return null;
   }
 
-  return null;
+  return bindings;
 }
 
 export function getVariables(term: Term): Set<string> {
@@ -297,6 +261,12 @@ export function substitutionToString(subst: Substitution): string {
 
 export function termToString(term: Term): string {
   return formatTerm(term, MAX_PRIORITY);
+}
+
+/** Goals the way they stand in the body of a clause or in a query, so that they read back the same */
+export function goalsToString(goals: CompoundTerm[]): string {
+  if (goals.length === 1) return formatTerm(goals[0], MAX_PRIORITY - 1);
+  return goals.map((goal) => formatTerm(goal, ARGUMENT_PRIORITY)).join(', ');
 }
 
 function formatNumber(value: number): string {

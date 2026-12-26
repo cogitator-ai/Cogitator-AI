@@ -11,7 +11,13 @@ import type {
   PlanRepairResult,
 } from '@cogitator-ai/types';
 import { nanoid } from 'nanoid';
-import { ActionRegistry, applyAction, createAction, evaluatePrecondition } from './action-schema';
+import {
+  ActionRegistry,
+  applyAction,
+  createAction,
+  effectiveParameters,
+  evaluatePrecondition,
+} from './action-schema';
 import { PlanValidator } from './plan-validator';
 
 export interface RepairConfig {
@@ -20,6 +26,8 @@ export interface RepairConfig {
   maxReorders: number;
   maxIterations: number;
   useHeuristics: boolean;
+  /** The longest plan a repair may return, no limit but the one of the validator by default */
+  maxPlanLength?: number;
 }
 
 const DEFAULT_REPAIR_CONFIG: RepairConfig = {
@@ -55,8 +63,12 @@ export class PlanRepairer {
 
   constructor(registry: ActionRegistry, config: Partial<RepairConfig> = {}) {
     this.registry = registry;
-    this.validator = new PlanValidator(registry);
     this.config = { ...DEFAULT_REPAIR_CONFIG, ...config };
+    const { maxPlanLength } = this.config;
+    this.validator = new PlanValidator(
+      registry,
+      maxPlanLength === undefined ? {} : { maxSteps: maxPlanLength }
+    );
   }
 
   repair(plan: Plan): PlanRepairResult {
@@ -74,20 +86,16 @@ export class PlanRepairer {
 
     const suggestions = this.generateSuggestions(plan, validationResult);
 
-    const repairedPlan = this.attemptRepair(plan, validationResult, suggestions);
+    const repair = this.attemptRepair(plan, validationResult, suggestions);
 
-    if (repairedPlan) {
-      const verificationResult = this.validator.validate(repairedPlan);
-
-      if (verificationResult.valid) {
-        return {
-          originalPlan: plan,
-          repairedPlan,
-          suggestions,
-          success: true,
-          explanation: this.generateExplanation(plan, repairedPlan, suggestions),
-        };
-      }
+    if (repair) {
+      return {
+        originalPlan: plan,
+        repairedPlan: repair.plan,
+        suggestions,
+        success: true,
+        explanation: this.generateExplanation(plan, repair.plan, repair.applied),
+      };
     }
 
     return {
@@ -123,7 +131,7 @@ export class PlanRepairer {
           plan,
           error.actionIndex!,
           error.details?.precondition as Precondition,
-          plan.actions[error.actionIndex!]?.parameters ?? {}
+          this.parametersAt(plan, error.actionIndex!)
         );
         suggestions.push(...insertSuggestions);
 
@@ -194,6 +202,12 @@ export class PlanRepairer {
     );
   }
 
+  private parametersAt(plan: Plan, position: number): Record<string, unknown> {
+    const action = plan.actions[position];
+    const schema = action && this.registry.get(action.schemaName);
+    return schema ? effectiveParameters(action, schema) : {};
+  }
+
   private establishingActions(
     state: PlanState,
     condition: Precondition,
@@ -211,7 +225,7 @@ export class PlanRepairer {
       if (!evaluatePrecondition(condition, nextState, parameters)) continue;
 
       const applicable = schema.preconditions.every((pre) =>
-        evaluatePrecondition(pre, state, action.parameters)
+        evaluatePrecondition(pre, state, effectiveParameters(action, schema))
       );
       results.push({ action, applicable });
     }
@@ -352,7 +366,8 @@ export class PlanRepairer {
     plan: Plan,
     validation: PlanValidationResult,
     suggestions: PlanRepairSuggestion[]
-  ): Plan | null {
+  ): { plan: Plan; applied: PlanRepairSuggestion[] } | null {
+    const applied: PlanRepairSuggestion[] = [];
     let currentPlan = plan;
     let currentValidation = validation;
     let currentSuggestions = suggestions;
@@ -409,10 +424,11 @@ export class PlanRepairer {
             if (suggestion.type === 'insert') insertions++;
             if (suggestion.type === 'remove') removals++;
             if (suggestion.type === 'reorder') reorders++;
+            applied.push(suggestion);
           }
 
           if (newValidation.valid) {
-            return newPlan;
+            return { plan: newPlan, applied };
           }
 
           if (improved) {
@@ -428,8 +444,7 @@ export class PlanRepairer {
       if (!mutated) break;
     }
 
-    const finalValidation = this.validator.validate(currentPlan);
-    return finalValidation.valid ? currentPlan : null;
+    return null;
   }
 
   private insertAction(plan: Plan, position: number, action: PlanAction): Plan {
@@ -516,7 +531,7 @@ export class PlanRepairer {
   private generateExplanation(
     original: Plan,
     repaired: Plan,
-    suggestions: PlanRepairSuggestion[]
+    applied: PlanRepairSuggestion[]
   ): string {
     const lines: string[] = [];
     lines.push('Plan successfully repaired.');
@@ -531,11 +546,10 @@ export class PlanRepairer {
       lines.push(`Removed ${originalLen - repairedLen} action(s).`);
     }
 
-    const appliedSuggestions = suggestions.filter((s) => s.confidence >= 0.5);
-    if (appliedSuggestions.length > 0) {
+    if (applied.length > 0) {
       lines.push('');
       lines.push('Applied repairs:');
-      for (const s of appliedSuggestions.slice(0, 5)) {
+      for (const s of applied) {
         lines.push(`  - ${s.reason}`);
       }
     }

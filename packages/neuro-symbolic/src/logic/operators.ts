@@ -66,15 +66,15 @@ export const PREFIX_OPERATORS: ReadonlyMap<string, PrefixOperator> = new Map<
   ['\\', { priority: 200, type: 'fy' }],
 ]);
 
-const SOLO_ATOMS = new Set(['[]', '!', ';', '{}', ',', '|']);
+const SOLO_ATOMS = new Set(['!', ';']);
 const PLAIN_ATOM = /^[a-z][a-zA-Z0-9_]*$/;
 const SYMBOL_ATOM = /^[+\-*/\\^<>=~:.?@#&$]+$/;
 
 export function atomNeedsQuotes(name: string): boolean {
   if (PLAIN_ATOM.test(name)) return false;
-  if (SOLO_ATOMS.has(name) && name !== ',' && name !== '|') return false;
-  if (SYMBOL_ATOM.test(name)) return false;
-  return true;
+  if (SOLO_ATOMS.has(name)) return false;
+  const readsAsSomethingElse = name === '.' || name.startsWith('/*');
+  return readsAsSomethingElse || !SYMBOL_ATOM.test(name);
 }
 
 export function escapeQuoted(value: string, quote: '"' | "'"): string {

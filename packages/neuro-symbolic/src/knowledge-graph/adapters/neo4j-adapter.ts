@@ -76,17 +76,22 @@ export class Neo4jGraphAdapter implements GraphAdapter {
 
       this.driver = driver.driver(
         this.config.uri,
-        driver.auth.basic(this.config.username, this.config.password)
+        driver.auth.basic(this.config.username, this.config.password),
+        { disableLosslessIntegers: true }
       ) as Neo4jDriver;
 
       const session = this.driver.session({ database: this.database });
-      await session.run('RETURN 1');
-      await session.close();
+      try {
+        await session.run('RETURN 1');
+      } finally {
+        await session.close();
+      }
 
       await this.initConstraints();
 
       return { success: true, data: undefined };
     } catch (error) {
+      await this.disconnect().catch(() => undefined);
       return {
         success: false,
         error: `Neo4j connection failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -124,8 +129,9 @@ export class Neo4jGraphAdapter implements GraphAdapter {
 
   async disconnect(): Promise<MemoryResult<void>> {
     if (this.driver) {
-      await this.driver.close();
+      const { driver } = this;
       this.driver = null;
+      await driver.close();
     }
     return { success: true, data: undefined };
   }
@@ -347,7 +353,7 @@ export class Neo4jGraphAdapter implements GraphAdapter {
         whereClauses.push(
           '(n.name =~ $namePattern OR any(a IN n.aliases WHERE a =~ $namePattern))'
         );
-        params.namePattern = `(?i)${query.namePattern}`;
+        params.namePattern = `(?i)[\\s\\S]*(?:${query.namePattern})[\\s\\S]*`;
       }
 
       let cypher = `MATCH (n:GraphNode) WHERE ${whereClauses.join(' AND ')} RETURN n`;
@@ -974,6 +980,16 @@ export class Neo4jGraphAdapter implements GraphAdapter {
       await session.executeWrite(async (tx) => {
         for (const sourceId of mergeIds) {
           await tx.run(
+            `MATCH (s:GraphNode {id: $sourceId})-[r:RELATION]->(s)
+             MATCH (target:GraphNode {id: $targetId})
+             CREATE (target)-[r2:RELATION]->(target)
+             SET r2 = properties(r)
+             SET r2.id = randomUUID(), r2.createdAt = datetime()
+             DELETE r`,
+            { sourceId, targetId: targetNodeId }
+          );
+
+          await tx.run(
             `MATCH (s:GraphNode {id: $sourceId})-[r:RELATION]->(t:GraphNode)
              WHERE t.id <> $targetId
              MATCH (target:GraphNode {id: $targetId})
@@ -1065,8 +1081,7 @@ export class Neo4jGraphAdapter implements GraphAdapter {
       let nodeCount = 0;
       for (const record of nodeResult.records) {
         const type = record.get('type') as EntityType;
-        const rawCount = record.get('count');
-        const count = typeof rawCount === 'number' ? rawCount : (rawCount as { low: number }).low;
+        const count = record.get('count') as number;
         if (type in nodesByType) {
           nodesByType[type] = count;
         }
@@ -1082,8 +1097,7 @@ export class Neo4jGraphAdapter implements GraphAdapter {
       let edgeCount = 0;
       for (const record of edgeResult.records) {
         const type = record.get('type') as RelationType;
-        const rawCount = record.get('count');
-        const count = typeof rawCount === 'number' ? rawCount : (rawCount as { low: number }).low;
+        const count = record.get('count') as number;
         if (type in edgesByType) {
           edgesByType[type] = count;
         }

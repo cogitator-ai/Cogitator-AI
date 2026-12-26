@@ -3,7 +3,7 @@ import type { ToolContext } from '@cogitator-ai/types';
 import { MemoryGraphAdapter } from '../knowledge-graph';
 import { createNeuroSymbolic } from '../orchestrator';
 import { createNeuroSymbolicTools } from '../tools';
-import { unwrap } from './graph-fixture';
+import { newEdge, unwrap } from './graph-fixture';
 
 const as = (agentId = 'caller'): ToolContext => ({
   agentId,
@@ -46,8 +46,19 @@ describe('logic tools', () => {
     await tools.loadProgram.execute({ program: 'new(2).', clearExisting: true }, as());
     expect(tools.instance.getKnowledgeBase().getPredicates()).toEqual(['new/1']);
     expect(await tools.queryLogic.execute({ query: 'old(1)' }, as())).toMatchObject({
-      success: false,
+      success: true,
+      solutionCount: 0,
       solutions: [],
+      formatted: 'false.',
+    });
+  });
+
+  it('say when a search was cut off', async () => {
+    const tools = createNeuroSymbolicTools();
+    await tools.loadProgram.execute({ program: 'n(0). n(X) :- n(Y), X is Y + 1.' }, as());
+    expect(await tools.queryLogic.execute({ query: 'findall(X, n(X), L)' }, as())).toMatchObject({
+      success: true,
+      note: expect.stringMatching(/may be incomplete/),
     });
   });
 
@@ -432,7 +443,18 @@ describe('graph tools', () => {
       ],
     });
     expect(await query({ nodeTypes: ['event'] })).toMatchObject({ count: 0 });
+    expect(await query({ nodeTypes: [] })).toMatchObject({ count: 3 });
     expect(await query({ limit: 2 })).toMatchObject({ count: 2 });
+  });
+
+  it('do not name a neighbor that belongs to another agent', async () => {
+    const { adapter, add, query } = graphTools();
+    const mine = (await add('Alice', 'one')) as { nodeId: string };
+    const foreign = (await add('Spy', 'two')) as { nodeId: string };
+    unwrap(await adapter.addEdge(newEdge(mine.nodeId, foreign.nodeId, { agentId: 'one' })));
+    expect(await query({ includeEdges: true }, 'one')).toMatchObject({
+      nodes: [{ name: 'Alice', edges: [] }],
+    });
   });
 
   it('keep the graphs of two agents apart, by name and by id', async () => {

@@ -15,6 +15,7 @@ import {
   ActionRegistry,
   evaluatePrecondition,
   applyAction,
+  effectiveParameters,
   preconditionToString,
 } from './action-schema';
 
@@ -245,8 +246,10 @@ export class PlanValidator {
   ): PlanValidationError[] {
     const errors: PlanValidationError[] = [];
 
+    const parameters = effectiveParameters(action, schema);
+
     for (const precondition of schema.preconditions) {
-      if (!evaluatePrecondition(precondition, state, action.parameters)) {
+      if (!evaluatePrecondition(precondition, state, parameters)) {
         errors.push({
           type: 'precondition_violated',
           actionIndex,
@@ -311,7 +314,7 @@ export class PlanValidator {
       const schema = this.registry.get(action.schemaName);
       if (!schema) return null;
       return {
-        ...collectEffectVariables(schema.effects, action.parameters),
+        ...collectEffectVariables(schema.effects, effectiveParameters(action, schema)),
         reads: unique(
           schema.preconditions.flatMap((pre) => collectPreconditionVariables(pre, new Set()))
         ),
@@ -500,8 +503,9 @@ export function simulatePlan(
       return { success: false, finalState: currentState, stateTrace };
     }
 
+    const parameters = effectiveParameters(action, schema);
     const preOk = schema.preconditions.every((pre) =>
-      evaluatePrecondition(pre, currentState, action.parameters)
+      evaluatePrecondition(pre, currentState, parameters)
     );
 
     if (!preOk) {
