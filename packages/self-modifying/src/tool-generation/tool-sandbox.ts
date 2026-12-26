@@ -15,10 +15,24 @@ export const DEFAULT_SANDBOX_CONFIG: ToolSandboxConfig = {
  */
 const WORKER_STARTUP_TIMEOUT_MS = 10_000;
 
+/** How often a running worker is asked how much memory its typed arrays take. */
+const MEMORY_POLL_MS = 50;
+
+/**
+ * Any `import` at all. In a vm context `import()` fails with an error that belongs to the host,
+ * the one object that would lead a tool out of the sandbox, and comments between the word and the
+ * bracket hide the call from a stricter pattern. The keyword itself cannot be spelled another way.
+ */
+export const IMPORT_KEYWORD = /\bimport\b/;
+
 const WORKER_SOURCE = String.raw`
 const { parentPort, workerData } = require('node:worker_threads');
 const vm = require('node:vm');
-const { code, paramsJson, timeout } = workerData;
+const { code, paramsJson, timeout, maxMemory } = workerData;
+
+for (const fn of [function () {}, async function () {}, function* () {}, async function* () {}]) {
+  Object.defineProperty(Object.getPrototypeOf(fn), 'constructor', { value: undefined, writable: false, configurable: false });
+}
 
 const BOOTSTRAP = [
   '(function () {',
@@ -119,7 +133,9 @@ if (started) setImmediate(() => {
   const payload = asString(readState(context, '__sandboxState.payload'));
   const logs = readLogs(context);
 
-  if (status === 'fulfilled') {
+  if (process.memoryUsage().arrayBuffers > maxMemory) {
+    parentPort.postMessage({ success: false, thrown: false, outOfMemory: true, logs });
+  } else if (status === 'fulfilled') {
     let result;
     if (readState(context, '__sandboxState.hasValue') === true) {
       try {
@@ -150,6 +166,7 @@ interface WorkerMessage {
   result?: unknown;
   error?: string;
   thrown?: boolean;
+  outOfMemory?: boolean;
   logs?: string[];
 }
 
@@ -266,7 +283,7 @@ export class ToolSandbox {
       { pattern: /\beval\s*\(/, label: 'eval()' },
       { pattern: /\bnew\s+Function\s*\(/, label: 'new Function()' },
       { pattern: /\bFunction\s*\.\s*prototype/, label: 'Function.prototype' },
-      { pattern: /\bimport\s*\(/, label: 'dynamic import()' },
+      { pattern: IMPORT_KEYWORD, label: 'dynamic import()' },
       { pattern: /\brequire\s*\(/, label: 'require()' },
       { pattern: /\bprocess\s*[[.]/, label: 'process access' },
       { pattern: /\bglobal\s*[[.]/, label: 'global access' },
@@ -339,13 +356,17 @@ export class ToolSandbox {
     startTime: number
   ): Promise<SandboxRun> {
     return new Promise<SandboxRun>((resolve) => {
+      const outOfMemory = () =>
+        failure(`Execution exceeded memory limit (${this.config.maxMemory} bytes)`, startTime);
       let settled = false;
       let worker: Worker | undefined;
+      let memoryPoll: ReturnType<typeof setInterval> | undefined;
 
       const settle = (result: ToolSandboxResult, thrownByTool = false) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearInterval(memoryPoll);
         if (worker) void worker.terminate();
         resolve({ result, thrownByTool });
       };
@@ -362,7 +383,12 @@ export class ToolSandbox {
         worker = new Worker(WORKER_SOURCE, {
           eval: true,
           env: {},
-          workerData: { code, paramsJson, timeout: this.config.maxExecutionTime },
+          workerData: {
+            code,
+            paramsJson,
+            timeout: this.config.maxExecutionTime,
+            maxMemory: this.config.maxMemory,
+          },
           resourceLimits: {
             maxOldGenerationSizeMb: maxMemoryMb,
             maxYoungGenerationSizeMb: Math.max(2, Math.ceil(maxMemoryMb / 4)),
@@ -386,6 +412,7 @@ export class ToolSandbox {
             failure(`Execution timeout: exceeded ${this.config.maxExecutionTime}ms`, startTime)
           );
         }, this.config.maxExecutionTime);
+        memoryPoll = this.watchArrayMemory(worker, () => settle(outOfMemory()));
       });
 
       worker.on('message', (msg: WorkerMessage) => {
@@ -399,32 +426,51 @@ export class ToolSandbox {
             logs,
           });
         } else {
-          settle({ ...failure(msg.error ?? 'Tool execution failed', startTime), logs }, msg.thrown);
+          const failed = msg.outOfMemory
+            ? outOfMemory()
+            : failure(msg.error ?? 'Tool execution failed', startTime);
+          settle({ ...failed, logs }, msg.thrown);
         }
       });
 
       worker.on('error', (error: Error & { code?: string }) => {
         settle(
-          failure(
-            error.code === 'ERR_WORKER_OUT_OF_MEMORY'
-              ? `Execution exceeded memory limit (${this.config.maxMemory} bytes)`
-              : `Sandbox worker error: ${error.message}`,
-            startTime
-          )
+          error.code === 'ERR_WORKER_OUT_OF_MEMORY'
+            ? outOfMemory()
+            : failure(`Sandbox worker error: ${error.message}`, startTime)
         );
       });
 
       worker.on('exit', (exitCode: number) => {
         settle(
-          failure(
-            exitCode === 134 || exitCode === 137
-              ? `Execution exceeded memory limit (${this.config.maxMemory} bytes)`
-              : `Sandbox worker exited with code ${exitCode} before reporting a result`,
-            startTime
-          )
+          exitCode === 134 || exitCode === 137
+            ? outOfMemory()
+            : failure(
+                `Sandbox worker exited with code ${exitCode} before reporting a result`,
+                startTime
+              )
         );
       });
     });
+  }
+
+  /**
+   * Typed arrays live outside the heap `resourceLimits` bounds. The worker checks them when the
+   * tool is done, this ends one that takes too much while it still runs, where Node can tell.
+   */
+  private watchArrayMemory(
+    worker: Worker | undefined,
+    exceeded: () => void
+  ): ReturnType<typeof setInterval> | undefined {
+    if (typeof worker?.getHeapStatistics !== 'function') return undefined;
+    return setInterval(() => {
+      worker.getHeapStatistics().then(
+        ({ external_memory: used }) => {
+          if (used > this.config.maxMemory) exceeded();
+        },
+        () => undefined
+      );
+    }, MEMORY_POLL_MS);
   }
 
   private async executeUnsandboxed(

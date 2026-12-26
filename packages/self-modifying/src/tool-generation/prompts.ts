@@ -232,7 +232,7 @@ export function parseGapAnalysisResponse(response: string): {
   try {
     const parsed = JSON.parse(json);
     return {
-      hasGap: Boolean(parsed.hasGap),
+      hasGap: isTrue(parsed.hasGap),
       gaps: Array.isArray(parsed.gaps)
         ? parsed.gaps.map((g: Record<string, unknown>, idx: number) => ({
             id: String(g.id || `gap_${idx}`),
@@ -251,7 +251,7 @@ export function parseGapAnalysisResponse(response: string): {
             reasoning: String(g.reasoning || ''),
           }))
         : [],
-      canProceed: Boolean(parsed.canProceed),
+      canProceed: isTrue(parsed.canProceed),
       alternativeApproach: parsed.alternativeApproach
         ? String(parsed.alternativeApproach)
         : undefined,
@@ -273,22 +273,8 @@ export function parseToolGenerationResponse(response: string): GeneratedTool | n
   }
 
   const fnHeader = /(?:async\s+)?function\s+execute\s*\([^()]*\)\s*\{/.exec(response);
-  const lastBrace = response.lastIndexOf('}');
-  if (fnHeader && lastBrace >= fnHeader.index + fnHeader[0].length) {
-    let impl = response.slice(fnHeader.index, lastBrace + 1);
-    let braceDepth = 0;
-    let endIdx = impl.length;
-    const firstBrace = impl.indexOf('{');
-    for (let i = firstBrace; i < impl.length; i++) {
-      if (impl[i] === '{') braceDepth++;
-      if (impl[i] === '}') braceDepth--;
-      if (braceDepth === 0) {
-        endIdx = i + 1;
-        break;
-      }
-    }
-    impl = impl.slice(0, endIdx);
-
+  const impl = fnHeader && functionAt(response, fnHeader.index, fnHeader[0].length);
+  if (impl) {
     const nameRegex = /["']?name["']?\s*[:=]\s*["']([^"']+)["']/;
     const nameMatch = nameRegex.exec(response);
     return buildToolFromParsed({
@@ -300,6 +286,26 @@ export function parseToolGenerationResponse(response: string): GeneratedTool | n
   }
 
   return null;
+}
+
+/** Models write a yes or no as a boolean or as the word for it, `"false"` is not a yes */
+function isTrue(value: unknown): boolean {
+  return typeof value === 'string' ? value.trim().toLowerCase() === 'true' : Boolean(value);
+}
+
+/**
+ * The function that starts at `start`: up to the first closing brace that makes it compile, since
+ * a brace may also be part of a string or a regular expression. Code that never compiles is
+ * returned up to the last brace, for the validator to say what is wrong with it.
+ */
+function functionAt(text: string, start: number, headerLength: number): string | null {
+  const bodyStart = start + headerLength;
+  for (let end = text.indexOf('}', bodyStart); end !== -1; end = text.indexOf('}', end + 1)) {
+    const candidate = text.slice(start, end + 1);
+    if (compiles(candidate)) return candidate;
+  }
+  const last = text.lastIndexOf('}');
+  return last >= bodyStart ? text.slice(start, last + 1) : null;
 }
 
 function normalizeParameters(value: unknown): Record<string, unknown> {
@@ -400,9 +406,12 @@ export function parseValidationResponse(response: string): ToolReview | null {
 
   try {
     const parsed = JSON.parse(json);
+    const recommendation = String(parsed.recommendation ?? '')
+      .trim()
+      .toLowerCase();
 
     return {
-      isValid: Boolean(parsed.isValid),
+      isValid: isTrue(parsed.isValid),
       securityIssues: Array.isArray(parsed.securityIssues) ? parsed.securityIssues.map(String) : [],
       logicIssues: Array.isArray(parsed.logicIssues) ? parsed.logicIssues.map(String) : [],
       edgeCases: Array.isArray(parsed.edgeCases) ? parsed.edgeCases.map(String) : [],
@@ -411,13 +420,13 @@ export function parseValidationResponse(response: string): ToolReview | null {
         ? parsed.testResults.map((tr: Record<string, unknown>) => ({
             input: tr.input,
             output: tr.output,
-            passed: Boolean(tr.wouldPass ?? tr.passed),
+            passed: isTrue(tr.wouldPass ?? tr.passed),
             error: tr.error ? String(tr.error) : undefined,
           }))
         : [],
       overallScore: typeof parsed.overallScore === 'number' ? parsed.overallScore : 0,
-      ...(RECOMMENDATIONS.has(parsed.recommendation) && {
-        recommendation: parsed.recommendation as ToolReview['recommendation'],
+      ...(RECOMMENDATIONS.has(recommendation) && {
+        recommendation: recommendation as ToolReview['recommendation'],
       }),
     };
   } catch {

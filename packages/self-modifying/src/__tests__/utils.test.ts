@@ -7,6 +7,7 @@ describe('extractJson', () => {
   it.each([
     ['prose around it', 'Result: {"a": {"b": 1}} and {"c": 2}.', '{"a": {"b": 1}}'],
     ['braces in strings', '{"text": "a } b { \\" }"} }', '{"text": "a } b { \\" }"}'],
+    ['a bracket in the prose', 'Result [draft], see [1]: {"a": 1} [end', '{"a": 1}'],
     ['a list', 'List: [1, [2], {"a": 3}] end', '[1, [2], {"a": 3}]'],
     ['a list inside an object', '{"items": [1]}', '{"items": [1]}'],
     ['a fence', 'Tool {x}:\n```json\n{"a": 1}\n``` bye', '{"a": 1}'],

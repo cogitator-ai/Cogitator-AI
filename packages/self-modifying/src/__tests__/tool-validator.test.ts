@@ -24,6 +24,7 @@ describe('static checks', () => {
     ['no_eval', 'return eval ("1")'],
     ['no_eval', 'return new Function("return 1")()'],
     ['no_dynamic_import', 'return import("node:fs")'],
+    ['no_dynamic_import', 'return import/**/("node:fs")'],
     ['no_dynamic_import', 'return require("x")'],
     ['no_global_access', 'return process.env'],
     ['no_global_access', 'return global.x'],
@@ -333,6 +334,34 @@ describe('the review of a model', () => {
     }
   );
 
+  it.each([
+    ['Reject', { isValid: true, recommendation: ' Reject' }, false],
+    ['the word false', { isValid: 'false' }, false],
+    ['the word true', { isValid: 'True', recommendation: 'Approve' }, true],
+  ])('is understood when it says %s', async (_what, answer, isValid) => {
+    expect((await review(answer)).isValid).toBe(isValid);
+  });
+
+  it.each([
+    ['cannot be read', () => 'I would reject this tool.', /no verdict that can be read/],
+    [
+      'fails',
+      () => {
+        throw new Error('503');
+      },
+      /review failed: 503/,
+    ],
+  ])('approves nothing when it %s', async (_what, reply, reason) => {
+    const validator = new ToolValidator({
+      llm: backend(reply),
+      model: 'reviewer',
+      config: { ...toolConfig, requireLLMValidation: true },
+    });
+    const result = await validator.validate(lengthTool());
+    expect(result.isValid).toBe(false);
+    expect(result.logicIssues).toEqual([expect.stringMatching(reason)]);
+  });
+
   it('does not outweigh a failed trial run', async () => {
     const result = await review({ isValid: true, recommendation: 'approve' }, [
       { input: { text: 'abc' }, expectedOutput: 4 },
@@ -349,6 +378,7 @@ describe('the review of a model', () => {
         { input: { n: 1 }, shouldThrow: true },
         { input: { n: 2 }, allowThrow: true },
         { input: { text: '' } },
+        { input: { text: '-' }, expectedOutput: 0 },
       ],
       900
     );
@@ -361,6 +391,7 @@ describe('the review of a model', () => {
       '3. Input: {"n":2} - Expected: Should either return a result or throw'
     );
     expect(prompt).toContain('4. Input: {"text":""} - Expected: Should execute successfully');
+    expect(prompt).toContain('5. Input: {"text":"-"} - Expected: Should return 0');
   });
 
   it('is not asked for when the configuration does not require it', async () => {
