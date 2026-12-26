@@ -169,15 +169,37 @@ export function plainCommands(line: string): string[][] | undefined {
   return commands.length > 0 ? commands : undefined;
 }
 
-/** A `git clone` (and kin) whose path argument is absolute, under `~`, or climbs out with `..` */
+/** Options of `git` itself with a value of their own, which comes before the subcommand */
+const GIT_VALUE_OPTIONS = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--exec-path',
+  '--config-env',
+  '--super-prefix',
+  '--attr-source',
+]);
+
+/**
+ * A `git clone` (and kin) that names a path that is absolute, under `~`, or climbs out with `..`,
+ * as its argument or as the directory git itself is told to work in (`git -C /tmp clone`)
+ */
 function writesTreeOutside(command: readonly string[]): boolean {
   if (command[0] !== 'git') return false;
-  const args = command.slice(1).filter((word) => !word.startsWith('-'));
+  const paths: string[] = [];
+  let at = 1;
+  for (; at < command.length && command[at].startsWith('-'); at++) {
+    if (GIT_VALUE_OPTIONS.has(command[at])) paths.push(command[++at] ?? '');
+    else if (command[at].includes('=')) paths.push(command[at].slice(command[at].indexOf('=') + 1));
+  }
+  const args = command.slice(at).filter((word) => !word.startsWith('-'));
   const writer = GIT_TREE_WRITERS.find((sub) => sub.every((part, i) => args[i] === part));
   if (!writer) return false;
-  return args
-    .slice(writer.length)
-    .some((word) => word.startsWith('/') || word.startsWith('~') || word.split('/').includes('..'));
+  return [...paths, ...args.slice(writer.length)].some(
+    (word) => word.startsWith('/') || word.startsWith('~') || word.split('/').includes('..')
+  );
 }
 
 /** Whether `text` matches `pattern`, where `*` stands for any text and the rest is literal */
@@ -199,13 +221,24 @@ export function wildcardMatch(text: string, pattern: string): boolean {
   return true;
 }
 
+/** Stands for a space inside a word, a character no command line can hold */
+const SEALED_SPACE = '\0';
+
+/** A word with its own spaces told apart from those between words */
+const sealed = (word: string) => word.replace(/\s/g, SEALED_SPACE);
+
 /**
- * Whether a command (its words joined by spaces) matches a pattern of `excludedCommands`, read
- * as the content of a `Bash(...)` rule: `*` is any text, a trailing ` *` (or `:*`) also matches
- * the command alone, a pattern without a wildcard matches exactly
+ * Whether a command, as its words, matches a pattern of `excludedCommands`, read as the content
+ * of a `Bash(...)` rule: `*` is any text, a trailing ` *` (or `:*`) also matches the command
+ * alone, a pattern without a wildcard matches exactly. A space inside a word is no space between
+ * words, so `"docker x/evil"` is no `docker *`
  */
-export function matchesCommandPattern(command: string, pattern: string): boolean {
-  let spec = pattern.trim().replace(/["']/g, '');
+export function matchesCommandPattern(words: readonly string[], pattern: string): boolean {
+  const command = words.map(sealed).join(' ');
+  let spec = pattern
+    .trim()
+    .replace(/'[^']*'|"[^"]*"/g, sealed)
+    .replace(/["']/g, '');
   if (spec.endsWith(':*')) spec = `${spec.slice(0, -2)} *`;
   spec = spec.replace(/\s+/g, ' ');
   if (spec === '*' || spec === '') return true;
@@ -220,6 +253,6 @@ export function isExcludedCommand(line: string, patterns: readonly string[]): bo
   const commands = plainCommands(line);
   if (!commands) return false;
   return commands.every((words) =>
-    patterns.some((pattern) => matchesCommandPattern(words.join(' '), pattern))
+    patterns.some((pattern) => matchesCommandPattern(words, pattern))
   );
 }

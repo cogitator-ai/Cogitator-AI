@@ -47,6 +47,8 @@ import {
   isReadOnlyCommand,
   isSafeVariable,
   matchesCommandPattern,
+  sealQuotedSpaces,
+  sealWord,
   parseCommandLine,
   type ParsedCommandLine,
   type ShellCommand,
@@ -687,8 +689,12 @@ async function allowingRule(
     let first: CompiledRule | undefined;
     for (const command of call.line.commands) {
       if (isMove(command)) continue;
+      const text = command.argv.map(sealWord).join(' ');
       const rule = specific.find((candidate) =>
-        matchesCommandPattern(command.text, commandSpecifier(candidate.parsed.specifier ?? ''))
+        matchesCommandPattern(
+          text,
+          commandSpecifier(sealQuotedSpaces(candidate.parsed.specifier ?? ''))
+        )
       );
       if (!rule) return undefined;
       first ??= rule;

@@ -253,6 +253,8 @@ describe('DockerSandboxExecutor', () => {
       [{ cpus: 0 }, 'CPU limit must be a positive number: 0'],
       [{ cpus: -1 }, 'CPU limit must be a positive number: -1'],
       [{ cpus: Number.NaN }, 'CPU limit must be a positive number: NaN'],
+      [{ pidsLimit: 0 }, 'PID limit must be a positive integer: 0'],
+      [{ pidsLimit: -1 }, 'PID limit must be a positive integer: -1'],
     ])('refuses the limit %o instead of running without one', async (resources, error) => {
       expect(await executor.execute({ command: ['run'] }, { ...config, resources })).toEqual({
         success: false,

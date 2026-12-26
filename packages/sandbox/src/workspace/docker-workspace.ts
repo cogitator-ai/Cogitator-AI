@@ -33,7 +33,7 @@ import type { Docker, DockerContainer, DockerExec, DockerStream } from '../docke
 import { DockerStreamDemuxer } from '../executors/docker';
 import { createSandboxContainer } from '../pool/container-pool';
 import { dockerConnectionCandidates } from '../utils/docker-connection';
-import { parseMemory } from '../utils/parse-resources';
+import { parseLimits } from '../utils/parse-resources';
 import {
   aborted,
   ioError,
@@ -616,18 +616,17 @@ export class DockerWorkspace implements Workspace {
   }
 
   private async launch(): Promise<DockerContainer> {
+    const resources = { ...DEFAULT_RESOURCES, ...this.options.resources };
+    const limits = parseLimits(resources);
     await this.host.start();
     const docker = await connect(this.options.docker);
     await removeOrphans(docker, this.host.root);
-    const resources = { ...DEFAULT_RESOURCES, ...this.options.resources };
     const container = await createSandboxContainer(
       docker,
       this.options.image ?? DEFAULT_IMAGE,
       {
-        memory: parseMemory(resources.memory),
-        cpus: resources.cpus,
+        ...limits,
         cpuShares: resources.cpuShares,
-        pidsLimit: resources.pidsLimit,
         networkMode: this.options.network?.mode ?? 'none',
         dns: this.options.network?.dns,
         mounts: [{ source: this.host.root, target: this.workdir }, ...(this.options.mounts ?? [])],
