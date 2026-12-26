@@ -1,3 +1,4 @@
+import { setFlagsFromString } from 'node:v8';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ToolSandbox, deepEqual } from '../tool-generation';
 import { generated } from './fixtures';
@@ -157,7 +158,11 @@ describe('limits of the sandbox', () => {
     });
   });
 
-  it('ends a tool that fills the memory', async () => {
+  it.each([
+    ['without a limit for the process', 0],
+    ['with a larger limit for the process', 4096],
+  ])('ends a tool that fills the memory %s', async (_what, megabytes) => {
+    setFlagsFromString(`--max-old-space-size=${megabytes}`);
     const small = new ToolSandbox({ maxExecutionTime: 10_000, maxMemory: 8 * 1024 * 1024 });
     const hungry = generated(
       'async function execute() { const all = []; while (true) all.push({ n: all.length }); }'
@@ -173,7 +178,7 @@ describe('limits of the sandbox', () => {
   ])('counts typed arrays as memory of a tool that %s', async (_when, then) => {
     const small = new ToolSandbox({ maxExecutionTime: 10_000, maxMemory: 8 * 1024 * 1024 });
     const hungry = generated(`async function execute() {
-      const all = [];
+      all = [];
       for (let i = 0; i < 4; i++) all.push(new Uint8Array(10 * 1024 * 1024).fill(1));
       ${then}
     }`);
