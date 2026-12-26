@@ -551,9 +551,9 @@ describe('TelegramChannel', () => {
             shown.set(message_id, text);
           }
         );
-        raw('deleteMessage').mockImplementation(
-          async ({ message_id }: { message_id: number }) => void shown.delete(message_id)
-        );
+        raw('deleteMessage').mockImplementation(async ({ message_id }: { message_id: number }) => {
+          if (!shown.delete(message_id)) throw apiError(400, 'message to delete not found');
+        });
         return { channel, raw, shown: () => [...shown.values()] };
       }
 
@@ -582,6 +582,19 @@ describe('TelegramChannel', () => {
         expect(shown()).toEqual(['short']);
 
         await channel.editText('100', id, words(1500));
+        await channel.deleteMessage('100', id);
+        expect(shown()).toEqual([]);
+      });
+
+      it.each([1, 2, 4])('deletes what is left when delete call %i failed before', async (nth) => {
+        const { channel, raw, shown } = await longMessages();
+        const id = await channel.sendText('100', words(1500), { format: 'markdown' });
+        expect(shown()).toHaveLength(4);
+        const call = raw('deleteMessage').getMockImplementation() as (args: object) => unknown;
+        for (let i = 1; i < nth; i++) raw('deleteMessage').mockImplementationOnce(call);
+        raw('deleteMessage').mockRejectedValueOnce(apiError(429, 'Too Many Requests'));
+
+        await expect(channel.deleteMessage('100', id)).rejects.toThrow('Too Many Requests');
         await channel.deleteMessage('100', id);
         expect(shown()).toEqual([]);
       });

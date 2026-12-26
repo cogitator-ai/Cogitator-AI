@@ -213,8 +213,13 @@ export class StreamBuffer {
     }
   }
 
+  /** Whether the full text of the segment is in line already, so a part of it must not follow. */
+  private outdated(segment: Segment): boolean {
+    return this.stopped || segment !== this.segment;
+  }
+
   private async sendUpdate(segment: Segment, text: string): Promise<void> {
-    if (this.stopped && segment === this.segment) return;
+    if (this.outdated(segment)) return;
 
     if (this.draftActive) {
       try {
@@ -232,6 +237,7 @@ export class StreamBuffer {
 
     try {
       await this.deliver();
+      if (this.outdated(segment)) return;
       if (!segment.messageId) await this.sendNew(segment, text);
       else await this.edit(segment, segment.messageId, text);
     } catch {}
