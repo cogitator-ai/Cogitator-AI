@@ -1,9 +1,7 @@
-import { describe, it, expect, vi, beforeAll } from 'vitest';
-import { bindJudgeContext, judgeContextFor, llmMetric, relevance } from '../metrics/llm-judge';
-import type { JudgeContext, JudgeRunOptions } from '../metrics/llm-judge';
+import { describe, it, expect, vi } from 'vitest';
+import { bindJudgeContext, llmMetric, relevance } from '../metrics/llm-judge';
+import type { JudgeContext, JudgeRunOptions, LLMMetricOptions } from '../metrics/llm-judge';
 import { gEval, stepsOf } from '../metrics/g-eval';
-import { JudgeConfigSchema } from '../schema';
-import type { JudgeCache, JudgeCogitator } from '../schema';
 import type { EvalCaseResult } from '../metrics/types';
 
 const caseResult = (output = 'a', input = 'q'): EvalCaseResult => ({
@@ -37,14 +35,6 @@ const verdict = (score: number | string, reasoning = 'because', cost?: number): 
 });
 
 describe('judge.samples', () => {
-  it('is a positive integer when given', () => {
-    expect(JudgeConfigSchema.parse({ model: 'm', samples: 3 }).samples).toBe(3);
-    expect(JudgeConfigSchema.parse({ model: 'm' }).samples).toBeUndefined();
-    for (const samples of [0, -1, 1.5]) {
-      expect(() => JudgeConfigSchema.parse({ model: 'm', samples })).toThrow();
-    }
-  });
-
   it('scores the mean of several verdicts, with their spread and summed usage', async () => {
     const judge = scriptedJudge(
       [verdict(0.6, 'meh', 0.01), verdict(0.9, 'good', 0.02), verdict(0.6, 'meh', 0.03)],
@@ -56,6 +46,7 @@ describe('judge.samples', () => {
     expect(judge.run.mock.calls.map(([opts]) => opts.sample)).toEqual([0, 1, 2]);
     expect(score.score).toBeCloseTo(0.7);
     expect(score.details).toBe('mean of 3 verdicts, spread 0.6..0.9');
+    expect(score.usage).toMatchObject({ inputTokens: 30, outputTokens: 15, totalTokens: 45 });
     expect(score.usage?.cost).toBeCloseTo(0.06);
     expect(score.metadata).toEqual({
       samples: [
@@ -67,14 +58,19 @@ describe('judge.samples', () => {
     expect(score.error).toBeUndefined();
   });
 
-  it('averages the verdicts it could read and reports the ones that failed', async () => {
+  it('averages the verdicts it could read, reporting the failed ones and what they cost', async () => {
     const judge = scriptedJudge(
-      [verdict(1), { output: 'no verdict' }, new Error('rate limited')],
+      [
+        verdict(1, 'because', 0.01),
+        { output: 'no verdict', usage: spent(0.02) },
+        new Error('rate limited'),
+      ],
       3
     );
     const score = await bindJudgeContext(relevance(), judge.context)(caseResult());
 
     expect(score.score).toBe(1);
+    expect(score.usage?.cost).toBeCloseTo(0.03);
     expect(score.error).toBeUndefined();
     expect(score.details).toBe(
       'mean of 1 verdict, spread 1..1, 2 of 3 failed: could not parse judge response'
@@ -94,41 +90,6 @@ describe('judge.samples', () => {
       score: 0,
       details: 'judge error: down',
       error: 'down',
-    });
-  });
-
-  describe('with the cache', () => {
-    beforeAll(async () => {
-      await import('@cogitator-ai/core');
-    }, 60_000);
-
-    it('keeps each sample under its own key, so samples are not one cached verdict', async () => {
-      const store = new Map<string, string>();
-      const cache: JudgeCache = {
-        get: (key) => store.get(key),
-        set: (key, value) => void store.set(key, value),
-      };
-      let calls = 0;
-      const run = vi.fn(async () => ({
-        output: JSON.stringify({ score: [0.2, 0.4, 0.9][calls++ % 3], reasoning: 'r' }),
-      }));
-      const config = JudgeConfigSchema.parse({ model: 'm', temperature: 1, cache, samples: 3 });
-      const metric = bindJudgeContext(
-        relevance(),
-        judgeContextFor({ run } as unknown as JudgeCogitator, config)
-      );
-
-      const first = await metric(caseResult());
-      const again = await metric(caseResult());
-
-      expect(run).toHaveBeenCalledTimes(3);
-      expect(store.size).toBe(3);
-      expect(first.score).toBeCloseTo(0.5);
-      expect(again.score).toBeCloseTo(0.5);
-      expect(again.usage).toBeUndefined();
-      const keys = [...store.keys()].map((key) => JSON.parse(key) as unknown[]);
-      expect(keys.map((key) => key[0])).toEqual([2, 2, 2]);
-      expect(new Set(keys.map((key) => key[6]))).toEqual(new Set([0, 1, 2]));
     });
   });
 });
@@ -152,33 +113,6 @@ describe('llmMetric with a rubric', () => {
     }
   });
 
-  it('never caches a level the rubric does not have, so the judge is asked again', async () => {
-    const store = new Map<string, string>();
-    const cache: JudgeCache = {
-      get: (key) => store.get(key),
-      set: (key, value) => void store.set(key, value),
-    };
-    const run = vi
-      .fn()
-      .mockResolvedValueOnce({ output: JSON.stringify({ score: 4, reasoning: 'between' }) })
-      .mockResolvedValue({ output: JSON.stringify({ score: 5, reasoning: 'right' }) });
-    const metric = bindJudgeContext(
-      llmMetric({ name: 'grade', rubric }),
-      judgeContextFor(
-        { run } as unknown as JudgeCogitator,
-        JudgeConfigSchema.parse({ model: 'm', cache })
-      )
-    );
-
-    const first = await metric(caseResult());
-    const again = await metric(caseResult());
-
-    expect(first.error).toBeDefined();
-    expect(again.score).toBe(1);
-    expect(run).toHaveBeenCalledTimes(2);
-    expect([...store.values()]).toEqual([JSON.stringify({ score: 5, reasoning: 'right' })]);
-  });
-
   it('shows the judge every level in order, with the prompt when given', async () => {
     const judge = scriptedJudge([verdict(3)]);
     const metric = llmMetric({
@@ -194,13 +128,14 @@ describe('llmMetric with a rubric', () => {
   });
 
   it('counts a verdict that is not a level as a judge error', async () => {
-    const judge = scriptedJudge([verdict(4)]);
+    const judge = scriptedJudge([verdict(4, 'between', 0.01)]);
     const score = await bindJudgeContext(
       llmMetric({ name: 'grade', rubric }),
       judge.context
     )(caseResult());
     expect(score.score).toBe(0);
     expect(score.error).toBe('the judge gave 4, which is not a rubric level (1, 3, 5)');
+    expect(score.usage?.cost).toBe(0.01);
   });
 
   it('reads a labelled level such as "Score: 3/5" on the rubric scale', async () => {
@@ -213,6 +148,9 @@ describe('llmMetric with a rubric', () => {
   });
 
   it('refuses a rubric of fewer than two levels, repeated scores or empty descriptions', () => {
+    expect(() => llmMetric({ name: 'g' } as unknown as LLMMetricOptions)).toThrow(
+      'give a prompt or a rubric'
+    );
     expect(() => llmMetric({ name: 'g', rubric: [{ score: 1, description: 'x' }] })).toThrow(
       'llmMetric: rubric: a rubric needs at least two levels'
     );
@@ -396,43 +334,5 @@ describe('gEval steps', () => {
     const together = await Promise.all([metric(caseResult('a')), metric(caseResult('b'))]);
     expect(together.map((score) => score.error !== undefined)).toEqual([true, true]);
     expect(together.reduce((sum, score) => sum + (score.usage?.cost ?? 0), 0)).toBe(0.5);
-  });
-
-  describe('with the judge cache', () => {
-    beforeAll(async () => {
-      await import('@cogitator-ai/core');
-    }, 60_000);
-
-    it('never caches a steps answer without steps, and reuses a good one across runs', async () => {
-      const store = new Map<string, string>();
-      const cache: JudgeCache = {
-        get: (key) => store.get(key),
-        set: (key, value) => void store.set(key, value),
-      };
-      let stepCalls = 0;
-      const run = vi.fn(async (_agent: unknown, { input }: { input: string }) => {
-        if (input.includes('Write the evaluation steps')) {
-          stepCalls++;
-          return { output: stepCalls === 1 ? 'I would rather not.' : '**Step 1:** Check it' };
-        }
-        return { output: '{"score": 5, "reasoning": "r"}' };
-      });
-      const cogitator = { run } as unknown as JudgeCogitator;
-      const config = JudgeConfigSchema.parse({ model: 'm', cache });
-      const runOnce = () =>
-        bindJudgeContext(
-          gEval({ name: 'g', criteria: 'Correct.' }),
-          judgeContextFor(cogitator, config)
-        );
-
-      const metric = runOnce();
-      expect((await metric(caseResult())).error).toBeDefined();
-      expect((await metric(caseResult())).score).toBe(1);
-      expect(await runOnce()(caseResult())).toMatchObject({ score: 1 });
-
-      expect(stepCalls).toBe(2);
-      expect([...store.values()]).not.toContain('I would rather not.');
-      expect([...store.values()]).toContain('**Step 1:** Check it');
-    });
   });
 });

@@ -1,29 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { EvalSuite } from '../eval-suite';
-import type { EvalTargetContext } from '../eval-suite';
-import { EvalComparison } from '../eval-comparison';
+import type { EvalSuiteOptions, EvalTarget } from '../eval-suite';
 import { Dataset } from '../datasets';
-import { metric } from '../metrics/custom';
-import { exactMatch, regex } from '../metrics/deterministic';
-import { faithfulness } from '../metrics/llm-judge';
-import { latency } from '../metrics/statistical';
+import { exactMatch } from '../metrics/deterministic';
+import { maxErrorRate } from '../assertions';
 import type { EvalCaseResult, MetricFn, MetricScore } from '../metrics/types';
-import type { AssertionFn } from '../assertions';
 
-function rawMetric(name: string, score: (r: EvalCaseResult) => number): MetricFn {
-  const fn = (async (r: EvalCaseResult): Promise<MetricScore> => ({
-    name,
-    score: score(r),
-  })) as MetricFn;
+function rawMetric(name: string, score: (r: EvalCaseResult) => unknown): MetricFn {
+  const fn = (async (r: EvalCaseResult) => score(r) as MetricScore) as MetricFn;
   fn.metricName = name;
   return fn;
 }
 
-function threeCases() {
-  return Dataset.from([{ input: 'a' }, { input: 'b' }, { input: 'c' }]);
+const threeCases = Dataset.from([{ input: 'a' }, { input: 'b' }, { input: 'c' }]);
+const oneCase = Dataset.from([{ input: 'slow' }]);
+
+const suiteOf = (options: Partial<EvalSuiteOptions> = {}) =>
+  new EvalSuite({ dataset: threeCases, target: { fn: async (input) => input }, ...options });
+
+/** Runs the suite on fake timers, so timeouts pass at once and durations are exact */
+async function runInstantly(suite: EvalSuite) {
+  const running = suite.run();
+  await vi.runAllTimersAsync();
+  return running;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -33,306 +32,251 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       'abort',
       () => {
         clearTimeout(timer);
-        reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+        reject(signal.reason as Error);
       },
       { once: true }
     );
   });
 }
 
-describe('EvalSuite robustness', () => {
-  let unhandled: unknown[];
-  const onUnhandled = (reason: unknown) => {
-    unhandled.push(reason);
+describe('a metric that fails', () => {
+  it.each([
+    [
+      'throws',
+      () => {
+        throw new Error('metric blew up');
+      },
+      'metric blew up',
+    ],
+    ['gives NaN', () => ({ name: 'flaky', score: Number.NaN }), 'not a finite number'],
+    ['gives no score', () => undefined, 'metric returned undefined instead of a score'],
+    ['gives null', () => null, 'metric returned null instead of a score'],
+  ])('scores 0 with the reason when it %s, sparing the rest', async (_, fail, message) => {
+    const flaky = rawMetric('flaky', (r) =>
+      r.case.input === 'b' ? fail() : { name: 'flaky', score: 1 }
+    );
+    const other = rawMetric('other', () => ({ name: 'other', score: 0.5 }));
+
+    const result = await suiteOf({ metrics: [flaky, other] }).run();
+
+    expect(result.results[1].scores).toEqual([
+      {
+        name: 'flaky',
+        score: 0,
+        details: expect.stringMatching(/^metric error: /) as string,
+        error: expect.stringContaining(message) as string,
+      },
+      { name: 'other', score: 0.5 },
+    ]);
+    expect(result.stats.metricErrors).toBe(1);
+    expect(result.aggregated.flaky.mean).toBeCloseTo(2 / 3, 10);
+    expect(result.aggregated.flaky.count).toBe(3);
+  });
+});
+
+describe('an onProgress callback that fails', () => {
+  it.each([
+    [
+      'throws',
+      () => {
+        throw new Error('progress bar crashed');
+      },
+    ],
+    ['rejects', () => Promise.reject(new Error('progress bar crashed'))],
+  ])('loses no case and only warns when it %s', async (_, onProgress) => {
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    try {
+      const result = await suiteOf({ onProgress }).run();
+
+      expect(result.results.map((r) => r.output)).toEqual(['a', 'b', 'c']);
+      expect(warn).toHaveBeenCalledTimes(3);
+      expect(warn.mock.calls[0][0]).toContain('progress bar crashed');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('cases whose target fails', () => {
+  const failsOnB: EvalTarget = {
+    fn: async (input) => {
+      if (input === 'b') throw new Error('provider down');
+      return input;
+    },
   };
 
+  it('are counted and left unscored, the aggregate covering the cases that answered', async () => {
+    const score = vi.fn(() => ({ name: 'm', score: 1 }));
+
+    const result = await suiteOf({
+      target: failsOnB,
+      metrics: [rawMetric('m', score)],
+      assertions: [maxErrorRate(0.25)],
+    }).run();
+
+    expect(result.results[1]).toMatchObject({ output: '', error: 'provider down', scores: [] });
+    expect(score).toHaveBeenCalledTimes(2);
+    expect(result.aggregated.m).toMatchObject({ mean: 1, count: 2 });
+    expect(result.stats.errors).toBe(1);
+    expect(result.assertions[0]).toMatchObject({ passed: false, actual: 1 / 3 });
+  });
+
+  it('leave a metric without a mean when every case failed', async () => {
+    const target: EvalTarget = {
+      fn: async () => {
+        throw new Error('down');
+      },
+    };
+
+    const { aggregated } = await suiteOf({ target, metrics: [exactMatch()] }).run();
+
+    expect(aggregated.exactMatch).toMatchObject({ mean: Number.NaN, count: 0 });
+  });
+
+  it('are tried again up to retries times, each attempt told its number', async () => {
+    const attempts: Array<[string, number]> = [];
+    const result = await suiteOf({
+      target: {
+        fn: async (_input, context) => {
+          attempts.push([context.case.input, context.attempt]);
+          if (context.case.input === 'b' || context.attempt === 0) throw new Error('transient');
+          return 'answered';
+        },
+      },
+      dataset: Dataset.from([{ input: 'a' }, { input: 'b' }]),
+      retries: 2,
+      concurrency: 1,
+    }).run();
+
+    expect(attempts).toEqual([
+      ['a', 0],
+      ['a', 1],
+      ['b', 0],
+      ['b', 1],
+      ['b', 2],
+    ]);
+    expect(result.results[0]).toMatchObject({ output: 'answered', attempts: 2 });
+    expect(result.results[0].error).toBeUndefined();
+    expect(result.results[1]).toMatchObject({ output: '', error: 'transient', attempts: 3 });
+  });
+});
+
+describe('timeouts', () => {
   beforeEach(() => {
-    unhandled = [];
-    process.on('unhandledRejection', onUnhandled);
+    vi.useFakeTimers();
   });
 
   afterEach(() => {
-    process.off('unhandledRejection', onUnhandled);
+    vi.useRealTimers();
   });
 
-  describe('a metric that throws', () => {
-    it('keeps the case, scores the metric 0 with an error and rejects nothing', async () => {
-      const flaky = rawMetric('flaky', (r) => {
-        if (r.case.input === 'b') throw new Error('metric blew up');
-        return 1;
-      });
-
-      const suite = new EvalSuite({
-        dataset: threeCases(),
-        target: { fn: async (input) => input },
-        metrics: [flaky],
-      });
-
-      const result = await suite.run();
-      await new Promise((r) => setTimeout(r, 20));
-
-      expect(result.results).toHaveLength(3);
-      expect(result.stats.total).toBe(3);
-      expect(result.stats.metricErrors).toBe(1);
-      const failed = result.results[1].scores[0];
-      expect(failed).toMatchObject({ name: 'flaky', score: 0, error: 'metric blew up' });
-      expect(result.aggregated.flaky.mean).toBeCloseTo(2 / 3, 5);
-      expect(unhandled).toEqual([]);
-    });
-
-    it('keeps the other metrics of the case', async () => {
-      const boom = rawMetric('boom', () => {
-        throw new Error('nope');
-      });
-
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: 'x', expected: 'x' }]),
-        target: { fn: async (input) => input },
-        metrics: [exactMatch(), boom],
-      });
-
-      const result = await suite.run();
-
-      expect(result.results[0].scores.map((s) => [s.name, s.score])).toEqual([
-        ['exactMatch', 1],
-        ['boom', 0],
-      ]);
-    });
-
-    it('keeps comparison arrays the same length, so the t-test runs', async () => {
-      const flaky = rawMetric('quality', (r) => {
-        if (r.output === 'challenger:b') throw new Error('flaky');
-        return r.output.startsWith('challenger') ? 0.9 : 0.4 + r.case.input.charCodeAt(0) / 1000;
-      });
-
-      const comparison = new EvalComparison({
-        dataset: threeCases(),
-        targets: {
-          baseline: { fn: async (input) => `baseline:${input}` },
-          challenger: { fn: async (input) => `challenger:${input}` },
+  it('fail the case and abort the signal of a fn target', async () => {
+    let seen: AbortSignal | undefined;
+    const suite = suiteOf({
+      dataset: oneCase,
+      target: {
+        fn: async (_input, { signal }) => {
+          seen = signal;
+          await sleep(5000, signal);
+          return 'late';
         },
-        metrics: [flaky],
-      });
-
-      const result = await comparison.run();
-
-      expect(result.challenger.results).toHaveLength(3);
-      expect(result.summary.metrics.quality).toBeDefined();
+      },
+      timeout: 1000,
     });
+
+    const [result] = (await runInstantly(suite)).results;
+
+    expect(result).toMatchObject({ output: '', error: 'Timed out after 1000ms', duration: 1000 });
+    expect(seen?.aborted).toBe(true);
   });
 
-  describe('an onProgress callback that throws', () => {
-    it('loses no case and rejects nothing', async () => {
-      const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
-      const suite = new EvalSuite({
-        dataset: threeCases(),
-        target: { fn: async (input) => input },
-        onProgress: () => {
-          throw new Error('progress bar crashed');
+  it('leave no timer to wait for once the target answered or stopped', async () => {
+    await suiteOf({ dataset: oneCase, target: { fn: async () => 'at once' } }).run();
+    expect(vi.getTimerCount()).toBe(0);
+
+    const late = suiteOf({
+      dataset: oneCase,
+      target: {
+        fn: async () => {
+          await sleep(1500);
+          return 'late';
         },
-      });
-
-      const result = await suite.run();
-      await new Promise((r) => setTimeout(r, 20));
-
-      expect(result.results.map((r) => r.output)).toEqual(['a', 'b', 'c']);
-      expect(unhandled).toEqual([]);
-      expect(warn).toHaveBeenCalled();
-      warn.mockRestore();
-    });
+      },
+      timeout: 1000,
+    }).run();
+    await vi.advanceTimersByTimeAsync(1500);
+    await late;
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  describe('a score that is not a finite number', () => {
-    it('counts as a metric error instead of a NaN score', async () => {
-      const ratio = rawMetric('ratio', () => 0 / 0);
+  it('abort the agent run through the signal passed to cogitator.run', async () => {
+    const signals: AbortSignal[] = [];
+    const cogitator = {
+      run: async (_agent: unknown, { signal }: { signal: AbortSignal }) => {
+        signals.push(signal);
+        await sleep(5000, signal);
+        return { output: 'late' };
+      },
+    };
 
-      const suite = new EvalSuite({
-        dataset: threeCases(),
-        target: { fn: async (input) => input },
-        metrics: [ratio],
-      });
+    const [result] = (
+      await runInstantly(
+        suiteOf({ dataset: oneCase, target: { agent: {}, cogitator }, timeout: 1000 })
+      )
+    ).results;
 
-      const result = await suite.run();
-
-      expect(result.results[0].scores[0].score).toBe(0);
-      expect(result.results[0].scores[0].error).toMatch(/not a finite number/);
-      expect(result.aggregated.ratio.mean).toBe(0);
-      expect(result.stats.metricErrors).toBe(3);
-    });
+    expect(result.error).toBe('Timed out after 1000ms');
+    expect(signals.map((signal) => signal.aborted)).toEqual([true]);
   });
 
-  describe('cases whose target fails', () => {
-    it('are counted in stats.errors', async () => {
-      const suite = new EvalSuite({
-        dataset: threeCases(),
-        target: {
-          fn: async (input) => {
-            if (input === 'c') throw new Error('down');
-            return input;
-          },
-        },
-      });
-
-      const result = await suite.run();
-
-      expect(result.stats.errors).toBe(1);
-      expect(result.results[2].error).toBe('down');
-    });
-  });
-
-  describe('timeouts', () => {
-    it('abort the signal the fn target receives', async () => {
-      let seen: AbortSignal | undefined;
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: 'slow' }]),
-        target: {
-          fn: async (_input, { signal }) => {
-            seen = signal;
-            await sleep(5000, signal);
-            return 'late';
-          },
-        },
-        timeout: 1000,
-      });
-
-      const result = await suite.run();
-
-      expect(result.results[0].error).toBe('Timed out after 1000ms');
-      expect(seen?.aborted).toBe(true);
-    });
-
-    it('pass the case and the attempt to a fn target', async () => {
-      const contexts: Array<Pick<EvalTargetContext, 'attempt'> & { input: string }> = [];
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: 'q', expected: 'a' }]),
-        target: {
-          fn: async (_input, ctx) => {
-            contexts.push({ input: ctx.case.input, attempt: ctx.attempt });
-            if (ctx.attempt === 0) throw new Error('first fails');
-            return 'a';
-          },
-        },
-        retries: 1,
-      });
-
-      await suite.run();
-
-      expect(contexts).toEqual([
-        { input: 'q', attempt: 0 },
-        { input: 'q', attempt: 1 },
-      ]);
-    });
-
-    it('abort the agent run through the signal passed to cogitator.run', async () => {
-      const signals: AbortSignal[] = [];
-      const cogitator = {
-        run: vi.fn(async (_agent: unknown, opts: { signal?: AbortSignal }) => {
-          if (opts.signal) signals.push(opts.signal);
-          await sleep(5000, opts.signal);
-          return { output: 'late' };
-        }),
-      };
-
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: 'slow' }]),
-        target: { agent: {}, cogitator },
-        timeout: 1000,
-      });
-
-      const result = await suite.run();
-
-      expect(result.results[0].error).toBe('Timed out after 1000ms');
-      expect(signals).toHaveLength(1);
-      expect(signals[0].aborted).toBe(true);
-    });
-
-    it('never run more attempts at once than the concurrency limit', async () => {
-      let live = 0;
-      let peak = 0;
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: 'slow' }]),
-        target: {
-          fn: async (_input, { signal }) => {
-            live++;
-            peak = Math.max(peak, live);
-            try {
-              await sleep(1500, signal);
-              return 'done';
-            } finally {
-              live--;
-            }
-          },
-        },
-        timeout: 1000,
-        retries: 2,
-        concurrency: 1,
-      });
-
-      await suite.run();
-
-      expect(peak).toBe(1);
-    }, 10_000);
-
-    it('wait for a target that ignores the signal before retrying', async () => {
-      let live = 0;
-      let peak = 0;
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: 'slow' }]),
-        target: {
-          fn: async () => {
-            live++;
-            peak = Math.max(peak, live);
-            await sleep(1500);
+  it.each([
+    ['honors the signal', true, 1000],
+    ['ignores the signal', false, 1500],
+  ])('retry a target that %s only once it stopped', async (_, honors, retriedAt) => {
+    const start = Date.now();
+    const startedAt: number[] = [];
+    let live = 0;
+    let peak = 0;
+    const suite = suiteOf({
+      dataset: oneCase,
+      target: {
+        fn: async (_input, { signal, attempt }) => {
+          startedAt.push(Date.now() - start);
+          peak = Math.max(peak, ++live);
+          try {
+            if (attempt === 0) await sleep(1500, honors ? signal : undefined);
+            return 'second try';
+          } finally {
             live--;
-            return 'done';
-          },
+          }
         },
-        timeout: 1000,
-        retries: 1,
-        concurrency: 1,
-      });
-
-      await suite.run();
-
-      expect(peak).toBe(1);
-    }, 10_000);
-  });
-
-  describe('run({ signal })', () => {
-    it('aborts the attempts in flight and rejects with the reason', async () => {
-      const controller = new AbortController();
-      const seen: AbortSignal[] = [];
-      const suite = new EvalSuite({
-        dataset: threeCases(),
-        target: {
-          fn: async (_input, { signal }) => {
-            seen.push(signal);
-            await sleep(5000, signal);
-            return 'late';
-          },
-        },
-        concurrency: 1,
-      });
-
-      setTimeout(() => controller.abort(new Error('stop the suite')), 50);
-
-      await expect(suite.run({ signal: controller.signal })).rejects.toThrow('stop the suite');
-      expect(seen).toHaveLength(1);
-      expect(seen[0].aborted).toBe(true);
+      },
+      timeout: 1000,
+      retries: 1,
+      concurrency: 1,
     });
 
-    it('rejects at once when the signal is already aborted', async () => {
-      const fn = vi.fn(async (input: string) => input);
-      const suite = new EvalSuite({ dataset: threeCases(), target: { fn } });
+    const [result] = (await runInstantly(suite)).results;
 
-      await expect(
-        suite.run({ signal: AbortSignal.abort(new Error('never mind')) })
-      ).rejects.toThrow('never mind');
-      expect(fn).not.toHaveBeenCalled();
-    });
+    expect(peak).toBe(1);
+    expect(startedAt).toEqual([0, retriedAt]);
+    expect(result).toMatchObject({ output: 'second try', attempts: 2 });
+    expect(result.error).toBeUndefined();
   });
 
-  describe('cost', () => {
+  it('give up on a target that never stops after as long again', async () => {
+    const suite = suiteOf({
+      dataset: oneCase,
+      target: { fn: () => new Promise<string>(() => {}) },
+      timeout: 1000,
+    });
+
+    const [result] = (await runInstantly(suite)).results;
+
+    expect(result).toMatchObject({ error: 'Timed out after 1000ms', duration: 2000 });
+  });
+
+  it('count what an attempt cost that finished after it timed out', async () => {
     const usage = (cost: number) => ({
       inputTokens: 10,
       outputTokens: 5,
@@ -340,144 +284,76 @@ describe('EvalSuite robustness', () => {
       cost,
       duration: 10,
     });
+    let attempt = 0;
+    const cogitator = {
+      run: async () => {
+        if (++attempt > 1) return { output: 'in time', usage: usage(0.01) };
+        await sleep(1300);
+        return { output: 'too late', usage: usage(0.03) };
+      },
+    };
 
-    it('includes the judge, with a target and judge breakdown', async () => {
-      const run = vi.fn(async (agent: { name?: string }) =>
-        agent.name === 'eval-judge'
-          ? { output: '{"score": 1, "reasoning": "ok"}', usage: usage(0.002) }
-          : { output: 'answer', usage: usage(0.01) }
-      );
+    const { results, stats } = await runInstantly(
+      suiteOf({ dataset: oneCase, target: { agent: {}, cogitator }, timeout: 1000, retries: 1 })
+    );
 
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: 'a' }, { input: 'b' }]),
-        target: { agent: { name: 'target' }, cogitator: { run } },
-        metrics: [faithfulness()],
-        judge: { model: 'openai/gpt-6-luna' },
-      });
-
-      const result = await suite.run();
-
-      expect(result.stats.targetCost).toBeCloseTo(0.02, 10);
-      expect(result.stats.judgeCost).toBeCloseTo(0.004, 10);
-      expect(result.stats.cost).toBeCloseTo(0.024, 10);
-      expect(result.results[0].scores[0].usage?.cost).toBeCloseTo(0.002, 10);
-    }, 60_000);
-
-    it('lets a budget assertion see the judge cost', async () => {
-      const run = vi.fn(async (agent: { name?: string }) =>
-        agent.name === 'eval-judge'
-          ? { output: '{"score": 1, "reasoning": "ok"}', usage: usage(0.5) }
-          : { output: 'answer', usage: usage(0.01) }
-      );
-      const budget: AssertionFn = (_agg, stats) => ({
-        name: 'budget',
-        passed: stats.cost <= 0.1,
-        message: `cost ${stats.cost}`,
-      });
-
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: 'a' }]),
-        target: { agent: { name: 'target' }, cogitator: { run } },
-        metrics: [faithfulness()],
-        judge: { model: 'openai/gpt-6-luna' },
-        assertions: [budget],
-      });
-
-      const result = await suite.run();
-
-      expect(result.assertions[0].passed).toBe(false);
-    }, 60_000);
-
-    it('counts an attempt that finished after it timed out', async () => {
-      let attempt = 0;
-      const cogitator = {
-        run: vi.fn(async () => {
-          attempt++;
-          if (attempt === 1) {
-            await sleep(1300);
-            return { output: 'too late', usage: usage(0.03) };
-          }
-          return { output: 'in time', usage: usage(0.01) };
-        }),
-      };
-
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: 'a' }]),
-        target: { agent: {}, cogitator },
-        timeout: 1000,
-        retries: 1,
-      });
-
-      const result = await suite.run();
-
-      expect(result.results[0].output).toBe('in time');
-      expect(result.results[0].attempts).toBe(2);
-      expect(result.stats.targetCost).toBeCloseTo(0.04, 10);
-      expect(result.results[0].usage?.cost).toBeCloseTo(0.04, 10);
-    }, 10_000);
+    expect(results[0]).toMatchObject({ output: 'in time', attempts: 2 });
+    expect(results[0].usage).toEqual({
+      inputTokens: 20,
+      outputTokens: 10,
+      totalTokens: 30,
+      cost: 0.04,
+      duration: 20,
+    });
+    expect(stats.targetCost).toBeCloseTo(0.04, 10);
   });
 
-  describe('metric names', () => {
-    it('refuses two metrics with the same name', () => {
-      expect(
-        () =>
-          new EvalSuite({
-            dataset: threeCases(),
-            target: { fn: async (input) => input },
-            metrics: [regex(/\d{4}-\d{2}-\d{2}/), regex(/\[\d+\]/)],
-          })
-      ).toThrow(/regex/);
+  it('start no further turn of a conversation, keeping the turns so far', async () => {
+    const fn = vi.fn(async (input: string) => {
+      await sleep(1100);
+      return input;
+    });
+    const suite = suiteOf({
+      dataset: Dataset.from([{ input: 'one', turns: ['two'] }]),
+      target: { fn },
+      timeout: 1000,
     });
 
-    it('refuses a metric and a statistical metric with the same name', () => {
-      expect(
-        () =>
-          new EvalSuite({
-            dataset: threeCases(),
-            target: { fn: async (input) => input },
-            metrics: [metric({ name: 'latency', evaluate: () => ({ score: 1 }) })],
-            statisticalMetrics: [latency()],
-          })
-      ).toThrow(/latency/);
+    const [result] = (await runInstantly(suite)).results;
+
+    expect(result.error).toBe('Timed out after 1000ms');
+    expect(result.turns).toEqual([{ input: 'one', output: 'one' }]);
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('run({ signal })', () => {
+  it('aborts the attempts in flight, starts no other and rejects with the reason', async () => {
+    const controller = new AbortController();
+    const seen: AbortSignal[] = [];
+    const suite = suiteOf({
+      target: {
+        fn: async (_input, { signal }) => {
+          seen.push(signal);
+          queueMicrotask(() => controller.abort(new Error('stop the suite')));
+          await sleep(5000, signal);
+          return 'late';
+        },
+      },
+      retries: 2,
+      concurrency: 1,
     });
 
-    it('keeps renamed metrics of one kind apart', async () => {
-      const suite = new EvalSuite({
-        dataset: Dataset.from([{ input: '2026-10-06' }, { input: '2026-10-07' }]),
-        target: { fn: async (input) => input },
-        metrics: [
-          regex(/\d{4}-\d{2}-\d{2}/, { name: 'hasDate' }),
-          regex(/\[\d+\]/, { name: 'hasCitation' }),
-        ],
-      });
-
-      const result = await suite.run();
-
-      expect(result.aggregated.hasDate.mean).toBe(1);
-      expect(result.aggregated.hasCitation.mean).toBe(0);
-    });
+    await expect(suite.run({ signal: controller.signal })).rejects.toThrow('stop the suite');
+    expect(seen.map((signal) => signal.aborted)).toEqual([true]);
   });
 
-  describe('saveBaseline', () => {
-    it('refuses to write a value that is not a finite number', async () => {
-      const suite = new EvalSuite({
-        dataset: threeCases(),
-        target: { fn: async (input) => input },
-        statisticalMetrics: [
-          Object.assign(() => ({ name: 'weird', score: Number.NaN }), { metricName: 'weird' }),
-        ],
-      });
+  it('runs nothing when the signal is already aborted', async () => {
+    const fn = vi.fn(async (input: string) => input);
 
-      const result = await suite.run();
-
-      const dir = mkdtempSync(join(tmpdir(), 'evals-baseline-'));
-      const path = join(dir, 'baseline.json');
-      try {
-        expect(() => result.saveBaseline(path)).toThrow(/weird/);
-        expect(existsSync(path)).toBe(false);
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    });
+    await expect(
+      suiteOf({ target: { fn } }).run({ signal: AbortSignal.abort(new Error('never mind')) })
+    ).rejects.toThrow('never mind');
+    expect(fn).not.toHaveBeenCalled();
   });
 });

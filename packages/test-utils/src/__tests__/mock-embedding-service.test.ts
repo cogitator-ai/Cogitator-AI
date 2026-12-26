@@ -38,21 +38,14 @@ describe('MockEmbeddingService', () => {
     expect(embedder.model).toBe('mock-embedding');
   });
 
-  it('gives texts that share words a higher cosine similarity', async () => {
+  it('puts texts that share words close and unrelated texts far apart', async () => {
     const cat = await embedder.embed('the cat sat');
     const catAgain = await embedder.embed('cat sat');
-    const market = await embedder.embed('stock prices');
-
-    expect(cosine(cat, catAgain)).toBeGreaterThan(cosine(cat, market));
-    expect(cosine(cat, catAgain)).toBeGreaterThan(0.5);
-  });
-
-  it('keeps unrelated texts far apart', async () => {
-    const cat = await embedder.embed('the cat sat');
     const market = await embedder.embed('stock prices');
     const physics = await embedder.embed('quantum physics lecture');
     const bread = await embedder.embed('banana bread recipe');
 
+    expect(cosine(cat, catAgain)).toBeGreaterThan(0.5);
     expect(cosine(cat, market)).toBeLessThan(0.3);
     expect(cosine(physics, bread)).toBeLessThan(0.3);
   });
@@ -112,8 +105,8 @@ describe('MockEmbeddingService', () => {
   });
 
   it('embeds the same word in NFC and NFD forms to the same vector', async () => {
-    const precomposed = 'café'; // é as one code point
-    const decomposed = 'cafe\u0301'; // e plus a combining acute accent
+    const precomposed = 'café';
+    const decomposed = 'cafe\u0301';
 
     expect(await embedder.embed(precomposed)).toEqual(await embedder.embed(decomposed));
   });

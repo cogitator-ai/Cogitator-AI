@@ -118,23 +118,31 @@ function makeResult(overrides?: Partial<EvalSuiteResult>): EvalSuiteResult {
 
 describe('junitXml', () => {
   it('builds one testsuite with a testcase per case and per assertion', () => {
-    const root = parseXml(junitXml(makeResult()));
+    const { results, assertions } = makeResult();
+    const root = parseXml(
+      junitXml(
+        makeResult({
+          results: [...results, results[0]],
+          assertions: [...assertions, assertions[1]],
+        })
+      )
+    );
 
     expect(root.name).toBe('testsuites');
-    expect(root.attrs).toMatchObject({ name: 'eval', tests: '4', failures: '2', time: '2.620' });
+    expect(root.attrs).toMatchObject({ name: 'eval', tests: '6', failures: '2', time: '2.620' });
     expect(root.children).toHaveLength(1);
 
     const suite = root.children[0];
     expect(suite.name).toBe('testsuite');
     expect(suite.attrs).toMatchObject({
       name: 'eval',
-      tests: '4',
+      tests: '6',
       failures: '2',
       errors: '0',
       time: '2.620',
     });
 
-    const [ok, errored, failedAssertion, passedAssertion] = suite.children;
+    const [ok, errored, , failedAssertion, passedAssertion] = suite.children;
     expect(suite.children.every((c) => c.name === 'testcase')).toBe(true);
 
     expect(ok.attrs).toMatchObject({ name: '[1] What is 2+2?', time: '0.120' });
@@ -153,7 +161,7 @@ describe('junitXml', () => {
   });
 
   it('escapes markup and replaces characters XML 1.0 does not allow', () => {
-    const nasty = 'a <b> & "c" \'d\' \u0000\u0007 \uD800 ]]> \u{1F600}';
+    const nasty = 'a <b> & "c" \'d\' \u0000\u0007 \uD800 \uE000\uFFFE ]]> \u{1F600}';
     const xml = junitXml(
       makeResult({
         results: [
@@ -171,7 +179,7 @@ describe('junitXml', () => {
 
     const suite = parseXml(xml).children[0];
     const [testcase, assertion] = suite.children;
-    const replaced = 'a <b> & "c" \'d\' �� � ]]> \u{1F600}';
+    const replaced = 'a <b> & "c" \'d\' \uFFFD\uFFFD \uFFFD \uE000\uFFFD ]]> \u{1F600}';
 
     expect(testcase.attrs.name).toBe(`[1] ${replaced}`);
     expect(child(testcase, 'failure')?.text).toBe(`boom ${replaced}`);
@@ -179,6 +187,19 @@ describe('junitXml', () => {
     expect(assertion.attrs.name).toBe('a "quoted" <name>');
     expect(child(assertion, 'failure')?.text).toBe('line 1\r\nline 2\t&');
     expect(child(assertion, 'failure')?.attrs.message).toBe('line 1');
+  });
+
+  it('names a case by one short line of its input, characters kept whole', () => {
+    const nameOf = (input: string) => {
+      const results = [{ case: { input }, output: '', duration: 1, scores: [] }];
+      return parseXml(junitXml(makeResult({ results }))).children[0].children[0].attrs.name;
+    };
+
+    expect(nameOf(' two\n\n lines\t')).toBe('[1] two lines');
+    expect(nameOf('\u{1F600}'.repeat(60))).toBe(`[1] ${'\u{1F600}'.repeat(60)}`);
+    expect(nameOf('\u{1F600}'.repeat(61))).toBe(`[1] ${'\u{1F600}'.repeat(57)}...`);
+    expect(nameOf(`${'a'.repeat(56)} ${'b'.repeat(9)}`)).toBe(`[1] ${'a'.repeat(56)}...`);
+    expect(nameOf(' ')).toBe('[1] (empty input)');
   });
 
   it('keeps line breaks and tabs inside attribute values', () => {

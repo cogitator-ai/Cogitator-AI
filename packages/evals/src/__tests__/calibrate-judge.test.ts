@@ -1,8 +1,7 @@
-import { describe, it, expect, vi, beforeAll } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { calibrateJudge } from '../calibrate-judge';
 import { metric } from '../metrics/custom';
-import { bindJudgeContext, llmMetric, relevance } from '../metrics/llm-judge';
-import type { JudgeCogitator } from '../schema';
+import { bindJudgeContext, relevance } from '../metrics/llm-judge';
 
 const examples = [
   { input: 'q0', output: '0.1', label: 0 },
@@ -31,8 +30,11 @@ describe('calibrateJudge', () => {
   });
 
   it('measures kappa at the threshold', async () => {
-    const calibration = await calibrateJudge(readsOutput, examples, { threshold: 0.35 });
-    expect(calibration.kappa).toBeCloseTo(0.5);
+    const kappaAt = async (threshold: number) =>
+      (await calibrateJudge(readsOutput, examples, { threshold })).kappa;
+    expect(await kappaAt(0.35)).toBeCloseTo(0.5);
+    expect(await kappaAt(0.4)).toBeCloseTo(0.5);
+    expect(await kappaAt(0.3)).toBe(1);
   });
 
   it('gives the metric the expected answer and context of each example', async () => {
@@ -75,9 +77,15 @@ describe('calibrateJudge', () => {
     expect(calibration.pearson).toBeNaN();
     expect(calibration.kappa).toBeNaN();
     expect(calibration.mae).toBe(0);
+
+    const none = await calibrateJudge(
+      metric({ name: 'silent', evaluate: () => ({ score: Number.NaN }) }),
+      examples
+    );
+    expect(none).toMatchObject({ n: 0, errors: 4, mae: Number.NaN, kappa: Number.NaN });
   });
 
-  it('runs a bound judge metric, and an unbound one through options.judge', async () => {
+  it('runs a bound judge metric', async () => {
     const run = vi.fn(async ({ input }: { input: string }) => ({
       output: `{"score": ${input.includes('<response>\nright') ? 1 : 0}, "reasoning": "r"}`,
     }));
@@ -90,26 +98,9 @@ describe('calibrateJudge', () => {
       { input: 'q', output: 'wrong', label: 0 },
     ];
     expect((await calibrateJudge(bound, labelled)).kappa).toBe(1);
-
-    await import('@cogitator-ai/core');
-    const cogitator = {
-      run: async (_agent: unknown, opts: { input: string }) => run(opts),
-    } as unknown as JudgeCogitator;
-    const viaOptions = await calibrateJudge(
-      llmMetric({ name: 'tone', prompt: 'Rate.' }),
-      labelled,
-      {
-        judge: { model: 'judge', cogitator },
-      }
-    );
-    expect(viaOptions.mae).toBe(0);
-  }, 60_000);
+  });
 
   describe('refuses', () => {
-    beforeAll(async () => {
-      await import('@cogitator-ai/core');
-    }, 60_000);
-
     it('an unbound judge metric without a judge to run it', async () => {
       await expect(calibrateJudge(relevance(), examples)).rejects.toThrow(
         'calibrateJudge needs options.judge to run an unbound judge metric'

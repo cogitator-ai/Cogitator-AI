@@ -41,17 +41,36 @@ function withPassages(
 describe('matching helpers', () => {
   it('deepEqual compares objects and arrays structurally', () => {
     expect(deepEqual({ a: [1, { b: 2 }] }, { a: [1, { b: 2 }] })).toBe(true);
-    expect(deepEqual({ a: 1 }, { a: 1, b: 2 })).toBe(false);
-    expect(deepEqual([1, 2], [2, 1])).toBe(false);
     expect(deepEqual(Number.NaN, Number.NaN)).toBe(true);
+    for (const [one, other] of [
+      [{ a: 1 }, { a: 1, b: 2 }],
+      [
+        { a: 1, b: 2 },
+        { a: 1, b: 3 },
+      ],
+      [{ a: undefined }, { b: undefined }],
+      [[1], [1, 2]],
+      [
+        [1, 2],
+        [1, 3],
+      ],
+      [[], {}],
+    ]) {
+      expect(deepEqual(one, other)).toBe(false);
+      expect(deepEqual(other, one)).toBe(false);
+    }
   });
 
   it('isSubset requires expected keys only, arrays item by item', () => {
     expect(isSubset({ city: 'Paris' }, { city: 'Paris', units: 'c' })).toBe(true);
-    expect(isSubset({ city: 'Paris', units: 'f' }, { city: 'Paris', units: 'c' })).toBe(false);
     expect(isSubset({ q: { lang: 'en' } }, { q: { lang: 'en', n: 3 } })).toBe(true);
+    expect(isSubset([{ id: 1 }], [{ id: 1, name: 'a' }])).toBe(true);
+    expect(isSubset({ city: 'Paris', units: 'f' }, { city: 'Paris', units: 'c' })).toBe(false);
     expect(isSubset({ ids: [1, 2] }, { ids: [1, 2, 3] })).toBe(false);
+    expect(isSubset({ ids: [1, 3] }, { ids: [1, 2] })).toBe(false);
     expect(isSubset({ missing: undefined }, {})).toBe(false);
+    expect(isSubset([], {})).toBe(false);
+    expect(isSubset({}, [])).toBe(false);
   });
 
   it('maxMatching finds the largest one-to-one pairing, not a greedy one', () => {
@@ -71,6 +90,7 @@ describe('matching helpers', () => {
     expect(passageMatches({ content: 'Paris' }, 'paris')).toBe(true);
     expect(passageMatches(passage, 'doc-2')).toBe(false);
     expect(passageMatches({ content: '   ' }, 'anything')).toBe(false);
+    expect(passageMatches({ content: '***' }, '...')).toBe(false);
   });
 
   it('sets punctuation aside and matches whole words only', () => {
@@ -229,12 +249,20 @@ describe('retrieval metrics', () => {
     const result = await retrievalPrecision()(withPassages(['c2'], retrieved));
     expect(result.score).toBeCloseTo(1 / 3);
     expect(result.details).toBe('2 of 3 retrieved passages were not expected');
+
+    const all = await retrievalPrecision()(withPassages(['c1', 'c2', 'c3'], retrieved));
+    expect(all.score).toBe(1);
+    expect(all.details).toBeUndefined();
   });
 
   it('retrievalMRR is the reciprocal rank of the first expected passage', async () => {
-    expect((await retrievalMRR()(withPassages(['c2'], retrieved))).score).toBe(0.5);
-    expect((await retrievalMRR()(withPassages(['bananas are yellow'], retrieved))).score).toBe(1);
-    expect((await retrievalMRR()(withPassages(['nope'], retrieved))).score).toBe(0);
+    const mrr = async (expected: string[]) => {
+      const { score, details } = await retrievalMRR()(withPassages(expected, retrieved));
+      return [score, details];
+    };
+    expect(await mrr(['c3', 'c2'])).toEqual([0.5, 'first expected passage at rank 2']);
+    expect(await mrr(['bananas are yellow'])).toEqual([1, undefined]);
+    expect(await mrr(['nope'])).toEqual([0, 'no retrieved passage was expected']);
   });
 
   it('never matches a short expected id as a part of a passage text', async () => {
@@ -282,14 +310,17 @@ describe('ragSearchPassages()', () => {
         results: [
           { chunkId: 'doc:0', documentId: 'doc', content: 'one', score: 0.9, source: 'a.txt' },
           { id: 'own', chunkId: 'doc:1', content: 'two', metadata: { page: 2 } },
+          { chunkId: 7, content: 'three', score: Number.NaN, source: null },
           { content: 42 },
           'junk',
+          null,
         ],
       },
     });
     expect(passages).toEqual([
       { id: 'doc:0', content: 'one', score: 0.9, source: 'a.txt' },
       { id: 'own', content: 'two' },
+      { content: 'three' },
     ]);
   });
 
@@ -297,7 +328,9 @@ describe('ragSearchPassages()', () => {
     expect(ragSearchPassages({ name: 'rag_search', result: { success: false, error: 'x' } })).toBe(
       undefined
     );
-    expect(ragSearchPassages({ name: 'calc', result: 42 })).toBe(undefined);
+    for (const result of [42, null, undefined, [{ content: 'x' }]]) {
+      expect(ragSearchPassages({ name: 'calc', result })).toBe(undefined);
+    }
     expect(ragSearchPassages({ name: 'calc', result: { results: 'nope' } })).toBe(undefined);
   });
 });

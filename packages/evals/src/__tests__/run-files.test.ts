@@ -1,15 +1,15 @@
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EvalSuite } from '../eval-suite';
 import { Dataset } from '../datasets';
 import { exactMatch, contains } from '../metrics/deterministic';
 import { latency } from '../metrics/statistical';
-import { llmMetric } from '../metrics/llm-judge';
 import { threshold } from '../assertions';
 import { caseKey, loadRun } from '../runs';
 import { fingerprint, canonicalJson, toJson } from '../runs/json';
+import type { JudgeCogitator } from '../schema';
 import type { EvalPrompt } from '../metrics/types';
 
 interface RunOptions {
@@ -61,10 +61,6 @@ function fnSuite(options: { name?: string; metadata?: Record<string, unknown> } 
 }
 
 let dir: string;
-
-beforeAll(async () => {
-  await import('@cogitator-ai/core');
-}, 60_000);
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'cogitator-run-files-'));
@@ -168,16 +164,17 @@ describe('experiment options', () => {
   it('puts the name and metadata on the result', async () => {
     const result = await fnSuite({
       name: 'qa',
-      metadata: { branch: 'main', pr: 12, tags: ['nightly'], commit: undefined },
+      metadata: { pr: 12, tags: ['nightly', { on: null, off: undefined }], commit: undefined },
     }).run();
 
     expect(result.name).toBe('qa');
-    expect(result.metadata).toEqual({ branch: 'main', pr: 12, tags: ['nightly'] });
+    expect(result.metadata).toStrictEqual({ pr: 12, tags: ['nightly', { on: null }] });
   });
 
   it('refuses metadata JSON cannot hold and an empty name', () => {
     expect(() => fnSuite({ metadata: { at: () => 1 } })).toThrow(/EvalSuite: metadata\.at/);
     expect(() => fnSuite({ metadata: { ratio: Number.NaN } })).toThrow(/metadata\.ratio/);
+    expect(() => fnSuite({ metadata: { when: new Date(0) } })).toThrow(/metadata\.when/);
     expect(() => fnSuite({ name: '  ' })).toThrow(/name must not be empty/);
   });
 
@@ -226,12 +223,15 @@ describe('run files', () => {
 
   it('records the judge settings and the agent, never the Cogitator or its keys', async () => {
     const cogitator = fakeCogitator(() => ({ output: '4', traceId: 't' }));
-    const judge = vi.fn(async () => ({ output: '{"score": 1, "reasoning": "ok"}' }));
     const suite = new EvalSuite({
       dataset: Dataset.from([{ input: 'What is 2+2?', expected: '4' }]),
       target: { agent, cogitator },
-      metrics: [llmMetric({ name: 'judged', prompt: 'Is it right?' })],
-      judge: { model: 'judge/model', temperature: 0.2, samples: 2, cogitator: { run: judge } },
+      judge: {
+        model: 'judge/model',
+        temperature: 0.2,
+        samples: 2,
+        cogitator: { run: vi.fn(), apiKey: 'sk-judge-secret' } as unknown as JudgeCogitator,
+      },
     });
 
     const result = await suite.run();
@@ -246,27 +246,25 @@ describe('run files', () => {
       model: 'google/gemini-3.5-flash-lite',
     });
     expect(text).not.toContain('sk-secret-value');
+    expect(text).not.toContain('sk-judge-secret');
     expect(text).not.toContain('Be brief');
   });
 
-  it('lists the distinct prompts the agent runs used', async () => {
-    const versions = [
-      { key: 'support', versionId: 'ver_1', version: 1 },
-      { key: 'support', versionId: 'ver_2', version: 2 },
-    ];
-    const cogitator = fakeCogitator((_o, call) => ({
-      output: 'x',
-      prompt: versions[call % 2],
-    }));
-    const suite = new EvalSuite({
-      dataset: Dataset.from([{ input: 'a' }, { input: 'b' }, { input: 'c', turns: ['d'] }]),
-      target: { agent, cogitator },
-      concurrency: 1,
-    });
+  it('lists the distinct prompts of every turn and every trial', async () => {
+    const version = (n: number) => ({ key: 'support', versionId: `ver_${n}`, version: n });
+    const versionsOf = async (trials: number) => {
+      const cogitator = fakeCogitator((_o, call) => ({ output: 'x', prompt: version(call % 5) }));
+      const suite = new EvalSuite({
+        dataset: Dataset.from([{ input: 'a' }, { input: 'b', turns: ['c'] }]),
+        target: { agent, cogitator },
+        trials,
+      });
+      const { prompts } = (await suite.run()).toRun();
+      return [...prompts].sort((a, b) => (a.version ?? 0) - (b.version ?? 0));
+    };
 
-    const run = (await suite.run()).toRun();
-
-    expect(run.prompts).toEqual(versions);
+    expect(await versionsOf(1)).toEqual([0, 1, 2].map(version));
+    expect(await versionsOf(2)).toEqual([0, 1, 2, 3, 4].map(version));
   });
 
   it('writes <runId>.json into a directory and to a path otherwise', async () => {
@@ -281,6 +279,14 @@ describe('run files', () => {
     expect(intoNew).toBe(join(dir, 'new', 'runs', `${result.runId}.json`));
     expect(asFile).toBe(join(dir, 'deep', 'run.json'));
     expect(loadRun(asFile)).toEqual(result.toRun());
+  });
+
+  it('leaves nothing half written when the file cannot be written', async () => {
+    const result = await fnSuite().run();
+    mkdirSync(join(dir, `${result.runId}.json`));
+
+    expect(() => result.saveRun(dir)).toThrow();
+    expect(readdirSync(dir)).toEqual([`${result.runId}.json`]);
   });
 
   it('reads back a run whose metrics no case was scored on', async () => {

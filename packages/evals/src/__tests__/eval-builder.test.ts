@@ -1,175 +1,86 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { EvalBuilder } from '../eval-builder';
-import { EvalSuite } from '../eval-suite';
 import { Dataset } from '../datasets';
-import type { EvalCaseResult, MetricFn, MetricScore, StatisticalMetricFn } from '../metrics/types';
-import type { LLMMetricFn } from '../metrics/llm-judge';
-import type { AssertionFn } from '../assertions';
-import type { EvalProgress } from '../eval-suite';
+import { exactMatch } from '../metrics/deterministic';
+import { faithfulness } from '../metrics/llm-judge';
+import { latency } from '../metrics/statistical';
+import { threshold } from '../assertions';
 
-function makeMetricFn(name: string, score = 0.9): MetricFn {
-  const fn = (async (_result: EvalCaseResult): Promise<MetricScore> => {
-    return { name, score };
-  }) as MetricFn;
-  Object.defineProperty(fn, 'metricName', { value: name, writable: false });
-  return fn;
-}
-
-function makeStatisticalMetricFn(name: string, score = 0.5): StatisticalMetricFn {
-  const fn = ((_results: EvalCaseResult[]): MetricScore => {
-    return { name, score };
-  }) as StatisticalMetricFn;
-  Object.defineProperty(fn, 'metricName', { value: name, writable: false });
-  return fn;
-}
-
-function makeLLMMetricFn(name: string): LLMMetricFn {
-  const fn = (async (_result: EvalCaseResult): Promise<MetricScore> => {
-    return { name, score: 0, details: 'unbound' };
-  }) as LLMMetricFn;
-  Object.defineProperty(fn, 'metricName', { value: name, writable: false });
-  Object.defineProperty(fn, 'requiresJudge', { value: true, writable: false });
-  Object.defineProperty(fn, '__judgeSystemPrompt', { value: 'test', writable: false });
-  Object.defineProperty(fn, '__judgeName', { value: name, writable: false });
-  return fn;
-}
-
-function simpleDataset() {
-  return Dataset.from([
-    { input: 'hello', expected: 'world' },
-    { input: 'foo', expected: 'bar' },
-  ]);
-}
+const dataset = Dataset.from([{ input: 'a', expected: 'a' }, { input: 'b' }]);
+const target = { fn: async (input: string) => input };
 
 describe('EvalBuilder', () => {
-  describe('fluent chain', () => {
-    it('builds EvalSuite with all options', () => {
-      const dataset = simpleDataset();
-      const metric = makeMetricFn('accuracy');
-      const statMetric = makeStatisticalMetricFn('latency');
-      const assertFn: AssertionFn = () => ({
-        name: 'test',
-        passed: true,
-        message: 'ok',
-      });
-      const progressFn = (_p: EvalProgress) => {};
+  it('hands every option to the suite', async () => {
+    const seen: Array<{ input: string; attempt: number }> = [];
+    let live = 0;
+    let peak = 0;
+    const onProgress = vi.fn();
+    const suite = new EvalBuilder()
+      .withDataset(dataset)
+      .withTarget({
+        fn: async (input, { attempt }) => {
+          seen.push({ input, attempt });
+          peak = Math.max(peak, ++live);
+          await Promise.resolve();
+          live--;
+          if (attempt === 0) throw new Error('flaky');
+          return input;
+        },
+      })
+      .withMetrics([exactMatch()])
+      .withStatisticalMetrics([latency()])
+      .withJudge({ model: 'judge', samples: 3, cogitator: { run: vi.fn() } })
+      .withAssertions([threshold('exactMatch', 1)])
+      .withConcurrency(1)
+      .withTimeout(5000)
+      .withRetries(1)
+      .withTrials(2)
+      .onProgress(onProgress)
+      .build();
 
-      const suite = new EvalBuilder()
+    const result = await suite.run({ maxCases: 1 });
+
+    expect(result.toRun().config).toMatchObject({
+      metrics: ['exactMatch'],
+      statisticalMetrics: ['latency'],
+      judge: { model: 'judge', samples: 3 },
+      trials: 2,
+      concurrency: 1,
+    });
+    expect(peak).toBe(1);
+    expect(seen.map(({ attempt }) => attempt)).toEqual([0, 1, 0, 1]);
+    expect(result.assertions).toMatchObject([{ name: 'threshold(exactMatch)', passed: true }]);
+    expect(onProgress).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves what was not set to the defaults of the suite', async () => {
+    const run = (
+      await new EvalBuilder().withDataset(dataset).withTarget(target).build().run()
+    ).toRun();
+
+    expect(run.config).toMatchObject({ metrics: [], statisticalMetrics: [], trials: 1 });
+    expect(run.assertions).toEqual([]);
+  });
+
+  it('refuses a timeout the suite refuses', () => {
+    expect(() =>
+      new EvalBuilder().withDataset(dataset).withTarget(target).withTimeout(10).build()
+    ).toThrow('timeout');
+  });
+
+  it('names what is missing', () => {
+    expect(() => new EvalBuilder().withTarget(target).build()).toThrow(
+      'Dataset is required. Use .withDataset()'
+    );
+    expect(() => new EvalBuilder().withDataset(dataset).build()).toThrow(
+      'Target is required. Use .withTarget()'
+    );
+    expect(() =>
+      new EvalBuilder()
         .withDataset(dataset)
-        .withTarget({ fn: async (input: string) => input })
-        .withMetrics([metric])
-        .withStatisticalMetrics([statMetric])
-        .withAssertions([assertFn])
-        .withConcurrency(2)
-        .withTimeout(5000)
-        .withRetries(3)
-        .onProgress(progressFn)
-        .build();
-
-      expect(suite).toBeInstanceOf(EvalSuite);
-    });
-
-    it('builds with only required options', () => {
-      const suite = new EvalBuilder()
-        .withDataset(simpleDataset())
-        .withTarget({ fn: async (input: string) => input })
-        .build();
-
-      expect(suite).toBeInstanceOf(EvalSuite);
-    });
-  });
-
-  describe('chaining', () => {
-    it('each with* method returns this', () => {
-      const builder = new EvalBuilder();
-
-      expect(builder.withDataset(simpleDataset())).toBe(builder);
-      expect(builder.withTarget({ fn: async () => '' })).toBe(builder);
-      expect(builder.withMetrics([])).toBe(builder);
-      expect(builder.withStatisticalMetrics([])).toBe(builder);
-      expect(builder.withJudge({ model: 'gpt-4', temperature: 0 })).toBe(builder);
-      expect(builder.withAssertions([])).toBe(builder);
-      expect(builder.withConcurrency(1)).toBe(builder);
-      expect(builder.withTimeout(5000)).toBe(builder);
-      expect(builder.withRetries(1)).toBe(builder);
-      expect(builder.onProgress(() => {})).toBe(builder);
-    });
-  });
-
-  describe('validation', () => {
-    it('throws when dataset is missing', () => {
-      expect(() => {
-        new EvalBuilder().withTarget({ fn: async () => '' }).build();
-      }).toThrow('Dataset is required. Use .withDataset()');
-    });
-
-    it('throws when target is missing', () => {
-      expect(() => {
-        new EvalBuilder().withDataset(simpleDataset()).build();
-      }).toThrow('Target is required. Use .withTarget()');
-    });
-
-    it('throws when LLM metrics present without judge', () => {
-      expect(() => {
-        new EvalBuilder()
-          .withDataset(simpleDataset())
-          .withTarget({ fn: async () => '' })
-          .withMetrics([makeLLMMetricFn('faithfulness')])
-          .build();
-      }).toThrow('Judge config required for LLM metrics. Use .withJudge()');
-    });
-
-    it('does not throw when LLM metrics have judge config', () => {
-      const suite = new EvalBuilder()
-        .withDataset(simpleDataset())
-        .withTarget({ fn: async () => '' })
-        .withMetrics([makeLLMMetricFn('faithfulness')])
-        .withJudge({
-          model: 'gpt-4',
-          temperature: 0,
-          cogitator: { run: async () => ({ output: '{"score":1}' }) },
-        })
-        .build();
-
-      expect(suite).toBeInstanceOf(EvalSuite);
-    });
-
-    it('does not throw when non-LLM metrics have no judge', () => {
-      const suite = new EvalBuilder()
-        .withDataset(simpleDataset())
-        .withTarget({ fn: async () => '' })
-        .withMetrics([makeMetricFn('accuracy')])
-        .build();
-
-      expect(suite).toBeInstanceOf(EvalSuite);
-    });
-  });
-
-  describe('defaults', () => {
-    it('uses defaults when optional values not set', async () => {
-      const suite = new EvalBuilder()
-        .withDataset(simpleDataset())
-        .withTarget({ fn: async (input: string) => `echo: ${input}` })
-        .build();
-
-      const result = await suite.run();
-
-      expect(result.results).toHaveLength(2);
-      expect(result.results[0].output).toBe('echo: hello');
-    });
-
-    it('builds without metrics or assertions', async () => {
-      const suite = new EvalBuilder()
-        .withDataset(simpleDataset())
-        .withTarget({ fn: async () => 'ok' })
-        .build();
-
-      const result = await suite.run();
-
-      for (const r of result.results) {
-        expect(r.scores).toHaveLength(0);
-      }
-      expect(result.assertions).toHaveLength(0);
-    });
+        .withTarget(target)
+        .withMetrics([faithfulness()])
+        .build()
+    ).toThrow('Judge config required for LLM metrics. Use .withJudge()');
   });
 });

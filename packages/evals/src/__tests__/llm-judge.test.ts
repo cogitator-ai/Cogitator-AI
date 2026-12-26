@@ -11,296 +11,148 @@ import {
 import type { EvalCaseResult } from '../metrics/types';
 import type { JudgeContext } from '../metrics/llm-judge';
 
-function makeResult(output: string, input = 'test input', expected?: string): EvalCaseResult {
+function answered(output: string, evalCase: Partial<EvalCaseResult['case']> = {}): EvalCaseResult {
+  return { case: { input: 'test input', ...evalCase }, output, duration: 100 };
+}
+
+function judgeAnswering(output: string, usage?: Record<string, number>): JudgeContext {
   return {
-    case: { input, expected },
-    output,
-    duration: 100,
+    cogitator: { run: vi.fn().mockResolvedValue({ output, ...(usage && { usage }) }) },
+    judgeConfig: { model: 'openai/gpt-6-luna', temperature: 0 },
   };
 }
 
-function makeJudgeContext(output: string): JudgeContext {
-  return {
-    cogitator: {
-      run: vi.fn().mockResolvedValue({ output }),
-    },
-    judgeConfig: { model: 'gpt-4o', temperature: 0 },
-  };
+function promptOf(judge: JudgeContext): string {
+  return (judge.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0].input as string;
 }
 
 describe('LLM judge metrics', () => {
-  describe('requiresJudge flag', () => {
-    it('faithfulness has requiresJudge = true', () => {
-      expect(faithfulness().requiresJudge).toBe(true);
-    });
+  it.each([
+    { make: faithfulness, name: 'faithfulness' },
+    { make: relevance, name: 'relevance' },
+    { make: coherence, name: 'coherence' },
+    { make: helpfulness, name: 'helpfulness' },
+    { make: contextRelevance, name: 'contextRelevance', asks: 'how relevant they are' },
+  ])('$name asks about its own quality, under its name or one given', async (one) => {
+    const judge = judgeAnswering('{"score": 0.85, "reasoning": "Good"}');
+    const result = answered('Paris', { context: { doc: 'text' } });
 
-    it('relevance has requiresJudge = true', () => {
-      expect(relevance().requiresJudge).toBe(true);
+    expect(await bindJudgeContext(one.make(), judge)(result)).toEqual({
+      name: one.name,
+      score: 0.85,
+      details: 'Good',
     });
+    expect(promptOf(judge)).toContain(one.asks ?? `evaluating the ${one.name}`);
 
-    it('coherence has requiresJudge = true', () => {
-      expect(coherence().requiresJudge).toBe(true);
-    });
-
-    it('helpfulness has requiresJudge = true', () => {
-      expect(helpfulness().requiresJudge).toBe(true);
-    });
-
-    it('llmMetric has requiresJudge = true', () => {
-      expect(llmMetric({ name: 'custom', prompt: 'Rate it' }).requiresJudge).toBe(true);
-    });
+    const renamed = bindJudgeContext(one.make({ name: 'mine' }), judge);
+    expect(renamed.metricName).toBe('mine');
+    expect((await renamed(result)).name).toBe('mine');
   });
 
-  describe('metricName property', () => {
-    it('faithfulness has correct metricName', () => {
-      expect(faithfulness().metricName).toBe('faithfulness');
-    });
+  it('asks with a prompt of your own', async () => {
+    const judge = judgeAnswering('{"score": 0.8, "reasoning": "Professional tone"}');
+    const tone = llmMetric({ name: 'tone', prompt: 'Rate the professionalism of the response' });
 
-    it('relevance has correct metricName', () => {
-      expect(relevance().metricName).toBe('relevance');
+    expect(await bindJudgeContext(tone, judge)(answered('Dear user'))).toMatchObject({
+      name: 'tone',
+      score: 0.8,
     });
-
-    it('coherence has correct metricName', () => {
-      expect(coherence().metricName).toBe('coherence');
-    });
-
-    it('helpfulness has correct metricName', () => {
-      expect(helpfulness().metricName).toBe('helpfulness');
-    });
-
-    it('llmMetric uses provided name', () => {
-      expect(llmMetric({ name: 'tone', prompt: 'Rate tone' }).metricName).toBe('tone');
-    });
+    expect(promptOf(judge)).toMatch(/^Rate the professionalism of the response\n/);
+    expect(promptOf(judge)).toContain('<response>\nDear user\n</response>');
   });
 
-  describe('faithfulness', () => {
-    it('returns correct score from judge response', async () => {
-      const ctx = makeJudgeContext('{"score": 0.85, "reasoning": "Good faithfulness"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      const result = await bound(makeResult('Paris is the capital of France'));
+  it('shows the judge the case, with its context and expected answer when it has them', async () => {
+    const full = judgeAnswering('{"score": 0.2, "reasoning": "Invents a number"}');
+    await bindJudgeContext(
+      faithfulness(),
+      full
+    )(
+      answered('The council voted 8 to 1.', {
+        input: 'Write the lede',
+        expected: 'A lede',
+        context: { dossier: 'The council voted 7 to 2.', sources: ['minutes', 'report'] },
+      })
+    );
 
-      expect(result.name).toBe('faithfulness');
-      expect(result.score).toBe(0.85);
-      expect(result.details).toBe('Good faithfulness');
-    });
+    const prompt = promptOf(full);
+    expect(prompt).toContain('<input>\nWrite the lede\n</input>');
+    expect(prompt).toContain('<context>\ndossier: The council voted 7 to 2.');
+    expect(prompt).toContain('"minutes"');
+    expect(prompt).toContain('<expected>\nA lede\n</expected>');
+    expect(prompt.indexOf('<context>')).toBeLessThan(prompt.indexOf('<response>\nThe council'));
 
-    it('calls cogitator.run with correct prompt structure', async () => {
-      const ctx = makeJudgeContext('{"score": 0.9, "reasoning": "ok"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      await bound(makeResult('some output', 'some input', 'expected answer'));
-
-      expect(ctx.cogitator.run).toHaveBeenCalledTimes(1);
-      const call = (ctx.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(call.input).toContain('some input');
-      expect(call.input).toContain('some output');
-      expect(call.input).toContain('expected answer');
-    });
+    const bare = judgeAnswering('{"score": 1, "reasoning": "ok"}');
+    await bindJudgeContext(faithfulness(), bare)(answered('out'));
+    expect(promptOf(bare)).not.toContain('</context>');
+    expect(promptOf(bare)).not.toContain('</expected>');
   });
 
-  describe('relevance', () => {
-    it('shows the judge the case context, so faithfulness can be checked against sources', async () => {
-      const ctx = makeJudgeContext('{"score": 0.2, "reasoning": "Invents a number"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      await bound({
-        case: {
-          input: 'Write the lede',
-          context: { dossier: 'The council voted 7 to 2.', sources: ['minutes', 'report'] },
-        },
-        output: 'The council voted 8 to 1.',
-        duration: 10,
-      });
+  it('reports what the judge used, and not a usage without a cost', async () => {
+    const usage = { inputTokens: 3, outputTokens: 2, totalTokens: 5, cost: 0.001 };
+    const scoreWith = (reported: Record<string, number>) =>
+      bindJudgeContext(faithfulness(), judgeAnswering('{"score": 1}', reported))(answered('a'));
 
-      const call = (ctx.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(call.input).toContain('<context>\ndossier: The council voted 7 to 2.');
-      expect(call.input).toContain('"minutes"');
-      expect(call.input.indexOf('<context>')).toBeLessThan(call.input.indexOf('<response>'));
-    });
-
-    it('leaves the context block out when a case has none', async () => {
-      const ctx = makeJudgeContext('{"score": 1, "reasoning": "ok"}');
-      await bindJudgeContext(faithfulness(), ctx)(makeResult('out'));
-      const call = (ctx.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(call.input).not.toContain('</context>');
-    });
-
-    it('returns correct score', async () => {
-      const ctx = makeJudgeContext('{"score": 0.7, "reasoning": "Somewhat relevant"}');
-      const bound = bindJudgeContext(relevance(), ctx);
-      const result = await bound(makeResult('answer'));
-
-      expect(result.name).toBe('relevance');
-      expect(result.score).toBe(0.7);
-      expect(result.details).toBe('Somewhat relevant');
-    });
-
-    it('uses a different prompt than faithfulness', async () => {
-      const faithCtx = makeJudgeContext('{"score": 0.9, "reasoning": "ok"}');
-      const relCtx = makeJudgeContext('{"score": 0.9, "reasoning": "ok"}');
-
-      const boundFaith = bindJudgeContext(faithfulness(), faithCtx);
-      const boundRel = bindJudgeContext(relevance(), relCtx);
-
-      await boundFaith(makeResult('output'));
-      await boundRel(makeResult('output'));
-
-      const faithCall = (faithCtx.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      const relCall = (relCtx.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0];
-
-      expect(faithCall.input).not.toBe(relCall.input);
-    });
+    expect((await scoreWith(usage)).usage).toEqual(usage);
+    expect((await scoreWith({ inputTokens: 3, outputTokens: 2, totalTokens: 5 })).usage).toBe(
+      undefined
+    );
   });
 
-  describe('coherence', () => {
-    it('returns correct score', async () => {
-      const ctx = makeJudgeContext('{"score": 0.95, "reasoning": "Very coherent"}');
-      const bound = bindJudgeContext(coherence(), ctx);
-      const result = await bound(makeResult('well structured answer'));
+  it('scores 0 with the error of a judge that throws', async () => {
+    const judge: JudgeContext = {
+      cogitator: { run: vi.fn().mockRejectedValue(new Error('rate limited')) },
+      judgeConfig: { model: 'm', temperature: 0 },
+    };
 
-      expect(result.name).toBe('coherence');
-      expect(result.score).toBe(0.95);
-    });
-
-    it('has a unique prompt', async () => {
-      const ctx = makeJudgeContext('{"score": 0.9, "reasoning": "ok"}');
-      const bound = bindJudgeContext(coherence(), ctx);
-      await bound(makeResult('output'));
-
-      const call = (ctx.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(call.input).toBeDefined();
+    expect(await bindJudgeContext(faithfulness(), judge)(answered('a'))).toEqual({
+      name: 'faithfulness',
+      score: 0,
+      details: 'judge error: rate limited',
+      error: 'rate limited',
     });
   });
+});
 
-  describe('helpfulness', () => {
-    it('returns correct score', async () => {
-      const ctx = makeJudgeContext('{"score": 0.6, "reasoning": "Could be more helpful"}');
-      const bound = bindJudgeContext(helpfulness(), ctx);
-      const result = await bound(makeResult('brief answer'));
+describe('judge verdict parsing', () => {
+  const scoreOf = (output: string) =>
+    bindJudgeContext(faithfulness(), judgeAnswering(output))(answered('a'));
 
-      expect(result.name).toBe('helpfulness');
-      expect(result.score).toBe(0.6);
-      expect(result.details).toBe('Could be more helpful');
-    });
+  it.each([
+    ['a string score', '{"score": " 0.8 "}', 0.8],
+    ['a fenced block', 'Sure:\n```json\n{"score": 0.8}\n```\nA score of 0.2 {harsh} is wrong', 0.8],
+    ['a later fenced block', '```\nnotes\n```\n```{"score": 0.8}```\nNot {a} score of 0.2', 0.8],
+    ['an object inside prose', 'My verdict is {"score": 0.8}, a score of 0.2 is harsh', 0.8],
+    ['a score above the scale', '{"score": 1.5}', 1],
+    ['a score below the scale', '{"score": -0.3}', 0],
+    ['prose', 'The score is 0.75 because the answer was good', 0.75],
+    ['a label after another number', 'There is 1 factual error. Score: 0.4', 0.4],
+    ['the last label', 'A first score: 1 was too generous. Final score: 0.6', 0.6],
+    ['a label repeated without a number', 'Score: 0.4. That score stands', 0.4],
+    ['a fraction', 'Score: 4/5', 0.8],
+    ['a spaced fraction', 'score = 4 / 5', 0.8],
+    ['a score of N', 'I give it a score of 0.5', 0.5],
+    ['a quoted label', 'It is "score": "0.5", roughly', 0.5],
+    ['a whole number ending a sentence', 'Score: 1.', 1],
+    ['a negative label', 'Score: -1', 0],
+  ])('reads %s', async (_, output, expected) => {
+    const score = await scoreOf(output);
+
+    expect(score.score).toBe(expected);
+    expect(score.error).toBeUndefined();
   });
 
-  describe('llmMetric (custom)', () => {
-    it('uses custom prompt', async () => {
-      const ctx = makeJudgeContext('{"score": 0.8, "reasoning": "Professional tone"}');
-      const m = llmMetric({ name: 'tone', prompt: 'Rate the professionalism of the response' });
-      const bound = bindJudgeContext(m, ctx);
-      const result = await bound(makeResult('Dear user, here is your answer'));
-
-      expect(result.name).toBe('tone');
-      expect(result.score).toBe(0.8);
-
-      const call = (ctx.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(call.input).toContain('Dear user, here is your answer');
-    });
-  });
-
-  describe('error handling', () => {
-    it('returns score 0 when cogitator.run throws', async () => {
-      const ctx: JudgeContext = {
-        cogitator: {
-          run: vi.fn().mockRejectedValue(new Error('API timeout')),
-        },
-        judgeConfig: { model: 'gpt-4o', temperature: 0 },
-      };
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      const result = await bound(makeResult('output'));
-
-      expect(result.score).toBe(0);
-      expect(result.details).toContain('API timeout');
-    });
-
-    it('returns score 0 when judge returns invalid JSON', async () => {
-      const ctx = makeJudgeContext('This is not valid JSON at all');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      const result = await bound(makeResult('output'));
-
-      expect(result.score).toBe(0);
-      expect(result.details).toContain('could not parse judge response');
-    });
-
-    it('uses regex fallback to extract score from non-JSON response', async () => {
-      const ctx = makeJudgeContext('The score is 0.75 because the answer was good');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      const result = await bound(makeResult('output'));
-
-      expect(result.score).toBe(0.75);
-    });
-
-    it('returns score 0 when JSON has no score field', async () => {
-      const ctx = makeJudgeContext('{"rating": 0.9, "reasoning": "Great"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      const result = await bound(makeResult('output'));
-
-      expect(result.score).toBe(0);
-      expect(result.details).toContain('could not parse judge response');
-    });
-
-    it('returns score 0 when score is not a number', async () => {
-      const ctx = makeJudgeContext('{"score": "high", "reasoning": "Great"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      const result = await bound(makeResult('output'));
-
-      expect(result.score).toBe(0);
-      expect(result.details).toContain('could not parse judge response');
-    });
-  });
-
-  describe('bindJudgeContext', () => {
-    it('returns a MetricFn without requiresJudge', () => {
-      const ctx = makeJudgeContext('{"score": 1, "reasoning": "ok"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-
-      expect(bound.metricName).toBe('faithfulness');
-      expect('requiresJudge' in bound).toBe(false);
-    });
-
-    it('bound metric is callable', async () => {
-      const ctx = makeJudgeContext('{"score": 0.5, "reasoning": "ok"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      const result = await bound(makeResult('output'));
-
-      expect(result.score).toBe(0.5);
-    });
-  });
-
-  describe('judge message formatting', () => {
-    it('leaves the expected block out when expected is not provided', async () => {
-      const ctx = makeJudgeContext('{"score": 0.9, "reasoning": "ok"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      await bound(makeResult('output', 'input'));
-
-      const call = (ctx.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(call.input).not.toContain('</expected>');
-    });
-
-    it('includes expected value when provided', async () => {
-      const ctx = makeJudgeContext('{"score": 0.9, "reasoning": "ok"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      await bound(makeResult('output', 'input', 'the expected'));
-
-      const call = (ctx.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(call.input).toContain('<expected>\nthe expected\n</expected>');
-    });
-  });
-
-  describe('score clamping', () => {
-    it('clamps score above 1 to 1', async () => {
-      const ctx = makeJudgeContext('{"score": 1.5, "reasoning": "over"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      const result = await bound(makeResult('output'));
-
-      expect(result.score).toBe(1);
-    });
-
-    it('clamps score below 0 to 0', async () => {
-      const ctx = makeJudgeContext('{"score": -0.3, "reasoning": "under"}');
-      const bound = bindJudgeContext(faithfulness(), ctx);
-      const result = await bound(makeResult('output'));
-
-      expect(result.score).toBe(0);
+  it.each([
+    ['prose without a score', 'I think the answer has 1 problem.'],
+    ['JSON without a score', '{"rating": 0.9, "reasoning": "Great"}'],
+    ['a score in words', '{"score": "high", "reasoning": "Great"}'],
+    ['an empty score', '{"score": ""}'],
+    ['a fraction of nothing', 'Score: 4/0'],
+  ])('counts %s as a failed judgement, not as a score', async (_, output) => {
+    expect(await scoreOf(output)).toEqual({
+      name: 'faithfulness',
+      score: 0,
+      details: 'could not parse judge response',
+      error: 'could not parse judge response',
     });
   });
 });
@@ -320,12 +172,8 @@ describe('retrieval-aware judge metrics', () => {
     };
   }
 
-  function promptOf(judge: JudgeContext): string {
-    return (judge.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0].input as string;
-  }
-
   it('contextRelevance judges the input against the retrieved passages', async () => {
-    const judge = makeJudgeContext('{"score": 0.8, "reasoning": "on topic"}');
+    const judge = judgeAnswering('{"score": 0.8, "reasoning": "on topic"}');
     const bound = bindJudgeContext(contextRelevance(), judge);
 
     const score = await bound(withRetrieval({ notes: 'ignored' }));
@@ -340,7 +188,7 @@ describe('retrieval-aware judge metrics', () => {
   });
 
   it('contextRelevance falls back to the case context, and skips a case with neither', async () => {
-    const judge = makeJudgeContext('{"score": 1, "reasoning": "ok"}');
+    const judge = judgeAnswering('{"score": 1, "reasoning": "ok"}');
     const bound = bindJudgeContext(contextRelevance(), judge);
 
     await bound({ case: { input: 'q', context: { doc: 'some text' } }, output: 'a', duration: 1 });
@@ -356,13 +204,13 @@ describe('retrieval-aware judge metrics', () => {
   });
 
   it('faithfulness reads the retrieved passages when there are some, the context otherwise', async () => {
-    const withPassages = makeJudgeContext('{"score": 1, "reasoning": "ok"}');
+    const withPassages = judgeAnswering('{"score": 1, "reasoning": "ok"}');
     await bindJudgeContext(faithfulness(), withPassages)(withRetrieval({ notes: 'case context' }));
     expect(promptOf(withPassages)).toContain('<passage index="1" source="facts.txt">\nParis');
     expect(promptOf(withPassages)).not.toContain('case context');
     expect(promptOf(withPassages)).toContain('<response>\nParis\n</response>');
 
-    const withContext = makeJudgeContext('{"score": 1, "reasoning": "ok"}');
+    const withContext = judgeAnswering('{"score": 1, "reasoning": "ok"}');
     await bindJudgeContext(
       faithfulness(),
       withContext
@@ -375,15 +223,10 @@ describe('retrieval-aware judge metrics', () => {
   });
 
   it('relevance keeps judging with the case context', async () => {
-    const judge = makeJudgeContext('{"score": 1, "reasoning": "ok"}');
+    const judge = judgeAnswering('{"score": 1, "reasoning": "ok"}');
     await bindJudgeContext(relevance(), judge)(withRetrieval({ notes: 'case context' }));
     expect(promptOf(judge)).toContain('<context>\nnotes: case context\n</context>');
     expect(promptOf(judge)).not.toContain('</passages>');
-  });
-
-  it('contextRelevance is a judge metric with its own name', () => {
-    expect(contextRelevance().requiresJudge).toBe(true);
-    expect(contextRelevance({ name: 'ctx' }).metricName).toBe('ctx');
   });
 });
 
@@ -404,12 +247,8 @@ describe('judging multi-turn cases', () => {
     retrieved: [{ content: 'Ada lives in Paris.' }],
   };
 
-  function promptOf(judge: JudgeContext): string {
-    return (judge.cogitator.run as ReturnType<typeof vi.fn>).mock.calls[0][0].input as string;
-  }
-
   it('shows the judge the conversation and marks the last user message', async () => {
-    const judge = makeJudgeContext('{"score": 1, "reasoning": "ok"}');
+    const judge = judgeAnswering('{"score": 1, "reasoning": "ok"}');
     await bindJudgeContext(relevance(), judge)(conversation);
 
     expect(promptOf(judge)).toContain(
@@ -420,7 +259,7 @@ describe('judging multi-turn cases', () => {
   });
 
   it('gives contextRelevance the conversation with the passages', async () => {
-    const judge = makeJudgeContext('{"score": 1, "reasoning": "ok"}');
+    const judge = judgeAnswering('{"score": 1, "reasoning": "ok"}');
     await bindJudgeContext(contextRelevance(), judge)(conversation);
 
     expect(promptOf(judge)).toContain(

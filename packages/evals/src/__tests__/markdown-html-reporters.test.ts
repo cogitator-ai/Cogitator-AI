@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { report, reportPath } from '../reporters';
 import type { EvalSuiteResult } from '../reporters';
 import { markdownSummary, MARKDOWN_MAX_FAILURES } from '../reporters/markdown';
@@ -68,6 +69,14 @@ function makeResult(overrides: Partial<EvalSuiteResult> = {}): EvalSuiteResult {
   };
 }
 
+/** The text of every table row of a page, cell by cell */
+const rowsOf = (html: string) =>
+  [...html.matchAll(/<tr>(.*?)<\/tr>/gs)].map(([, row]) =>
+    [...row.matchAll(/<t[hd][^>]*>(.*?)<\/t[hd]>/gs)].map(([, content]) =>
+      content.replace(/<br>/g, ' | ').replace(/<[^>]+>/g, '')
+    )
+  );
+
 let dir: string;
 
 beforeEach(() => {
@@ -80,21 +89,30 @@ afterEach(() => {
 
 describe('markdown reporter', () => {
   it('summarizes the run for a pull request comment', () => {
-    const md = markdownSummary(makeResult());
-
-    expect(md).toContain('### Eval results: qa &lt;agent>');
-    expect(md).toContain(
-      '**3** cases | **1** errored | **1** metric errors | 3500 ms | 0.0123 USD | assertions: **1** passed, **1** failed'
+    expect(markdownSummary(makeResult())).toBe(
+      [
+        '### Eval results: qa &lt;agent>',
+        '',
+        '**3** cases | **1** errored | **1** metric errors | 3500 ms | 0.0123 USD | assertions: **1** passed, **1** failed',
+        '',
+        '| Metric | Mean | Cases |',
+        '| --- | ---: | ---: |',
+        '| exactMatch | 0.5000 | 2 |',
+        '',
+        '| Assertion | Result | Details |',
+        '| --- | --- | --- |',
+        '| threshold(exactMatch) | **fail** | exactMatch = 0.5, expected >= 0.9 |',
+        '| maxErrorRate(0.5) | pass | ok |',
+        '',
+        '**Failures** (2)',
+        '',
+        '| Case | Problem |',
+        '| --- | --- |',
+        '| [2] Say &lt;script>alert(1)&lt;/script> \\| now | metric exactMatch failed: judge &lt;b>broke&lt;/b> |',
+        '| [3] Timeout case | error: Timed out after 3000ms |',
+        '',
+      ].join('\n')
     );
-    expect(md).toContain('| exactMatch | 0.5000 | 2 |');
-    expect(md).toContain(
-      '| threshold(exactMatch) | **fail** | exactMatch = 0.5, expected >= 0.9 |'
-    );
-    expect(md).toContain('| maxErrorRate(0.5) | pass | ok |');
-    expect(md).toContain('**Failures** (2)');
-    expect(md).toContain('| [3] Timeout case | error: Timed out after 3000ms |');
-    expect(md).toContain('metric exactMatch failed: judge &lt;b>broke&lt;/b>');
-    expect(md).not.toContain('<script>');
   });
 
   it('shows the trials per case and leaves out empty sections', () => {
@@ -102,16 +120,16 @@ describe('markdown reporter', () => {
     const md = markdownSummary(
       makeResult({
         name: undefined,
+        aggregated: {},
         results: [{ ...trial, trials: [trial, trial, trial] }],
         assertions: [],
         stats: { total: 1, errors: 0, duration: 10, cost: 0 },
       })
     );
 
-    expect(md).toContain('### Eval results\n');
-    expect(md).toContain('**1** cases x **3** trials | **0** errored | 10 ms | 0 USD');
-    expect(md).not.toContain('assertions:');
-    expect(md).not.toContain('**Failures**');
+    expect(md).toBe(
+      '### Eval results\n\n**1** cases x **3** trials | **0** errored | 10 ms | 0 USD\n'
+    );
   });
 
   it('lists the failures of every trial', () => {
@@ -173,11 +191,44 @@ describe('html reporter', () => {
     expect(html).not.toMatch(/<script|<link|src="http|<img/);
     expect(html).toContain('Say &lt;script&gt;alert(1)&lt;/script&gt; | now');
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
-    expect(html).toContain('judge &lt;b&gt;broke&lt;/b&gt;');
-    expect(html).toContain('<code>trace-abc</code>');
-    expect(html).toContain('support v2');
     expect(html).toContain('Run <code>run-1</code>');
-    expect(html).toContain('Timed out after 3000ms');
+  });
+
+  it('lists the figures of each metric, the assertions and how each case ended', () => {
+    const { results } = makeResult();
+    const rows = rowsOf(
+      htmlPage(
+        makeResult({ results: [{ ...results[0], truncated: true }, results[1], results[2]] })
+      )
+    );
+
+    expect(rows).toEqual([
+      ['Metric', 'Mean', 'P50', 'P95', 'Min', 'Max', 'Cases'],
+      ['exactMatch', '0.5000', '0.5000', '1', '0', '1', '2'],
+      ['Result', 'Assertion', 'Details'],
+      ['fail', 'threshold(exactMatch)', 'exactMatch = 0.5, expected &gt;= 0.9'],
+      ['pass', 'maxErrorRate(0.5)', 'ok'],
+      ['#', 'Input', 'Expected', 'Output', 'Scores', 'Status', 'Trace'],
+      [
+        '1',
+        'What is 2+2?',
+        '4',
+        '4',
+        'exactMatch 1',
+        'answered | truncated',
+        'trace-abc | support v2',
+      ],
+      [
+        '2',
+        'Say &lt;script&gt;alert(1)&lt;/script&gt; | now',
+        '-',
+        expect.stringContaining('&lt;img src=x onerror=alert(1)&gt;') as string,
+        'exactMatch 0 judge &lt;b&gt;broke&lt;/b&gt;',
+        'answered',
+        '-',
+      ],
+      ['3', 'Timeout case', '-', '', '-', 'error Timed out after 3000ms', '-'],
+    ]);
   });
 
   it('shows a conversation and the trials of a case', () => {
@@ -305,14 +356,49 @@ describe('reportComparison', () => {
   });
 
   it('renders a run comparison as an escaped HTML page', () => {
-    const html = comparisonHtml(runComparison());
+    const comparison = runComparison();
+    const addedOnly = comparisonHtml(comparison);
+    comparison.removed = [{ caseKey: 'b'.repeat(64), input: 'old <case>' }];
+    const html = comparisonHtml(comparison);
 
+    expect(addedOnly).toContain('<h2>Cases only in the head run</h2>');
+    expect(addedOnly).not.toContain('<h2>Cases only in the base run</h2>');
     expect(html).toContain('<title>Run comparison</title>');
-    expect(html).toContain('Capital of &lt;France&gt;?');
-    expect(html).toContain('new &lt;case&gt;');
-    expect(html).toContain('Cases only in the head run');
     expect(html).toContain('<li class="warn">Prompt &#39;support&#39; differs');
-    expect(html).not.toContain('<France>');
+    expect(html).toContain('<h2>Cases only in the head run</h2>\n<ul><li>new &lt;case&gt;</li>');
+    expect(html).toContain('<h2>Cases only in the base run</h2>\n<ul><li>old &lt;case&gt;</li>');
+    expect(rowsOf(html)).toEqual([
+      [
+        'Metric',
+        'base',
+        'head',
+        'Cases',
+        'Difference',
+        'CI',
+        'Test',
+        'p',
+        'Adjusted p',
+        'Significant',
+        'Winner',
+      ],
+      [
+        'exactMatch',
+        '0.5000',
+        '0.9000',
+        '20',
+        '+0.4000',
+        '[0.2000, 0.6000]',
+        'mcnemar-exact',
+        '&lt;0.0001',
+        '&lt;0.0001',
+        'yes',
+        'head',
+      ],
+      ['Metric', 'Case', 'base', 'head', 'Change'],
+      ['exactMatch', '2 | 2', '1', '0', '-1'],
+      ['Metric', 'Case', 'base', 'head', 'Change'],
+      ['exactMatch', 'Capital of &lt;France&gt;?', '0', '1', '+1'],
+    ]);
   });
 
   it('renders an EvalComparison result with the per-case changes', async () => {
@@ -354,11 +440,20 @@ describe('reportComparison', () => {
       expect(readFileSync(join(dir, 'cmp', 'diff.html'), 'utf-8')).toBe(
         comparisonHtml(runComparison())
       );
-      const printed = log.mock.calls.map((call) => String(call[0])).join('\n');
-      expect(printed).toContain('Run comparison');
-      expect(printed).toContain('warning');
-      expect(printed).toContain('exactMatch');
-      expect(printed).toContain('Regressions');
+      const printed = log.mock.calls
+        .flatMap(([line]) => stripVTControlCharacters(String(line)).split('\n'))
+        .map((line) => line.trim().replace(/ {2,}/g, ' | '));
+      expect(printed.filter((line) => line !== '' && !line.startsWith('─'))).toEqual([
+        'Run comparison base qa (run-a), head run-b',
+        'Winner: head | 20 cases matched, 1 added, 0 removed',
+        "warning Prompt 'support' differs: the base run used v1 (ver_1), the head run v2 (ver_2)",
+        'Metric | base | head | Diff | CI | p | Adj. p | Winner',
+        'exactMatch | 0.5000 | 0.9000 | +0.4000 | [0.2000, 0.6000] | <0.0001 | <0.0001 | head *',
+        'Regressions',
+        '-1 exactMatch 1 -> 0 2 | 2',
+        'Improvements',
+        '+1 exactMatch 0 -> 1 Capital of <France>?',
+      ]);
     } finally {
       log.mockRestore();
     }
