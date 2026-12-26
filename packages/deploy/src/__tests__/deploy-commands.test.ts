@@ -32,6 +32,7 @@ describe.skipIf(process.platform === 'win32')('commands a deployment runs', () =
     vi.stubEnv('PATH', cli.path);
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -205,11 +206,11 @@ describe.skipIf(process.platform === 'win32')('commands a deployment runs', () =
         { match: `compose -p bot -f ${composeFile()} logs`, output: 'out of memory\n' },
       ]);
 
-      const result = await new DockerProvider({ startupCheckMs: 40 }).deploy(
-        config,
-        artifacts,
-        dir
-      );
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout'] });
+      const deploying = new DockerProvider().deploy(config, artifacts, dir);
+      await vi.advanceTimersByTimeAsync(1_000);
+      vi.useRealTimers();
+      const result = await deploying;
 
       expect(result.success).toBe(false);
       expect(result.error).toBe(
