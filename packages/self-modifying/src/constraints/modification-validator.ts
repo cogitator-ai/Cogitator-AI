@@ -105,7 +105,7 @@ export class ModificationValidator {
 
     if (rule.pattern) {
       const subject = JSON.stringify(request.changes ?? request.payload ?? '');
-      checks.push(rule.pattern.test(subject));
+      checks.push(subject.search(rule.pattern) !== -1);
     }
 
     if (checks.length === 0) return false;
@@ -265,7 +265,7 @@ export class ModificationValidator {
       let message: string | undefined;
 
       if (
-        constraint.maxTokensPerRun &&
+        constraint.maxTokensPerRun !== undefined &&
         payload.tokensUsed != null &&
         payload.tokensUsed > constraint.maxTokensPerRun
       ) {
@@ -275,7 +275,7 @@ export class ModificationValidator {
 
       if (
         satisfied &&
-        constraint.maxCostPerRun &&
+        constraint.maxCostPerRun !== undefined &&
         payload.cost != null &&
         payload.cost > constraint.maxCostPerRun
       ) {
@@ -285,7 +285,7 @@ export class ModificationValidator {
 
       if (
         satisfied &&
-        constraint.maxToolsActive &&
+        constraint.maxToolsActive !== undefined &&
         payload.activeTools != null &&
         payload.activeTools > constraint.maxToolsActive
       ) {

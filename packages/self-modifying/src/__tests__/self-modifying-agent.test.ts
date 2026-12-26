@@ -402,6 +402,25 @@ describe('tools it makes', () => {
     expect(model.agentRequests()[0].tools?.map(({ name }) => name)).toEqual(['add']);
     expect(await selfModifying(model, quiet).generateTool(wanted)).toBeNull();
   });
+
+  it('do not double when the same one is asked for again', async () => {
+    const wanted = gap('add') as Parameters<SelfModifyingAgent['generateTool']>[0];
+    const agent = selfModifying(modelOf({ tool: asAsked }), generating);
+    expect(await agent.generateTool(wanted)).not.toBeNull();
+    expect(await agent.generateTool(wanted)).toBeNull();
+    expect(await agent.getGeneratedTools()).toHaveLength(1);
+  });
+
+  it('are counted against the limit of active tools, the tools of the agent are not', async () => {
+    const model = modelOf({ gaps: [gap('add'), gap('subtract')], tool: asAsked });
+    const agent = selfModifying(model, generating, {
+      agent: agentOf([toolOf('own', () => 1), toolOf('other', () => 1)]),
+      modificationConstraints: {
+        resource: [{ id: 'few', resource: 'tools', description: 'one', maxToolsActive: 1 }],
+      },
+    });
+    expect((await agent.run('x')).toolsGenerated.map(({ name }) => name)).toEqual(['add']);
+  });
 });
 
 describe('going back', () => {
@@ -482,7 +501,17 @@ describe('going back', () => {
     const model = modelOf({
       gaps: [gap('add')],
       tool: asAsked,
-      candidates: [{ id: 'cool', config: { temperature: 0.2, maxTokens: 900 } }],
+      candidates: [
+        {
+          id: 'cool',
+          config: {
+            temperature: 0.2,
+            maxTokens: 900,
+            reflectionDepth: 1,
+            toolStrategy: 'parallel',
+          },
+        },
+      ],
     });
     const agent = selfModifying(model, {
       toolGeneration: { requireLLMValidation: false, sandboxConfig: off },
@@ -496,9 +525,24 @@ describe('going back', () => {
     model.llm.chat.mockClear();
     const { finalConfig, toolsGenerated } = await agent.run('x');
     expect(events).toEqual(['evolved cool', 'Critical constraint violation: tool_generation']);
-    expect(finalConfig).toMatchObject({ temperature: 0.5, maxTokens: 4096 });
+    expect(finalConfig).toMatchObject({
+      temperature: 0.5,
+      maxTokens: 4096,
+      reflectionDepth: 0,
+      toolStrategy: 'sequential',
+    });
     expect(toolsGenerated).toEqual([]);
     expect(model.agentRequests()[0]).toMatchObject({ temperature: 0.5, maxTokens: 4096 });
+  });
+
+  it('works by hand after a run: the tools made since are gone', async () => {
+    const agent = selfModifying(modelOf({ gaps: [gap('add')], tool: asAsked }), generating);
+    const checkpoints: string[] = [];
+    agent.on('checkpoint_created', ({ data }) => checkpoints.push(data.checkpointId));
+    await agent.run('x');
+    expect(await agent.getGeneratedTools()).toHaveLength(1);
+    expect(await agent.rollbackToCheckpoint(checkpoints[0])).toBe(true);
+    expect(await agent.getGeneratedTools()).toEqual([]);
   });
 
   it('works by hand from inside a run', async () => {
@@ -598,6 +642,19 @@ describe('thinking about how it goes', () => {
       ['system', 'Think of units'],
       ['user', 'answer'],
     ]);
+  });
+
+  it('gives the agent its own temperature back when the new mode did not help', async () => {
+    const metas = [toCreative, advice({ action: 'continue' })];
+    const model = modelOf({ agent: () => '' });
+    const plain = model.llm.chat.getMockImplementation()!;
+    model.llm.chat.mockImplementation(async (request) =>
+      String(request.messages[0]?.content).includes('meta-reasoning system')
+        ? chatResponse(JSON.stringify(metas.shift() ?? {}))
+        : plain(request)
+    );
+    await selfModifying(model, thinking({ maxAdaptations: 2 })).run('x');
+    expect(model.agentRequests().map(({ temperature }) => temperature)).toEqual([0.5, 0.9, 0.5]);
   });
 
   it('gives up when told to, and after the last attempt', async () => {
@@ -725,6 +782,26 @@ describe('evolving its settings', () => {
     const { result, changes } = await evolved({ temperature: 0.2 }, {}, options, constraints);
     expect(result.finalConfig.temperature).toBe(0.5);
     expect(changes).not.toHaveBeenCalled();
+  });
+
+  it('shows the rules the values it wants to change', async () => {
+    const cool = (rule: string) => ({
+      modificationConstraints: {
+        safety: [
+          {
+            id: 'cool',
+            rule,
+            severity: 'error' as const,
+            description: rule,
+            appliesTo: ['config_change' as const],
+          },
+        ],
+      },
+    });
+    const allowed = await evolved({ temperature: 0.2 }, {}, cool('temperature <= 0.3'));
+    expect(allowed.result.finalConfig.temperature).toBe(0.2);
+    const refused = await evolved({ temperature: 0.2 }, {}, cool('temperature > 0.3'));
+    expect(refused.result.finalConfig.temperature).toBe(0.5);
   });
 
   it('counts a failed run against the settings it used', async () => {

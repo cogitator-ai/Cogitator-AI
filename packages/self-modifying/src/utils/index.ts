@@ -1,5 +1,9 @@
 export { llmChat } from './llm-helper';
 
+/**
+ * The JSON of a model's answer: the longest value in it that parses, so a bracket in the prose
+ * around it, such as `[draft]`, does not hide it.
+ */
 export function extractJson(text: string): string | null {
   let cleaned = text;
 
@@ -10,77 +14,58 @@ export function extractJson(text: string): string | null {
     cleaned = text.slice(bodyStart, fenceEnd).trim();
   }
 
-  const objectStart = cleaned.indexOf('{');
-  const arrayStart = cleaned.indexOf('[');
-
-  let start: number;
-  let open: string;
-  let close: string;
-
-  if (objectStart === -1 && arrayStart === -1) {
-    return null;
-  } else if (objectStart === -1) {
-    start = arrayStart;
-    open = '[';
-    close = ']';
-  } else if (arrayStart === -1) {
-    start = objectStart;
-    open = '{';
-    close = '}';
-  } else if (objectStart < arrayStart) {
-    start = objectStart;
-    open = '{';
-    close = '}';
-  } else {
-    start = arrayStart;
-    open = '[';
-    close = ']';
+  let longest: string | null = null;
+  let first: string | null = null;
+  for (let i = nextBracket(cleaned, 0); i !== -1;) {
+    const { text: candidate, closed } = jsonAt(cleaned, i);
+    first ??= candidate;
+    const found = candidate !== null && parses(candidate);
+    if (found && candidate.length > (longest?.length ?? 0)) longest = candidate;
+    if (found && !closed) break;
+    i = nextBracket(cleaned, found ? i + candidate.length : i + 1);
   }
+  return longest ?? first;
+}
 
+function nextBracket(text: string, from: number): number {
+  const offset = text.slice(from).search(/[{[]/);
+  return offset === -1 ? -1 : from + offset;
+}
+
+function parses(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The value that opens at `start`. One that was cut off is closed when that makes it readable. */
+function jsonAt(text: string, start: number): { text: string | null; closed: boolean } {
+  const open = text[start];
+  const close = open === '{' ? '}' : ']';
   let depth = 0;
   let inString = false;
   let escape = false;
 
-  for (let i = start; i < cleaned.length; i++) {
-    const ch = cleaned[i];
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
 
     if (escape) {
       escape = false;
-      continue;
-    }
-
-    if (ch === '\\' && inString) {
+    } else if (ch === '\\' && inString) {
       escape = true;
-      continue;
-    }
-
-    if (ch === '"') {
+    } else if (ch === '"') {
       inString = !inString;
-      continue;
-    }
-
-    if (inString) continue;
-
-    if (ch === open) depth++;
-    else if (ch === close) {
+    } else if (!inString && ch === open) {
+      depth++;
+    } else if (!inString && ch === close) {
       depth--;
-      if (depth === 0) {
-        return cleaned.slice(start, i + 1);
-      }
+      if (depth === 0) return { text: text.slice(start, i + 1), closed: true };
     }
   }
 
-  if (depth > 0) {
-    let repaired = cleaned.slice(start);
-    repaired = repaired.replace(/,\s*$/, '');
-    repaired += close.repeat(depth);
-    try {
-      JSON.parse(repaired);
-      return repaired;
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
+  const repaired = text.slice(start).replace(/,\s*$/, '') + close.repeat(depth);
+  return { text: parses(repaired) ? repaired : null, closed: false };
 }

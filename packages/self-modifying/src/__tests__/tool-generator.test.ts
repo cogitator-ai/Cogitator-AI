@@ -322,6 +322,9 @@ describe('parseToolGenerationResponse', () => {
       description: '',
     });
     expect(parseToolGenerationResponse(code)?.name).toBe('generated_tool');
+
+    const braces = 'async function execute(p) { const end = "}"; return /}/.test(p.a) + end; }';
+    expect(parseToolGenerationResponse(`${braces}\n}`)?.implementation).toBe(braces);
   });
 
   it.each([

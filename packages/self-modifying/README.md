@@ -150,7 +150,7 @@ A generated tool's `description` is what the model wrote about the tool. When it
 
 - **Static checks** are authoritative: a security rule hit (`eval`, `require`, `process.`, prototype tricks, shell or file system access, no `execute`) makes the tool invalid with score 0, whatever a review says.
 - **Sandbox tests** are authoritative too: any failed case makes the tool invalid. Without `testCases`, the tool runs on the example inputs it was generated with (`metadata.examples` entries that fit its parameters schema, which must succeed) and on inputs synthesized from the schema. Synthesized inputs only prove the tool runs, so a descriptive error is accepted for them, while leaving out a required parameter must throw.
-- **LLM review** (`requireLLMValidation`) follows the reviewer's verdict. A review with `isValid: true` and `recommendation: 'approve'` (or none) keeps the tool valid, and its security and logic notes are kept in `suggestions` as `Review note (...)` entries. A review that recommends `revise` or `reject` makes the tool invalid, and its findings become the `securityIssues` / `logicIssues` the next iteration fixes.
+- **LLM review** (`requireLLMValidation`) follows the reviewer's verdict. A review with `isValid: true` and `recommendation: 'approve'` (or none) keeps the tool valid, and its security and logic notes are kept in `suggestions` as `Review note (...)` entries. A review that recommends `revise` or `reject` makes the tool invalid, and its findings become the `securityIssues` / `logicIssues` the next iteration fixes. A review that fails or cannot be read approves nothing: the tool is invalid then too.
 
 `overallScore` is a quality grade: blocking issues lower it, edge cases and approved review notes lower it by 0.05 each (at most 0.3 together), and the sandbox pass rate weighs 40%.
 
@@ -181,7 +181,7 @@ const similar = await store.findSimilar('calculate interest');
 
 ### Sandbox
 
-Generated code runs in a `worker_threads` worker inside a fresh `vm` context that contains no host objects: no `process`, `require`, timers or host constructors, and string code generation (`eval`, `Function`) is disabled. Parameters and results cross the boundary as JSON, the worker has an empty environment, and execution is bounded by `maxExecutionTime` and `maxMemory`.
+Generated code runs in a `worker_threads` worker inside a fresh `vm` context that contains no host objects: no `process`, `require`, timers or host constructors, and string code generation (`eval`, `Function`) is disabled. Parameters and results cross the boundary as JSON, the worker has an empty environment, and execution is bounded by `maxExecutionTime` and `maxMemory`, typed arrays included. Code with the word `import` in it is refused, since a dynamic import is the one way to get hold of an object of the host. A `vm` context keeps honest mistakes and simple attacks in, it is not a boundary for code of an attacker: run the whole agent in a container when strangers can steer what it generates.
 
 ```typescript
 import { ToolSandbox } from '@cogitator-ai/self-modifying';
@@ -447,7 +447,7 @@ import {
 // - default_resource_limits: maxTokensPerRun 100000, maxCostPerRun 1.0, maxToolsActive 20
 ```
 
-Safety rules are expressions over the request `payload` (`=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, numbers, `true`/`false`/`null` and quoted strings). Set `appliesTo` to restrict a constraint to specific modification types; without it the constraint applies to every request. A rule whose field is missing from the `payload` fails, so a tool request checked by the default constraints needs `sandboxExecution`, `linesOfCode` and `modificationDepth`. `SelfModifyingAgent` fills them in by itself.
+Safety rules are expressions over the request `payload` (`=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, numbers, `true`/`false`/`null` and quoted strings). Set `appliesTo` to restrict a constraint to specific modification types; without it the constraint applies to every request. A rule whose field is missing from the `payload` fails, so a tool request checked by the default constraints needs `sandboxExecution`, `linesOfCode` and `modificationDepth`. `SelfModifyingAgent` fills them in by itself, together with `complexity`, `activeTools` (the generated tools in use, the new one included) and `tokensUsed`. For a `config_change` the payload holds the new values, such as `temperature`.
 
 ### Modification Validator
 

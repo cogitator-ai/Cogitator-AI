@@ -57,6 +57,16 @@ describe('code the sandbox refuses to run', () => {
   });
 
   it.each([
+    ['a comment', 'import/**/("node:os")'],
+    ['a line comment', 'import//\n("node:os")'],
+    ['a phase', 'import.defer("node:os")'],
+  ])('an import with %s before the bracket', async (_what, expression) => {
+    expect((await strict.execute(returning(expression), {})).error).toBe(
+      'Security violation: forbidden pattern detected - dynamic import()'
+    );
+  });
+
+  it.each([
     ['eval()', '"ev" + "al(1)"'],
     ['require()', "'req' + 'uire(\"fs\")'"],
     ['child_process', '`child_` + `process`'],
@@ -104,6 +114,19 @@ describe('code that gets past the text check', () => {
     expect(result.error).toMatch(/code generation from strings disallowed/i);
   });
 
+  it('gets no code out of an error of the host', async () => {
+    const unchecked = new ToolSandbox({ maxExecutionTime: 3000 });
+    Object.assign(unchecked, { validateImplementation: () => undefined });
+    const { result } = await unchecked.execute(
+      generated(`async function execute() {
+        const kind = (value) => typeof value${CONSTRUCTOR}${CONSTRUCTOR};
+        try { await import('node:os'); } catch (error) { return [kind(error), kind(new Error())]; }
+      }`),
+      {}
+    );
+    expect(result).toEqual(['undefined', 'function']);
+  });
+
   it('finds no host globals', async () => {
     const names = ['process', 'require', 'module', 'setTimeout', 'setImmediate', 'fetch', 'Buffer'];
     const types = `[${names.map((name) => `typeof ${name}`).join(', ')}]`;
@@ -142,6 +165,19 @@ describe('limits of the sandbox', () => {
     expect((await small.execute(hungry, {})).error).toMatch(
       /exceeded memory limit \(8388608 bytes\)/
     );
+  });
+
+  it.each([
+    ['is done', 'return all.length;'],
+    ['still runs', 'while (true) {}'],
+  ])('counts typed arrays as memory of a tool that %s', async (_when, then) => {
+    const small = new ToolSandbox({ maxExecutionTime: 10_000, maxMemory: 8 * 1024 * 1024 });
+    const hungry = generated(`async function execute() {
+      const all = [];
+      for (let i = 0; i < 4; i++) all.push(new Uint8Array(10 * 1024 * 1024).fill(1));
+      ${then}
+    }`);
+    expect((await small.execute(hungry, {})).error).toMatch(/exceeded memory limit/);
   });
 
   it('reports a promise that can never settle without waiting for the time limit', async () => {

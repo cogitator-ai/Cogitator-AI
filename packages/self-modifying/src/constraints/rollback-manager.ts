@@ -30,10 +30,12 @@ export class InMemoryCheckpointStore implements CheckpointStore {
     return this.checkpoints.get(id) ?? null;
   }
 
+  /** Newest first. Of checkpoints made in one millisecond the one saved last is the newest. */
   async list(agentId: string): Promise<ModificationCheckpoint[]> {
     const ids = this.agentIndex.get(agentId);
     if (!ids) return [];
     return [...ids]
+      .reverse()
       .map((id) => this.checkpoints.get(id)!)
       .filter(Boolean)
       .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime());
@@ -69,6 +71,11 @@ export interface CheckpointDiff {
   modificationsApplied: AppliedModification[];
 }
 
+/** A copy of a plain tool. An instance of a class is kept itself, a copy would lose its methods. */
+function copyTool(tool: Tool): Tool {
+  return Object.getPrototypeOf(tool) === Object.prototype ? { ...tool } : tool;
+}
+
 export class RollbackManager {
   private maxCheckpoints: number;
   private store: CheckpointStore;
@@ -89,7 +96,7 @@ export class RollbackManager {
       agentId,
       timestamp: new Date(),
       agentConfig: { ...agentConfig },
-      tools: tools.map((t) => ({ ...t })),
+      tools: tools.map(copyTool),
       modifications: [...modifications],
     };
 
@@ -120,28 +127,16 @@ export class RollbackManager {
 
     return {
       agentConfig: this.toAgentConfig(checkpoint.agentConfig),
-      tools: checkpoint.tools.map((t) => ({ ...t })),
+      tools: checkpoint.tools.map(copyTool),
     };
   }
 
   private toAgentConfig(record: Record<string, unknown>): AgentConfig {
-    const config: AgentConfig = {
+    return {
+      ...record,
       name: typeof record.name === 'string' ? record.name : 'agent',
       instructions: typeof record.instructions === 'string' ? record.instructions : '',
     };
-
-    if (typeof record.model === 'string' && record.model.length > 0) config.model = record.model;
-
-    if (typeof record.id === 'string') config.id = record.id;
-    if (typeof record.description === 'string') config.description = record.description;
-    if (typeof record.provider === 'string') config.provider = record.provider;
-    if (typeof record.temperature === 'number') config.temperature = record.temperature;
-    if (typeof record.topP === 'number') config.topP = record.topP;
-    if (typeof record.maxTokens === 'number') config.maxTokens = record.maxTokens;
-    if (typeof record.maxIterations === 'number') config.maxIterations = record.maxIterations;
-    if (typeof record.timeout === 'number') config.timeout = record.timeout;
-
-    return config;
   }
 
   async rollbackToLatest(

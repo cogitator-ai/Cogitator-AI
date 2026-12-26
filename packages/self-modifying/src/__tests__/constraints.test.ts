@@ -129,6 +129,11 @@ describe('rules', () => {
     expect(await check({ ...harmless, expression: 'n < 1' }, change({ n: 5 }))).toBe(false);
     expect(await check({ ...harmless, expression: 'n < 1' }, change({ n: 0 }))).toBe(true);
     expect(await check({ type: 'pattern' }, change({}))).toBe(false);
+
+    const validator = only({ safety: [rule({ type: 'pattern', pattern: /fine/g })] });
+    const fine = change({}, { changes: { code: 'fine' } });
+    expect((await validator.validate(fine)).valid).toBe(true);
+    expect((await validator.validate(fine)).valid).toBe(true);
   });
 });
 
@@ -162,6 +167,17 @@ describe('ModificationValidator', () => {
       ['default_resource_limits', 'res'],
       ['c'],
     ]);
+  });
+
+  it.each([
+    ['maxCostPerRun', 'cost'],
+    ['maxTokensPerRun', 'tokensUsed'],
+    ['maxToolsActive', 'activeTools'],
+  ])('takes a %s of 0 for a limit', async (limit, used) => {
+    const none = { id: 'none', name: 'none', resource: 'runtime', description: '', [limit]: 0 };
+    const validator = only({ resource: [none] });
+    expect((await validator.validate(change({ [used]: 1 }))).valid).toBe(false);
+    expect((await validator.validate(change({ [used]: 0 }))).valid).toBe(true);
   });
 
   it('replaces and removes a default constraint, the first of its kind too', async () => {
@@ -321,6 +337,8 @@ describe('RollbackManager', () => {
       maxTokens: 10,
       maxIterations: 3,
       timeout: 5,
+      stopSequences: ['END'],
+      responseFormat: { type: 'json' as const },
     };
     const live = config(full);
     const tools = [tool('one')];
@@ -340,6 +358,34 @@ describe('RollbackManager', () => {
     const bare = await save();
     expect((await manager.rollbackTo(bare.id))?.agentConfig).toEqual(config());
     expect(await manager.rollbackTo('missing')).toBeNull();
+  });
+
+  it('gives back a tool that is an instance of a class with its methods', async () => {
+    class Echo {
+      #word = 'echo';
+      name = 'echo';
+      description = 'echo';
+      parameters = z.object({});
+      async execute() {
+        return this.#word;
+      }
+      toJSON() {
+        return { name: 'echo', description: 'echo', parameters: { type: 'object' as const } };
+      }
+    }
+    const { id } = await save({}, [new Echo() as unknown as Tool]);
+    expect(await (await manager.rollbackTo(id))?.tools[0].execute({}, {} as never)).toBe('echo');
+  });
+
+  it('knows the newest of the checkpoints made in one millisecond', async () => {
+    const made = [];
+    for (const temperature of [0.1, 0.2, 0.3, 0.4]) {
+      made.push(await manager.createCheckpoint('a', config({ temperature }), [], []));
+    }
+    expect((await manager.listCheckpoints('a')).map(({ id }) => id)).toEqual(
+      [made[3], made[2], made[1]].map(({ id }) => id)
+    );
+    expect((await manager.rollbackToLatest('a'))?.agentConfig.temperature).toBe(0.4);
   });
 
   it('goes back to the newest checkpoint of the agent', async () => {
