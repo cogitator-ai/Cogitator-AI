@@ -448,12 +448,16 @@ describe('Workflow Manager run lifecycle', () => {
     await save('older', 'left-run', ['a'], 1);
     await save('of another run', 'other-run', ['a', 'b', 'c'], 3);
     const runStore = createInMemoryRunStore();
-    await runStore.save(leftRun('left-run', 'left'));
+    await runStore.save({ ...leftRun('left-run', 'left'), checkpointId: 'older' });
     manager = createWorkflowManager({ cogitator: mockCogitator, checkpointStore, runStore });
     manager.registerWorkflow(workflow);
 
     const done = untilRun(manager, 'left-run', 'completed');
-    expect(await manager.recoverRuns()).toEqual({ resumed: ['left-run'], skipped: [] });
+    expect(await manager.recoverRuns()).toEqual({
+      resumed: ['left-run'],
+      queued: [],
+      skipped: [],
+    });
     await done;
     expect(calls).toEqual(['c']);
   });
@@ -544,6 +548,64 @@ describe('Workflow Manager schedule', () => {
   afterEach(() => {
     manager.dispose();
     vi.useRealTimers();
+  });
+
+  it('runs what a stopped process had scheduled, once and at its time', async () => {
+    const runStore = createInMemoryRunStore();
+    const node = vi.fn(async () => ({}));
+    const workflow = single('nightly', node);
+    const before = createWorkflowManager({ cogitator: mockCogitator, runStore });
+    const later = await before.schedule(workflow, { at: Date.now() + 60_000 });
+    const missed = await before.schedule(workflow, { at: Date.now() + 1000 });
+    const foreign = await before.schedule(single('not-here'), { at: Date.now() + 1000 });
+    before.dispose();
+    await vi.advanceTimersByTimeAsync(5000);
+
+    start({ runStore });
+    manager.registerWorkflow(workflow);
+    const recovered = await manager.recoverRuns();
+    expect(recovered.queued?.sort()).toEqual([later, missed].sort());
+    expect(recovered).toMatchObject({ resumed: [], skipped: [{ runId: foreign }] });
+    expect((await manager.recoverRuns()).queued).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect((await manager.getStatus(missed))?.status).toBe('completed');
+    expect((await manager.getStatus(later))?.status).toBe('scheduled');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await manager.getStatus(later))?.status).toBe('completed');
+    expect(node).toHaveBeenCalledTimes(2);
+  });
+
+  it('runs once what is recovered while it is being scheduled', async () => {
+    const runStore = createInMemoryRunStore();
+    const node = vi.fn(async () => ({}));
+    const workflow = single('nightly', node);
+    start({ runStore });
+    manager.registerWorkflow(workflow);
+    const save = runStore.save.bind(runStore);
+    vi.spyOn(runStore, 'save').mockImplementation(async (run) => {
+      await save(run);
+      await manager.recoverRuns();
+    });
+
+    await manager.schedule(workflow);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(node).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps its slot for the next run when one cannot be read', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const runStore = createInMemoryRunStore();
+    const node = vi.fn(async () => ({}));
+    start({ runStore, maxConcurrency: 1 });
+    await manager.schedule(single('nightly', node));
+    vi.spyOn(runStore, 'get').mockRejectedValueOnce(new Error('connection lost'));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(node).not.toHaveBeenCalled();
+
+    await manager.schedule(single('nightly', node));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(node).toHaveBeenCalledTimes(1);
   });
 
   it('gives scheduled runs the checkpoint store, metrics and their timeout', async () => {

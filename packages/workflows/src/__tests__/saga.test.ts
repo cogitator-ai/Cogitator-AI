@@ -235,6 +235,18 @@ describe('circuit breaker', () => {
     expect([1, 2, 3].map(() => breaker.canExecute('n'))).toEqual([true, true, false]);
   });
 
+  it('closes also when it tests the node with fewer calls at once than it needs to succeed', async () => {
+    const { breaker, failNode } = breaking({ halfOpenMax: 1, successThreshold: 3 });
+    await failNode(2);
+    vi.advanceTimersByTime(100);
+
+    for (let i = 0; i < 3; i++) {
+      expect(breaker.getState('n')).not.toBe('closed');
+      await breaker.execute('n', ok);
+    }
+    expect(breaker.getState('n')).toBe('closed');
+  });
+
   it('tells its listeners what happens, until they unsubscribe', async () => {
     const changes: string[] = [];
     const events: CircuitBreakerEvent['type'][] = [];
@@ -398,7 +410,9 @@ describe('compensation', () => {
     const running = manager.compensate({}, 'x', failure);
     await vi.runAllTimersAsync();
 
-    expect((await running).allSuccessful).toBe(true);
+    const report = await running;
+    expect(report.allSuccessful).toBe(true);
+    expect(report.compensated).toMatchObject([{ nodeId: 'a', success: true, error: undefined }]);
     expect(attempts).toEqual([0, 100, 300]);
   });
 
@@ -653,6 +667,47 @@ describe.each<[string, (options?: { ttl?: number }) => BaseIdempotencyStore]>([
     expect(together).toEqual([{ charge: 1 }, { charge: 1 }, { charge: 1 }]);
     expect(await idempotent(store, 'key-a', charge)).toEqual({ charge: 1 });
     expect(await idempotent(store, 'key-b', charge)).toEqual({ charge: 2 });
+  });
+
+  it('runs an operation once when the store is slow to say it has none', async () => {
+    vi.useRealTimers();
+    const store = create();
+    const check = store.check.bind(store);
+    let looks = 0;
+    vi.spyOn(store, 'check').mockImplementation(async (key) => {
+      const found = await check(key);
+      if (looks++ > 0) await new Promise((resolve) => setTimeout(resolve, 50));
+      return found;
+    });
+    const charge = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return 'charged';
+    });
+
+    const calls = [1, 2].map(() => idempotent(store, 'key', charge));
+    expect(await Promise.all(calls)).toEqual(['charged', 'charged']);
+    expect(charge).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the caller the outcome that could not be stored, and records no failure', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = create();
+    vi.spyOn(store, 'store').mockRejectedValue(new Error('disk full'));
+
+    expect(await idempotent(store, 'paid', async () => 'charged')).toBe('charged');
+    expect(await store.get('paid')).toBeNull();
+    await expect(
+      idempotent(store, 'refused', () => Promise.reject(new Error('declined')))
+    ).rejects.toThrow('declined');
+  });
+
+  it('keeps the same key of two stores apart', async () => {
+    const [one, two] = [create(), create()];
+    const results = await Promise.all([
+      idempotent(one, 'key', async () => 'one'),
+      idempotent(two, 'key', async () => 'two'),
+    ]);
+    expect(results).toEqual(['one', 'two']);
   });
 
   it('gives a repeated call the error of the first one', async () => {

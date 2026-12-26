@@ -114,6 +114,26 @@ describe('executeTimerNode', () => {
     expect(await store.getByRun('run')).toEqual([]);
   });
 
+  it('waits out a delay longer than one timer can take', async () => {
+    const DAY = 24 * 60 * 60_000;
+    let done = false;
+    const waiting = executeTimerNode(delayNode('wait', 60 * DAY), {}, context());
+    void waiting.then(() => (done = true));
+
+    await vi.advanceTimersByTimeAsync(60 * DAY - 1);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(waiting).resolves.toMatchObject({ firesAt: NOW + 60 * DAY });
+
+    const controller = new AbortController();
+    const forever = executeTimerNode(delayNode('wait', Infinity), {}, context(controller.signal));
+    const stopped = expect(forever).rejects.toBeInstanceOf(AbortError);
+    await vi.advanceTimersByTimeAsync(60 * DAY);
+    controller.abort();
+    await stopped;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('records a persisted timer and marks it fired once the wait is over', async () => {
     const onScheduled = vi.fn();
     const onFired = vi.fn();

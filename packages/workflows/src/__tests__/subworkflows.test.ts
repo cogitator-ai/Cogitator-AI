@@ -276,6 +276,20 @@ describe('executeSubworkflow', () => {
     expect(aborted).toEqual(['child']);
   });
 
+  it('does not wait out the delay before a retry when the parent run is aborted', async () => {
+    const controller = new AbortController();
+    const run = executeSubworkflow(
+      { value: 0 },
+      failing('down', { retryConfig: { maxAttempts: 2, delay: 60_000 }, onError: 'catch' }),
+      context({ signal: controller.signal })
+    );
+    await vi.advanceTimersByTimeAsync(5);
+    controller.abort();
+
+    expect(await run).toMatchObject({ success: false, duration: 5 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.each([
     [undefined, 1],
     [false, 0],
@@ -371,6 +385,24 @@ describe('executeParallelSubworkflows', () => {
       ['bad', 'child down'],
     ]);
     expect([...result.results.keys()]).toEqual(['caught', 'good']);
+  });
+
+  it('counts a skipped child neither as a success nor as a failure', async () => {
+    const progress: ParallelProgress[] = [];
+    const result = await parallel(
+      { off: skipped(), bad: failing('down') },
+      { concurrency: 1, continueOnError: true, onProgress: (p) => progress.push(p) }
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      stats: { total: 2, successful: 0, failed: 1, skipped: 1 },
+    });
+    expect(progress.at(-1)).toMatchObject({ completed: 2, successful: 0, failed: 1, pending: 0 });
+    expect(await parallel({ off: skipped() })).toMatchObject({
+      success: true,
+      stats: { successful: 0, failed: 0, skipped: 1 },
+    });
   });
 
   it('keeps the parent state when every child failed', async () => {
@@ -494,6 +526,21 @@ describe('raceSubworkflows', () => {
     expect(aborted).toEqual(['loser']);
   });
 
+  it('stops every entrant when the parent run is aborted', async () => {
+    const aborted: string[] = [];
+    const controller = new AbortController();
+    const race = raceSubworkflows(
+      { value: 0 },
+      [hanging(aborted, 'a'), hanging(aborted, 'b')],
+      context({ signal: controller.signal })
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    controller.abort();
+
+    expect(await race).toBeNull();
+    expect(aborted).toEqual(['a', 'b']);
+  });
+
   it('returns null when none succeeds', async () => {
     const entrants = [skipped(), failing('a'), failing('b', { onError: 'catch' })];
     expect(await raceSubworkflows({ value: 0 }, entrants, context())).toBeNull();
@@ -517,6 +564,18 @@ describe('fallbackSubworkflows', () => {
     await expect(
       fallbackSubworkflows({ value: 0 }, [failing('first'), failing('second')], context())
     ).rejects.toThrow('second');
+  });
+
+  it.each([
+    ['before', () => [skipped(), failing('down')]],
+    ['after', () => [failing('down'), skipped()]],
+  ])('does not hide a failure behind a workflow skipped %s it', async (_when, entries) => {
+    await expect(fallbackSubworkflows({ value: 0 }, entries(), context())).rejects.toThrow('down');
+  });
+
+  it('reports that all were skipped when no condition held', async () => {
+    const result = await fallbackSubworkflows({ value: 3 }, [skipped(), skipped()], context());
+    expect(result).toMatchObject({ skipped: true, parentState: { value: 3 } });
   });
 
   it('returns the last caught failure when none succeeds', async () => {

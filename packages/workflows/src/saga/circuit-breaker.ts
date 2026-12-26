@@ -216,6 +216,8 @@ export class CircuitBreaker {
       case 'half-open':
         if (breaker.consecutiveSuccesses >= this.config.successThreshold) {
           this.changeState(nodeId, breaker, 'closed');
+        } else {
+          breaker.halfOpenAttempts = Math.max(0, breaker.halfOpenAttempts - 1);
         }
         break;
 

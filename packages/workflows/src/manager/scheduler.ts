@@ -108,6 +108,13 @@ export class PriorityQueue {
   }
 
   /**
+   * Whether a run is in the queue
+   */
+  has(runId: string): boolean {
+    return this.items.some((item) => item.runId === runId);
+  }
+
+  /**
    * Get items ready to execute (scheduledFor <= now)
    */
   getReady(now: number = Date.now()): QueueItem[] {
@@ -307,6 +314,22 @@ export class JobScheduler {
     });
 
     return runId;
+  }
+
+  /**
+   * Queues a stored run again that is waiting for its time, as after a restart. False when it is
+   * in the queue already
+   */
+  requeue(run: WorkflowRun): boolean {
+    if (this.disposed) throw new Error('Scheduler is disposed');
+    if (this.queue.has(run.id)) return false;
+    this.queue.enqueue({
+      runId: run.id,
+      workflowName: run.workflowName,
+      priority: run.priority,
+      scheduledFor: run.scheduledFor ?? Date.now(),
+    });
+    return true;
   }
 
   /**

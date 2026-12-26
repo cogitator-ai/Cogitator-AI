@@ -9,6 +9,7 @@
  */
 
 import type { RetryConfig, BackoffStrategy } from '@cogitator-ai/types';
+import { sleep } from '../long-timeout';
 
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_INITIAL_DELAY = 1000;
@@ -104,20 +105,6 @@ export function computeRetryDelay(attempt: number, config: Partial<RetryConfig> 
     maxDelay: config.maxDelay ?? DEFAULT_MAX_DELAY,
     multiplier: config.multiplier ?? DEFAULT_MULTIPLIER,
     jitter: config.jitter ?? DEFAULT_JITTER,
-  });
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    if (signal) {
-      const onAbort = (): void => {
-        clearTimeout(timer);
-        resolve();
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
   });
 }
 

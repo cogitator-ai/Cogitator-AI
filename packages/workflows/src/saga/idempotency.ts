@@ -286,48 +286,62 @@ export class FileIdempotencyStore extends BaseIdempotencyStore {
   }
 }
 
-const inFlight = new Map<string, Promise<unknown>>();
+/** Operations running now, by store and key: a second call with the same key waits for the first */
+const inFlight = new WeakMap<IdempotencyStore, Map<string, Promise<unknown>>>();
 
 /**
- * Idempotent operation wrapper with concurrency guard
+ * Runs `fn` once per `key`: a later call gets the stored result, or its error, and one made
+ * while the first still runs waits for it. When the outcome cannot be stored the caller still
+ * gets it, with a warning in the log, and a later call with the key runs `fn` again.
  */
-export async function idempotent<T>(
+export function idempotent<T>(
   store: IdempotencyStore,
   key: string,
   fn: () => Promise<T>
 ): Promise<T> {
-  const check = await store.check(key);
-
-  if (check.isDuplicate && check.record) {
-    if (check.record.status === 'failed' && check.record.error) {
-      const error = new Error(check.record.error.message);
-      error.name = check.record.error.name;
-      throw error;
-    }
-    return check.record.result as T;
+  let running = inFlight.get(store);
+  if (!running) {
+    running = new Map();
+    inFlight.set(store, running);
   }
+  const existing = running.get(key);
+  if (existing) return existing as Promise<T>;
 
-  const existing = inFlight.get(key);
-  if (existing) {
-    return existing as Promise<T>;
-  }
-
-  const execution = (async (): Promise<T> => {
-    try {
-      const result = await fn();
-      await store.store(key, result);
-      return result;
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      await store.store(key, undefined, error);
-      throw error;
-    } finally {
-      inFlight.delete(key);
-    }
-  })();
-
-  inFlight.set(key, execution);
+  const operations = running;
+  const execution = runOnce(store, key, fn).finally(() => operations.delete(key));
+  operations.set(key, execution);
   return execution;
+}
+
+async function runOnce<T>(store: IdempotencyStore, key: string, fn: () => Promise<T>): Promise<T> {
+  const { isDuplicate, record } = await store.check(key);
+  if (isDuplicate && record) {
+    if (record.status === 'failed' && record.error) {
+      const error = new Error(record.error.message);
+      error.name = record.error.name;
+      throw error;
+    }
+    return record.result as T;
+  }
+
+  const keep = async (result: unknown, error?: Error): Promise<void> => {
+    try {
+      await store.store(key, result, error);
+    } catch (failure) {
+      console.warn(`[Idempotency] The outcome of '${key}' could not be stored:`, failure);
+    }
+  };
+
+  let result: T;
+  try {
+    result = await fn();
+  } catch (err) {
+    const error = err instanceof Error ? err : new Error(String(err));
+    await keep(undefined, error);
+    throw error;
+  }
+  await keep(result);
+  return result;
 }
 
 /**

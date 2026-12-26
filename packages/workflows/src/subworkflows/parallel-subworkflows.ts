@@ -138,6 +138,7 @@ export async function executeParallelSubworkflows<
   let completed = 0;
   let successful = 0;
   let failed = 0;
+  let skipped = 0;
 
   const emitProgress = () => {
     if (config.onProgress) {
@@ -184,7 +185,9 @@ export async function executeParallelSubworkflows<
       if (error) {
         failed++;
       } else if (result) {
-        if (result.success) {
+        if (result.skipped) {
+          skipped++;
+        } else if (result.success) {
           successful++;
         } else {
           failed++;
@@ -197,16 +200,12 @@ export async function executeParallelSubworkflows<
 
   const results = new Map<string, SubworkflowResult<S, CS>>();
   const errors = new Map<string, Error>();
-  let skipped = 0;
 
   for (const [id, { result, error }] of rawResults) {
     if (error) {
       errors.set(id, error);
     } else if (result) {
       results.set(id, result);
-      if (result.skipped) {
-        skipped++;
-      }
     }
   }
 
@@ -317,7 +316,9 @@ export async function raceSubworkflows<PS extends WorkflowState, CS extends Work
   context: SubworkflowContext
 ): Promise<SubworkflowResult<PS, CS> | null> {
   const controller = new AbortController();
-  const { signal } = controller;
+  const signal = context.signal
+    ? AbortSignal.any([context.signal, controller.signal])
+    : controller.signal;
 
   const promises = subworkflows.map(async (config) => {
     if (signal.aborted) {
@@ -355,8 +356,8 @@ export async function fallbackSubworkflows<PS extends WorkflowState, CS extends 
   subworkflows: SubworkflowConfig<PS, CS>[],
   context: SubworkflowContext
 ): Promise<SubworkflowResult<PS, CS>> {
-  let lastResult: SubworkflowResult<PS, CS> | undefined;
-  let lastError: Error | undefined;
+  let skipped: SubworkflowResult<PS, CS> | undefined;
+  let failure: { result: SubworkflowResult<PS, CS> } | { error: Error } | undefined;
 
   for (const config of subworkflows) {
     try {
@@ -365,19 +366,20 @@ export async function fallbackSubworkflows<PS extends WorkflowState, CS extends 
         depth: context.depth + 1,
       });
 
-      if (result.success && !result.skipped) {
+      if (result.skipped) {
+        skipped = result;
+      } else if (result.success) {
         return result;
+      } else {
+        failure = { result };
       }
-
-      lastResult = result;
     } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
+      failure = { error: error instanceof Error ? error : new Error(String(error)) };
     }
   }
 
-  if (lastResult) {
-    return lastResult;
-  }
-
-  throw lastError ?? new Error('All fallback subworkflows failed');
+  if (failure && 'error' in failure) throw failure.error;
+  const last = failure?.result ?? skipped;
+  if (last) return last;
+  throw new Error('All fallback subworkflows failed');
 }

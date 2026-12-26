@@ -804,7 +804,10 @@ export interface WorkflowRun {
 
 /** What `WorkflowManager.recoverRuns` did with each orphaned run. */
 export interface RecoveredRuns {
+  /** Runs that were running or waiting, continued from their last checkpoint */
   resumed: string[];
+  /** Scheduled and pending runs put back in the queue of this manager */
+  queued?: string[];
   skipped: { runId: string; reason: string }[];
 }
 
@@ -861,8 +864,8 @@ export interface WorkflowManager {
   resume(runId: string): Promise<void>;
 
   /**
-   * Picks up the runs a stopped process left running or waiting and resumes them from their last
-   * checkpoint. Call it once at startup, from the one process that runs these workflows
+   * Picks up the runs a stopped process left: running and waiting ones are resumed from their last
+   * checkpoint, scheduled and pending ones are queued again. Call it once at startup, from the one process that runs these workflows
    */
   recoverRuns(options?: WorkflowExecuteOptionsV2): Promise<RecoveredRuns>;
 

@@ -37,6 +37,7 @@ import {
 import { nanoid } from 'nanoid';
 import { WorkflowScheduler } from './scheduler';
 import { InMemoryCheckpointStore, createCheckpointId } from './checkpoint';
+import { sleep, startTimeout, type LongTimeout } from './long-timeout';
 import type { ExtendedNodeContext } from './nodes/base';
 import { getGlobalTracer, type WorkflowTracer, type SpanScope } from './observability/tracer';
 import { getGlobalMetrics, type WorkflowMetricsCollector } from './observability/metrics';
@@ -158,19 +159,6 @@ function activeGlobalMetrics(): WorkflowMetricsCollector | undefined {
   return metrics.isEnabled() ? metrics : undefined;
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(done, ms);
-    function done(): void {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', done);
-      resolve();
-    }
-    signal?.addEventListener('abort', done, { once: true });
-  });
-}
-
 /**
  * Run a node function once, enforcing `config.timeout` when set. A timed-out attempt
  * aborts `ctx.signal` so in-flight work (LLM requests, tool calls) is cancelled
@@ -195,12 +183,12 @@ async function runNodeAttempt<S extends WorkflowState>(
   }
 
   const attemptCtx: ExtendedNodeContext<S> = { ...ctx, signal: attempt.signal };
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: LongTimeout | undefined;
   try {
     return await Promise.race([
       node.fn(attemptCtx),
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
+        timer = startTimeout(() => {
           const error = new NodeTimeoutError(node.name, timeout);
           attempt.abort(error);
           reject(error);
@@ -208,7 +196,7 @@ async function runNodeAttempt<S extends WorkflowState>(
       }),
     ]);
   } finally {
-    if (timer) clearTimeout(timer);
+    timer?.clear();
     runSignal?.removeEventListener('abort', forwardRunAbort);
   }
 }

@@ -1,3 +1,5 @@
+import { startTimeout } from '../long-timeout';
+
 export interface MapItemResult<T> {
   index: number;
   item: unknown;
@@ -126,10 +128,10 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
       return;
     }
     const onAbort = () => {
-      clearTimeout(timer);
+      timer.clear();
       reject(toError(signal.reason, 'Map aborted'));
     };
-    const timer = setTimeout(() => {
+    const timer = startTimeout(() => {
       signal.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
@@ -175,7 +177,7 @@ async function runAttempt<S, T>(
   mapSignal.addEventListener('abort', forward, { once: true });
   const timer =
     config.timeout !== undefined && config.timeout > 0
-      ? setTimeout(
+      ? startTimeout(
           () => controller.abort(new MapItemTimeoutError(index, config.timeout!)),
           config.timeout
         )
@@ -188,7 +190,7 @@ async function runAttempt<S, T>(
     });
     return await raceWithSignal(work, controller.signal);
   } finally {
-    if (timer) clearTimeout(timer);
+    timer?.clear();
     mapSignal.removeEventListener('abort', forward);
   }
 }
@@ -568,8 +570,13 @@ export function groupBy<T, K extends string | number>(
     initial: () => ({}) as Record<K, T[]>,
     reducer: (acc, item) => {
       const key = keyFn(item.result, item);
-      if (!acc[key]) {
-        acc[key] = [];
+      if (!Object.hasOwn(acc, key)) {
+        Object.defineProperty(acc, key, {
+          value: [],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       acc[key].push(item.result);
       return acc;

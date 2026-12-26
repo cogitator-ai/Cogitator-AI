@@ -36,7 +36,7 @@ const result = await workflowManager.execute(
 const runId = await workflowManager.schedule(reportWorkflow, {
   at: Date.now() + 60_000,
   input: { day: '2026-10-02' },
-  priority: 10,
+  priority: 1,
   tags: ['daily'],
 });
 ```
@@ -50,11 +50,11 @@ const stats = await workflowManager.getStats('daily-report'); // byStatus, avgDu
 
 await workflowManager.cancel(runId, 'No longer needed');
 const retryId = await workflowManager.retry(failedRunId); // new run with the same input, tagged 'retry'
-await workflowManager.cleanup(Date.now() - 30 * 24 * 60 * 60 * 1000);
+await workflowManager.cleanup(30 * 24 * 60 * 60 * 1000); // finished runs older than 30 days
 ```
 
 - `schedule()` with `cron` (and `timezone`) queues **one** run at the next occurrence. For a recurring schedule use `registerCronJob` (below) or fire `schedule()` / `execute()` from a [cron trigger](#cron-triggers).
-- Scheduled runs wait in an in-process priority queue (highest `priority` first) that the manager checks every second; the `RunStore` keeps their records. Call `stop()` / `dispose()` on shutdown.
+- Scheduled runs wait in an in-process queue that the manager checks every second: the earliest first, and of those due at the same time the one with the lowest `priority` number. The `RunStore` keeps their records, and after a restart `await workflowManager.recoverRuns()` queues the ones a stopped process left again (`{ resumed, queued, skipped }`). Call it from the one process that runs these workflows. Call `stop()` / `dispose()` on shutdown.
 - `retry()`, `resume()` and scheduled runs need the workflow registered in this manager — `execute()`, `schedule()` and `registerCronJob()` register it, or call `registerWorkflow(workflow)` after a restart.
 - `execute()` accepts the executor options (`defaultRetry`, `approvalStore`, `timerStore`, the run callbacks, ...) plus `priority`, `tags`, `metadata`, `tracing` and `metrics`. A run's `workflowId` (and so `ctx.workflowId`) defaults to its run id.
 - Runs the manager starts from its schedule get the same infrastructure as `execute()` runs: checkpoints when the manager has a `checkpointStore`, the manager's `tracer` and `metrics`, and the `timeout` of their `ScheduleOptions` (else `defaultTimeout`). With `maxRetries`, a scheduled run that fails is retried automatically up to that many times; each retry is a new run whose `metadata.retryAttempt` counts the attempts.
@@ -215,7 +215,7 @@ const config = cronTrigger('0 9 * * *', {
 | `timezone`       | `string`             | IANA timezone (e.g., `'America/New_York'`)                                                                             |
 | `enabled`        | `boolean`            | Whether the trigger is active (`cronTrigger` sets `true`)                                                              |
 | `runImmediately` | `boolean`            | Fire once immediately on registration                                                                                  |
-| `maxConcurrent`  | `number`             | Skip an occurrence while this many `onTriggerFire` calls are still running                                             |
+| `maxConcurrent`  | `number`             | Skip an occurrence while this many `onTriggerFire` calls are still running (1 by default)                              |
 | `catchUp`        | `boolean`            | Fire every occurrence a late timer missed (sleep, a blocked event loop), and allow `catchUp(triggerId, since)` replays |
 | `input`          | `object \| function` | Static or per-fire input, delivered as `context.payload`                                                               |
 | `condition`      | `(ctx) => boolean`   | Additional gate before firing                                                                                          |
@@ -275,6 +275,8 @@ console.log(`Next run: ${new Date(state!.nextRun!).toISOString()}`);
 
 const manual = await cronExecutor.fire(triggerId); // { triggered, runId?, skipped?, reason?, nextRun? }
 ```
+
+An occurrence is fired once: when `onTriggerFire` fails, or `condition` or `maxConcurrent` skips it, the trigger waits for the next one. A failure shows in the trigger's `errorCount` and `lastError`.
 
 ### Missed Runs
 
@@ -362,7 +364,7 @@ const config = webhookTrigger('/api/process', 'POST', {
 });
 ```
 
-A duplicate within the window answers `200` with `{ deduplicated: true }`, a payload that fails `validatePayload` answers `400`, and an accepted request answers `202` with `{ accepted: true, runId, triggerId }`.
+A duplicate within the window answers `200` with `{ deduplicated: true }` (a delivery answered with `400` or `500` does not count, so its sender can try again), a payload that fails `validatePayload` answers `400`, and an accepted request answers `202` with `{ accepted: true, runId, triggerId }`.
 
 ### Handling Requests
 

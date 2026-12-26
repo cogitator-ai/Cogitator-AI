@@ -8,12 +8,7 @@
 import { nanoid } from 'nanoid';
 import type { CronTriggerConfig, TriggerContext, WorkflowTrigger } from '@cogitator-ai/types';
 import { planOccurrences } from '@cogitator-ai/core';
-import {
-  parseCronExpression,
-  getNextCronOccurrence,
-  isValidCronExpression,
-  workflowsCron,
-} from '../timers/cron-parser';
+import { getNextCronOccurrence, isValidCronExpression, workflowsCron } from '../timers/cron-parser';
 
 /**
  * Cron trigger state
@@ -43,16 +38,15 @@ export interface CronTriggerResult {
   nextRun?: number;
 }
 
+/** How long a trigger waits at most before it looks at the clock again: it may have moved, or the machine slept */
+const MAX_WAIT_MS = 60_000;
+
 /**
  * Cron trigger executor
  */
-const MAX_TIMEOUT_DELAY = 2_147_483_647;
-
 export class CronTriggerExecutor {
   private triggers = new Map<string, CronTriggerState>();
   private timeouts = new Map<string, ReturnType<typeof setTimeout>>();
-  private intervals = new Map<string, ReturnType<typeof setInterval>>();
-  private inFlight = new Set<string>();
   private onFire?: (trigger: WorkflowTrigger, context: TriggerContext) => Promise<string>;
 
   constructor(
@@ -104,16 +98,7 @@ export class CronTriggerExecutor {
    * Unregister a trigger
    */
   unregister(triggerId: string): void {
-    const timeout = this.timeouts.get(triggerId);
-    if (timeout) {
-      clearTimeout(timeout);
-      this.timeouts.delete(triggerId);
-    }
-    const interval = this.intervals.get(triggerId);
-    if (interval) {
-      clearInterval(interval);
-      this.intervals.delete(triggerId);
-    }
+    this.clearTimer(triggerId);
     this.triggers.delete(triggerId);
   }
 
@@ -140,16 +125,7 @@ export class CronTriggerExecutor {
     state.enabled = false;
     state.config.enabled = false;
 
-    const timeout = this.timeouts.get(triggerId);
-    if (timeout) {
-      clearTimeout(timeout);
-      this.timeouts.delete(triggerId);
-    }
-    const interval = this.intervals.get(triggerId);
-    if (interval) {
-      clearInterval(interval);
-      this.intervals.delete(triggerId);
-    }
+    this.clearTimer(triggerId);
   }
 
   /**
@@ -186,37 +162,35 @@ export class CronTriggerExecutor {
       };
     }
 
-    const now = fireAt ?? Date.now();
+    return this.run(state, fireAt ?? Date.now(), fireAt ?? state.nextRun);
+  }
 
-    if (
-      state.config.maxConcurrent !== undefined &&
-      state.activeRuns >= state.config.maxConcurrent
-    ) {
+  private async run(
+    state: CronTriggerState,
+    timestamp: number,
+    scheduled: number | undefined
+  ): Promise<CronTriggerResult> {
+    const { maxConcurrent } = state.config;
+    if (state.activeRuns >= (maxConcurrent ?? 1)) {
       return {
         triggered: false,
         skipped: true,
-        reason: `Max concurrent runs reached: ${state.config.maxConcurrent}`,
-        nextRun: state.nextRun,
-      };
-    }
-
-    if (this.inFlight.has(triggerId)) {
-      return {
-        triggered: false,
-        skipped: true,
-        reason: 'Fire already in progress',
+        reason:
+          maxConcurrent === undefined
+            ? 'Fire already in progress'
+            : `Max concurrent runs reached: ${maxConcurrent}`,
         nextRun: state.nextRun,
       };
     }
 
     const context: TriggerContext = {
-      triggerId,
+      triggerId: state.triggerId,
       triggerType: 'cron',
-      timestamp: now,
+      timestamp,
       metadata: {
         expression: state.config.expression,
         timezone: state.config.timezone,
-        scheduled: state.nextRun,
+        scheduled,
       },
     };
 
@@ -247,18 +221,14 @@ export class CronTriggerExecutor {
       };
     }
 
-    this.inFlight.add(triggerId);
     state.activeRuns++;
-    state.lastRun = now;
+    state.lastRun = timestamp;
 
     try {
       const trigger = this.toWorkflowTrigger(state);
       const runId = await this.onFire?.(trigger, context);
 
       state.runCount++;
-      state.activeRuns--;
-
-      state.nextRun = this.calculateNextRun(state.config);
 
       return {
         triggered: true,
@@ -267,7 +237,6 @@ export class CronTriggerExecutor {
       };
     } catch (error) {
       state.errorCount++;
-      state.activeRuns--;
       state.lastError = error instanceof Error ? error.message : String(error);
 
       return {
@@ -276,7 +245,7 @@ export class CronTriggerExecutor {
         nextRun: state.nextRun,
       };
     } finally {
-      this.inFlight.delete(triggerId);
+      state.activeRuns--;
     }
   }
 
@@ -319,82 +288,42 @@ export class CronTriggerExecutor {
       clearTimeout(timeout);
     }
     this.timeouts.clear();
-    for (const interval of this.intervals.values()) {
-      clearInterval(interval);
-    }
-    this.intervals.clear();
     this.triggers.clear();
   }
 
+  private clearTimer(triggerId: string): void {
+    const timeout = this.timeouts.get(triggerId);
+    if (timeout) {
+      clearTimeout(timeout);
+      this.timeouts.delete(triggerId);
+    }
+  }
+
   private scheduleNext(triggerId: string): void {
+    this.clearTimer(triggerId);
     const state = this.triggers.get(triggerId);
-    if (!state?.enabled) return;
+    if (!state?.enabled || state.nextRun === undefined) return;
 
-    const existingTimeout = this.timeouts.get(triggerId);
-    if (existingTimeout) {
-      clearTimeout(existingTimeout);
-      this.timeouts.delete(triggerId);
-    }
-    const existingInterval = this.intervals.get(triggerId);
-    if (existingInterval) {
-      clearInterval(existingInterval);
-      this.intervals.delete(triggerId);
-    }
-
-    const now = Date.now();
-    const nextRun = state.nextRun ?? this.calculateNextRun(state.config);
-
-    if (!nextRun) return;
-
-    const delay = Math.min(Math.max(0, nextRun - now), MAX_TIMEOUT_DELAY);
-
-    const timeoutId = setTimeout(() => {
-      this.timeouts.delete(triggerId);
-      const dueState = this.triggers.get(triggerId);
-      if (!dueState?.enabled) return;
-
-      if (dueState.nextRun !== undefined && Date.now() < dueState.nextRun) {
-        this.scheduleNext(triggerId);
-        return;
-      }
-
-      void this.fireDue(triggerId).then(() => {
-        const currentState = this.triggers.get(triggerId);
-        if (!currentState?.enabled) return;
-        if (this.timeouts.has(triggerId) || this.intervals.has(triggerId)) return;
-
-        const checkInterval = this.calculateCheckInterval(currentState.config);
-        const interval = setInterval(() => {
-          const s = this.triggers.get(triggerId);
-          if (!s?.enabled) {
-            clearInterval(interval);
-            if (this.intervals.get(triggerId) === interval) this.intervals.delete(triggerId);
-            return;
-          }
-
-          const currentNow = Date.now();
-          if (s.nextRun && currentNow >= s.nextRun && !this.inFlight.has(triggerId)) {
-            void this.fireDue(triggerId);
-          }
-        }, checkInterval);
-
-        this.intervals.set(triggerId, interval);
-      });
+    const delay = Math.min(Math.max(0, state.nextRun - Date.now()), MAX_WAIT_MS);
+    const timeout = setTimeout(() => {
+      if (state.nextRun !== undefined && Date.now() >= state.nextRun) void this.fireDue(state);
+      this.scheduleNext(triggerId);
     }, delay);
-
-    this.timeouts.set(triggerId, timeoutId);
+    this.timeouts.set(triggerId, timeout);
   }
 
   /**
-   * Fire the occurrence that is due. When it fired so late that later occurrences have
-   * passed too (sleep, a blocked event loop) and the trigger has `catchUp`, every
-   * missed occurrence is fired with its own timestamp (at most 100) instead of being skipped.
+   * Fire the occurrence that is due and move on to the next one, whatever comes of it: a run
+   * that fails, or one `condition` or `maxConcurrent` skips, is not tried again. When it fires so
+   * late that later occurrences have passed too (sleep, a blocked event loop) and the trigger
+   * has `catchUp`, every missed occurrence is fired with its own timestamp (at most 100) instead
+   * of being skipped.
    */
-  private async fireDue(triggerId: string, maxCatchUp = 100): Promise<void> {
-    const state = this.triggers.get(triggerId);
-    const due = state?.nextRun;
-    if (!state?.config.catchUp || due === undefined) {
-      await this.fire(triggerId);
+  private async fireDue(state: CronTriggerState, maxCatchUp = 100): Promise<void> {
+    const due = state.nextRun;
+    state.nextRun = this.calculateNextRun(state.config);
+    if (!state.config.catchUp || due === undefined) {
+      await this.run(state, Date.now(), due);
       return;
     }
 
@@ -409,7 +338,7 @@ export class CronTriggerExecutor {
       { now: Date.now(), graceMs: 0, maxCatchUp }
     );
     for (const occurrence of plan.fire) {
-      await this.fire(triggerId, occurrence);
+      await this.run(state, occurrence, occurrence);
     }
   }
 
@@ -422,16 +351,6 @@ export class CronTriggerExecutor {
     } catch {
       return undefined;
     }
-  }
-
-  private calculateCheckInterval(config: CronTriggerConfig): number {
-    const parsed = parseCronExpression(config.expression);
-
-    if (parsed.hasSeconds) {
-      return 1000;
-    }
-
-    return 60000;
   }
 
   private toWorkflowTrigger(state: CronTriggerState): WorkflowTrigger {

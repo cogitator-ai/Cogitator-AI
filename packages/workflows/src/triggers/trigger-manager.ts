@@ -16,7 +16,11 @@ import type {
   Workflow,
   WorkflowState,
 } from '@cogitator-ai/types';
-import { type CronTriggerExecutor, createCronTrigger } from './cron-trigger';
+import {
+  type CronTriggerExecutor,
+  createCronTrigger,
+  validateCronTriggerConfig,
+} from './cron-trigger';
 import {
   type WebhookTriggerExecutor,
   createWebhookTrigger,
@@ -226,6 +230,7 @@ export class DefaultTriggerManager implements ITriggerManager {
 
   /** Hands a stored trigger to its executor or event listener */
   private activate(trigger: WorkflowTrigger): void {
+    checkConfig(trigger);
     switch (trigger.type) {
       case 'cron':
         this.cronExecutor.unregister(trigger.id);
@@ -237,10 +242,6 @@ export class DefaultTriggerManager implements ITriggerManager {
         break;
       case 'webhook': {
         const config = trigger.config as WebhookTriggerConfig;
-        const errors = validateWebhookTriggerConfig(config);
-        if (errors.length > 0) {
-          throw new Error(`Invalid webhook trigger config: ${errors.join('; ')}`);
-        }
         this.webhookExecutor.unregister(trigger.id);
         this.webhookExecutor.register(trigger.workflowName, config, trigger.id);
         break;
@@ -273,7 +274,7 @@ export class DefaultTriggerManager implements ITriggerManager {
   }
 
   /**
-   * Stop the trigger manager
+   * Stops every trigger, event triggers included. `start()` brings them back from the store
    */
   stop(): void {
     this._started = false;
@@ -281,6 +282,8 @@ export class DefaultTriggerManager implements ITriggerManager {
     this.restoring = undefined;
     this.cronExecutor.dispose();
     this.webhookExecutor.dispose();
+    for (const unsubscribe of this.eventListeners.values()) unsubscribe();
+    this.eventListeners.clear();
   }
 
   /**
@@ -302,6 +305,7 @@ export class DefaultTriggerManager implements ITriggerManager {
     trigger: Omit<WorkflowTrigger, 'id' | 'createdAt' | 'triggerCount' | 'errorCount'>
   ): Promise<string> {
     if (!this._started) throw new Error('TriggerManager is not started');
+    checkConfig(trigger);
     await this.restoring;
     const key = definitionKey(trigger);
     const existing = (await this.store.list(trigger.workflowName)).find(
@@ -313,12 +317,6 @@ export class DefaultTriggerManager implements ITriggerManager {
         config: trigger.config,
         enabled: trigger.enabled,
       };
-      if (existing.type === 'webhook') {
-        const errors = validateWebhookTriggerConfig(updated.config as WebhookTriggerConfig);
-        if (errors.length > 0) {
-          throw new Error(`Invalid webhook trigger config: ${errors.join('; ')}`);
-        }
-      }
       await this.store.save(updated);
       if (existing.enabled !== updated.enabled) {
         if (updated.enabled) await this.enable(existing.id);
@@ -338,30 +336,8 @@ export class DefaultTriggerManager implements ITriggerManager {
     };
 
     await this.store.save(fullTrigger);
-
-    switch (trigger.type) {
-      case 'cron': {
-        const config = trigger.config as CronTriggerConfig;
-        this.cronExecutor.register(trigger.workflowName, config, id);
-        break;
-      }
-
-      case 'webhook': {
-        const config = trigger.config as WebhookTriggerConfig;
-        const errors = validateWebhookTriggerConfig(config);
-        if (errors.length > 0) {
-          throw new Error(`Invalid webhook trigger config: ${errors.join('; ')}`);
-        }
-        this.webhookExecutor.register(trigger.workflowName, config, id);
-        break;
-      }
-
-      case 'event': {
-        const config = trigger.config as EventTriggerConfig;
-        this.registerEventTrigger(id, trigger.workflowName, config);
-        break;
-      }
-    }
+    this.activate(fullTrigger);
+    if (!fullTrigger.enabled) this.deactivate(fullTrigger);
 
     return id;
   }
@@ -588,11 +564,6 @@ export class DefaultTriggerManager implements ITriggerManager {
     this.stop();
     this.triggerCallbacks.clear();
 
-    for (const unsubscribe of this.eventListeners.values()) {
-      unsubscribe();
-    }
-    this.eventListeners.clear();
-
     if (this.eventEmitter instanceof SimpleTriggerEventEmitter) {
       this.eventEmitter.clear();
     }
@@ -659,6 +630,17 @@ export class DefaultTriggerManager implements ITriggerManager {
 
     this.eventListeners.set(id, unsubscribe);
   }
+}
+
+/** Throws for a trigger that could never fire, before anything of it is stored or started */
+function checkConfig({ type, config }: Pick<WorkflowTrigger, 'type' | 'config'>): void {
+  const errors =
+    type === 'cron'
+      ? validateCronTriggerConfig(config as CronTriggerConfig)
+      : type === 'webhook'
+        ? validateWebhookTriggerConfig(config as WebhookTriggerConfig)
+        : [];
+  if (errors.length > 0) throw new Error(`Invalid ${type} trigger config: ${errors.join('; ')}`);
 }
 
 /**

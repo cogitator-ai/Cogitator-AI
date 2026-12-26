@@ -10,6 +10,7 @@ import type {
 } from '@cogitator-ai/types';
 import type { Cogitator } from '@cogitator-ai/core';
 import { WorkflowExecutor } from '../executor';
+import { sleep, startTimeout, type LongTimeout } from '../long-timeout';
 
 export type SubworkflowErrorStrategy = 'propagate' | 'catch' | 'retry' | 'ignore';
 
@@ -148,18 +149,19 @@ export async function executeSubworkflow<PS extends WorkflowState, CS extends Wo
         signal: attemptController.signal,
       });
 
-      if (config.timeout) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
+      const { timeout } = config;
+      if (timeout) {
+        let timer: LongTimeout | undefined;
         const timeoutPromise = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
+          timer = startTimeout(() => {
             attemptController.abort();
             reject(new Error('Subworkflow timeout exceeded'));
-          }, config.timeout);
+          }, timeout);
         });
         try {
           childResult = await Promise.race([executePromise, timeoutPromise]);
         } finally {
-          clearTimeout(timer);
+          timer?.clear();
         }
       } else {
         childResult = await executePromise;
@@ -194,7 +196,7 @@ export async function executeSubworkflow<PS extends WorkflowState, CS extends Wo
         retryConfig.backoff === 'exponential'
           ? delay * Math.pow(2, attempt)
           : delay * (attempt + 1);
-      await new Promise((resolve) => setTimeout(resolve, actualDelay));
+      await sleep(actualDelay, context.signal);
     }
   }
 

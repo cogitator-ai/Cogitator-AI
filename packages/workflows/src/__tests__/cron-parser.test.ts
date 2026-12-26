@@ -273,6 +273,25 @@ describe('cronMatchesDate', () => {
     expect(cronMatchesDate(expression, new Date(2026, 2, 9, 10, 30, 15))).toBe(matches);
   });
 
+  it.each([
+    ['0 0 L * *', '2026-01-31', true],
+    ['0 0 L * *', '2026-01-30', false],
+    ['0 0 L * *', '2028-02-29', true],
+    ['0 0 * * 1#2', '2026-01-05', false],
+    ['0 0 * * 1#2', '2026-01-12', true],
+    ['0 0 * * 5L', '2026-01-30', true],
+    ['0 0 * * 5L', '2026-01-23', false],
+  ])('knows that %s on %s is %s', (expression, day, matches) => {
+    expect(cronMatchesDate(expression, new Date(`${day}T00:00:00Z`), 'UTC')).toBe(matches);
+  });
+
+  it('takes the weekday of the zone while UTC is a day ahead', () => {
+    const sundayEvening = new Date('2026-01-05T02:00:00Z');
+
+    expect(cronMatchesDate('0 21 * * 0', sundayEvening, 'America/New_York')).toBe(true);
+    expect(cronMatchesDate('0 21 * * 1', sundayEvening, 'America/New_York')).toBe(false);
+  });
+
   it('takes the weekday of the zone on the far side of the date line', () => {
     const date = new Date('2026-03-09T11:00:00Z');
 

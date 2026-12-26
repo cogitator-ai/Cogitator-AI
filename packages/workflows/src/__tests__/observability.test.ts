@@ -229,14 +229,15 @@ describe('WorkflowTracer', () => {
       const tracer = tracing({ propagateContext: false });
       tracer.setContextFromHeaders({
         traceparent: `00-${TRACE}-${SPAN}-01`,
-        baggage: 'user = J%C3%BCrgen%2C%20K, broken, empty=, a=b=c',
+        baggage: 'user = J%C3%BCrgen%2C%20K, broken, empty=, a=b=c, bad=100%',
       });
       tracer.setBaggage('tenant', 'x,y');
 
       expect(tracer.getBaggage('user')).toBe('Jürgen, K');
       expect(tracer.getBaggage('a')).toBe('b=c');
+      expect(tracer.getBaggage('bad')).toBe('100%');
       expect(tracer.getContextHeaders()).toEqual({
-        baggage: 'user=J%C3%BCrgen%2C%20K,a=b%3Dc,tenant=x%2Cy',
+        baggage: 'user=J%C3%BCrgen%2C%20K,a=b%3Dc,bad=100%25,tenant=x%2Cy',
       });
     });
   });
@@ -376,22 +377,37 @@ describe('WorkflowMetricsCollector', () => {
       `test_active_workflows{${env},workflow="wf"} 0`,
       `test_active_workflows{${env},workflow="busy"} 1`,
       '# TYPE test_execution_duration_ms histogram',
-      'test_execution_duration_ms_bucket{workflow="wf",le="10"} 1',
-      'test_execution_duration_ms_bucket{workflow="wf",le="100"} 2',
-      'test_execution_duration_ms_bucket{workflow="wf",le="+Inf"} 3',
-      'test_execution_duration_ms_sum{workflow="wf"} 206',
-      'test_execution_duration_ms_count{workflow="wf"} 3',
+      `test_execution_duration_ms_bucket{${env},workflow="wf",le="10"} 1`,
+      `test_execution_duration_ms_bucket{${env},workflow="wf",le="100"} 2`,
+      `test_execution_duration_ms_bucket{${env},workflow="wf",le="+Inf"} 3`,
+      `test_execution_duration_ms_sum{${env},workflow="wf"} 206`,
+      `test_execution_duration_ms_count{${env},workflow="wf"} 3`,
       '# TYPE test_tokens_total histogram',
-      'test_tokens_total_bucket{workflow="wf",le="1000"} 0',
-      'test_tokens_total_bucket{workflow="wf",le="+Inf"} 1',
-      'test_tokens_total_sum{workflow="wf"} 1001',
-      'test_tokens_total_count{workflow="wf"} 1',
+      `test_tokens_total_bucket{${env},workflow="wf",le="1000"} 0`,
+      `test_tokens_total_bucket{${env},workflow="wf",le="+Inf"} 1`,
+      `test_tokens_total_sum{${env},workflow="wf"} 1001`,
+      `test_tokens_total_count{${env},workflow="wf"} 1`,
       '# TYPE test_cost_usd histogram',
-      'test_cost_usd_bucket{workflow="wf",le="1"} 1',
-      'test_cost_usd_bucket{workflow="wf",le="+Inf"} 1',
-      'test_cost_usd_sum{workflow="wf"} 0.5',
-      'test_cost_usd_count{workflow="wf"} 1',
+      `test_cost_usd_bucket{${env},workflow="wf",le="1"} 1`,
+      `test_cost_usd_bucket{${env},workflow="wf",le="+Inf"} 1`,
+      `test_cost_usd_sum{${env},workflow="wf"} 0.5`,
+      `test_cost_usd_count{${env},workflow="wf"} 1`,
     ]);
+  });
+
+  it('counts a run whatever labels it has, and keeps commas and colons in their values', () => {
+    metrics.recordWorkflowStart('sync: a,b=c');
+    metrics.recordWorkflowStart('sync: a,b=c', { tenant: 'x' });
+    metrics.recordWorkflowComplete('sync: a,b=c', 5, 'success', { tenant: 'x' });
+
+    expect(metrics.getWorkflowMetrics('sync: a,b=c')).toMatchObject({
+      executionCount: 2,
+      successCount: 1,
+    });
+    expect(metrics.getWorkflowNames()).toEqual(['sync: a,b=c']);
+    expect(metrics.toPrometheusFormat().split('\n')).toContain(
+      'test_execution_duration_ms_count{workflow="sync: a,b=c"} 1'
+    );
   });
 
   it.each(['disabled', 'reset'])('holds nothing when it is %s', (how) => {

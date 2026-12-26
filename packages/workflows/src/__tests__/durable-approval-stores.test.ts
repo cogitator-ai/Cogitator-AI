@@ -321,6 +321,38 @@ describe('FileApprovalStore', () => {
     expect(await asking.getResponse('r1')).toEqual(response('r1'));
   });
 
+  it('hears an answer given in another process, once, while it polls', async () => {
+    const directory = approvalDirectory();
+    const asking = track(new FileApprovalStore({ directory, pollInterval: 5 }));
+    const answering = track(new FileApprovalStore({ directory }));
+    const [heard, gone] = [vi.fn(), vi.fn()];
+    await asking.createRequest(request('r1'));
+    asking.onResponse('r1', heard);
+    asking.onResponse('r1', gone)();
+    const getResponse = vi.spyOn(asking, 'getResponse');
+    const polls = (count: number) =>
+      vi.waitFor(() => expect(getResponse.mock.calls.length).toBeGreaterThanOrEqual(count));
+    await polls(2);
+    expect(heard).not.toHaveBeenCalled();
+
+    await answering.submitResponse(response('r1'));
+    await vi.waitFor(() => expect(heard).toHaveBeenCalled());
+    asking.onResponse('another', vi.fn());
+    await polls(getResponse.mock.calls.length + 3);
+    expect(heard.mock.calls).toEqual([[response('r1')]]);
+    expect(gone).not.toHaveBeenCalled();
+  });
+
+  it('removes the requests past an age', async () => {
+    const store = track(new FileApprovalStore({ directory: approvalDirectory() }));
+    await store.createRequest(request('old', { createdAt: Date.now() - 1000 }));
+    await store.createRequest(request('new', { createdAt: Date.now() }));
+
+    expect(await store.cleanup(999)).toBe(1);
+    expect(await store.getRequest('old')).toBeNull();
+    expect(ids(await store.getPendingRequests())).toEqual(['new']);
+  });
+
   it('leaves the withdrawal of a deleted request for waiters in other processes', async () => {
     const directory = approvalDirectory();
     const store = track(new FileApprovalStore({ directory }));
