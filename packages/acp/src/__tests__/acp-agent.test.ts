@@ -1,10 +1,13 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import type { CreateElicitationRequest } from '@agentclientprotocol/sdk';
+import { SessionHost } from '@cogitator-ai/app-server';
 import { tool, workspaceTools } from '@cogitator-ai/core';
 import { MockLLMBackend } from '@cogitator-ai/test-utils';
+import { createAcpAgent, type AcpAgent } from '../agent/acp-agent';
 import {
   answer,
   callTools,
@@ -13,6 +16,7 @@ import {
   messageText,
   scriptedBackend,
   waitUntil,
+  type TestClientOptions,
 } from './helpers';
 
 let dir: string;
@@ -32,6 +36,16 @@ const deploy = tool({
   requiresApproval: true,
   execute: async ({ target }) => `deployed ${target}`,
 });
+
+/** A new session of `acp` in the test directory, and what prompts it */
+async function open(acp: AcpAgent, options: TestClientOptions = {}) {
+  const editor = connectClient(acp, options);
+  await editor.initialize();
+  const { sessionId } = await editor.agent.request('session/new', { cwd: dir, mcpServers: [] });
+  const prompt = (text: string) =>
+    editor.agent.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+  return { editor, sessionId, prompt };
+}
 
 describe('AcpAgent', () => {
   it('initializes with its capabilities and an auth method the registry accepts', async () => {
@@ -87,7 +101,6 @@ describe('AcpAgent', () => {
 
   it('offers the runtime commands and the agent skills, and expands a skill prompt', async () => {
     const skills = join(dir, '.agents', 'skills', 'deploy-check');
-    const { mkdirSync } = await import('node:fs');
     mkdirSync(skills, { recursive: true });
     writeFileSync(
       join(skills, 'SKILL.md'),
@@ -492,7 +505,6 @@ describe('AcpAgent', () => {
       backend: new MockLLMBackend(),
       acp: { roots: [join(dir, 'project')] },
     });
-    const { mkdirSync } = await import('node:fs');
     mkdirSync(join(dir, 'project', 'src'), { recursive: true });
     const editor = connectClient(acp);
     await editor.initialize();
@@ -592,6 +604,275 @@ describe('AcpAgent', () => {
     );
     await editor.agent.request('session/close', { sessionId });
     expect(closed).toBe(true);
+    await acp.close();
+  });
+
+  it.each([
+    ['cancels the question', () => ({ outcome: { outcome: 'cancelled' as const } })],
+    [
+      'rejects once',
+      () => ({ outcome: { outcome: 'selected' as const, optionId: 'reject_once' } }),
+    ],
+    [
+      'answers with an option nobody offered',
+      () => ({ outcome: { outcome: 'selected' as const, optionId: 'yes' } }),
+    ],
+    [
+      'fails to ask',
+      () => {
+        throw new Error('no window');
+      },
+    ],
+  ])(
+    'does not run a call when the editor %s, and asks about the next one',
+    async (_, onPermission) => {
+      const ran: string[] = [];
+      const guarded = tool({
+        name: 'deploy',
+        description: 'Deploys',
+        parameters: z.object({ target: z.string() }),
+        requiresApproval: true,
+        execute: async ({ target }) => {
+          ran.push(target);
+          return 'deployed';
+        },
+      });
+      const call = callTools([{ id: 'c1', name: 'deploy', arguments: { target: 'prod' } }]);
+      const scripted = scriptedBackend([call, answer('refused'), call, answer('refused')]);
+      const { acp } = createTestAgent({
+        backend: scripted.backend,
+        agent: { tools: [guarded] },
+        config: { permissions: {} },
+      });
+      const { editor, sessionId, prompt } = await open(acp, { onPermission });
+      expect((await prompt('ship')).stopReason).toBe('end_turn');
+      expect((await prompt('ship')).stopReason).toBe('end_turn');
+      expect(ran).toEqual([]);
+      expect(editor.permissions).toHaveLength(2);
+      expect(editor.updates(sessionId)).toContainEqual(
+        expect.objectContaining({ toolCallId: 'c1', status: 'failed' })
+      );
+      await acp.close();
+    }
+  );
+
+  it('keeps planning when the plan is turned down', async () => {
+    const scripted = scriptedBackend([
+      callTools([{ id: 'p1', name: 'exit_plan_mode', arguments: { plan: '1. Fix it' } }]),
+      answer('still planning'),
+    ]);
+    const { acp, host } = createTestAgent({
+      backend: scripted.backend,
+      config: { permissions: {} },
+    });
+    const { editor, sessionId, prompt } = await open(acp, {
+      onPermission: () => ({ outcome: { outcome: 'selected', optionId: 'keep_planning' } }),
+    });
+    await editor.agent.request('session/set_mode', { sessionId, modeId: 'plan' });
+    expect((await prompt('plan it')).stopReason).toBe('end_turn');
+    expect((await host.getThread(sessionId)).permissionMode).toBe('plan');
+    await acp.close();
+  });
+
+  it('refuses a second prompt while one runs, and leaves the first alone', async () => {
+    const { acp } = createTestAgent({
+      backend: scriptedBackend([{ hold: true, first: 'working' }]).backend,
+    });
+    const { editor, sessionId, prompt } = await open(acp);
+    const first = prompt('one');
+    await waitUntil(() => messageText(editor.updates(sessionId)) === 'working');
+    await expect(prompt('two')).rejects.toMatchObject({ code: -32600 });
+    await editor.agent.notify('session/cancel', { sessionId });
+    expect((await first).stopReason).toBe('cancelled');
+    await acp.close();
+  });
+
+  it.each([
+    ['max_tokens', { ...answer('cut'), finishReason: 'length' as const }],
+    ['max_turn_requests', callTools([{ id: 'c1', name: 'look', arguments: {} }])],
+  ])('answers a prompt that stopped early with %s', async (stopReason, response) => {
+    const look = tool({
+      name: 'look',
+      description: 'Looks',
+      parameters: z.object({}),
+      execute: async () => 'seen',
+    });
+    const { acp } = createTestAgent({
+      backend: scriptedBackend([response]).backend,
+      agent: { tools: [look], maxIterations: 2 },
+    });
+    const { prompt } = await open(acp);
+    expect((await prompt('go')).stopReason).toBe(stopReason);
+    await acp.close();
+  });
+
+  it('answers a failed turn with its error, and takes the next prompt', async () => {
+    const scripted = scriptedBackend([
+      () => {
+        throw new Error('the model is down');
+      },
+      answer('back'),
+    ]);
+    const { acp } = createTestAgent({ backend: scripted.backend });
+    const { editor, sessionId, prompt } = await open(acp);
+    await expect(prompt('one')).rejects.toMatchObject({
+      code: -32603,
+      message: expect.stringContaining('the model is down'),
+    });
+    expect((await prompt('two')).stopReason).toBe('end_turn');
+    expect(messageText(editor.updates(sessionId))).toContain('back');
+    await acp.close();
+  });
+
+  it('shows only the threads of its own agent', async () => {
+    const { cogitator, agent, host: own } = createTestAgent({ backend: new MockLLMBackend() });
+    await own.close();
+    const host = new SessionHost({ cogitator, agents: { coder: agent, writer: agent } });
+    const acp = createAcpAgent({ host, cogitator, agent: 'coder' });
+    const foreign = (await host.startThread({ agent: 'writer' })).id;
+    const { editor, sessionId } = await open(acp);
+    const { sessions } = await editor.agent.request('session/list', {});
+    expect(sessions.map((session) => session.sessionId)).toEqual([sessionId]);
+    const taken = { sessionId: foreign, cwd: dir, mcpServers: [] };
+    await expect(editor.agent.request('session/load', taken)).rejects.toMatchObject({
+      code: -32002,
+    });
+    await expect(editor.agent.request('session/resume', taken)).rejects.toMatchObject({
+      code: -32002,
+    });
+    await expect(
+      editor.agent.request('session/delete', { sessionId: foreign })
+    ).rejects.toMatchObject({ code: -32002 });
+    expect((await host.getThread(foreign)).id).toBe(foreign);
+    await acp.close();
+    await host.close();
+  });
+
+  it('lists its sessions page by page, those of one directory when asked', async () => {
+    const { acp, host } = createTestAgent({ backend: new MockLLMBackend() });
+    for (let i = 0; i < 51; i++) {
+      await host.startThread({ agent: 'coder', metadata: { 'acp.cwd': i === 0 ? '/other' : dir } });
+    }
+    const editor = connectClient(acp);
+    await editor.initialize();
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const page = await editor.agent.request('session/list', {
+        cwd: `${dir}/`,
+        ...(cursor !== undefined && { cursor }),
+      });
+      seen.push(...page.sessions.map((session) => session.sessionId));
+      cursor = page.nextCursor ?? undefined;
+      pages++;
+    } while (cursor !== undefined);
+    expect(pages).toBe(2);
+    expect(new Set(seen).size).toBe(50);
+    await acp.close();
+  });
+
+  it('takes the protocol version both sides speak, and only the logins it offers', async () => {
+    const logins: string[] = [];
+    const { acp } = createTestAgent({
+      backend: new MockLLMBackend(),
+      acp: {
+        authMethods: [
+          { id: 'key', name: 'Key' },
+          { id: 'login', name: 'Login', type: 'terminal' },
+        ],
+        authenticate: async (methodId) => {
+          logins.push(methodId);
+        },
+      },
+    });
+    const editor = connectClient(acp);
+    const newer = await editor.agent.request('initialize', { protocolVersion: 99 });
+    expect(newer.protocolVersion).toBe(1);
+    expect(newer.authMethods?.map((method) => method.id)).toEqual(['key']);
+    const withTerminal = await editor.agent.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { auth: { terminal: true } },
+    });
+    expect(withTerminal.authMethods?.map((method) => method.id)).toEqual(['key', 'login']);
+    await editor.agent.request('authenticate', { methodId: 'key' });
+    await expect(editor.agent.request('authenticate', { methodId: 'other' })).rejects.toMatchObject(
+      { code: -32602 }
+    );
+    expect(logins).toEqual(['key']);
+    await acp.close();
+  });
+
+  it('refuses to move a session outside its roots, or to start one without its MCP servers', async () => {
+    const root = join(dir, 'project');
+    mkdirSync(root);
+    const { acp } = createTestAgent({
+      backend: new MockLLMBackend(),
+      acp: {
+        roots: [root],
+        mcp: async () => {
+          throw new Error('docs is down');
+        },
+      },
+    });
+    const editor = connectClient(acp);
+    await editor.initialize();
+    const { sessionId } = await editor.agent.request('session/new', { cwd: root, mcpServers: [] });
+    for (const cwd of [dir, `${root}-secret`, join(root, '..', 'elsewhere')]) {
+      await expect(
+        editor.agent.request('session/load', { sessionId, cwd, mcpServers: [] })
+      ).rejects.toMatchObject({ code: -32602 });
+    }
+    await expect(
+      editor.agent.request('session/new', {
+        cwd: root,
+        mcpServers: [{ name: 'docs', command: '/usr/bin/docs-mcp', args: [], env: [] }],
+      })
+    ).rejects.toThrow(/docs is down/);
+    await acp.close();
+  });
+
+  it.each([
+    ['accepted', { action: 'accept' as const, content: { branch: 'main' } }, 'main'],
+    ['declined', { action: 'decline' as const }, undefined],
+  ])('asks a question of a tool as a form, %s', async (_, reply, expected) => {
+    const pick = tool({
+      name: 'pick_branch',
+      description: 'Asks which branch',
+      parameters: z.object({}),
+      execute: async (_args, context) => {
+        const picked = await context.interrupt!({
+          reason: 'branch',
+          message: 'Which branch?',
+          responseSchema: { type: 'object', properties: { branch: { type: 'string' } } },
+        });
+        return `on ${JSON.stringify(picked)}`;
+      },
+    });
+    const scripted = scriptedBackend([
+      callTools([{ id: 'b1', name: 'pick_branch', arguments: {} }]),
+      answer('done'),
+    ]);
+    const { acp, host } = createTestAgent({ backend: scripted.backend, agent: { tools: [pick] } });
+    const forms: CreateElicitationRequest[] = [];
+    const { editor, sessionId, prompt } = await open(acp, {
+      capabilities: { elicitation: { form: {} } },
+      onForm: (params) => {
+        forms.push(params);
+        return reply;
+      },
+    });
+    expect((await prompt('go')).stopReason).toBe('end_turn');
+    expect(forms).toEqual([
+      expect.objectContaining({ mode: 'form', sessionId, message: 'Which branch?' }),
+    ]);
+    if (expected === undefined) {
+      expect((await host.getThread(sessionId)).status).toBe('paused');
+      expect(messageText(editor.updates(sessionId))).toContain('Which branch?');
+    } else {
+      expect(JSON.stringify(scripted.requests[1]!.messages.at(-1)?.content)).toContain(expected);
+      expect(messageText(editor.updates(sessionId))).toBe('done');
+    }
     await acp.close();
   });
 });

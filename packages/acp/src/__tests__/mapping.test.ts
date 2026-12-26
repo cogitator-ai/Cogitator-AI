@@ -2,7 +2,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { SessionUpdate } from '@agentclientprotocol/sdk';
+import type { SessionUpdate, ToolKind } from '@agentclientprotocol/sdk';
 import { LocalWorkspace, workspaceTools } from '@cogitator-ai/core';
 import type { StreamEvent } from '@cogitator-ai/server-shared';
 import { DEFAULT_ACP_EFFORTS, applyConfigOption, configOptions, modeState } from '../agent/config';
@@ -12,7 +12,12 @@ import { titleOf, toUserInput, withoutResources } from '../agent/prompt';
 import { diffOfToolCall, resultContent, viewOfToolCall } from '../agent/tool-calls';
 import { TurnUpdates, type PendingUpdate } from '../agent/updates';
 import { AcpPermissions, commandLine, commandOf, subjectOf, trimChar } from '../client/permissions';
-import { launchOfRegistryAgent, resolveAcpAgent, splitCommand } from '../client/registry';
+import {
+  fetchAcpRegistry,
+  launchOfRegistryAgent,
+  resolveAcpAgent,
+  splitCommand,
+} from '../client/registry';
 import { AcpTerminals, DEFAULT_AGENT_TERMINAL_OUTPUT_BYTES, keepLast } from '../client/terminals';
 import { AcpStreamMapper } from '../client/updates';
 import { sliceLines } from '../client/provider';
@@ -309,6 +314,32 @@ describe('external agents', () => {
     expect(commandLine('/bin/bash', ['-lc', 'npm test'])).toBe('npm test');
   });
 
+  it.each([
+    ['a program and its arguments', { command: 'git', args: ['push', 'a b'] }, "git push 'a b'"],
+    ['a shell given a script', { command: 'sh', args: ['-c', 'npm test'] }, 'npm test'],
+    ['a shell given more than a script', { command: ['bash', '-c', 'ls', 'x'] }, 'bash -c ls x'],
+  ])('reads the command of %s', (_, rawInput, command) => {
+    expect(commandOf({ rawInput })).toBe(command);
+  });
+
+  it('asks about a call whose paths, address or command it cannot see', () => {
+    const seen = (kind: ToolKind, rawInput?: unknown) => subjectOf({ kind, rawInput }, 'a', dir);
+    expect(seen('read', { paths: ['x', 1, 'y'] }).args).toEqual({
+      paths: [join(dir, 'x'), join(dir, 'y')],
+    });
+    expect(seen('search')).toMatchObject({ needsApproval: false, rememberable: false });
+    for (const kind of ['read', 'edit', 'delete', 'move', 'fetch', 'execute'] as const) {
+      expect(seen(kind)).toMatchObject({
+        tool: { name: `acp__a__${kind}` },
+        needsApproval: true,
+        rememberable: false,
+      });
+    }
+    expect(seen('execute', { command: 'ls', env: { A: '1', B: 2 } }).args).toMatchObject({
+      env: { A: '1' },
+    });
+  });
+
   it('reads the environment and directory of a command, and knows what it may remember', async () => {
     const run = subjectOf(
       {
@@ -523,5 +554,38 @@ describe('external agents', () => {
       })
     ).toEqual({ command: 'uvx', args: ['u-acp', 'serve'], env: { A: '1' } });
     expect(splitCommand(`a 'b c' "d \\"e\\""`)).toEqual(['a', 'b c', 'd "e"']);
+    expect(splitCommand('a "b\\')).toEqual(['a', 'b\\']);
+  });
+
+  it('reads the registry past an entry it cannot launch, and says when it is down', async () => {
+    const good = {
+      id: 'good',
+      name: 'Good',
+      version: '1.0.0',
+      distribution: { npx: { package: 'good-acp' } },
+    };
+    const body = JSON.stringify({ agents: [{ id: 'broken' }, null, good] });
+    const up = (async () => new Response(body)) as typeof fetch;
+    expect((await fetchAcpRegistry({ fetch: up })).map((agent) => agent.id)).toEqual(['good']);
+    const down = (async () => new Response(body, { status: 503 })) as typeof fetch;
+    await expect(fetchAcpRegistry({ fetch: down })).rejects.toThrow(/503/);
+    await expect(resolveAcpAgent('  ')).rejects.toThrow(/Name an ACP agent/);
+  });
+
+  it('ends a terminal command past the timeout, and those of one session when it goes', async () => {
+    const hasty = new AcpTerminals(workspace, 50);
+    const stuck = hasty.create({ sessionId: 's', command: 'sh' }, 'sleep 30');
+    const late = await hasty.waitForExit('s', stuck);
+    expect(late).not.toEqual({ exitCode: 0, signal: null });
+
+    const terminals = new AcpTerminals(workspace);
+    const mine = terminals.create({ sessionId: 'mine', command: 'sh' }, 'sleep 30');
+    const other = terminals.create({ sessionId: 'other', command: 'sh' }, 'sleep 30');
+    const ended = terminals.waitForExit('mine', mine);
+    await terminals.releaseAll('mine');
+    expect(await ended).toEqual({ exitCode: null, signal: 'SIGTERM' });
+    expect(() => terminals.output('mine', mine)).toThrow(/No terminal/);
+    expect(terminals.output('other', other).exitStatus).toBeUndefined();
+    await terminals.releaseAll();
   });
 });

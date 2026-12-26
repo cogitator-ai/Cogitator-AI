@@ -1,8 +1,17 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RequestError, type AgentContext } from '@agentclientprotocol/sdk';
 import {
   SessionHost,
   type AppServerNotification,
@@ -211,7 +220,6 @@ describe('AcpAgentProvider', () => {
     await run(thread.id, `command ls build @cwd=${dir}`, { onApproval });
     expect(onApproval).toHaveBeenCalledTimes(1);
     const sub = join(dir, 'sub');
-    const { mkdirSync } = await import('node:fs');
     mkdirSync(sub);
     await run(thread.id, `command ls build @cwd=${sub}`, { onApproval });
     expect(onApproval).toHaveBeenCalledTimes(3);
@@ -229,7 +237,6 @@ describe('AcpAgentProvider', () => {
     await run(thread.id, 'command touch made.txt', { onApproval });
     expect(fake.log.permissions.at(-1)?.outcome).toBe('yes');
     expect(fake.log.errors.at(-1)).toContain('Permission denied');
-    const { existsSync } = await import('node:fs');
     expect(existsSync(join(dir, 'made.txt'))).toBe(false);
     await provider.close();
     await host.close();
@@ -337,6 +344,282 @@ describe('AcpAgentProvider', () => {
     await expect(
       host.startReview({ threadId: thread.id, target: { type: 'custom', instructions: 'x' } })
     ).rejects.toThrow(/outside the runtime/);
+    await provider.close();
+    await host.close();
+  });
+});
+
+const say = (client: AgentContext, sessionId: string, text: string) =>
+  client.notify('session/update', {
+    sessionId,
+    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+  });
+
+describe('AcpAgentProvider sessions', () => {
+  it.each(['load', 'resume'] as const)(
+    'takes up the session of a thread with session/%s once the agent runs anew',
+    async (takesUp) => {
+      const { fake, provider, host, run } = setup(
+        {},
+        { takesUp, takeUp: (client, sessionId) => say(client, sessionId, 'an old answer') }
+      );
+      const thread = await host.startThread({});
+      await run(thread.id, 'speak one');
+      await provider.close();
+      const { done, events } = await run(thread.id, 'speak two');
+      expect(done.output).toBe('two');
+      expect(JSON.stringify(events)).not.toContain('an old answer');
+      await run(thread.id, 'speak three');
+      expect(fake.log.sessions).toEqual(['fake_1']);
+      expect(fake.log.taken).toEqual([`${takesUp} fake_1`]);
+      expect(fake.log.prompts.map(({ sessionId }) => sessionId)).toEqual([
+        'fake_1',
+        'fake_1',
+        'fake_1',
+      ]);
+      await provider.close();
+      await host.close();
+    }
+  );
+
+  it('goes on in a new session when the agent lost the one of the thread', async () => {
+    const errors: string[] = [];
+    const { fake, provider, host, run } = setup(
+      { onError: (error) => errors.push(error.message) },
+      {
+        takeUp: async () => {
+          throw new Error('no such session');
+        },
+      }
+    );
+    const thread = await host.startThread({});
+    await run(thread.id, 'speak one');
+    await provider.close();
+    const { done } = await run(thread.id, 'speak two');
+    expect(done).toMatchObject({ status: 'completed', output: 'two' });
+    expect(errors).toHaveLength(1);
+    expect(fake.log.sessions).toEqual(['fake_1', 'fake_2']);
+    expect((await host.getThread(thread.id)).metadata['acp.agentSessionId']).toBe('fake_2');
+    await provider.close();
+    await host.close();
+  });
+
+  it('puts the session on the model of the turn when the agent offers it', async () => {
+    const { fake, provider, host, completed } = setup(
+      {},
+      {
+        configOptions: [
+          {
+            type: 'select',
+            id: 'llm',
+            name: 'Model',
+            category: 'model',
+            currentValue: 'small',
+            options: [
+              { group: 'all', name: 'All', options: [{ value: 'small', name: 'Small' }] },
+              { group: 'new', name: 'New', options: [{ value: 'large', name: 'Large' }] },
+            ],
+          },
+        ],
+      }
+    );
+    const thread = await host.startThread({});
+    for (const model of ['large', 'small', 'unheard-of']) {
+      const input = [{ type: 'text' as const, text: 'speak hi' }];
+      const turn = await host.startTurn({ threadId: thread.id, input, model });
+      expect((await completed(turn.id)).status).toBe('completed');
+    }
+    expect(fake.log.configured).toEqual(['llm=large']);
+    await provider.close();
+    await host.close();
+  });
+
+  it.each([
+    ['max_tokens', { truncated: true }],
+    ['refusal', { blocked: 'refusal' }],
+    ['end_turn', {}],
+  ] as const)('reports a turn the agent stopped with %s', async (stopReason, flags) => {
+    const { provider, host, run } = setup({}, { prompt: async () => ({ stopReason }) });
+    const thread = await host.startThread({});
+    const { done, events } = await run(thread.id, 'go');
+    expect(done.status).toBe('completed');
+    const { truncated, blocked } = events.at(-1) as { truncated?: boolean; blocked?: string };
+    expect({ truncated, blocked }).toEqual({ truncated: undefined, blocked: undefined, ...flags });
+    await provider.close();
+    await host.close();
+  });
+
+  it('says so when the agent wants a login first', async () => {
+    const { provider, host, run } = setup(
+      {},
+      {
+        prompt: async () => {
+          throw RequestError.authRequired();
+        },
+      }
+    );
+    const thread = await host.startThread({});
+    const { done } = await run(thread.id, 'go');
+    expect(done.status).toBe('failed');
+    expect(done.error?.message).toContain('The ACP agent needs authentication');
+    await provider.close();
+    await host.close();
+  });
+});
+
+describe('what an agent may do through the provider', () => {
+  it('refuses what it asks for once its turn ended, and ends the commands it left running', async () => {
+    const outcomes: unknown[] = [];
+    let ask: (() => Promise<void>) | undefined;
+    const attempt = (work: Promise<unknown>) =>
+      work.then(
+        (value) => outcomes.push(value),
+        (error: Error) => outcomes.push(error.message)
+      );
+    const { provider, host, run } = setup(
+      { permissions: { rules: { allow: ['Bash(sleep *)'] } } },
+      {
+        prompt: async (client, sessionId) => {
+          const terminal = await client.createTerminal({ sessionId, command: 'sleep 30' });
+          ask = async () => {
+            await attempt(
+              client.request('session/request_permission', {
+                sessionId,
+                toolCall: { toolCallId: 'late', kind: 'execute', title: 'make deploy' },
+                options: [
+                  { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+                ],
+              })
+            );
+            const path = join(dir, 'late.txt');
+            await attempt(
+              client.request('fs/write_text_file', { sessionId, path, content: 'late' })
+            );
+            await attempt(terminal.currentOutput());
+          };
+          return { stopReason: 'end_turn' };
+        },
+      }
+    );
+    const thread = await host.startThread({});
+    const { done } = await run(thread.id, 'go', { onApproval: async () => ({ approved: true }) });
+    expect(done.status).toBe('completed');
+    await ask!();
+    expect(outcomes).toEqual([
+      { outcome: { outcome: 'selected', optionId: 'no' } },
+      expect.stringContaining('Permission denied'),
+      expect.stringContaining('No terminal'),
+    ]);
+    expect(existsSync(join(dir, 'late.txt'))).toBe(false);
+    await provider.close();
+    await host.close();
+  });
+
+  it('writes the file it got permission for without asking again, and asks about another', async () => {
+    const written: string[] = [];
+    const { provider, host, run } = setup(
+      {},
+      {
+        prompt: async (client, sessionId) => {
+          await client.request('session/request_permission', {
+            sessionId,
+            toolCall: {
+              toolCallId: 'e1',
+              title: 'Edit a.txt',
+              kind: 'edit',
+              locations: [{ path: join(dir, 'a.txt') }],
+            },
+            options: [
+              { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+            ],
+          });
+          for (const name of ['a.txt', 'b.txt']) {
+            const path = join(dir, name);
+            await client.request('fs/write_text_file', { sessionId, path, content: name }).then(
+              () => written.push(name),
+              () => undefined
+            );
+          }
+          return { stopReason: 'end_turn' };
+        },
+      }
+    );
+    const thread = await host.startThread({});
+    const asked: string[] = [];
+    await run(thread.id, 'go', {
+      onApproval: async ({ request }) => {
+        asked.push(request.description);
+        return { approved: asked.length === 1 };
+      },
+    });
+    expect(asked).toEqual(['Edit a.txt', `write ${join(dir, 'b.txt')}`]);
+    expect(written).toEqual(['a.txt']);
+    expect(existsSync(join(dir, 'b.txt'))).toBe(false);
+    await provider.close();
+    await host.close();
+  });
+
+  it('sends the images of a prompt, and ends a command the agent kills', async () => {
+    let exit: unknown;
+    const { fake, provider, host, completed } = setup(
+      { permissions: { rules: { allow: ['Bash(sleep *)'] } } },
+      {
+        prompt: async (client, sessionId) => {
+          const terminal = await client.createTerminal({ sessionId, command: 'sleep 30' });
+          await terminal.kill();
+          exit = await terminal.waitForExit();
+          return { stopReason: 'end_turn' };
+        },
+      }
+    );
+    const thread = await host.startThread({});
+    const input = [
+      { type: 'text' as const, text: 'look' },
+      { type: 'image' as const, data: 'AAAA', mimeType: 'image/png' as const },
+      { type: 'image' as const, url: 'https://x.dev/a.png' },
+    ];
+    await completed((await host.startTurn({ threadId: thread.id, input })).id);
+    expect(fake.log.prompts.map(({ blocks }) => blocks)).toEqual([
+      [
+        { type: 'text', text: 'look' },
+        { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+        { type: 'resource_link', uri: 'https://x.dev/a.png', name: 'image' },
+      ],
+    ]);
+    expect(exit).toMatchObject({ signal: 'SIGTERM' });
+    await provider.close();
+    await host.close();
+  });
+
+  it('keeps a terminal to the session that made it', async () => {
+    const seen: string[] = [];
+    let terminalId: string | undefined;
+    const { provider, host, run } = setup(
+      { permissions: { rules: { allow: ['Bash(echo *)'] } } },
+      {
+        prompt: async (client, sessionId) => {
+          if (terminalId === undefined) {
+            const terminal = await client.createTerminal({ sessionId, command: 'echo mine' });
+            await terminal.waitForExit();
+            ({ id: terminalId } = terminal);
+            await other();
+            seen.push((await terminal.currentOutput()).output.trim());
+          } else {
+            await client
+              .request('terminal/output', { sessionId, terminalId })
+              .catch((error: Error) => seen.push(error.message));
+          }
+          return { stopReason: 'end_turn' };
+        },
+      }
+    );
+    const first = await host.startThread({});
+    const second = await host.startThread({});
+    const other = () => run(second.id, 'peek');
+    await run(first.id, 'go');
+    expect(seen).toEqual([expect.stringContaining(`No terminal ${terminalId}`), 'mine']);
     await provider.close();
     await host.close();
   });
@@ -514,4 +797,28 @@ describe('AcpAgentProvider handshake', () => {
     await within(provider.close());
     expect((await within(failure))?.message).toMatch(/closed/);
   });
+
+  it('fails the turn of an agent process that dies, and launches it again for the next', async () => {
+    const script = `
+      let session = 0;
+      const answer = (id, result) =>
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+      require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method, params } = JSON.parse(line);
+        if (method === 'initialize') answer(id, { protocolVersion: 1, agentCapabilities: {} });
+        if (method === 'session/new') answer(id, { sessionId: process.pid + '_' + ++session });
+        if (method !== 'session/prompt') return;
+        if (params.prompt[0].text === 'die') process.exit(7);
+        answer(id, { stopReason: 'end_turn' });
+      });`;
+    const { host, provider, run } = setup({
+      agent: { command: process.execPath, args: ['-e', script] },
+    });
+    const thread = await host.startThread({});
+    expect((await run(thread.id, 'go')).done.status).toBe('completed');
+    expect((await run(thread.id, 'die')).done.status).toBe('failed');
+    expect((await run(thread.id, 'go')).done.status).toBe('completed');
+    await provider.close();
+    await host.close();
+  }, 30_000);
 });

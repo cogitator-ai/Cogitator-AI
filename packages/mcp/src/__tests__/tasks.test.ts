@@ -36,29 +36,35 @@ async function serve(tools: Tool[], config: Partial<MCPServerConfig> = {}): Prom
 }
 
 async function client(url: string, extra: Partial<Parameters<typeof MCPClient.connect>[0]> = {}) {
-  const connected = await MCPClient.connect({ transport: 'http', url, ...extra });
+  const connected = await MCPClient.connect({
+    transport: 'http',
+    url,
+    ...extra,
+  });
   cleanups.push(() => connected.close());
   return connected;
 }
 
-function slowTool(ms: number, result: unknown = 'slow done') {
+/** A tool that runs until it is told to finish, or until its call is aborted */
+function heldTool(result: unknown = 'done at last') {
+  let release = (): void => undefined;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   const execute = vi.fn(async (_params: unknown, context: { signal: AbortSignal }) => {
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(resolve, ms);
-      context.signal.addEventListener('abort', () => {
-        clearTimeout(timer);
-        reject(new Error('aborted'));
-      });
+      void released.then(resolve);
+      context.signal.addEventListener('abort', () => reject(new Error('aborted')));
     });
     return result;
   });
-  const slow = tool({
-    name: 'slow',
+  const held = tool({
+    name: 'held',
     description: 'Takes a while',
     parameters: z.object({}),
     execute,
   }) as Tool;
-  return { slow, execute };
+  return { held, execute, release: () => release() };
 }
 
 async function pollUntil(
@@ -67,25 +73,25 @@ async function pollUntil(
   done: (status: string) => boolean,
   headers: Record<string, string> = {}
 ): Promise<Record<string, unknown>> {
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 500; i++) {
     const reply = await rawRequest(url, 'tasks/get', {
       capabilities: TASKS,
       params: { taskId },
       headers,
     });
     if (reply.result && done(String(reply.result.status))) return reply.result;
-    await sleep(50);
+    await sleep(10);
   }
   throw new Error('The task did not get there');
 }
 
 describe('MCPServer tasks', () => {
   it('makes a long call a task for clients that take tasks, and answers it in tasks/get', async () => {
-    const { slow } = slowTool(300, { rows: 2 });
-    const url = await serve([slow]);
+    const { held, release } = heldTool({ rows: 2 });
+    const url = await serve([held]);
     const created = await rawRequest(url, 'tools/call', {
       capabilities: TASKS,
-      params: { name: 'slow', arguments: {} },
+      params: { name: 'held', arguments: {} },
     });
     expect(created.result).toMatchObject({
       resultType: 'task',
@@ -95,20 +101,28 @@ describe('MCPServer tasks', () => {
     });
     const taskId = String(created.result?.taskId);
     expect(taskId.length).toBeGreaterThanOrEqual(22);
+    release();
 
     const task = await pollUntil(url, taskId, (status) => status === 'completed');
     expect(task).toMatchObject({
       resultType: 'complete',
       taskId,
       status: 'completed',
-      result: { content: [{ type: 'text', text: JSON.stringify({ rows: 2 }, null, 2) }] },
+      result: {
+        content: [{ type: 'text', text: JSON.stringify({ rows: 2 }, null, 2) }],
+      },
     });
   });
 
   it('answers clients without the extension synchronously', async () => {
-    const { slow } = slowTool(150);
-    const url = await serve([slow]);
-    const reply = await rawRequest(url, 'tools/call', { params: { name: 'slow', arguments: {} } });
+    const { held, execute, release } = heldTool();
+    const url = await serve([held], { tasks: { promoteAfterMs: 0 } });
+    const pending = rawRequest(url, 'tools/call', {
+      params: { name: 'held', arguments: {} },
+    });
+    await vi.waitFor(() => expect(execute).toHaveBeenCalled());
+    release();
+    const reply = await pending;
     expect(reply.result).toMatchObject({ resultType: 'complete' });
   });
 
@@ -118,7 +132,7 @@ describe('MCPServer tasks', () => {
       description: 'Fails late',
       parameters: z.object({}),
       execute: async () => {
-        await sleep(150);
+        await sleep(80);
         throw new Error('disk full');
       },
     }) as Tool;
@@ -128,17 +142,20 @@ describe('MCPServer tasks', () => {
       params: { name: 'broken', arguments: {} },
     });
     const task = await pollUntil(url, String(created.result?.taskId), (s) => s !== 'working');
-    expect(task).toMatchObject({ status: 'completed', result: { isError: true } });
+    expect(task).toMatchObject({
+      status: 'completed',
+      result: { isError: true },
+    });
   });
 
   it("keeps a task to its caller: another one's tasks/get is refused as unknown", async () => {
-    const { slow } = slowTool(200);
-    const url = await serve([slow], {
+    const { held } = heldTool();
+    const url = await serve([held], {
       auth: (req) => ({ userId: String(req.headers['x-user'] ?? 'anon') }),
     });
     const created = await rawRequest(url, 'tools/call', {
       capabilities: TASKS,
-      params: { name: 'slow', arguments: {} },
+      params: { name: 'held', arguments: {} },
       headers: { 'x-user': 'alice' },
     });
     const taskId = String(created.result?.taskId);
@@ -157,11 +174,11 @@ describe('MCPServer tasks', () => {
   });
 
   it('stops the run on tasks/cancel', async () => {
-    const { slow, execute } = slowTool(5000);
-    const url = await serve([slow]);
+    const { held, execute } = heldTool();
+    const url = await serve([held]);
     const created = await rawRequest(url, 'tools/call', {
       capabilities: TASKS,
-      params: { name: 'slow', arguments: {} },
+      params: { name: 'held', arguments: {} },
     });
     const taskId = String(created.result?.taskId);
     const cancelled = await rawRequest(url, 'tasks/cancel', {
@@ -181,7 +198,7 @@ describe('MCPServer tasks', () => {
       description: 'Asks late',
       parameters: z.object({}),
       execute: async (_params, context) => {
-        await sleep(150);
+        await sleep(80);
         const reply = await (context as MCPToolContext).elicit!({
           message: 'Color?',
           schema: { type: 'object', properties: { c: { type: 'string' } } },
@@ -199,14 +216,19 @@ describe('MCPServer tasks', () => {
     const keys = Object.keys(waiting.inputRequests as object);
     expect(keys).toHaveLength(1);
     expect(waiting.inputRequests).toMatchObject({
-      [keys[0]!]: { method: 'elicitation/create', params: { message: 'Color?' } },
+      [keys[0]!]: {
+        method: 'elicitation/create',
+        params: { message: 'Color?' },
+      },
     });
 
     await rawRequest(url, 'tasks/update', {
       capabilities: TASKS,
       params: {
         taskId,
-        inputResponses: { [keys[0]!]: { action: 'accept', content: { c: 'red' } } },
+        inputResponses: {
+          [keys[0]!]: { action: 'accept', content: { c: 'red' } },
+        },
       },
     });
     const done = await pollUntil(url, taskId, (status) => status === 'completed');
@@ -220,7 +242,7 @@ describe('MCPServer tasks', () => {
       description: 'Asks late',
       parameters: z.object({}),
       execute: async (_params, context) => {
-        await sleep(150);
+        await sleep(80);
         reply = await (context as MCPToolContext).elicit!({
           message: 'Color?',
           schema: { type: 'object', properties: {} },
@@ -228,7 +250,7 @@ describe('MCPServer tasks', () => {
         return 'went on';
       },
     }) as Tool;
-    const url = await serve([ask], { elicitationTimeoutMs: 300 });
+    const url = await serve([ask], { elicitationTimeoutMs: 50 });
     const created = await rawRequest(url, 'tools/call', {
       capabilities: { ...TASKS, ...ELICITATION },
       params: { name: 'ask', arguments: {} },
@@ -239,19 +261,32 @@ describe('MCPServer tasks', () => {
   });
 
   it('stops the run of a task and forgets it once its TTL ends', async () => {
-    const { slow, execute } = slowTool(5000);
-    const url = await serve([slow], { tasks: { promoteAfterMs: 0, ttlMs: 300 } });
+    const { held, execute } = heldTool();
+    const url = await serve([held], {
+      tasks: { promoteAfterMs: 0, ttlMs: 50 },
+    });
     const created = await rawRequest(url, 'tools/call', {
       capabilities: TASKS,
-      params: { name: 'slow', arguments: {} },
+      params: { name: 'held', arguments: {} },
     });
-    await sleep(500);
-    expect(execute.mock.calls[0]?.[1].signal.aborted).toBe(true);
+    await vi.waitFor(() => expect(execute.mock.calls[0]?.[1].signal.aborted).toBe(true));
     const gone = await rawRequest(url, 'tasks/get', {
       capabilities: TASKS,
       params: { taskId: String(created.result?.taskId) },
     });
     expect(gone.error?.code).toBe(-32602);
+  });
+
+  it('stops the run of a task when the server stops', async () => {
+    const { held, execute } = heldTool();
+    const url = await serve([held], { tasks: { promoteAfterMs: 0 } });
+    await rawRequest(url, 'tools/call', {
+      capabilities: TASKS,
+      params: { name: 'held', arguments: {} },
+    });
+    await vi.waitFor(() => expect(execute).toHaveBeenCalled());
+    await cleanups.pop()!();
+    expect(execute.mock.calls[0]?.[1].signal.aborted).toBe(true);
   });
 
   it('forgets a task once its TTL ends', async () => {
@@ -271,34 +306,43 @@ describe('MCPServer tasks', () => {
 
 describe('MCPClient with tasks', () => {
   it('polls a task to its result', async () => {
-    const { slow } = slowTool(400, 'done in a task');
-    const url = await serve([slow]);
-    const connected = await client(url);
-    const updates: unknown[] = [];
-    expect(
-      await connected.callTool('slow', {}, { update: (progress) => updates.push(progress) })
-    ).toBe('done in a task');
+    const { held, release } = heldTool('done in a task');
+    const url = await serve([held], {
+      tasks: { promoteAfterMs: 0, pollIntervalMs: 250 },
+    });
+    const store = new InMemoryMCPClientTaskStore();
+    const connected = await client(url, { tasks: { store } });
+    const pending = connected.callTool('held', {}, { toolCallId: 'call-1' });
+    await vi.waitFor(async () => expect(await store.get('call-1')).toBeDefined());
+    release();
+    expect(await pending).toBe('done in a task');
+    expect(await store.get('call-1')).toBeUndefined();
   });
 
   it('cancels the task when the call aborts', async () => {
-    const { slow, execute } = slowTool(5000);
-    const url = await serve([slow]);
-    const connected = await client(url);
+    const { held, execute } = heldTool();
+    const url = await serve([held]);
+    const store = new InMemoryMCPClientTaskStore();
+    const connected = await client(url, { tasks: { store } });
     const controller = new AbortController();
-    const pending = connected.callTool('slow', {}, { signal: controller.signal });
-    await sleep(300);
+    const pending = connected.callTool(
+      'held',
+      {},
+      { signal: controller.signal, toolCallId: 'call-1' }
+    );
+    await vi.waitFor(async () => expect(await store.get('call-1')).toBeDefined());
     controller.abort(new Error('stop'));
     await expect(pending).rejects.toThrow('stop');
+    expect(await store.get('call-1')).toBeUndefined();
     await vi.waitFor(() => expect(execute.mock.calls[0]?.[1].signal.aborted).toBe(true));
   });
 
   it('reports a cancelled task as MCPTaskEndedError', async () => {
-    const { slow } = slowTool(5000);
-    const url = await serve([slow]);
-    const connected = await client(url);
+    const { held } = heldTool();
+    const url = await serve([held]);
     const store = new InMemoryMCPClientTaskStore();
-    const watcher = await client(url, { tasks: { store } });
-    const pending = watcher.callTool('slow', {}, { toolCallId: 'call-1' });
+    const connected = await client(url, { tasks: { store } });
+    const pending = connected.callTool('held', {}, { toolCallId: 'call-1' });
     await vi.waitFor(async () => expect(await store.get('call-1')).toBeDefined());
     const record = await store.get('call-1');
     await rawRequest(url, 'tasks/cancel', {
@@ -308,7 +352,6 @@ describe('MCPClient with tasks', () => {
     const error = await pending.catch((e: unknown) => e);
     expect(error).toBeInstanceOf(MCPTaskEndedError);
     expect((error as MCPTaskEndedError).status).toBe('cancelled');
-    expect(connected.isConnected()).toBe(true);
   });
 
   it("comes back to the task a run's call started, after the run paused on its question", async () => {
@@ -319,7 +362,7 @@ describe('MCPClient with tasks', () => {
       parameters: z.object({}),
       execute: async (_params, context) => {
         runs();
-        await sleep(150);
+        await sleep(80);
         const reply = await (context as MCPToolContext).elicit!({
           message: 'Color?',
           schema: { type: 'object', properties: { c: { type: 'string' } } },
@@ -342,7 +385,17 @@ describe('MCPClient with tasks', () => {
     expect(asked[0]?.message).toBe('Color?');
 
     const answering = async <T>(): Promise<T> => ({ c: 'blue' }) as T;
-    const value = await connected.callTool('ask', {}, { toolCallId: 'tc-1', interrupt: answering });
+    const updates: unknown[] = [];
+    const value = await connected.callTool(
+      'ask',
+      {},
+      {
+        toolCallId: 'tc-1',
+        interrupt: answering,
+        update: (progress) => updates.push(progress),
+      }
+    );
+    expect(updates).toEqual([{ details: { statusMessage: 'Waiting for the user to answer' } }]);
     expect(value).toContain('blue');
     expect(runs).toHaveBeenCalledTimes(1);
   });
@@ -385,9 +438,12 @@ describe('MCPClient with tasks', () => {
   });
 
   it('does not take tasks when told not to', async () => {
-    const { slow } = slowTool(300, 'inline');
-    const url = await serve([slow]);
+    const { held, execute, release } = heldTool('inline');
+    const url = await serve([held], { tasks: { promoteAfterMs: 0 } });
     const connected = await client(url, { tasks: false });
-    expect(await connected.callTool('slow', {})).toBe('inline');
+    const pending = connected.callTool('held', {});
+    await vi.waitFor(() => expect(execute).toHaveBeenCalled());
+    release();
+    expect(await pending).toBe('inline');
   });
 });

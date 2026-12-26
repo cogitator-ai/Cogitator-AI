@@ -5,7 +5,7 @@ import type { ChatStreamChunk, LLMBackend } from '@cogitator-ai/types';
 import { MockLLMBackend } from '@cogitator-ai/test-utils';
 import { JsonRpcCallError } from '@cogitator-ai/server-shared';
 import { APP_SERVER_ERROR_CODES } from '../protocol/errors';
-import { SessionHost } from '../host/session-host';
+import { SessionHost, type ApprovalAsk } from '../host/session-host';
 import type { SessionProvider, SessionProviderTurn } from '../host/provider';
 import type { AppServerNotification } from '../protocol/types';
 import {
@@ -272,6 +272,64 @@ describe('SessionHost', () => {
     await host.close();
   });
 
+  it.each([
+    [{ decisions: { c1: { approved: true } } }, 'deployed prod'],
+    [{ decisions: { c1: { approved: false, reason: 'not today' } } }, 'not today'],
+    [{ defaultDecision: { approved: true } }, 'deployed prod'],
+  ])('resumes a paused turn as %j says', async (resume, seen) => {
+    const scripted = scriptedBackend([
+      callTools([{ id: 'c1', name: 'deploy', arguments: { target: 'prod' } }]),
+      answer('done'),
+    ]);
+    const { host, notifications } = createTestHost({ backend: scripted.backend, tools: [deploy] });
+    const thread = await host.startThread({});
+    const turn = await host.startTurn({ threadId: thread.id, input: text('release') });
+    await completed(notifications, turn.id);
+    const resumed = await host.startTurn({ threadId: thread.id, resume });
+    expect((await completed(notifications, resumed.id)).status).toBe('completed');
+    expect(JSON.stringify(scripted.requests.at(-1)?.messages.at(-1)?.content)).toContain(seen);
+    await host.close();
+  });
+
+  it('gives a turn the messages sent before its run began, and runs none stopped by then', async () => {
+    const scripted = scriptedBackend([answer('ok')]);
+    const { host, notifications } = createTestHost({ backend: scripted.backend });
+    const thread = await host.startThread({});
+    const start = { threadId: thread.id, input: text('go') };
+    const gate = deferred();
+    const first = await host.startTurn(start, { after: gate.promise });
+    const input = text('and this');
+    host.steerTurn({ threadId: thread.id, expectedTurnId: first.id, input, delivery: 'followUp' });
+    gate.resolve();
+    expect((await completed(notifications, first.id)).status).toBe('completed');
+    expect(scripted.requests.flatMap((request) => userTexts(request))).toContain('and this');
+
+    const calls = scripted.requests.length;
+    const held = deferred();
+    const second = await host.startTurn(start, { after: held.promise });
+    host.interruptTurn(thread.id, second.id);
+    held.resolve();
+    expect((await completed(notifications, second.id)).status).toBe('interrupted');
+    expect(scripted.requests).toHaveLength(calls);
+    await host.close();
+  });
+
+  it('stops only the turns of the client that left', async () => {
+    const scripted = scriptedBackend([{ hold: true }]);
+    const { host, notifications } = createTestHost({ backend: scripted.backend });
+    const [gone, here] = [{}, {}];
+    const turns = [];
+    for (const owner of [gone, here]) {
+      const thread = await host.startThread({});
+      turns.push(await host.startTurn({ threadId: thread.id, input: text('go') }, { owner }));
+    }
+    await waitUntil(() => scripted.requests.length === 2);
+    await host.interruptOwned(gone);
+    expect((await completed(notifications, turns[0]!.id)).status).toBe('interrupted');
+    expect((await host.getThread(turns[1]!.threadId)).status).toBe('running');
+    await host.close();
+  });
+
   it('asks the approver while the turn waits', async () => {
     const scripted = scriptedBackend([
       callTools([{ id: 'c1', name: 'deploy', arguments: { target: 'eu' } }]),
@@ -291,6 +349,135 @@ describe('SessionHost', () => {
     );
     expect(await completed(notifications, turn.id)).toMatchObject({ status: 'completed' });
     expect(asked).toEqual([`${turn.id}:deploy`]);
+    await host.close();
+  });
+
+  it('gives the images of a turn to the model, and hands back those it did not take', async () => {
+    const scripted = scriptedBackend([{ hold: true }]);
+    const { host, notifications } = createTestHost({ backend: scripted.backend });
+    const thread = await host.startThread({});
+    const png = { type: 'image' as const, data: 'AAAA', mimeType: 'image/png' as const };
+    const link = { type: 'image' as const, url: 'https://x.dev/a.png' };
+    const turn = await host.startTurn({
+      threadId: thread.id,
+      input: [...text('what is'), png, ...text('this'), link],
+    });
+    await waitUntil(() => scripted.requests.length === 1);
+    const sent = scripted.requests[0]!.messages.at(-1)!.content;
+    expect(sent).toContainEqual({ type: 'text', text: 'what is\n\nthis' });
+    expect(JSON.stringify(sent)).toContain('AAAA');
+    expect(JSON.stringify(sent)).toContain('https://x.dev/a.png');
+    host.steerTurn({
+      threadId: thread.id,
+      expectedTurnId: turn.id,
+      input: [...text('and'), png, link],
+    });
+    expect(host.interruptTurn(thread.id, turn.id).undelivered).toEqual([
+      {
+        delivery: 'steer',
+        input: [...text('and'), { type: 'image', url: 'data:image/png;base64,AAAA' }, link],
+      },
+    ]);
+    await completed(notifications, turn.id);
+    await host.close();
+  });
+
+  it('switches the turn going on to a new permission mode from its next call', async () => {
+    const gate = deferred();
+    const look = tool({
+      name: 'look',
+      description: 'Looks',
+      parameters: z.object({}),
+      execute: async () => {
+        await gate.promise;
+        return 'seen';
+      },
+    });
+    const scripted = scriptedBackend([
+      callTools([{ id: 'c1', name: 'look', arguments: {} }]),
+      callTools([{ id: 'c2', name: 'deploy', arguments: { target: 'eu' } }]),
+      answer('done'),
+    ]);
+    const { host, notifications } = createTestHost({
+      backend: scripted.backend,
+      tools: [look, deploy],
+      config: { permissions: {} },
+    });
+    const thread = await host.startThread({});
+    const turn = await host.startTurn({ threadId: thread.id, input: text('go') });
+    await waitUntil(() => scripted.requests.length === 1);
+    await host.setPermissionMode(thread.id, 'bypassPermissions');
+    gate.resolve();
+    expect(await completed(notifications, turn.id)).toMatchObject({
+      status: 'completed',
+      output: 'done',
+    });
+    await host.close();
+  });
+
+  it('never reaches an entry of another thread', async () => {
+    const { host, notifications } = createTestHost({
+      backend: scriptedBackend([answer('private')]).backend,
+    });
+    const other = await host.startThread({});
+    await completed(
+      notifications,
+      (await host.startTurn({ threadId: other.id, input: text('secret') })).id
+    );
+    const { entryId } = (await host.resumeThread(other.id)).messages[0]!;
+    const mine = await host.startThread({});
+    for (const work of [
+      host.forkThread({ threadId: mine.id, atEntryId: entryId }),
+      host.rewindThread({ threadId: mine.id, toEntryId: entryId }),
+    ]) {
+      expect((await rejection(work)).data).toEqual({ kind: 'entry', id: entryId });
+    }
+    await host.close();
+  });
+
+  it('keeps a thread with a turn going on, and ends the turn when it closes', async () => {
+    const scripted = scriptedBackend([{ hold: true }]);
+    const { host, notifications } = createTestHost({ backend: scripted.backend });
+    const thread = await host.startThread({});
+    const turn = await host.startTurn({ threadId: thread.id, input: text('go') });
+    await waitUntil(() => scripted.requests.length === 1);
+    const { entryId } = (await host.resumeThread(thread.id)).messages[0]!;
+    for (const work of [
+      host.deleteThread(thread.id),
+      host.rewindThread({ threadId: thread.id, toEntryId: entryId }),
+    ]) {
+      expect((await rejection(work)).code).toBe(APP_SERVER_ERROR_CODES.threadBusy);
+    }
+    await host.close();
+    expect((await completed(notifications, turn.id)).status).toBe('interrupted');
+  });
+
+  it('refuses a turn with both input and an answer, or with neither', async () => {
+    const { host } = createTestHost({ backend: scriptedBackend([answer('x')]).backend });
+    const thread = await host.startThread({});
+    const resume = { defaultDecision: { approved: true } };
+    for (const params of [{ input: text('x'), resume }, {}]) {
+      const refused = await rejection(host.startTurn({ threadId: thread.id, ...params }));
+      expect(refused.code).toBe(APP_SERVER_ERROR_CODES.invalidParams);
+    }
+    const turn = await host.startTurn({ threadId: thread.id, input: text('x') });
+    expect(turn.status).toBe('inProgress');
+    await host.close();
+  });
+
+  it('lists threads page by page', async () => {
+    const { host } = createTestHost({ backend: scriptedBackend([answer('x')]).backend });
+    const made = [];
+    for (let i = 0; i < 5; i++) made.push((await host.startThread({})).id);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await host.listThreads({ limit: 2, ...(cursor !== undefined && { cursor }) });
+      expect(page.threads.length).toBeLessThanOrEqual(2);
+      seen.push(...page.threads.map((thread) => thread.id));
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
+    expect(seen.sort()).toEqual(made.sort());
     await host.close();
   });
 
@@ -335,6 +522,7 @@ describe('SessionHost', () => {
       agent: 'assistant',
       permissionMode: 'acceptEdits',
     });
+    expect(notifications).toContainEqual({ method: 'thread/started', params: { thread: fork } });
     expect((await host.resumeThread('fork-1')).messages.map((m) => m.text)).toEqual(['q', 'first']);
     const missing = await rejection(host.forkThread({ threadId: thread.id, atEntryId: 'nope' }));
     expect(missing.code).toBe(APP_SERVER_ERROR_CODES.notFound);
@@ -548,6 +736,25 @@ describe('SessionHost', () => {
     await host.close();
   });
 
+  it('runs a turn in the mode of its thread, or in one of its own', async () => {
+    const { host, notifications } = createTestHost({
+      backend: scriptedBackend([
+        callTools([{ id: 'c1', name: 'deploy', arguments: { target: 'eu' } }]),
+        answer('shipped'),
+        callTools([{ id: 'c2', name: 'deploy', arguments: { target: 'eu' } }]),
+      ]).backend,
+      tools: [deploy],
+      config: { permissions: {} },
+    });
+    const thread = await host.startThread({ permissionMode: 'bypassPermissions' });
+    const start = { threadId: thread.id, input: text('go') };
+    const first = await host.startTurn(start);
+    expect((await completed(notifications, first.id)).status).toBe('completed');
+    const second = await host.startTurn({ ...start, permissionMode: 'default' });
+    expect((await completed(notifications, second.id)).status).toBe('paused');
+    await host.close();
+  });
+
   it('runs workflows by name and streams their events', async () => {
     const { host, notifications } = createTestHost({
       backend: scriptedBackend([answer('x')]).backend,
@@ -636,7 +843,7 @@ describe('SessionHost', () => {
   });
 
   it('keeps the details of internal errors from clients unless exposeErrors', async () => {
-    const { host, cogitator } = createTestHost({
+    const { host, cogitator, notifications } = createTestHost({
       backend: scriptedBackend([answer('x')]).backend,
       exposeErrors: false,
       review: {
@@ -670,6 +877,13 @@ describe('SessionHost', () => {
     } as Awaited<ReturnType<typeof cogitator.invokeTool>>);
     const searchError = await rejection(host.searchMemory({ query: 'x', threadId: thread.id }));
     expect(searchError.message).toBe('Memory search failed');
+
+    vi.spyOn(cogitator, 'start').mockImplementationOnce(() => {
+      throw new Error('no key at /home/secret/.env');
+    });
+    const turn = await host.startTurn({ threadId: thread.id, input: text('go') });
+    expect((await completed(notifications, turn.id)).error?.message).toBe('Internal error');
+    expect(JSON.stringify(notifications)).not.toContain('secret');
     await host.close();
   });
 
@@ -954,6 +1168,25 @@ describe('SessionHost with providers', () => {
     await host.close();
   });
 
+  it.each([
+    [{ output: 'cut', truncated: true }, { truncated: true }, ['x', 'cut']],
+    [{ output: '', refused: true }, { blocked: 'refusal' }, ['x']],
+  ])('ends a provider turn that answered %j', async (result, finish, kept) => {
+    const { host, notifications } = providerHost({ runTurn: async () => result });
+    const thread = await host.startThread({ agent: 'outside' });
+    const turn = await host.startTurn({ threadId: thread.id, input: text('x') });
+    expect(await completed(notifications, turn.id)).toMatchObject({
+      status: 'completed',
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    });
+    const events = notifications.flatMap((n) =>
+      n.method === 'turn/event' ? [n.params.event] : []
+    );
+    expect(events.at(-1)).toMatchObject({ type: 'finish', ...finish });
+    expect((await host.resumeThread(thread.id)).messages.map((m) => m.text)).toEqual(kept);
+    await host.close();
+  });
+
   it('changes the mode of a provider turn going on and interrupts it', async () => {
     let release: (() => void) | undefined;
     const modes: string[] = [];
@@ -978,8 +1211,40 @@ describe('SessionHost with providers', () => {
     release = undefined;
     const second = await host.startTurn({ threadId: thread.id, input: text('y') });
     await waitUntil(() => release !== undefined);
+    const steering = { threadId: thread.id, expectedTurnId: second.id, input: text('z') };
+    expect((await rejection(() => host.steerTurn(steering))).code).toBe(
+      APP_SERVER_ERROR_CODES.invalidParams
+    );
     host.interruptTurn(thread.id, second.id);
     expect((await completed(notifications, second.id)).status).toBe('interrupted');
+    await host.close();
+  });
+
+  it('asks the client of a provider turn about a call, when it takes questions', async () => {
+    const answers: unknown[] = [];
+    const request = { toolCallId: 'c1', toolName: 'run', arguments: {}, description: 'Runs' };
+    const provider: SessionProvider = {
+      runTurn: async (turn) => {
+        answers.push(await turn.onApproval?.(request));
+        return { output: 'ok' };
+      },
+    };
+    const { host, notifications } = providerHost(provider);
+    const thread = await host.startThread({ agent: 'outside' });
+    const start = { threadId: thread.id, input: text('x') };
+    const asked: ApprovalAsk[] = [];
+    const first = await host.startTurn(start, {
+      onApproval: async (ask) => {
+        asked.push(ask);
+        return { approved: false, reason: 'no' };
+      },
+    });
+    await completed(notifications, first.id);
+    await completed(notifications, (await host.startTurn(start)).id);
+    expect(asked).toEqual([
+      expect.objectContaining({ threadId: thread.id, turnId: first.id, request }),
+    ]);
+    expect(answers).toEqual([{ approved: false, reason: 'no' }, undefined]);
     await host.close();
   });
 

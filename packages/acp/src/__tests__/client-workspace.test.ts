@@ -1,4 +1,11 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -71,7 +78,11 @@ describe('AcpClientWorkspace', () => {
     expect(new TextDecoder().decode(await workspace.readBytes('a.txt'))).toBe('unsaved text');
     await workspace.write('sub/b.txt', 'new');
     expect(files.get(join(dir, 'sub/b.txt'))).toBe('new');
-    await expect(workspace.read('/etc/hosts')).rejects.toMatchObject({ code: 'OUTSIDE_ROOT' });
+    symlinkSync(tmpdir(), join(dir, 'link'));
+    for (const path of ['/etc/hosts', '../b.txt', 'link/b.txt']) {
+      await expect(workspace.read(path)).rejects.toMatchObject({ code: 'OUTSIDE_ROOT' });
+      await expect(workspace.write(path, 'x')).rejects.toMatchObject({ code: 'OUTSIDE_ROOT' });
+    }
     await expect(workspace.read('missing.txt')).rejects.toMatchObject({ code: 'NOT_FOUND' });
     writeFileSync(join(dir, 'closed.txt'), 'saved but stale');
     await expect(workspace.readBytes('closed.txt')).rejects.toMatchObject({ code: 'IO' });
@@ -159,5 +170,18 @@ describe('AcpClientWorkspace', () => {
     await expect(hanging.exec('ls', { cwd: '../..' })).rejects.toMatchObject({
       code: 'OUTSIDE_ROOT',
     });
+  });
+
+  it('says when the editor opens no terminal', async () => {
+    const { context } = editor(new Map(), false, async () => {
+      throw new Error('no shell');
+    });
+    const workspace = new AcpClientWorkspace({
+      base,
+      client: context,
+      sessionId: 's',
+      capabilities: { terminal: true },
+    });
+    await expect(workspace.exec('ls')).rejects.toMatchObject({ code: 'UNAVAILABLE' });
   });
 });

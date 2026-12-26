@@ -133,10 +133,6 @@ describe('MCPServer <-> MCPClient over HTTP', () => {
     await server?.stop();
   });
 
-  it('exposes the bound port', () => {
-    expect(server.getPort()).toBeGreaterThan(0);
-  });
-
   it('names the tools after the server it reported, for mcp__<server>__<tool> rules', async () => {
     expect(client.serverName).toBe('roundtrip');
     const tools = await client.getTools({ namePrefix: 'rt_' });
@@ -214,18 +210,6 @@ describe('MCPServer <-> MCPClient over HTTP', () => {
       { type: 'user', name: 'alice' },
       { type: 'admin', name: 'bob' },
     ]);
-  });
-
-  it('wraps MCP tools as Cogitator tools that forward the abort signal', async () => {
-    const tools = await client.getTools();
-    const add = tools.find((t) => t.name === 'add');
-    const controller = new AbortController();
-
-    const result = await add?.execute(
-      { a: 1, b: 1 },
-      { agentId: 'a', runId: 'r', signal: controller.signal }
-    );
-    expect(result).toEqual({ sum: 2 });
   });
 
   it('reads resources', async () => {

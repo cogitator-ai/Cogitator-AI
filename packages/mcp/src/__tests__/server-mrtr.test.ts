@@ -10,6 +10,7 @@ import { ELICITATION, TASKS, rawRequest, tamperState } from './support/raw-mcp';
 const servers: MCPServer[] = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const server of servers.splice(0)) await server.stop();
 });
 
@@ -66,7 +67,10 @@ describe('MCPServer approvals as multi round-trip requests', () => {
       inputRequests: {
         approval: {
           method: 'elicitation/create',
-          params: { mode: 'form', message: expect.stringContaining('delete_file') },
+          params: {
+            mode: 'form',
+            message: expect.stringContaining('delete_file'),
+          },
         },
       },
     });
@@ -88,7 +92,11 @@ describe('MCPServer approvals as multi round-trip requests', () => {
     expect(execute).toHaveBeenCalledTimes(1);
   });
 
-  it('does not run a call whose answer declines it', async () => {
+  it.each([
+    { action: 'decline' },
+    { action: 'cancel' },
+    { action: 'accept', content: { approve: false } },
+  ])('does not run a call answered with %j', async (approval) => {
     const { deleteFile, execute } = deleteTool();
     const url = await serve([deleteFile]);
     const first = await call(url, { path: '/a' });
@@ -96,7 +104,7 @@ describe('MCPServer approvals as multi round-trip requests', () => {
       url,
       { path: '/a' },
       {
-        inputResponses: { approval: { action: 'decline' } },
+        inputResponses: { approval },
         requestState: first.result?.requestState,
       }
     );
@@ -149,8 +157,18 @@ describe('MCPServer approvals as multi round-trip requests', () => {
   it('asks again once the state expired', async () => {
     const { deleteFile, execute } = deleteTool();
     const url = await serve([deleteFile], { elicitationTimeoutMs: 1000 });
+    const start = Math.ceil(Date.now() / 1000) * 1000;
+    vi.useFakeTimers({ toFake: ['Date'], now: start });
+    const early = await call(url, { path: '/b' });
     const first = await call(url, { path: '/a' });
-    await new Promise((resolve) => setTimeout(resolve, 3200));
+    vi.setSystemTime(start + 2000);
+    const inTime = await call(
+      url,
+      { path: '/b' },
+      { inputResponses: approve, requestState: early.result?.requestState }
+    );
+    expect(inTime.result?.content).toEqual([{ type: 'text', text: 'deleted /b' }]);
+    vi.setSystemTime(start + 3200);
     const late = await call(
       url,
       { path: '/a' },
@@ -160,7 +178,7 @@ describe('MCPServer approvals as multi round-trip requests', () => {
       }
     );
     expect(late.result?.resultType).toBe('input_required');
-    expect(execute).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledTimes(1);
   });
 
   it('takes a state signed with the same key by another server process', async () => {
@@ -185,7 +203,13 @@ describe('MCPServer approvals as multi round-trip requests', () => {
 
   it('refuses a key shorter than 32 bytes', () => {
     expect(
-      () => new MCPServer({ name: 's', version: '1', transport: 'stdio', requestStateKey: 'short' })
+      () =>
+        new MCPServer({
+          name: 's',
+          version: '1',
+          transport: 'stdio',
+          requestStateKey: 'short',
+        })
     ).toThrow(/at least 32 bytes/);
   });
 
@@ -202,7 +226,7 @@ describe('MCPServer approvals as multi round-trip requests', () => {
 });
 
 describe('context.elicit across rounds', () => {
-  it('keeps the call waiting between rounds, so it runs once', async () => {
+  it('keeps the call waiting between rounds, so it runs once, for good with a timeout of 0', async () => {
     const runs = vi.fn();
     const survey = tool({
       name: 'survey',
@@ -222,7 +246,7 @@ describe('context.elicit across rounds', () => {
         return { first, second };
       },
     }) as Tool;
-    const url = await serve([survey]);
+    const url = await serve([survey], { elicitationTimeoutMs: 0 });
     const send = (extra: Record<string, unknown> = {}) =>
       rawRequest(url, 'tools/call', {
         capabilities: ELICITATION,
@@ -240,7 +264,9 @@ describe('context.elicit across rounds', () => {
 
     const two = await send({
       requestState: one.result?.requestState,
-      inputResponses: { 'elicit:1': { action: 'accept', content: { name: 'Ann' } } },
+      inputResponses: {
+        'elicit:1': { action: 'accept', content: { name: 'Ann' } },
+      },
     });
     expect(Object.keys(two.result?.inputRequests as object)).toEqual(['elicit:2']);
     const three = await send({
@@ -252,6 +278,30 @@ describe('context.elicit across rounds', () => {
       second: { action: 'accept', content: { age: 7 } },
     });
     expect(runs).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops a call waiting between rounds when the server stops', async () => {
+    let signal: AbortSignal | undefined;
+    const ask = tool({
+      name: 'ask',
+      description: 'Ask',
+      parameters: z.object({}),
+      execute: async (_params, context) => {
+        signal = context.signal;
+        return (context as MCPToolContext).elicit!({
+          message: 'Name?',
+          schema: { type: 'object', properties: {} },
+        });
+      },
+    }) as Tool;
+    const url = await serve([ask]);
+    await rawRequest(url, 'tools/call', {
+      capabilities: ELICITATION,
+      params: { name: 'ask', arguments: {} },
+    });
+    expect(signal?.aborted).toBe(false);
+    await servers.at(-1)!.stop();
+    expect(signal?.aborted).toBe(true);
   });
 
   it('counts a question nobody answers within elicitationTimeoutMs as dismissed', async () => {
@@ -292,7 +342,10 @@ describe('context.input', () => {
             {
               color: {
                 message: 'Color?',
-                schema: { type: 'object', properties: { c: { type: 'string' } } },
+                schema: {
+                  type: 'object',
+                  properties: { c: { type: 'string' } },
+                },
               },
             },
             { step: 1 }
@@ -319,7 +372,10 @@ describe('context.input', () => {
     expect(second.result?.content).toEqual([{ type: 'text', text: 'picked red' }]);
     expect(rounds).toEqual([
       { state: undefined, responses: {} },
-      { state: { step: 1 }, responses: { color: { action: 'accept', content: { c: 'red' } } } },
+      {
+        state: { step: 1 },
+        responses: { color: { action: 'accept', content: { c: 'red' } } },
+      },
     ]);
   });
 });
@@ -327,10 +383,14 @@ describe('context.input', () => {
 describe('tasks/* without the tasks extension', () => {
   it('answers -32021 naming the extension', async () => {
     const url = await serve([deleteTool().deleteFile]);
-    const reply = await rawRequest(url, 'tasks/get', { params: { taskId: 'x' } });
+    const reply = await rawRequest(url, 'tasks/get', {
+      params: { taskId: 'x' },
+    });
     expect(reply.error?.code).toBe(-32021);
     expect(reply.error?.data).toEqual({
-      requiredCapabilities: { extensions: { 'io.modelcontextprotocol/tasks': {} } },
+      requiredCapabilities: {
+        extensions: { 'io.modelcontextprotocol/tasks': {} },
+      },
     });
     const unknown = await rawRequest(url, 'tasks/get', {
       capabilities: TASKS,
@@ -356,7 +416,10 @@ describe('approvals carried across rounds', () => {
             {
               env: {
                 message: 'Where?',
-                schema: { type: 'object', properties: { to: { type: 'string' } } },
+                schema: {
+                  type: 'object',
+                  properties: { to: { type: 'string' } },
+                },
               },
             },
             { asked: true }
@@ -413,7 +476,9 @@ describe('approvals carried across rounds', () => {
         return { result: 'both decided' };
       },
     } as ToolInvoker;
-    const url = await serve([deleteTool().deleteFile], { toolInvoker: invoker });
+    const url = await serve([deleteTool().deleteFile], {
+      toolInvoker: invoker,
+    });
     const first = await call(url, { path: '/x' });
     const second = await call(
       url,
@@ -468,10 +533,16 @@ describe('a run waiting in the server between rounds', () => {
         params: { name: 'ask', arguments: {}, ...extra },
       });
     const first = await send();
-    const done = await send({ requestState: first.result?.requestState, inputResponses: answer });
+    const done = await send({
+      requestState: first.result?.requestState,
+      inputResponses: answer,
+    });
     expect(done.result?.isError).toBeFalsy();
 
-    const replay = await send({ requestState: first.result?.requestState, inputResponses: answer });
+    const replay = await send({
+      requestState: first.result?.requestState,
+      inputResponses: answer,
+    });
     expect(replay.result?.isError).toBe(true);
     expect(JSON.stringify(replay.result?.content)).toContain('expired or was answered already');
     expect(runs).toHaveBeenCalledTimes(1);
@@ -503,12 +574,12 @@ describe('a run waiting in the server between rounds', () => {
 
   it('says the question expired once nobody answered in time', async () => {
     const { ask, runs } = askOnce();
-    const url = await serve([ask], { elicitationTimeoutMs: 1000 });
+    const url = await serve([ask], { elicitationTimeoutMs: 50 });
     const first = await rawRequest(url, 'tools/call', {
       capabilities: ELICITATION,
       params: { name: 'ask', arguments: {} },
     });
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await new Promise((resolve) => setTimeout(resolve, 100));
     const late = await rawRequest(url, 'tools/call', {
       capabilities: ELICITATION,
       params: {
@@ -531,7 +602,10 @@ describe('questions a tool asks at once', () => {
       parameters: z.object({}),
       execute: async (_params, context) => {
         const elicit = (context as MCPToolContext).elicit!;
-        const schema = { type: 'object' as const, properties: { v: { type: 'string' as const } } };
+        const schema = {
+          type: 'object' as const,
+          properties: { v: { type: 'string' as const } },
+        };
         const [first, second] = await Promise.all([
           elicit({ message: 'First?', schema }),
           elicit({ message: 'Second?', schema }),
@@ -651,12 +725,16 @@ describe('arguments with generated defaults', () => {
     expect(Object.keys(first.result?.inputRequests as object)).toEqual(['approval']);
     const second = await send({
       requestState: first.result?.requestState,
-      inputResponses: { approval: { action: 'accept', content: { approve: true } } },
+      inputResponses: {
+        approval: { action: 'accept', content: { approve: true } },
+      },
     });
     expect(Object.keys(second.result?.inputRequests as object)).toEqual(['elicit:1']);
     const third = await send({
       requestState: second.result?.requestState,
-      inputResponses: { 'elicit:1': { action: 'accept', content: { name: 'Ann' } } },
+      inputResponses: {
+        'elicit:1': { action: 'accept', content: { name: 'Ann' } },
+      },
     });
 
     expect(third.result?.isError).toBeFalsy();
@@ -676,7 +754,12 @@ describe('arguments with generated defaults', () => {
         const input = (context as MCPToolContext).input!;
         if (input.responses.color === undefined) {
           return input.ask(
-            { color: { message: 'Color?', schema: { type: 'object', properties: {} } } },
+            {
+              color: {
+                message: 'Color?',
+                schema: { type: 'object', properties: {} },
+              },
+            },
             null
           );
         }

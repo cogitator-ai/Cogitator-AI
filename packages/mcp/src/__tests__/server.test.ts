@@ -1,580 +1,130 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { PassThrough } from 'node:stream';
+import { createInterface } from 'node:readline';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { tool } from '@cogitator-ai/core';
+import { MCPClient } from '../client/mcp-client';
 import { MCPServer, serveMCPTools } from '../server/mcp-server';
-import type { Tool, ToolSchema } from '@cogitator-ai/types';
+import type { MCPServerConfig } from '../types';
 
-vi.mock('@modelcontextprotocol/server', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@modelcontextprotocol/server')>();
-  class McpServer {
-    server = { setRequestHandler: vi.fn(), getClientCapabilities: vi.fn() };
-    registerTool = vi.fn();
-    registerResource = vi.fn();
-    registerPrompt = vi.fn();
-    connect = vi.fn().mockResolvedValue(undefined);
-    close = vi.fn().mockResolvedValue(undefined);
-  }
+const cleanups: Array<() => Promise<unknown>> = [];
 
-  class ResourceTemplate {
-    uriTemplate: { template: string };
-    constructor(uri: string) {
-      this.uriTemplate = { template: uri };
-    }
-  }
-
-  return { ...actual, McpServer, ResourceTemplate };
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  vi.restoreAllMocks();
 });
 
-vi.mock('@modelcontextprotocol/server/stdio', () => ({
-  serveStdio: vi.fn((factory: (ctx: { era: 'modern' }) => unknown) => {
-    factory({ era: 'modern' });
-    return { close: vi.fn().mockResolvedValue(undefined) };
-  }),
-}));
-
-const mockTool: Tool = {
-  name: 'test_tool',
-  description: 'A test tool',
-  parameters: z.object({
-    input: z.string(),
-  }),
-  execute: vi.fn().mockResolvedValue({ result: 'success' }),
-  toJSON: (): ToolSchema => ({
-    name: 'test_tool',
-    description: 'A test tool',
-    parameters: {
-      type: 'object',
-      properties: { input: { type: 'string' } },
-      required: ['input'],
-    },
-  }),
+const HTTP: MCPServerConfig = {
+  name: 'test',
+  version: '1.0.0',
+  transport: 'http',
+  host: '127.0.0.1',
+  port: 0,
 };
 
-function withoutParameters(tool: Omit<Tool, 'parameters'>): Tool {
-  return tool as Tool;
-}
-
-const mockToolNoParams = withoutParameters({
-  name: 'simple_tool',
-  description: 'A simple tool without Zod params',
-  execute: vi.fn().mockResolvedValue('simple result'),
-  toJSON: (): ToolSchema => ({
-    name: 'simple_tool',
-    description: 'A simple tool',
-    parameters: {
-      type: 'object',
-      properties: { value: { type: 'number' } },
-    },
-  }),
+const greet = tool({
+  name: 'greet',
+  description: 'Greets',
+  parameters: z.object({ who: z.string() }),
+  execute: async ({ who }) => `hello ${who}`,
+});
+const spare = tool({
+  name: 'spare',
+  description: 'Not offered in the end',
+  parameters: z.object({}),
+  execute: async () => 'spare',
+});
+const resource = (uri: string) => ({ uri, name: uri, read: async () => ({ uri, text: uri }) });
+const prompt = (name: string) => ({
+  name,
+  get: async () => ({ messages: [{ role: 'user' as const, content: name }] }),
 });
 
 describe('MCPServer', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+  it('offers what stays registered when it starts', async () => {
+    const server = new MCPServer(HTTP);
+    server.registerTools([greet, spare]);
+    server.registerResources([resource('memo://a'), resource('memo://b')]);
+    server.registerPrompts([prompt('summarize'), prompt('translate')]);
+    expect(server.unregisterTool('spare')).toBe(true);
+    expect(server.unregisterTool('spare')).toBe(false);
+    expect(server.unregisterResource('memo://b')).toBe(true);
+    expect(server.unregisterResource('memo://b')).toBe(false);
+    expect(server.unregisterPrompt('translate')).toBe(true);
+    expect(server.unregisterPrompt('translate')).toBe(false);
+    await server.start();
+    cleanups.push(() => server.stop());
+
+    const client = await MCPClient.connect({
+      transport: 'http',
+      url: `http://127.0.0.1:${server.getPort()}/mcp`,
+    });
+    cleanups.push(() => client.close());
+    expect((await client.listToolDefinitions()).map(({ name }) => name)).toEqual(['greet']);
+    expect((await client.listResources()).map(({ uri }) => uri)).toEqual(['memo://a']);
+    expect((await client.listPrompts()).map(({ name }) => name)).toEqual(['summarize']);
   });
 
-  describe('constructor', () => {
-    it('creates server with config', () => {
-      const server = new MCPServer({
-        name: 'test-server',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
+  it('refuses changes and a second start while it runs, and takes them once it stopped', async () => {
+    const server = await serveMCPTools([greet], HTTP);
+    cleanups.push(() => server.stop());
+    const changes: Array<[string, () => unknown]> = [
+      ['register tools', () => server.registerTool(spare)],
+      ['unregister tools', () => server.unregisterTool('greet')],
+      ['register resources', () => server.registerResource(resource('memo://a'))],
+      ['unregister resources', () => server.unregisterResource('memo://a')],
+      ['register prompts', () => server.registerPrompt(prompt('summarize'))],
+      ['unregister prompts', () => server.unregisterPrompt('summarize')],
+    ];
+    for (const [what, change] of changes) {
+      expect(change).toThrow(`Cannot ${what} after server has started`);
+    }
+    await expect(server.start()).rejects.toThrow('Server already started');
 
-      expect(server.isRunning()).toBe(false);
-    });
-  });
-
-  describe('registerTool', () => {
-    it('registers a tool', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerTool(mockTool);
-
-      expect(server.getRegisteredTools()).toContain('test_tool');
-    });
-
-    it('registers multiple tools', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerTools([mockTool, mockToolNoParams]);
-
-      expect(server.getRegisteredTools()).toHaveLength(2);
-      expect(server.getRegisteredTools()).toContain('test_tool');
-      expect(server.getRegisteredTools()).toContain('simple_tool');
-    });
-
-    it('accepts a readonly tool list', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-      const tools: readonly Tool[] = Object.freeze([mockTool, mockToolNoParams]);
-
-      server.registerTools(tools);
-
-      expect(server.getRegisteredTools()).toEqual(['test_tool', 'simple_tool']);
-    });
-
-    it('throws when registering after start', async () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      await server.start();
-
-      expect(() => server.registerTool(mockTool)).toThrow(
-        'Cannot register tools after server has started'
-      );
-
-      await server.stop();
-    });
-  });
-
-  describe('unregisterTool', () => {
-    it('removes a registered tool', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerTool(mockTool);
-      expect(server.getRegisteredTools()).toContain('test_tool');
-
-      const removed = server.unregisterTool('test_tool');
-
-      expect(removed).toBe(true);
-      expect(server.getRegisteredTools()).not.toContain('test_tool');
-    });
-
-    it('returns false for non-existent tool', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      const removed = server.unregisterTool('nonexistent');
-
-      expect(removed).toBe(false);
-    });
-
-    it('throws when unregistering after start', async () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerTool(mockTool);
-      await server.start();
-
-      expect(() => server.unregisterTool('test_tool')).toThrow(
-        'Cannot unregister tools after server has started'
-      );
-
-      await server.stop();
-    });
-  });
-
-  describe('start/stop', () => {
-    it('starts with stdio transport', async () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      await server.start();
-
-      expect(server.isRunning()).toBe(true);
-
-      await server.stop();
-
-      expect(server.isRunning()).toBe(false);
-    });
-
-    it('throws when starting twice', async () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      await server.start();
-
-      await expect(server.start()).rejects.toThrow('Server already started');
-
-      await server.stop();
-    });
-
-    it('stop is idempotent', async () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      await server.stop();
-      await server.stop();
-
-      expect(server.isRunning()).toBe(false);
-    });
-  });
-
-  describe('logging', () => {
-    it('logs to stderr when enabled so stdio JSON-RPC frames stay clean', async () => {
-      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const stdoutSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-        logging: true,
-      });
-
-      server.registerTool(mockTool);
-      await server.start();
-
-      expect(consoleSpy).toHaveBeenCalled();
-      expect(stdoutSpy).not.toHaveBeenCalled();
-
-      await server.stop();
-      consoleSpy.mockRestore();
-      stdoutSpy.mockRestore();
-    });
-  });
-});
-
-describe('serveMCPTools', () => {
-  it('creates and starts server with tools', async () => {
-    const server = await serveMCPTools([mockTool], {
-      name: 'test',
-      version: '1.0.0',
-      transport: 'stdio',
-    });
-
+    await server.stop();
+    await server.stop();
+    server.registerTool(spare);
+    await server.start();
     expect(server.isRunning()).toBe(true);
-    expect(server.getRegisteredTools()).toContain('test_tool');
-
-    await server.stop();
+    expect(server.getRegisteredTools()).toEqual(['greet', 'spare']);
   });
 
-  it('accepts a readonly tool list', async () => {
-    const tools = [mockTool] as const;
-    const server = await serveMCPTools(tools, {
+  it('writes nothing but JSON-RPC to stdout on stdio, its log going to stderr', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    vi.spyOn(process, 'stdin', 'get').mockReturnValue(input as unknown as typeof process.stdin);
+    vi.spyOn(process, 'stdout', 'get').mockReturnValue(output as unknown as typeof process.stdout);
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const answers: Array<Record<string, unknown>> = [];
+    createInterface({ input: output }).on('line', (line) => {
+      answers.push(JSON.parse(line) as Record<string, unknown>);
+    });
+
+    const server = await serveMCPTools([greet], {
       name: 'test',
       version: '1.0.0',
       transport: 'stdio',
+      logging: true,
     });
-
-    expect(server.getRegisteredTools()).toEqual(['test_tool']);
-
-    await server.stop();
-  });
-});
-
-describe('MCPServer Resources', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  describe('registerResource', () => {
-    it('registers a static resource', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerResource({
-        uri: 'memory://threads',
-        name: 'Threads',
-        description: 'List of threads',
-        mimeType: 'application/json',
-        read: async () => ({ uri: 'memory://threads', text: '[]' }),
-      });
-
-      expect(server.getRegisteredResources()).toContain('memory://threads');
-    });
-
-    it('registers a dynamic resource with template', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerResource({
-        uri: 'memory://thread/{id}',
-        name: 'Thread',
-        read: async ({ id }) => ({ uri: `memory://thread/${id}`, text: JSON.stringify({ id }) }),
-      });
-
-      expect(server.getRegisteredResources()).toContain('memory://thread/{id}');
-    });
-
-    it('registers multiple resources', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerResources([
-        {
-          uri: 'memory://threads',
-          name: 'Threads',
-          read: async () => ({ uri: 'memory://threads', text: '[]' }),
-        },
-        {
-          uri: 'memory://thread/{id}',
-          name: 'Thread',
-          read: async () => ({ uri: 'memory://thread/1', text: '{}' }),
-        },
-      ]);
-
-      expect(server.getRegisteredResources()).toHaveLength(2);
-    });
-
-    it('throws when registering after start', async () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      await server.start();
-
-      expect(() =>
-        server.registerResource({
-          uri: 'memory://test',
-          name: 'Test',
-          read: async () => ({ uri: 'memory://test', text: 'test' }),
-        })
-      ).toThrow('Cannot register resources after server has started');
-
-      await server.stop();
-    });
-  });
-
-  describe('unregisterResource', () => {
-    it('removes a registered resource', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerResource({
-        uri: 'memory://test',
-        name: 'Test',
-        read: async () => ({ uri: 'memory://test', text: 'test' }),
-      });
-
-      const removed = server.unregisterResource('memory://test');
-
-      expect(removed).toBe(true);
-      expect(server.getRegisteredResources()).not.toContain('memory://test');
-    });
-
-    it('returns false for non-existent resource', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      expect(server.unregisterResource('memory://nonexistent')).toBe(false);
-    });
-
-    it('throws when unregistering after start', async () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerResource({
-        uri: 'memory://test',
-        name: 'Test',
-        read: async () => ({ uri: 'memory://test', text: 'test' }),
-      });
-      await server.start();
-
-      expect(() => server.unregisterResource('memory://test')).toThrow(
-        'Cannot unregister resources after server has started'
-      );
-
-      await server.stop();
-    });
-  });
-});
-
-describe('MCPServer Prompts', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  describe('registerPrompt', () => {
-    it('registers a simple prompt', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerPrompt({
-        name: 'summarize',
-        description: 'Summarize content',
-        get: async () => ({
-          messages: [{ role: 'user', content: { type: 'text', text: 'Summarize this' } }],
-        }),
-      });
-
-      expect(server.getRegisteredPrompts()).toContain('summarize');
-    });
-
-    it('registers a prompt with arguments', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerPrompt({
-        name: 'review-code',
-        title: 'Code Review',
-        description: 'Review code for issues',
-        arguments: [
-          { name: 'code', description: 'Code to review', required: true },
-          { name: 'style', description: 'Review style', required: false },
-        ],
-        get: async ({ code, style }) => ({
-          messages: [
-            {
-              role: 'user',
-              content: { type: 'text', text: `Review (${style || 'default'}): ${code}` },
-            },
-          ],
-        }),
-      });
-
-      expect(server.getRegisteredPrompts()).toContain('review-code');
-    });
-
-    it('registers multiple prompts', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerPrompts([
-        {
-          name: 'summarize',
-          get: async () => ({
-            messages: [{ role: 'user', content: { type: 'text', text: 'Summarize' } }],
-          }),
-        },
-        {
-          name: 'translate',
-          get: async () => ({
-            messages: [{ role: 'user', content: { type: 'text', text: 'Translate' } }],
-          }),
-        },
-      ]);
-
-      expect(server.getRegisteredPrompts()).toHaveLength(2);
-      expect(server.getRegisteredPrompts()).toContain('summarize');
-      expect(server.getRegisteredPrompts()).toContain('translate');
-    });
-
-    it('throws when registering after start', async () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      await server.start();
-
-      expect(() =>
-        server.registerPrompt({
-          name: 'test',
-          get: async () => ({
-            messages: [{ role: 'user', content: { type: 'text', text: 'Test' } }],
-          }),
-        })
-      ).toThrow('Cannot register prompts after server has started');
-
-      await server.stop();
-    });
-  });
-
-  describe('unregisterPrompt', () => {
-    it('removes a registered prompt', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerPrompt({
-        name: 'test',
-        get: async () => ({
-          messages: [{ role: 'user', content: { type: 'text', text: 'Test' } }],
-        }),
-      });
-
-      const removed = server.unregisterPrompt('test');
-
-      expect(removed).toBe(true);
-      expect(server.getRegisteredPrompts()).not.toContain('test');
-    });
-
-    it('returns false for non-existent prompt', () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      expect(server.unregisterPrompt('nonexistent')).toBe(false);
-    });
-
-    it('throws when unregistering after start', async () => {
-      const server = new MCPServer({
-        name: 'test',
-        version: '1.0.0',
-        transport: 'stdio',
-      });
-
-      server.registerPrompt({
-        name: 'test',
-        get: async () => ({
-          messages: [{ role: 'user', content: { type: 'text', text: 'Test' } }],
-        }),
-      });
-      await server.start();
-
-      expect(() => server.unregisterPrompt('test')).toThrow(
-        'Cannot unregister prompts after server has started'
-      );
-
-      await server.stop();
-    });
+    cleanups.push(() => server.stop());
+    const send = async (id: number, method: string, params: Record<string, unknown>) => {
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      await vi.waitFor(() => expect(answers.at(-1)?.id).toBe(id));
+      return answers.at(-1)?.result;
+    };
+    expect(
+      await send(1, 'initialize', {
+        protocolVersion: '2025-11-25',
+        capabilities: {},
+        clientInfo: { name: 'raw', version: '1.0.0' },
+      })
+    ).toMatchObject({ protocolVersion: '2025-11-25', serverInfo: { name: 'test' } });
+    expect(await send(2, 'tools/call', { name: 'greet', arguments: { who: 'Ann' } })).toMatchObject(
+      { content: [{ type: 'text', text: 'hello Ann' }] }
+    );
+    expect(answers).toHaveLength(2);
+    expect(stderr).toHaveBeenCalled();
+    expect(stdout).not.toHaveBeenCalled();
   });
 });

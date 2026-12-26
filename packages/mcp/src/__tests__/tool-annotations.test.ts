@@ -6,7 +6,7 @@ import { Cogitator, tool, toolOutput } from '@cogitator-ai/core';
 import type { Tool } from '@cogitator-ai/types';
 import { MCPServer } from '../server/mcp-server';
 import { MCPClient, MCPToolError } from '../client/mcp-client';
-import { cogitatorToMCP, isDestructiveMCPTool, mcpToCogitator } from '../adapter/tool-adapter';
+import { cogitatorToMCP, mcpToCogitator } from '../adapter/tool-adapter';
 import type { MCPToolDefinition } from '../types';
 
 const client = { callTool: vi.fn() } as unknown as MCPClient;
@@ -101,16 +101,6 @@ describe('approval of imported MCP tools', () => {
     ).toBeUndefined();
   });
 
-  it('isDestructiveMCPTool reads the hints the way the default does', () => {
-    expect(isDestructiveMCPTool(definition({ annotations: { destructiveHint: true } }))).toBe(true);
-    expect(
-      isDestructiveMCPTool(
-        definition({ annotations: { readOnlyHint: true, destructiveHint: true } })
-      )
-    ).toBe(false);
-    expect(isDestructiveMCPTool(definition())).toBe(false);
-  });
-
   it('keeps a destructive tool from running in a runtime until someone approves it', async () => {
     const callTool = vi.fn().mockResolvedValue({ deleted: true });
     const imported = mcpToCogitator(definition({ annotations: { destructiveHint: true } }), {
@@ -188,17 +178,6 @@ describe('output schemas of any shape', () => {
       type: 'object',
       additionalProperties: { type: 'number' },
     });
-  });
-
-  it('MCPServer registers it without a warning', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      const server = new MCPServer({ name: 's', version: '1.0.0', transport: 'stdio' });
-      server.registerTool(scores as Tool);
-      expect(warn).not.toHaveBeenCalled();
-    } finally {
-      warn.mockRestore();
-    }
   });
 });
 

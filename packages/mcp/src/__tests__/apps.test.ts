@@ -11,10 +11,8 @@ import { Cogitator, tool, toolContent, toolOutput } from '@cogitator-ai/core';
 import type { Tool } from '@cogitator-ai/types';
 import { MCPServer } from '../server/mcp-server';
 import { MCPClient, appStructuredContent } from '../client/mcp-client';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const APPS_SERVER = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'apps-server.mjs');
+import { boardServer } from './support/board-server';
+import { serveModern, type ModernServer } from './support/http';
 import {
   MCP_APPS_EXTENSION,
   MCP_APP_MIME_TYPE,
@@ -371,18 +369,17 @@ describe('agentTools with apps', () => {
 });
 
 describe('a server that sets visibility on tools without an app, and part of _meta.ui on the content', () => {
+  let server: ModernServer;
   let client: MCPClient;
 
   beforeAll(async () => {
-    client = await MCPClient.connect({
-      transport: 'stdio',
-      command: process.execPath,
-      args: [APPS_SERVER],
-    });
+    server = await serveModern(boardServer);
+    client = await MCPClient.connect({ transport: 'http', url: server.url });
   });
 
   afterAll(async () => {
     await client?.close();
+    await server?.close();
   });
 
   it('keeps an app-only tool without an app of its own from the agent', async () => {

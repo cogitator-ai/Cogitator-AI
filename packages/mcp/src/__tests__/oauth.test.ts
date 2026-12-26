@@ -250,16 +250,54 @@ describe('createMCPOAuthProvider', () => {
     });
   });
 
-  it('refuses a callback whose state is not the one it sent', async () => {
+  it.each([
+    ['another state', 'http://127.0.0.1:9/cb?code=x&state=other'],
+    ['no state', 'code=x'],
+  ])('refuses a callback with %s than the one it sent', async (_, callback) => {
     const provider = createMCPOAuthProvider(
-      {
-        redirectUrl: 'http://127.0.0.1:9/cb',
-        authorize: async () => new URL('http://127.0.0.1:9/cb?code=x&state=other'),
-      },
+      { redirectUrl: 'http://127.0.0.1:9/cb', authorize: async () => callback },
       { resource: SERVER }
     );
     await provider.redirectToAuthorization(new URL('https://as/authorize?state=mine'));
     await expect(provider.completeAuthorization()).rejects.toThrow(/another state/);
+  });
+
+  it.each([
+    ['a URL', new URL('http://127.0.0.1:9/cb?code=x&state=mine')],
+    ['the text of a URL', 'http://127.0.0.1:9/cb?code=x&state=mine'],
+    ['the path a local server saw', '/cb?code=x&state=mine'],
+    ['a bare query', 'code=x&state=mine'],
+    ['the parameters', new URLSearchParams({ code: 'x', state: 'mine' })],
+  ])('takes a callback given as %s, once', async (_, callback) => {
+    const provider = createMCPOAuthProvider(
+      { redirectUrl: 'http://127.0.0.1:9/cb', authorize: async () => callback },
+      { resource: SERVER }
+    );
+    await provider.redirectToAuthorization(new URL('https://as/authorize?state=mine'));
+    expect((await provider.completeAuthorization())?.get('code')).toBe('x');
+    expect(await provider.completeAuthorization()).toBeUndefined();
+  });
+
+  it('signs in anew over a store it cannot read, and forgets everything when told', async () => {
+    const store = new InMemoryMCPOAuthStore();
+    const provider = createMCPOAuthProvider(
+      { redirectUrl: 'http://127.0.0.1:9/cb', store, authorize: browse },
+      { resource: SERVER }
+    );
+    const ctx = { issuer: 'https://as' };
+    await provider.saveTokens('not tokens' as never, ctx);
+    await provider.saveClientInformation?.({} as never, ctx);
+    expect(await provider.tokens(ctx)).toBeUndefined();
+    expect(await provider.clientInformation(ctx)).toBeUndefined();
+
+    await provider.saveTokens({ access_token: 'a', token_type: 'Bearer' }, ctx);
+    await provider.saveClientInformation?.({ client_id: 'c' }, ctx);
+    await provider.saveCodeVerifier('verifier');
+    await provider.invalidateCredentials?.('all');
+    expect(await provider.tokens()).toBeUndefined();
+    expect(await provider.tokens(ctx)).toBeUndefined();
+    expect(await provider.clientInformation(ctx)).toBeUndefined();
+    await expect(provider.codeVerifier()).rejects.toThrow(/PKCE/);
   });
 });
 
