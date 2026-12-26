@@ -59,11 +59,20 @@ describe('isPrivateAddress', () => {
     '192.0.2.10',
     '203.0.113.7',
     '2001:db8::1',
+    '2002:7f00:1::',
+    '2001:0:4136:e378:8000:63bf:80ff:fffe',
+    '::ffff:0:7f00:1',
+    '64:ff9b:1::7f00:1',
+    'fec0::1',
+    '192.88.99.1',
+    '100::1',
+    '3fff::1',
+    '5f00::1',
   ])('counts %s as private', (address) => {
     expect(isPrivateAddress(address)).toBe(true);
   });
 
-  it.each(['8.8.8.8', '1.1.1.1', '2606:4700::1111', 'example.com'])(
+  it.each(['8.8.8.8', '1.1.1.1', '2606:4700::1111', '2001:4860:4860::8888', 'example.com'])(
     'counts %s as public',
     (address) => {
       expect(isPrivateAddress(address)).toBe(false);

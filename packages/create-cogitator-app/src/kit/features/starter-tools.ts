@@ -19,11 +19,13 @@ export const FETCH_URL_TS = code`
     ['127.0.0.0', 8],
     ['169.254.0.0', 16],
     ['172.16.0.0', 12],
+    ['192.88.99.0', 24],
     ['192.168.0.0', 16],
     ['198.18.0.0', 15],
     ['224.0.0.0', 4],
   ] as const) {
     privateNetworks.addSubnet(network, prefix, 'ipv4');
+    privateNetworks.addSubnet(\`64:ff9b::\${network}\`, 96 + prefix, 'ipv6');
   }
   for (const [network, prefix] of [
     ['::', 128],
@@ -31,13 +33,18 @@ export const FETCH_URL_TS = code`
     ['fc00::', 7],
     ['fe80::', 10],
     ['ff00::', 8],
+    ['::ffff:0:0:0', 96],
+    ['64:ff9b:1::', 48],
+    ['2001::', 23],
+    ['2002::', 16],
+    ['fec0::', 10],
   ] as const) {
     privateNetworks.addSubnet(network, prefix, 'ipv6');
   }
 
   /** Whether \`address\` is loopback, link-local, private or otherwise not on the public internet. */
   export function isPrivateAddress(address: string): boolean {
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+    const mapped = /^::ffff:(\\d+\\.\\d+\\.\\d+\\.\\d+)$/i.exec(address);
     if (mapped) return privateNetworks.check(mapped[1], 'ipv4');
     const family = isIP(address);
     if (family === 0) return true;

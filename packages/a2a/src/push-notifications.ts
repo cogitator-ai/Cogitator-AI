@@ -45,6 +45,7 @@ const IPV4_BLOCKED_CIDRS: ReadonlyArray<readonly [string, number]> = [
   ['172.16.0.0', 12],
   ['192.0.0.0', 24],
   ['192.0.2.0', 24],
+  ['192.88.99.0', 24],
   ['192.168.0.0', 16],
   ['198.18.0.0', 15],
   ['198.51.100.0', 24],
@@ -124,14 +125,19 @@ function isBlockedIpv6(ip: string): boolean {
   if ((groups[0] & 0xfe00) === 0xfc00) return true;
   if ((groups[0] & 0xffc0) === 0xfe80) return true;
   if ((groups[0] & 0xff00) === 0xff00) return true;
-  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
-  return false;
+  if ((groups[0] & 0xffc0) === 0xfec0) return true;
+  if (groups[0] === 0x2001 && (groups[1] < 0x0200 || groups[1] === 0x0db8)) return true;
+  if (groups[0] === 0x2002 || groups[0] === 0x5f00) return true;
+  if (groups[0] === 0x3fff && groups[1] < 0x1000) return true;
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 1) return true;
+  if (groups[0] === 0x100 && groups.slice(1, 4).every((g) => g === 0)) return true;
+  return groups.slice(0, 4).every((g) => g === 0) && groups[4] === 0xffff && groups[5] === 0;
 }
 
 /**
  * Whether an IP address belongs to a loopback, private, link-local, CGNAT,
- * multicast, documentation or otherwise non-public range (IPv4, IPv6 and
- * IPv4-mapped/translated IPv6).
+ * multicast, documentation, tunnel (6to4, Teredo) or otherwise non-public range
+ * (IPv4, IPv6 and IPv4-mapped/translated IPv6).
  */
 export function isPrivateAddress(address: string): boolean {
   const version = isIP(address);

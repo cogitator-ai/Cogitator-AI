@@ -73,6 +73,15 @@ describe('addresses a webhook may not reach', () => {
     'febf::1',
     'ff02::1',
     '2001:db8::1',
+    '2002:7f00:1::',
+    '2001:0:4136:e378:8000:63bf:80ff:fffe',
+    '::ffff:0:7f00:1',
+    '64:ff9b:1::7f00:1',
+    'fec0::1',
+    '192.88.99.1',
+    '100::1',
+    '3fff::1',
+    '5f00::1',
     'example.com',
     '',
   ])('include %j', (address) => {
@@ -86,6 +95,9 @@ describe('addresses a webhook may not reach', () => {
     'fbff::1',
     '2001:db9::1',
     '2606:db8::1',
+    '2001:200::1',
+    '3fff:1000::1',
+    '64:ff9b:2::1',
     '::1:0:0:0:1',
   ])('do not include %s', (address) => {
     expect(isPrivateAddress(address)).toBe(false);
@@ -101,6 +113,7 @@ describe('addresses a webhook may not reach', () => {
     'http://2130706433/hook',
     'http://[::1]:8080',
     'http://[::ffff:127.0.0.1]/hook',
+    'http://[2002:7f00:1::]/hook',
     'ftp://example.com/hook',
     'file:///etc/passwd',
     'not-a-url',
