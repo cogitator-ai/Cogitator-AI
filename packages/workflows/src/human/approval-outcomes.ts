@@ -46,6 +46,16 @@ export function escalatedResponse(requestId: string, escalatedTo: string): Appro
   };
 }
 
+/** `decision` of the answer that closes a request handed on to `delegatedTo`. */
+export const DELEGATED = 'delegated';
+
+/** Whether a response only hands its request on, so the decision is still to come. */
+export function isDelegation(
+  response: ApprovalResponse
+): response is ApprovalResponse & { delegatedTo: string } {
+  return response.decision === DELEGATED && !!response.delegatedTo;
+}
+
 /**
  * Whether a response stands for no answer (a timeout, an expired escalation, a request closed
  * by its escalation or a withdrawn one) rather than a person's decision.

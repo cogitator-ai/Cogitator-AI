@@ -302,6 +302,16 @@ describe('reducer helpers', () => {
       {},
     ],
     [
+      'groupBy with the names objects have already',
+      groupBy<number, string>((n) => ['constructor', 'toString', '__proto__'][n - 1]),
+      Object.fromEntries([
+        ['constructor', [1]],
+        ['toString', [2]],
+        ['__proto__', [3]],
+      ]),
+      {},
+    ],
+    [
       'partition',
       partition<number>((n) => n > 1),
       { pass: [2, 3], fail: [1] },

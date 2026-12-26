@@ -248,77 +248,14 @@ export function getNextCronOccurrences(
 }
 
 /**
- * Check if a cron expression matches a given date
+ * Check if a cron expression matches a given date, read in `timezone` (else in local time). An
+ * expression without a seconds field matches every second of its minutes.
  */
 export function cronMatchesDate(expression: string, date: Date, timezone?: string): boolean {
   const normalized = normalize(expression);
-  const parsed = parseCronExpression(normalized);
-
-  let minute: number;
-  let hour: number;
-  let dayOfMonth: number;
-  let month: number;
-  let dayOfWeek: number;
-  let second: number;
-
-  if (timezone) {
-    const formatter = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    });
-    const parts = formatter.formatToParts(date);
-    const get = (type: string) => parseInt(parts.find((p) => p.type === type)?.value ?? '0');
-
-    minute = get('minute');
-    hour = get('hour') % 24;
-    dayOfMonth = get('day');
-    month = get('month');
-    second = get('second');
-
-    const utcDate = new Date(date.toLocaleString('en-US', { timeZone: 'UTC' }));
-    const tzDate = new Date(date.toLocaleString('en-US', { timeZone: timezone }));
-    const dayDiff = Math.round((tzDate.getTime() - utcDate.getTime()) / 86400000);
-    dayOfWeek = (date.getUTCDay() + dayDiff + 7) % 7;
-  } else {
-    minute = date.getMinutes();
-    hour = date.getHours();
-    dayOfMonth = date.getDate();
-    month = date.getMonth() + 1;
-    dayOfWeek = date.getDay();
-    second = date.getSeconds();
-  }
-
-  if (!parsed.fields.minute.includes(minute)) return false;
-  if (!parsed.fields.hour.includes(hour)) return false;
-  if (!parsed.fields.month.includes(month)) return false;
-
-  const dayOfMonthSpecified = parsed.fields.dayOfMonth.length < 31;
-  const dayOfWeekSpecified = parsed.fields.dayOfWeek.length < 8;
-
-  if (dayOfMonthSpecified && dayOfWeekSpecified) {
-    if (
-      !parsed.fields.dayOfMonth.includes(dayOfMonth) &&
-      !parsed.fields.dayOfWeek.includes(dayOfWeek)
-    ) {
-      return false;
-    }
-  } else if (dayOfMonthSpecified) {
-    if (!parsed.fields.dayOfMonth.includes(dayOfMonth)) return false;
-  } else if (dayOfWeekSpecified) {
-    if (!parsed.fields.dayOfWeek.includes(dayOfWeek)) return false;
-  }
-
-  if (parsed.hasSeconds && parsed.fields.second) {
-    if (!parsed.fields.second.includes(second)) return false;
-  }
-
-  return true;
+  const hasSeconds = normalized.trim().split(/\s+/).length === 6;
+  const instant = hasSeconds ? date : new Date(Math.floor(date.getTime() / 60_000) * 60_000);
+  return CronExpressionParser.parse(normalized, { tz: timezone }).includesDate(instant);
 }
 
 /**

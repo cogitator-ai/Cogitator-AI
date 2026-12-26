@@ -249,6 +249,43 @@ describe('Cron trigger', () => {
     await expect(executor.fire(id)).resolves.toMatchObject({ triggered: true });
   });
 
+  it('skips an occurrence only while maxConcurrent runs are still going', async () => {
+    const finish: (() => void)[] = [];
+    onFire.mockImplementation(() => new Promise((resolve) => finish.push(() => resolve('run'))));
+    const id = executor.register('wf', { ...everyMinute, maxConcurrent: 2 });
+
+    await vi.advanceTimersByTimeAsync(30_000 + 2 * 60_000);
+    expect(onFire).toHaveBeenCalledTimes(2);
+    expect(executor.getState(id)?.activeRuns).toBe(2);
+
+    finish[0]();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onFire).toHaveBeenCalledTimes(3);
+  });
+
+  it.each<[string, Partial<CronTriggerConfig>, () => Promise<string>]>([
+    ['cannot start', {}, () => Promise.reject(new Error('down'))],
+    ['is not wanted', { condition: () => false }, async () => 'run'],
+  ])('tries an occurrence whose run %s once, not every minute', async (_name, config, fire) => {
+    onFire.mockImplementation(fire);
+    const condition = vi.fn(config.condition ?? (() => true));
+    const id = executor.register('wf', {
+      expression: '0 9 * * *',
+      timezone: 'UTC',
+      enabled: true,
+      condition,
+    });
+
+    await vi.advanceTimersByTimeAsync(10 * 60 * 60_000);
+    expect(condition).toHaveBeenCalledTimes(1);
+    expect(condition.mock.calls[0][0].metadata).toMatchObject({
+      scheduled: Date.parse('2026-01-01T09:00:00Z'),
+    });
+    expect(executor.getState(id)?.nextRun).toBe(Date.parse('2026-01-02T09:00:00Z'));
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    expect(condition).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     [
       true,
@@ -508,6 +545,21 @@ describe('Webhook trigger', () => {
     expect((await send({ body: { id: 'x' } }))?.triggered).toBe(true);
   });
 
+  it('takes a delivery again that it did not accept the first time', async () => {
+    listen({
+      deduplicationKey: (payload: unknown) => (payload as { id: string }).id,
+      deduplicationWindow: 60_000,
+      validatePayload: (payload) => (payload as { ok?: boolean }).ok !== false,
+    });
+    onFire.mockRejectedValueOnce(new Error('down'));
+
+    expect(await status({ body: { id: 'x' } })).toBe(500);
+    expect(await status({ body: { id: 'x', ok: false } })).toBe(400);
+    expect(await status({ body: { id: 'x' } })).toBe(202);
+    expect(await status({ body: { id: 'x' } })).toBe(200);
+    expect(onFire).toHaveBeenCalledTimes(2);
+  });
+
   it('refuses a payload its validator turns down', async () => {
     listen({ validatePayload: (payload) => (payload as { ok?: boolean }).ok === true });
 
@@ -718,10 +770,48 @@ describe('Trigger manager', () => {
     expect((await manager.handleWebhook(post))?.triggered).toBe(true);
   });
 
-  it('refuses a webhook it could not serve', async () => {
-    await expect(add('webhook', webhookTrigger('no-slash'))).rejects.toThrow(
-      'Invalid webhook trigger config'
-    );
+  it.each<[string, WorkflowTrigger['type'], WorkflowTrigger['config']]>([
+    ['Invalid webhook trigger config', 'webhook', webhookTrigger('no-slash')],
+    ['Invalid cron expression: nope', 'cron', cronTrigger('nope')],
+    ['Invalid timezone: Mars/Base', 'cron', cronTrigger('* * * * *', { timezone: 'Mars/Base' })],
+  ])('refuses a trigger that could never fire and keeps nothing of it: %s', async (...given) => {
+    const [message, type, config] = given;
+    await expect(add(type, config)).rejects.toThrow(message);
+    expect(await manager.list()).toEqual([]);
+  });
+
+  it('keeps a trigger registered as disabled quiet until it is enabled', async () => {
+    const ids = [
+      await add('webhook', webhookTrigger('/hook'), false),
+      await add('event', eventTrigger('user.created'), false),
+      await add('cron', cronTrigger('* * * * *'), false),
+    ];
+    const poke = async () => {
+      manager.emitEvent('user.created', {});
+      const answered = await manager.handleWebhook(post);
+      await vi.advanceTimersByTimeAsync(60_000);
+      return answered?.triggered;
+    };
+
+    expect(await poke()).toBeUndefined();
+    expect(onTriggerFire).not.toHaveBeenCalled();
+    for (const id of ids) await manager.enable(id);
+    expect(await poke()).toBe(true);
+    expect(onTriggerFire).toHaveBeenCalledTimes(3);
+  });
+
+  it('fires nothing while stopped, and all of it again after a start', async () => {
+    await add('event', eventTrigger('user.created'));
+    await add('cron', cronTrigger('* * * * *'));
+    manager.stop();
+    manager.emitEvent('user.created', {});
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(onTriggerFire).not.toHaveBeenCalled();
+
+    await manager.start();
+    manager.emitEvent('user.created', {});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onTriggerFire).toHaveBeenCalledTimes(2);
   });
 
   it('tells its subscribers of every kind of trigger, without a workflow to run', async () => {

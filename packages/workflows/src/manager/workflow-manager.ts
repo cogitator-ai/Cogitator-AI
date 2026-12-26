@@ -31,6 +31,7 @@ import { WorkflowExecutor, resumePoint, type ResumePoint } from '../executor';
 import { WorkflowScheduler } from '../scheduler';
 import { type CronJob, type JobScheduler, createJobScheduler } from './scheduler';
 import { InMemoryRunStore } from './run-store';
+import { startTimeout } from '../long-timeout';
 import { createTracer, type WorkflowTracer } from '../observability/tracer';
 import { createMetricsCollector, type WorkflowMetricsCollector } from '../observability/metrics';
 
@@ -94,6 +95,8 @@ export class DefaultWorkflowManager implements IWorkflowManager {
   private executor: WorkflowExecutor;
   private workflows = new Map<string, Workflow<WorkflowState>>();
   private activeRuns = new Map<string, ActiveRun>();
+  /** Runs the scheduler handed over, until they have ended */
+  private readyRuns = new Set<string>();
   /** Execute options of runs that are active or paused, reused when a paused run resumes */
   private runOptions = new Map<string, WorkflowExecuteOptionsV2>();
   private stateChangeCallbacks = new Set<(run: WorkflowRun) => void>();
@@ -117,9 +120,16 @@ export class DefaultWorkflowManager implements IWorkflowManager {
       runStore: this.runStore,
       maxConcurrency: config.maxConcurrency,
       onRunReady: (runId) => {
-        this.handleRunReady(runId).catch((error: unknown) => {
-          console.warn(`[WorkflowManager] Scheduled run '${runId}' could not be started:`, error);
-        });
+        if (this.readyRuns.has(runId)) {
+          this.scheduler.runCompleted(runId);
+          return;
+        }
+        this.readyRuns.add(runId);
+        this.handleRunReady(runId)
+          .catch((error: unknown) => {
+            console.warn(`[WorkflowManager] Scheduled run '${runId}' could not be started:`, error);
+          })
+          .finally(() => this.readyRuns.delete(runId));
       },
     });
 
@@ -362,40 +372,49 @@ export class DefaultWorkflowManager implements IWorkflowManager {
   }
 
   /**
-   * The run's latest checkpoint: the one recorded on the run, else the newest one the executor
-   * saved for it. A run whose process stopped mid-flight has saved checkpoints the run record
-   * never heard of, since the manager records the id only when the run returns.
+   * The newest checkpoint the executor saved for the run, else the one recorded on it. A run
+   * whose process stopped mid-flight has saved checkpoints the run record never heard of, since
+   * the manager records the id only when the run returns: the recorded one may be of an earlier
+   * stretch, before a pause.
    */
   private async latestCheckpointId(run: WorkflowRun): Promise<string | undefined> {
-    if (run.checkpointId) return run.checkpointId;
-    if (!this.checkpointStore) return undefined;
+    if (!this.checkpointStore) return run.checkpointId;
     const saved = await this.checkpointStore.list(run.workflowName);
     let latest: { id: string; timestamp: number } | undefined;
     for (const checkpoint of saved) {
       if (checkpoint.workflowId !== run.id) continue;
       if (!latest || checkpoint.timestamp > latest.timestamp) latest = checkpoint;
     }
-    return latest?.id;
+    return latest?.id ?? run.checkpointId;
   }
 
   /**
-   * Picks up the runs a stopped process left running or waiting: each run of a workflow
-   * registered here is marked paused and resumed from its last checkpoint, so its completed nodes
-   * are kept and its human nodes find their open requests again. Pass the options the runs need
+   * Picks up the runs a stopped process left, of the workflows registered here. A run that was
+   * running or waiting is marked paused and resumed from its last checkpoint, so its completed
+   * nodes are kept and its human nodes find their open requests again. One that was scheduled or
+   * pending is queued again and runs at its time (at once when that passed) while the manager is
+   * started. Pass the options the runs need
    * that only lived in the stopped process, such as `approvalStore`.
    *
    * Call it once at startup, from the one process that runs these workflows: runs another live
-   * process is still executing would run twice.
+   * process is still executing, or has in its queue, would run twice.
    */
   async recoverRuns(options?: WorkflowExecuteOptionsV2): Promise<RecoveredRuns> {
-    const orphans = await this.runStore.list({ status: ['running', 'waiting'] });
+    const orphans = await this.runStore.list({
+      status: ['running', 'waiting', 'scheduled', 'pending'],
+    });
     const resumed: string[] = [];
+    const queued: string[] = [];
     const skipped: RecoveredRuns['skipped'] = [];
 
     for (const run of orphans) {
-      if (this.activeRuns.has(run.id)) continue;
+      if (this.activeRuns.has(run.id) || this.readyRuns.has(run.id)) continue;
       if (!this.workflows.has(run.workflowName)) {
         skipped.push({ runId: run.id, reason: `workflow ${run.workflowName} is not registered` });
+        continue;
+      }
+      if (run.status === 'scheduled' || run.status === 'pending') {
+        if (this.scheduler.requeue(run)) queued.push(run.id);
         continue;
       }
       await this.runStore.update(run.id, { status: 'paused', pausedAt: Date.now() });
@@ -409,7 +428,7 @@ export class DefaultWorkflowManager implements IWorkflowManager {
         });
       }
     }
-    return { resumed, skipped };
+    return { resumed, queued, skipped };
   }
 
   /**
@@ -624,43 +643,16 @@ export class DefaultWorkflowManager implements IWorkflowManager {
   }
 
   private async handleRunReady(runId: string): Promise<void> {
-    const run = await this.runStore.get(runId);
-    if (!run || (run.status !== 'pending' && run.status !== 'scheduled')) {
-      this.scheduler.runCompleted(runId);
-      return;
+    let launch: RunLaunch<WorkflowState> | undefined;
+    try {
+      launch = await this.prepareReadyRun(runId);
+    } finally {
+      if (!launch) this.scheduler.runCompleted(runId);
     }
-
-    const workflow = this.workflows.get(run.workflowName);
-    if (!workflow) {
-      await this.runStore.update(runId, {
-        status: 'failed',
-        completedAt: Date.now(),
-        error: {
-          name: 'WorkflowNotFoundError',
-          message: `Workflow not found: ${run.workflowName}`,
-        },
-      });
-      this.scheduler.runCompleted(runId);
-      const failedRun = await this.runStore.get(runId);
-      if (failedRun) this.notifyStateChange(failedRun);
-      return;
-    }
-
-    await this.runStore.update(runId, {
-      status: 'running',
-      startedAt: Date.now(),
-    });
-
-    const startedRun = await this.runStore.get(runId);
-    if (startedRun) this.notifyStateChange(startedRun);
+    if (!launch) return;
 
     try {
-      await this.runWorkflow({
-        runId,
-        workflow,
-        input: run.input as Partial<WorkflowState> | undefined,
-        timeout: this.runTimeout(run),
-      });
+      await this.runWorkflow(launch);
     } catch {}
 
     const finished = await this.runStore.get(runId);
@@ -672,6 +664,42 @@ export class DefaultWorkflowManager implements IWorkflowManager {
     ) {
       await this.retry(runId);
     }
+  }
+
+  /** Marks a due run as running. Undefined when it is not to run: cancelled, gone, or its workflow is */
+  private async prepareReadyRun(runId: string): Promise<RunLaunch<WorkflowState> | undefined> {
+    const run = await this.runStore.get(runId);
+    if (!run || (run.status !== 'pending' && run.status !== 'scheduled')) return undefined;
+
+    const workflow = this.workflows.get(run.workflowName);
+    if (!workflow) {
+      await this.runStore.update(runId, {
+        status: 'failed',
+        completedAt: Date.now(),
+        error: {
+          name: 'WorkflowNotFoundError',
+          message: `Workflow not found: ${run.workflowName}`,
+        },
+      });
+      const failedRun = await this.runStore.get(runId);
+      if (failedRun) this.notifyStateChange(failedRun);
+      return undefined;
+    }
+
+    await this.runStore.update(runId, {
+      status: 'running',
+      startedAt: Date.now(),
+    });
+
+    const startedRun = await this.runStore.get(runId);
+    if (startedRun) this.notifyStateChange(startedRun);
+
+    return {
+      runId,
+      workflow,
+      input: run.input as Partial<WorkflowState> | undefined,
+      timeout: this.runTimeout(run),
+    };
   }
 
   /**
@@ -707,7 +735,7 @@ export class DefaultWorkflowManager implements IWorkflowManager {
     let timedOut = false;
     const timeoutHandle =
       timeout !== undefined && timeout > 0
-        ? setTimeout(() => {
+        ? startTimeout(() => {
             timedOut = true;
             active.controller.abort();
           }, timeout)
@@ -781,7 +809,7 @@ export class DefaultWorkflowManager implements IWorkflowManager {
 
       throw error;
     } finally {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
+      timeoutHandle?.clear();
       if (runTracer && runTracer !== this.tracer) {
         await runTracer.flush().catch((error: unknown) => {
           console.warn('[WorkflowManager] Failed to flush run traces:', error);

@@ -550,6 +550,110 @@ describe('executeHumanNode', () => {
     });
   });
 
+  it('waits longer than one timer can before it acts for nobody', async () => {
+    const DAY = 24 * 60 * 60_000;
+    const running = run({ timeout: 30 * DAY, timeoutAction: 'approve' });
+    await vi.advanceTimersByTimeAsync(30 * DAY - 1);
+    expect(await store.getPendingRequests()).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await running).toMatchObject({ approved: true, timedOut: true });
+  });
+
+  describe('delegation', () => {
+    const handOn = async (index: number, to: string) =>
+      withDelegation(store).submitResponse(
+        response(requested[index].id, null, { respondedBy: 'alice', delegatedTo: to })
+      );
+
+    it.each([
+      ['approve-reject', false, false],
+      ['approve-reject', true, true],
+      ['multi-choice', 'red', true],
+    ] as const)(
+      'takes the answer of the delegate to a %s request: %s',
+      async (type, decision, approved) => {
+        let settled = false;
+        const running = run({ type, assignee: 'alice', assigneeGroup: ['agents'] });
+        void running.then(() => (settled = true));
+        await flush();
+        await handOn(0, 'bob');
+        await flush();
+
+        expect(settled).toBe(false);
+        expect(await store.getPendingForAssignee('agents')).toEqual([]);
+        expect(await store.getPendingForAssignee('bob')).toMatchObject([
+          { id: requested[1].id, metadata: { delegatedFrom: 'alice' } },
+        ]);
+        await answer(decision);
+        expect(await running).toMatchObject({ approved, decision, escalated: false });
+      }
+    );
+
+    it('follows a request handed on twice, to a node that runs again too', async () => {
+      const controller = new AbortController();
+      const stopped = expect(run({ assignee: 'alice' }, { signal: controller.signal })).rejects;
+      const failure = stopped.toMatchObject({ name: 'AbortError' });
+      await flush();
+      await handOn(0, 'bob');
+      await flush();
+      await handOn(1, 'carol');
+      await flush();
+      controller.abort();
+      await failure;
+      expect(await store.getPendingRequests()).toEqual([]);
+
+      const again = run({ assignee: 'alice' });
+      await flush();
+      expect(await store.getPendingRequests()).toMatchObject([{ assignee: 'carol' }]);
+      await answer(true);
+      expect(await again).toMatchObject({ approved: true, response: { respondedBy: 'manager' } });
+    });
+
+    it('gives the delegate the time the request had left', async () => {
+      const running = run({ assignee: 'alice', timeout: 100, timeoutAction: 'reject' });
+      await vi.advanceTimersByTimeAsync(60);
+      await handOn(0, 'bob');
+      await vi.advanceTimersByTimeAsync(39);
+      expect(await store.getPendingForAssignee('bob')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await running).toMatchObject({ approved: false, timedOut: true });
+    });
+
+    it('follows an escalated request that is handed on', async () => {
+      const running = run({ timeout: 20, timeoutAction: 'escalate', escalateTo: 'supervisor' });
+      await vi.advanceTimersByTimeAsync(20);
+      await handOn(1, 'deputy');
+      await flush();
+      expect(await store.getPendingForAssignee('deputy')).toHaveLength(1);
+      await answer(true);
+      expect(await running).toMatchObject({ approved: true, escalated: true });
+    });
+
+    it('asks nobody else once the request has an answer', async () => {
+      const running = run({ assignee: 'alice' });
+      await flush();
+      await answer(true);
+      await expect(handOn(0, 'bob')).rejects.toMatchObject({
+        name: 'ApprovalAlreadyAnsweredError',
+        existing: { decision: true },
+      });
+      expect(await store.getPendingForAssignee('bob')).toEqual([]);
+      expect(await running).toMatchObject({ approved: true });
+    });
+
+    it('keeps the first of two hand-ons made at once', async () => {
+      const running = run({ assignee: 'alice' });
+      await flush();
+      const both = await Promise.allSettled([handOn(0, 'bob'), handOn(0, 'carol')]);
+      expect(both.map(({ status }) => status)).toEqual(['fulfilled', 'rejected']);
+      await flush();
+      expect(await store.getPendingRequests()).toMatchObject([{ assignee: 'bob' }]);
+      await answer(true);
+      expect(await running).toMatchObject({ approved: true });
+    });
+  });
+
   describe('chains', () => {
     const step = (assignee: string, overrides: Partial<ApprovalChainStep> = {}) => ({
       assignee,

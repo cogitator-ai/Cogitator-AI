@@ -26,11 +26,14 @@ import type {
 import {
   ESCALATED,
   escalatedResponse,
+  isDelegation,
   isUnanswered,
   submitOrExisting,
   WITHDRAWN,
 } from './approval-outcomes';
+import { delegatedRequest } from './approval-store';
 import { AbortError } from '../timers/timer-node';
+import { startTimeout, type LongTimeout } from '../long-timeout';
 
 /**
  * Context for human node execution
@@ -239,26 +242,44 @@ export function approvalRequestId(runId: string, request: ApprovalRequest, epoch
  */
 async function openAndAwait(
   fresh: ApprovalRequest,
-  context: HumanNodeContext
+  context: HumanNodeContext,
+  requestId = (epoch: number) => approvalRequestId(context.runId, fresh, epoch)
 ): Promise<AwaitedResponse> {
   const store = context.approvalStore;
   for (let epoch = 0; epoch < MAX_REQUEST_EPOCHS; epoch++) {
-    const id = approvalRequestId(context.runId, fresh, epoch);
+    const id = requestId(epoch);
     const [existing, answer] = await Promise.all([store.getRequest(id), store.getResponse(id)]);
     if (answer?.respondedBy === WITHDRAWN) continue;
     if (answer?.respondedBy === ESCALATED && fresh.escalateTo) {
       return escalate(existing ?? { ...fresh, id }, fresh.escalateTo, context);
     }
-    if (answer) return { response: answer, escalated: false };
-    if (existing) return waitForResponse(existing, context);
-
-    const request = { ...fresh, id };
-    await openRequest(request, context);
-    return waitForResponse(request, context);
+    const request = existing ?? { ...fresh, id };
+    if (answer) return followDelegation(request, { response: answer, escalated: false }, context);
+    if (!existing) await openRequest(request, context);
+    return followDelegation(request, await waitForResponse(request, context), context);
   }
   throw new Error(
     `Node '${fresh.nodeId}' of run '${context.runId}' was withdrawn ${MAX_REQUEST_EPOCHS} times`
   );
+}
+
+/**
+ * Waits for the delegate when the answer to `request` only hands it on. The delegate has the
+ * time the request had left, and may hand it on again.
+ */
+async function followDelegation(
+  request: ApprovalRequest,
+  awaited: AwaitedResponse,
+  context: HumanNodeContext
+): Promise<AwaitedResponse> {
+  const { response, escalated } = awaited;
+  if (!isDelegation(response)) return awaited;
+  const delegated = await openAndAwait(
+    delegatedRequest(request, response),
+    context,
+    (epoch) => delegatedRequest(request, response, epoch).id
+  );
+  return { response: delegated.response, escalated: escalated || delegated.escalated };
 }
 
 /**
@@ -291,14 +312,14 @@ async function waitForResponse(
   const store = context.approvalStore;
   const signal = context.signal;
   return new Promise<AwaitedResponse>((resolve, reject) => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let timer: LongTimeout | undefined;
     let unsubscribeFn: (() => void) | undefined;
     let settled = false;
 
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      if (timeoutId) clearTimeout(timeoutId);
+      timer?.clear();
       unsubscribeFn?.();
       void withdrawRequest(request, store).then(() =>
         reject(new AbortError(`Human approval request '${request.id}' aborted`))
@@ -313,7 +334,7 @@ async function waitForResponse(
     unsubscribeFn = store.onResponse(request.id, (response) => {
       if (settled) return;
       settled = true;
-      if (timeoutId) clearTimeout(timeoutId);
+      timer?.clear();
       signal?.removeEventListener('abort', onAbort);
       resolve({ response, escalated: false });
     });
@@ -323,7 +344,7 @@ async function waitForResponse(
         request.deadline !== undefined
           ? Math.max(0, request.deadline - Date.now())
           : request.timeout;
-      timeoutId = setTimeout(() => {
+      timer = startTimeout(() => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener('abort', onAbort);
@@ -426,7 +447,12 @@ async function escalate(
     const id = epoch === 0 ? `${request.id}_esc` : `${request.id}_esc_${epoch}`;
     const [existing, answer] = await Promise.all([store.getRequest(id), store.getResponse(id)]);
     if (answer?.respondedBy === WITHDRAWN) continue;
-    if (answer) return closeEscalated(request, escalateTo, answer, store);
+    if (answer) {
+      const settled = existing
+        ? await followDelegation(existing, { response: answer, escalated: true }, context)
+        : { response: answer };
+      return closeEscalated(request, escalateTo, settled.response, store);
+    }
 
     let escalated = existing;
     if (!escalated) {
@@ -452,7 +478,12 @@ async function escalate(
     }
 
     const remaining = Math.max(0, (escalated.deadline ?? Date.now() + waitMs) - Date.now());
-    const response = await waitForEscalation(escalated, remaining, context);
+    const answered = await waitForEscalation(escalated, remaining, context);
+    const { response } = await followDelegation(
+      escalated,
+      { response: answered, escalated: true },
+      context
+    );
     return closeEscalated(request, escalateTo, response, store);
   }
   throw new Error(
@@ -484,13 +515,13 @@ function waitForEscalation(
   const store = context.approvalStore;
   return new Promise<ApprovalResponse>((resolve, reject) => {
     let settled = false;
-    let escalationTimer: ReturnType<typeof setTimeout> | undefined;
+    let escalationTimer: LongTimeout | undefined;
     let unsubscribe: (() => void) | undefined;
 
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      if (escalationTimer) clearTimeout(escalationTimer);
+      escalationTimer?.clear();
       unsubscribe?.();
       void withdrawRequest(escalatedRequest, store).then(() =>
         reject(new AbortError(`Human approval request '${escalatedRequest.id}' aborted`))
@@ -502,7 +533,7 @@ function waitForEscalation(
       return;
     }
 
-    escalationTimer = setTimeout(() => {
+    escalationTimer = startTimeout(() => {
       if (settled) return;
       settled = true;
       context.signal?.removeEventListener('abort', onAbort);
@@ -513,7 +544,7 @@ function waitForEscalation(
     unsubscribe = store.onResponse(escalatedRequest.id, (resp) => {
       if (settled) return;
       settled = true;
-      clearTimeout(escalationTimer);
+      escalationTimer?.clear();
       context.signal?.removeEventListener('abort', onAbort);
       resolve(resp);
     });

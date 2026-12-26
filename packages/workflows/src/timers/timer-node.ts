@@ -10,6 +10,7 @@
  */
 
 import type { TimerEntry, TimerStore } from '@cogitator-ai/types';
+import { startTimeout } from '../long-timeout';
 import { getNextCronOccurrence, isValidCronExpression } from './cron-parser';
 
 /**
@@ -366,15 +367,15 @@ function waitWithAbort(delay: number, signal?: AbortSignal): Promise<void> {
     }
 
     const onAbort = () => {
-      clearTimeout(timeout);
+      timeout.clear();
       reject(new AbortError());
     };
 
-    const timeout = setTimeout(() => {
+    const timeout = startTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, delay);
-    timeout.unref?.();
+    timeout.unref();
 
     signal?.addEventListener('abort', onAbort, { once: true });
   });

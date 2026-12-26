@@ -17,6 +17,8 @@ const DEFAULT_TOKEN_BUCKETS = [100, 500, 1000, 5000, 10000, 50000, 100000];
 const DEFAULT_COST_BUCKETS = [0.001, 0.01, 0.1, 0.5, 1, 5, 10, 50];
 
 interface HistogramData {
+  name: string;
+  labels: Record<string, string>;
   buckets: Map<number, number>;
   sum: number;
   count: number;
@@ -25,11 +27,13 @@ interface HistogramData {
 }
 
 interface CounterData {
+  name: string;
   value: number;
   labels: Record<string, string>;
 }
 
 interface GaugeData {
+  name: string;
   value: number;
   labels: Record<string, string>;
 }
@@ -223,9 +227,14 @@ export class WorkflowMetricsCollector {
     const failureKey = this.metricName('executions_failure_total');
     const cancelledKey = this.metricName('executions_cancelled_total');
 
-    const getCounterValue = (key: string): number => {
-      const counter = this.counters.get(`${key}:workflow=${workflowName}`);
-      return counter?.value ?? 0;
+    const getCounterValue = (name: string): number => {
+      let total = 0;
+      for (const counter of this.counters.values()) {
+        if (counter.name === name && counter.labels.workflow === workflowName) {
+          total += counter.value;
+        }
+      }
+      return total;
     };
 
     const nodeMetricsMap = new Map<string, NodeMetrics>();
@@ -291,6 +300,7 @@ export class WorkflowMetricsCollector {
       current.value += value;
     } else {
       this.counters.set(key, {
+        name,
         value,
         labels: { ...this.config.labels, ...labels },
       });
@@ -303,6 +313,7 @@ export class WorkflowMetricsCollector {
   private setGauge(name: string, value: number, labels?: Record<string, string>): void {
     const key = this.labeledKey(name, labels);
     this.gauges.set(key, {
+      name,
       value,
       labels: { ...this.config.labels, ...labels },
     });
@@ -336,6 +347,8 @@ export class WorkflowMetricsCollector {
     if (!histogram) {
       const buckets = this.getBucketsForMetric(name);
       histogram = {
+        name,
+        labels: { ...this.config.labels, ...labels },
         buckets: new Map(buckets.map((b) => [b, 0])),
         sum: 0,
         count: 0,
@@ -397,12 +410,7 @@ export class WorkflowMetricsCollector {
       return name;
     }
 
-    const labelPairs = Object.entries(labels)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${k}=${v}`)
-      .join(',');
-
-    return `${name}:${labelPairs}`;
+    return JSON.stringify([name, Object.entries(labels).sort(([a], [b]) => a.localeCompare(b))]);
   }
 
   /**
@@ -412,8 +420,7 @@ export class WorkflowMetricsCollector {
     const lines: string[] = [];
     const emittedTypes = new Set<string>();
 
-    for (const [key, data] of this.counters) {
-      const [name] = key.split(':');
+    for (const { name, ...data } of this.counters.values()) {
       const labelStr = this.formatPrometheusLabels(data.labels);
       if (!emittedTypes.has(name)) {
         lines.push(`# TYPE ${name} counter`);
@@ -422,8 +429,7 @@ export class WorkflowMetricsCollector {
       lines.push(`${name}${labelStr} ${data.value.toString()}`);
     }
 
-    for (const [key, data] of this.gauges) {
-      const [name] = key.split(':');
+    for (const { name, ...data } of this.gauges.values()) {
       const labelStr = this.formatPrometheusLabels(data.labels);
       if (!emittedTypes.has(name)) {
         lines.push(`# TYPE ${name} gauge`);
@@ -432,9 +438,7 @@ export class WorkflowMetricsCollector {
       lines.push(`${name}${labelStr} ${data.value.toString()}`);
     }
 
-    for (const [key, data] of this.histograms) {
-      const [name, labelsPart] = key.split(':');
-      const labels = this.parseLabels(labelsPart);
+    for (const { name, labels, ...data } of this.histograms.values()) {
       const baseLabelStr = this.formatPrometheusLabels(labels);
 
       if (!emittedTypes.has(name)) {
@@ -473,25 +477,6 @@ export class WorkflowMetricsCollector {
     return `{${pairs}}`;
   }
 
-  private parseLabels(labelsPart?: string): Record<string, string> {
-    if (!labelsPart) return {};
-
-    const labels: Record<string, string> = {};
-    const pairs = labelsPart.split(',');
-
-    for (const pair of pairs) {
-      const idx = pair.indexOf('=');
-      if (idx === -1) continue;
-      const k = pair.slice(0, idx);
-      const v = pair.slice(idx + 1);
-      if (k && v) {
-        labels[k] = v;
-      }
-    }
-
-    return labels;
-  }
-
   /**
    * Reset all metrics
    */
@@ -512,11 +497,8 @@ export class WorkflowMetricsCollector {
   getWorkflowNames(): string[] {
     const names = new Set<string>();
 
-    for (const [key] of this.counters) {
-      const match = /workflow=([^,}]+)/.exec(key);
-      if (match) {
-        names.add(match[1]);
-      }
+    for (const { labels } of this.counters.values()) {
+      if (labels.workflow) names.add(labels.workflow);
     }
 
     for (const name of this.latencySamples.keys()) {

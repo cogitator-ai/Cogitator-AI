@@ -54,13 +54,13 @@ describe('Cron trigger timers', () => {
 
   it('fires a trigger that waits longer than one timer can at its due time', async () => {
     vi.setSystemTime(new Date('2026-01-02T00:00:00Z'));
-    executor.register('wf', { expression: '0 0 1 1 *', timezone: 'UTC', enabled: true });
+    executor.register('wf', { expression: '0 0 1 * *', timezone: 'UTC', enabled: true });
 
-    await vi.advanceTimersByTimeAsync(363 * DAY);
+    await vi.advanceTimersByTimeAsync(29 * DAY);
     expect(fired).toEqual([]);
 
     await vi.advanceTimersByTimeAsync(DAY);
-    expect(fired).toEqual(['2027-01-01T00:00:00.000Z']);
+    expect(fired).toEqual(['2026-02-01T00:00:00.000Z']);
   });
 
   it('fires an expression with a seconds field every second', async () => {

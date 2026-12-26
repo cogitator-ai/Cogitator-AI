@@ -9,12 +9,13 @@
  */
 
 import type { ApprovalStore, ApprovalRequest, ApprovalResponse } from '@cogitator-ai/types';
-import { nanoid } from 'nanoid';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { writeJsonAtomic, writeJsonExclusive } from '../json-file';
 import {
   ApprovalAlreadyAnsweredError,
+  DELEGATED,
   submitOrExisting,
   withdrawnResponse,
 } from './approval-outcomes';
@@ -185,14 +186,13 @@ export class FileApprovalStore implements ApprovalStore {
   private readonly directory: string;
   private callbacks = new Map<string, Set<(response: ApprovalResponse) => void>>();
   private watchInterval?: ReturnType<typeof setInterval>;
-  private lastResponseCheck = new Map<string, number>();
-  private firedCallbacks = new Set<string>();
+  private checking = false;
 
   constructor(options: { directory: string; pollInterval?: number }) {
     this.directory = options.directory;
 
     if (options.pollInterval) {
-      this.watchInterval = setInterval(() => this.checkForResponses(), options.pollInterval);
+      this.watchInterval = setInterval(() => void this.checkForResponses(), options.pollInterval);
       this.watchInterval.unref();
     }
   }
@@ -298,7 +298,6 @@ export class FileApprovalStore implements ApprovalStore {
     const callbacks = this.callbacks.get(response.requestId);
     if (callbacks) {
       this.callbacks.delete(response.requestId);
-      this.firedCallbacks.add(response.requestId);
       for (const callback of callbacks) {
         try {
           callback(response);
@@ -341,81 +340,43 @@ export class FileApprovalStore implements ApprovalStore {
     }
 
     this.callbacks.delete(id);
-    this.lastResponseCheck.delete(id);
   }
 
   onResponse(requestId: string, callback: (response: ApprovalResponse) => void): () => void {
-    void this.getResponse(requestId).then((existingResponse) => {
-      if (existingResponse && !this.firedCallbacks.has(requestId)) {
-        this.firedCallbacks.add(requestId);
-        callback(existingResponse);
-        this.callbacks.delete(requestId);
-        return;
-      }
-    });
-
-    let callbacks = this.callbacks.get(requestId);
-    if (!callbacks) {
-      callbacks = new Set();
-      this.callbacks.set(requestId, callbacks);
-    }
+    const callbacks = this.callbacks.get(requestId) ?? new Set();
+    this.callbacks.set(requestId, callbacks);
     callbacks.add(callback);
+    void this.deliverStored(requestId);
 
     return () => {
-      callbacks?.delete(callback);
-      if (callbacks?.size === 0) {
+      callbacks.delete(callback);
+      if (callbacks.size === 0 && this.callbacks.get(requestId) === callbacks) {
         this.callbacks.delete(requestId);
       }
     };
   }
 
+  /** Hands the answer on disk, if there is one, to whoever still waits for it */
+  private async deliverStored(requestId: string): Promise<void> {
+    try {
+      const response = await this.getResponse(requestId);
+      if (response) this.notify(response);
+    } catch (error) {
+      console.warn(`[FileApprovalStore] The answer to '${requestId}' could not be read:`, error);
+    }
+  }
+
   /**
-   * Check for new responses (called by poll interval)
+   * Looks for answers other processes gave to the requests waited for here (called by poll
+   * interval)
    */
   private async checkForResponses(): Promise<void> {
-    const responsesDir = path.join(this.directory, 'responses');
-
-    let files: string[];
+    if (this.checking) return;
+    this.checking = true;
     try {
-      files = await fs.readdir(responsesDir);
-    } catch (err: unknown) {
-      if (isEnoent(err)) return;
-      throw err;
-    }
-
-    for (const file of files) {
-      if (!file.endsWith('.json')) continue;
-
-      const requestId = file.replace('.json', '');
-
-      if (this.firedCallbacks.has(requestId)) continue;
-
-      const callbacks = this.callbacks.get(requestId);
-      if (!callbacks || callbacks.size === 0) continue;
-
-      const filePath = path.join(responsesDir, file);
-      const stats = await fs.stat(filePath);
-      const lastCheck = this.lastResponseCheck.get(requestId) ?? 0;
-
-      if (stats.mtimeMs > lastCheck) {
-        this.lastResponseCheck.set(requestId, stats.mtimeMs);
-
-        let response: ApprovalResponse;
-        try {
-          const content = await fs.readFile(filePath, 'utf-8');
-          response = JSON.parse(content) as ApprovalResponse;
-        } catch {
-          continue;
-        }
-
-        this.firedCallbacks.add(requestId);
-
-        for (const callback of callbacks) {
-          callback(response);
-        }
-
-        this.callbacks.delete(requestId);
-      }
+      await Promise.all([...this.callbacks.keys()].map((id) => this.deliverStored(id)));
+    } finally {
+      this.checking = false;
     }
   }
 
@@ -456,8 +417,7 @@ export class FileApprovalStore implements ApprovalStore {
         const request = JSON.parse(content) as ApprovalRequest;
 
         if (now - request.createdAt > maxAge) {
-          const id = file.replace('.json', '');
-          await this.deleteRequest(id);
+          await this.deleteRequest(request.id);
           deleted++;
         }
       } catch (err: unknown) {
@@ -477,6 +437,36 @@ function isEexist(err: unknown): boolean {
   return err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'EEXIST';
 }
 
+/**
+ * The request a delegation opens for `delegate`. Its id comes from the request that was
+ * delegated, so the node waiting for an answer finds it, also after a restart.
+ */
+export function delegatedRequest(
+  request: ApprovalRequest,
+  response: ApprovalResponse & { delegatedTo: string },
+  epoch = 0
+): ApprovalRequest {
+  const delegate = createHash('sha256').update(response.delegatedTo).digest('hex').slice(0, 12);
+  return {
+    ...request,
+    id: `${request.id}_dlg_${delegate}${epoch === 0 ? '' : `_${epoch}`}`,
+    assignee: response.delegatedTo,
+    assigneeGroup: undefined,
+    createdAt: Date.now(),
+    metadata: {
+      ...request.metadata,
+      originalRequestId: request.id,
+      delegatedFrom: response.respondedBy,
+      delegatedAt: response.respondedAt,
+      delegationReason: response.delegationReason,
+    },
+  };
+}
+
+/**
+ * Lets whoever is asked hand the request on: a response with `delegatedTo` closes it with
+ * `DELEGATED` and opens one for the delegate, whose answer the waiting human node takes.
+ */
 export function withDelegation(
   store: ApprovalStore,
   options: {
@@ -495,39 +485,35 @@ export function withDelegation(
     submitResponse: async (response: ApprovalResponse): Promise<void> => {
       if (response.delegatedTo) {
         const request = await store.getRequest(response.requestId);
+        const answer = request && (await store.getResponse(request.id));
+        if (answer) throw new ApprovalAlreadyAnsweredError(response.requestId, answer);
 
         if (request) {
-          const delegatedRequest: ApprovalRequest = {
-            ...request,
-            id: nanoid(),
-            assignee: response.delegatedTo,
-            createdAt: Date.now(),
-            metadata: {
-              ...request.metadata,
-              originalRequestId: request.id,
-              delegatedFrom: response.respondedBy,
-              delegatedAt: response.respondedAt,
-              delegationReason: response.delegationReason,
-            },
-          };
-
-          await store.createRequest(delegatedRequest);
+          const opened = delegatedRequest(request, {
+            ...response,
+            delegatedTo: response.delegatedTo,
+          });
+          await store.createRequest(opened);
 
           const delegatedResponse: ApprovalResponse = {
             requestId: request.id,
-            decision: 'delegated',
+            decision: DELEGATED,
             respondedBy: response.respondedBy,
             respondedAt: response.respondedAt,
             delegatedTo: response.delegatedTo,
             delegationReason: response.delegationReason,
           };
-          await store.submitResponse(delegatedResponse);
+          try {
+            await store.submitResponse(delegatedResponse);
+          } catch (error) {
+            const winner = error instanceof ApprovalAlreadyAnsweredError && error.existing;
+            if (winner && winner.delegatedTo !== response.delegatedTo) {
+              await store.deleteRequest(opened.id);
+            }
+            throw error;
+          }
 
-          await options.onDelegation?.(
-            delegatedRequest,
-            response.respondedBy,
-            response.delegatedTo
-          );
+          await options.onDelegation?.(opened, response.respondedBy, response.delegatedTo);
 
           return;
         }

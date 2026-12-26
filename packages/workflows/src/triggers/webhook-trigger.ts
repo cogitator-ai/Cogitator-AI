@@ -97,6 +97,7 @@ export class WebhookTriggerExecutor {
   private triggersByPath = new Map<string, Map<string, WebhookTriggerState>>();
   private rateLimiters = new Map<string, RateLimiter>();
   private deduplicationCache = new Map<string, number>();
+  private readonly cleanupIntervalMs: number;
   private cleanupInterval?: ReturnType<typeof setInterval>;
   private onFire?: (trigger: WorkflowTrigger, context: TriggerContext) => Promise<string>;
 
@@ -108,11 +109,7 @@ export class WebhookTriggerExecutor {
   ) {
     this.onFire = options.onFire;
 
-    const cleanupMs = options.cleanupIntervalMs ?? 60000;
-    this.cleanupInterval = setInterval(() => {
-      this.cleanupDeduplicationCache();
-    }, cleanupMs);
-    this.cleanupInterval.unref?.();
+    this.cleanupIntervalMs = options.cleanupIntervalMs ?? 60000;
   }
 
   /**
@@ -224,6 +221,7 @@ export class WebhookTriggerExecutor {
     request: WebhookRequest
   ): Promise<WebhookHandlerResult> {
     const config = state.config;
+    let release: (() => void) | undefined;
 
     try {
       await this.authenticate(request, config.auth);
@@ -233,7 +231,8 @@ export class WebhookTriggerExecutor {
 
       if (config.deduplicationKey && config.deduplicationWindow) {
         const dedupKey = config.deduplicationKey(request.body);
-        if (this.isDuplicate(state.triggerId, dedupKey, config.deduplicationWindow)) {
+        release = this.claimDelivery(state.triggerId, dedupKey, config.deduplicationWindow);
+        if (!release) {
           return {
             triggered: false,
             response: {
@@ -245,6 +244,7 @@ export class WebhookTriggerExecutor {
       }
 
       if (config.validatePayload && !config.validatePayload(request.body)) {
+        release?.();
         return {
           triggered: false,
           response: {
@@ -291,6 +291,7 @@ export class WebhookTriggerExecutor {
         },
       };
     } catch (error) {
+      release?.();
       state.errorCount++;
       state.lastError = error instanceof Error ? error.message : String(error);
 
@@ -467,16 +468,40 @@ export class WebhookTriggerExecutor {
     }
   }
 
-  private isDuplicate(triggerId: string, dedupKey: string, windowMs: number): boolean {
+  /**
+   * Takes the delivery `dedupKey` for this request, or returns undefined when another one has
+   * it. The returned function gives it back, for a delivery that was not accepted: its sender
+   * tries again.
+   */
+  private claimDelivery(
+    triggerId: string,
+    dedupKey: string,
+    windowMs: number
+  ): (() => void) | undefined {
     const cacheKey = `${triggerId}\0${dedupKey}`;
     const existing = this.deduplicationCache.get(cacheKey);
 
-    if (existing && Date.now() - existing < windowMs) {
-      return true;
+    if (existing !== undefined && Date.now() - existing < windowMs) {
+      return undefined;
     }
 
-    this.deduplicationCache.set(cacheKey, Date.now());
-    return false;
+    const claimedAt = Date.now();
+    this.deduplicationCache.set(cacheKey, claimedAt);
+    this.startCleanup();
+    return () => {
+      if (this.deduplicationCache.get(cacheKey) === claimedAt) {
+        this.deduplicationCache.delete(cacheKey);
+      }
+    };
+  }
+
+  private startCleanup(): void {
+    if (this.cleanupInterval) return;
+    this.cleanupInterval = setInterval(
+      () => this.cleanupDeduplicationCache(),
+      this.cleanupIntervalMs
+    );
+    this.cleanupInterval.unref?.();
   }
 
   private cleanupDeduplicationCache(): void {

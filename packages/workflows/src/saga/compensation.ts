@@ -190,7 +190,7 @@ export class CompensationManager<S = WorkflowState> {
       const result: CompensationResult = {
         nodeId,
         success,
-        error: lastError,
+        error: success ? undefined : lastError,
         duration: Date.now() - stepStart,
         skipped: false,
       };

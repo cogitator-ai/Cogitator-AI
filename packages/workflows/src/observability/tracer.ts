@@ -66,11 +66,20 @@ function parseBaggage(header: string): Baggage {
     const key = pair.slice(0, idx).trim();
     const value = pair.slice(idx + 1).trim();
     if (key && value) {
-      baggage[key] = decodeURIComponent(value);
+      baggage[key] = decodeBaggageValue(value);
     }
   }
 
   return baggage;
+}
+
+/** A value another service encoded wrongly is kept as it came: it must not fail the request */
+function decodeBaggageValue(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 function formatBaggage(baggage: Baggage): string {
