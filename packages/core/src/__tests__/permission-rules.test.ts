@@ -604,6 +604,11 @@ describe('shell commands an allow rule cannot be fooled by', () => {
     ['ls a b', 'ls "a b"', 'ask'],
     ['ls "a b"', 'ls a\\ b', 'allow'],
     ['ls a\\ b', "ls 'a b'", 'allow'],
+    ['node "safe script.js"', 'node "safe script.js"', 'allow'],
+    ['node "safe script.js"', 'node "safe\tscript.js"', 'ask'],
+    ['node "safe script.js"', 'node "safe\nscript.js"', 'ask'],
+    ['node safe\\ script.js', "node 'safe\tscript.js'", 'ask'],
+    ['node "safe\tscript.js"', "node 'safe\tscript.js'", 'allow'],
     ['git commit -m "fix *"', 'git commit -m "fix a bug" --amend', 'allow'],
     ['git commit -m *', 'git commit -m "fix a bug"', 'allow'],
   ])(

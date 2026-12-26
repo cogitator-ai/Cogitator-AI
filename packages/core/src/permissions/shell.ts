@@ -1266,22 +1266,49 @@ export function matchesCommandPattern(command: string, pattern: string): boolean
   return wildcardMatch(command, spec);
 }
 
-/** Stands for a space inside a word, a character no command line can hold */
-const SEALED_SPACE = '\0';
-
 /**
- * A word of a command with its own spaces told apart from those between words. An allow rule
- * compares words read this way: `"docker x/evil"` is one program and not `docker` with an argument
+ * A word of a command with its own spaces told apart from those between words, and from each
+ * other: a space, a tab and a line break name different files. An allow rule compares words read
+ * this way: `"docker x/evil"` is one program and not `docker` with an argument. The mark is NUL,
+ * which no command line can hold
  */
 export function sealWord(word: string): string {
-  return word.replace(/\s/g, SEALED_SPACE);
+  return word.replace(/\s/g, (space) => `\0${space.charCodeAt(0).toString(16)}\0`);
+}
+
+/** Where the quote opened at `start` closes, -1 when it never does */
+function closingQuote(text: string, start: number): number {
+  const quote = text[start];
+  for (let i = start + 1; i < text.length; i++) {
+    if (quote === '"' && text[i] === '\\') i++;
+    else if (text[i] === quote) return i;
+  }
+  return -1;
 }
 
 /** A command pattern with its quoted and escaped spaces sealed, see {@link sealWord} */
 export function sealQuotedSpaces(pattern: string): string {
-  return pattern.replace(/\\\s|\\.|'[^']*'|"(?:\\.|[^"\\])*"/gs, (part) =>
-    /^\\\s$/.test(part) ? SEALED_SPACE : sealWord(part)
-  );
+  const unclosed = new Set<string>();
+  let sealed = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i];
+    if (char === '\\') {
+      const next = pattern[++i] ?? '';
+      sealed += /\s/.test(next) ? sealWord(next) : char + next;
+      continue;
+    }
+    if ((char === '"' || char === "'") && !unclosed.has(char)) {
+      const end = closingQuote(pattern, i);
+      if (end !== -1) {
+        sealed += sealWord(pattern.slice(i, end + 1));
+        i = end;
+        continue;
+      }
+      unclosed.add(char);
+    }
+    sealed += char;
+  }
+  return sealed;
 }
 
 /** Programs that change the files they name */

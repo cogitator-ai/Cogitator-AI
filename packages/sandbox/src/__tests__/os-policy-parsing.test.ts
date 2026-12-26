@@ -316,6 +316,8 @@ describe('excluded commands', () => {
     ["'docker x/evil' ps", 'docker *', false],
     ['make "-C /safe" all', 'make -C /safe *', false],
     ['make -C "/my safe" all', 'make -C "/my safe" *', true],
+    ['make -C "/my\tsafe" all', 'make -C "/my safe" *', false],
+    ['make -C "/my\nsafe" all', 'make -C "/my safe" *', false],
     ['git commit -m "fix a bug"', 'git commit -m *', true],
     ['git commit -m "fix a bug"', "git commit -m 'fix a bug'", true],
   ])('tells a space inside a word from one between words: %s by %s', (line, pattern, excluded) => {
