@@ -166,6 +166,24 @@ describe('preconditions', () => {
     expect(() => upTo(1e12, is('i', 1), 'exists')).toThrow(/long has 1000000000000 values/);
   });
 
+  it.each([
+    [1e20, 1e20],
+    [2 ** 53, 2 ** 53 + 4],
+    [-(2 ** 53) - 4, -(2 ** 53)],
+  ])(
+    'come to the end of a range of numbers too large to count one by one: %d to %d',
+    (min, max) => {
+      const over = (type: 'exists' | 'forall', condition: Precondition) =>
+        evaluatePrecondition(
+          { type, variable: 'i', domain: 'large', condition },
+          state({ large: { min, max } })
+        );
+      expect(over('forall', compare('i', 'gte', min))).toBe(true);
+      expect(over('exists', is('i', max))).toBe(true);
+      expect(over('exists', compare('i', 'gt', max))).toBe(false);
+    }
+  );
+
   it('do not leak the bound variable of a quantifier', () => {
     const inside: Precondition = {
       type: 'forall',
