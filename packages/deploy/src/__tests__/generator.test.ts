@@ -28,6 +28,8 @@ describe('ArtifactGenerator', () => {
       expect.arrayContaining([
         '.env',
         '.env.*',
+        '**/.env',
+        '**/.env.*',
         'node_modules',
         '.git',
         '.pnp.cjs',

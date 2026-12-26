@@ -29,12 +29,18 @@ export interface DeployLogsOptions {
 export interface DeployProvider {
   readonly name: string;
 
-  preflight(config: DeployConfig, projectDir: string): Promise<PreflightResult>;
+  /** `env` is where secrets come from. `Deployer` always passes it: `DeployOptions.env`, else the project's `.env` under the process environment */
+  preflight(
+    config: DeployConfig,
+    projectDir: string,
+    env?: NodeJS.ProcessEnv
+  ): Promise<PreflightResult>;
   generate(config: DeployConfig, projectDir: string): Promise<GeneratedArtifacts>;
   deploy(
     config: DeployConfig,
     artifacts: GeneratedArtifacts,
-    projectDir: string
+    projectDir: string,
+    env?: NodeJS.ProcessEnv
   ): Promise<DeployResult>;
   status(config: DeployConfig, projectDir: string): Promise<DeployStatus>;
   destroy(config: DeployConfig, projectDir: string): Promise<void>;

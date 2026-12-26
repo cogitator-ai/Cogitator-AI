@@ -29,7 +29,7 @@ import { resolveDeployEnv, sanitizeName } from './utils/env.js';
 import type { PlugAndPlay } from './templates/dockerfile.js';
 import { healthPath } from './templates/health.js';
 import { COMPOSE_OLLAMA_URL } from './templates/docker-compose.js';
-import { APP_DIR } from './volumes.js';
+import { APP_DIR, sharedVolumeName } from './volumes.js';
 
 const SERVER_PACKAGES: Record<string, DeployServer> = {
   '@cogitator-ai/express': 'express',
@@ -220,6 +220,7 @@ function readPackageJson(projectDir: string, warnings: string[]): PackageJson {
   if (!isRecord(raw)) return {};
 
   const pnpm = raw.pnpm;
+  const overrides = [raw.overrides, isRecord(pnpm) ? pnpm.overrides : undefined].filter(isRecord);
   const patched = {
     ...(isRecord(pnpm) && isStringRecord(pnpm.patchedDependencies) ? pnpm.patchedDependencies : {}),
     ...(isStringRecord(raw.patchedDependencies) ? raw.patchedDependencies : {}),
@@ -233,6 +234,11 @@ function readPackageJson(projectDir: string, warnings: string[]): PackageJson {
     scripts: isStringRecord(raw.scripts) ? raw.scripts : undefined,
     dependencies: isStringRecord(raw.dependencies) ? raw.dependencies : undefined,
     devDependencies: isStringRecord(raw.devDependencies) ? raw.devDependencies : undefined,
+    optionalDependencies: isStringRecord(raw.optionalDependencies)
+      ? raw.optionalDependencies
+      : undefined,
+    overrides: overrides.length > 0 ? Object.assign({}, ...overrides) : undefined,
+    resolutions: isRecord(raw.resolutions) ? raw.resolutions : undefined,
     patchedDependencies: Object.keys(patched).length > 0 ? patched : undefined,
   };
 }
@@ -616,7 +622,7 @@ export class ProjectAnalyzer {
         ...this.optionalProviderSecrets(model, defaultProvider, env),
         ...requiredEnvNames(projectDir),
         ...envFileKeys(join(projectDir, '.env.example')).filter((key) => isSet(env, key)),
-      ]);
+      ]).filter((name) => !this.isStackService(name, env, target, detectedServices));
 
     const ollama = this.ollamaWiring({
       model,
@@ -673,6 +679,15 @@ export class ProjectAnalyzer {
     }
 
     const volumes = configured.volumes ?? this.detectVolumes(fullConfig, warnings);
+    const shared = sharedVolumeName(volumes ?? []);
+    if (shared) {
+      checks.push({
+        name: 'Volume names',
+        passed: false,
+        message: `${shared.paths.join(' and ')} would share one volume named ${shared.name}`,
+        fix: 'Give each entry of deploy.volumes a name of its own, or the same name when they are meant to share one',
+      });
+    }
     if (volumes && target === 'fly') {
       if (volumes.length > 1) {
         checks.push({
@@ -964,6 +979,21 @@ export class ProjectAnalyzer {
       if (provider !== 'ollama') collect(settings);
     }
     return unique(names);
+  }
+
+  /**
+   * Whether `name` is the URL of a service the Compose stack runs, and `env` has none or one of
+   * this machine, which the container would look for inside itself
+   */
+  private isStackService(
+    name: string,
+    env: NodeJS.ProcessEnv,
+    target: DeployTarget,
+    services: DeployServicesConfig
+  ): boolean {
+    const runs =
+      (name === 'REDIS_URL' && services.redis) || (name === 'DATABASE_URL' && services.postgres);
+    return target === 'docker' && !!runs && (!isSet(env, name) || isLoopbackUrl(env[name] ?? ''));
   }
 
   /** Whether `value` is an Ollama URL beyond this machine. */

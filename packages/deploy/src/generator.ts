@@ -35,6 +35,8 @@ dist
 .gitignore
 .env
 .env.*
+**/.env
+**/.env.*
 *.md
 .cogitator
 `;

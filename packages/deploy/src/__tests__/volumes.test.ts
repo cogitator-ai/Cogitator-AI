@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { projectVolumePaths, volumeName } from '../volumes';
+import { projectVolumePaths, sharedVolumeName, volumeName } from '../volumes';
 import { trimEdges, trimTrailing } from '../utils/text';
 
 describe('volume names and paths', () => {
@@ -11,6 +11,21 @@ describe('volume names and paths', () => {
     [{ path: `./${'a'.repeat(29)}-b` }, 'a'.repeat(29)],
   ])('names %j as %s', (volume, expected) => {
     expect(volumeName(volume)).toBe(expected);
+  });
+
+  it('finds volumes that would share one by accident, not by a name they were given', () => {
+    expect(sharedVolumeName([{ path: 'my-data' }, { path: 'my_data' }])).toEqual({
+      name: 'my_data',
+      paths: ['my-data', 'my_data'],
+    });
+    expect(sharedVolumeName([{ path: 'a', name: 'x' }, { path: 'x' }])?.name).toBe('x');
+    expect(
+      sharedVolumeName([
+        { path: 'a', name: 'x' },
+        { path: 'b', name: 'x' },
+      ])
+    ).toBeUndefined();
+    expect(sharedVolumeName([{ path: 'a' }, { path: 'b' }])).toBeUndefined();
   });
 
   it('keeps project volume paths without their trailing slashes', () => {

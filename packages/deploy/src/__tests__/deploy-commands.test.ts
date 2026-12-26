@@ -104,6 +104,39 @@ describe.skipIf(process.platform === 'win32')('commands a deployment runs', () =
       expect(existsSync(join(dir, '.cogitator'))).toBe(false);
     });
 
+    it('takes the secrets from the environment it is given, not from the one it runs in', async () => {
+      project();
+      rmSync(join(dir, '.env'));
+      cli.install('flyctl');
+      const env = { OPENAI_API_KEY: SECRET };
+      expect(await new Deployer().deploy({ projectDir: dir, target: 'fly', env })).toMatchObject({
+        success: true,
+      });
+      expect(cli.recorded().map((call) => call.stdin)).toContain(`OPENAI_API_KEY=${SECRET}`);
+
+      cli.reset();
+      docker();
+      const plan = { projectDir: dir, target: 'docker' as const, noPush: true, env };
+      expect((await new Deployer().plan(plan)).preflight.passed).toBe(true);
+      const provider = new DockerProvider({ startupCheckMs: 0 });
+      await provider.deploy({ image: 'bot' }, artifacts, dir, env);
+      const up = cli.recorded().find((call) => call.args.includes('up'));
+      expect(up?.env).toMatchObject({ OPENAI_API_KEY: SECRET, PATH: cli.path });
+    });
+
+    it.each(['docker', 'fly'] as const)(
+      'takes nothing down on %s when the config that names it cannot be read',
+      async (target) => {
+        project();
+        deployedCompose();
+        docker();
+        cli.install('flyctl');
+        writeFileSync(join(dir, 'cogitator.yml'), 'deploy:\n  app: acme-prod\nllm: [\n');
+        await expect(new Deployer().destroy(target, {}, dir)).rejects.toThrow();
+        expect(cli.lines()).toEqual([]);
+      }
+    );
+
     it('drops the registry with noPush and keeps it without', async () => {
       project();
       docker();
@@ -349,6 +382,28 @@ describe.skipIf(process.platform === 'win32')('commands a deployment runs', () =
       await expect(provider.destroy({ app: 'acme-bot' }, dir)).rejects.toThrow(
         'Failed to destroy Fly app "acme-bot": not authorized'
       );
+    });
+
+    it('does not destroy an app name flyctl would take for a flag', async () => {
+      cli.install('flyctl');
+      await expect(new FlyProvider().destroy({ app: '--help' }, dir)).rejects.toThrow(
+        '"--help" is not a valid Fly app name'
+      );
+      expect(cli.lines()).toEqual([]);
+    });
+
+    it('creates a volume only when flyctl says there is none', async () => {
+      const deploy = async (output: string) => {
+        cli.reset();
+        cli.install('flyctl', [{ match: 'volumes list', output }]);
+        const config: DeployConfig = { kind: 'worker', app: 'bot', volumes: [{ path: 'data' }] };
+        const { success } = await new FlyProvider().deploy(config, artifacts, dir);
+        return [success, cli.lines().some((line) => line.startsWith('flyctl volumes create'))];
+      };
+      expect(await deploy('[]')).toEqual([true, true]);
+      expect(await deploy('null')).toEqual([true, true]);
+      expect(await deploy('[{"name":"data"}]')).toEqual([true, false]);
+      expect(await deploy('Warning: update\n[{"name":"data"}]')).toEqual([false, false]);
     });
 
     it('refuses to read the logs of an app name flyctl would take for a flag', () => {

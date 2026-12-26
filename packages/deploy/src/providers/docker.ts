@@ -8,8 +8,8 @@ import type {
 } from '@cogitator-ai/types';
 import type { DeployCommand, DeployLogsOptions, DeployProvider } from './base.js';
 import { run, isCommandAvailable } from '../utils/exec.js';
-import { resolveDeployEnv, sanitizeName } from '../utils/env.js';
-import { isRegistryAuthenticated } from '../utils/registry-auth.js';
+import { commandEnv, resolveDeployEnv, sanitizeName } from '../utils/env.js';
+import { isRegistryAuthenticated, registryHost } from '../utils/registry-auth.js';
 import { imageTag } from '../templates/docker-compose.js';
 import { ARTIFACTS_DIR } from '../generator.js';
 import { generateProjectArtifacts, secretChecks, writeArtifacts } from './artifacts.js';
@@ -51,6 +51,12 @@ function parseContainerState(output: string): ContainerState | undefined {
   };
 }
 
+/** `docker login` of `registry`: Docker Hub is the one it needs no name for. */
+function loginCommand(registry: string): string {
+  const host = registryHost(registry);
+  return host === 'docker.io' ? 'docker login' : `docker login ${host}`;
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export class DockerProvider implements DeployProvider {
@@ -72,7 +78,11 @@ export class DockerProvider implements DeployProvider {
     ];
   }
 
-  async preflight(config: DeployConfig, projectDir: string): Promise<PreflightResult> {
+  async preflight(
+    config: DeployConfig,
+    projectDir: string,
+    env: NodeJS.ProcessEnv = resolveDeployEnv(projectDir)
+  ): Promise<PreflightResult> {
     const checks: PreflightCheck[] = [];
 
     const dockerAvailable = isCommandAvailable('docker');
@@ -129,11 +139,11 @@ export class DockerProvider implements DeployProvider {
         message: authenticated
           ? `Authenticated with ${config.registry}`
           : `Not authenticated with ${config.registry}`,
-        fix: authenticated ? undefined : `Run: docker login ${config.registry.split('/')[0]}`,
+        fix: authenticated ? undefined : `Run: ${loginCommand(config.registry)}`,
       });
     }
 
-    checks.push(...secretChecks(config.secrets ?? [], resolveDeployEnv(projectDir)));
+    checks.push(...secretChecks(config.secrets ?? [], env));
 
     return {
       checks,
@@ -148,10 +158,11 @@ export class DockerProvider implements DeployProvider {
   async deploy(
     config: DeployConfig,
     artifacts: GeneratedArtifacts,
-    projectDir: string
+    projectDir: string,
+    givenEnv?: NodeJS.ProcessEnv
   ): Promise<DeployResult> {
     const outputDir = writeArtifacts(projectDir, artifacts);
-    const env = resolveDeployEnv(projectDir);
+    const env = commandEnv(projectDir, givenEnv);
     const tag = imageTag(config);
 
     const buildResult = run(

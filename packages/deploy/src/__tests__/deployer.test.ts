@@ -75,11 +75,17 @@ describe('Deployer.deploy', () => {
       destroy: async () => {},
     });
 
-    const result = await deployer.deploy({ projectDir: dir, target: 'custom' });
+    const env = { API_KEY: 'k' };
+    const result = await deployer.deploy({ projectDir: dir, target: 'custom', env });
 
     expect(result).toEqual({ success: true, url: 'custom://deployed' });
     expect(generate).toHaveBeenCalledWith(expect.objectContaining({ port: 3000 }), dir);
-    expect(deploy).toHaveBeenCalledWith(expect.objectContaining({ port: 3000 }), artifacts, dir);
+    expect(deploy).toHaveBeenCalledWith(
+      expect.objectContaining({ port: 3000 }),
+      artifacts,
+      dir,
+      env
+    );
   });
 
   it("probes the health path the project's cogitator.yml configures", async () => {

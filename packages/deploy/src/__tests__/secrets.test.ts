@@ -109,6 +109,18 @@ describe('secrets a deployment needs', () => {
       expect(analyze({ SEARCH_API_KEY: 's' }).secrets).toEqual(['SEARCH_API_KEY']);
     });
 
+    it('leaves the URL of a service of the stack to the stack, unless it points elsewhere', () => {
+      write('cogitator.yml', 'memory:\n  adapter: redis\n');
+      write('.env.example', 'REDIS_URL=redis://localhost:6379\n');
+      write('src/index.ts', "requireEnv('REDIS_URL')");
+      expect(analyze({ REDIS_URL: 'redis://localhost:6379' }).secrets).toEqual([]);
+      expect(analyze({ REDIS_URL: 'redis://127.0.0.1:6379/1' }).secrets).toEqual([]);
+      expect(analyze().secrets).toEqual([]);
+      expect(analyze({ REDIS_URL: 'redis://cache.acme.dev' }).secrets).toEqual(['REDIS_URL']);
+      const fly = analyzer.analyze(dir, { target: 'fly' }, { env: {} });
+      expect(fly.secrets).toEqual(['REDIS_URL']);
+    });
+
     it('fails preflight when nothing was detected but the project .env holds variables', () => {
       write('.env', 'ANTHROPIC_API_KEY=sk-ant\nTELEGRAM_BOT_TOKEN=123\n');
       const check = emptySecretsCheck(analyze());

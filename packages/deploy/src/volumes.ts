@@ -14,6 +14,22 @@ export function volumeName(volume: DeployVolume): string {
   return trimTrailing(words.slice(0, 30), '_') || 'data';
 }
 
+/** The first volumes whose paths end up with one name nobody gave them, undefined when there are none. */
+export function sharedVolumeName(
+  volumes: readonly DeployVolume[]
+): { name: string; paths: string[] } | undefined {
+  const seen = new Map<string, DeployVolume>();
+  for (const volume of volumes) {
+    const name = volumeName(volume);
+    const other = seen.get(name);
+    if (other && (other.name !== volume.name || volume.name === undefined)) {
+      return { name, paths: [other.path, volume.path] };
+    }
+    seen.set(name, volume);
+  }
+  return undefined;
+}
+
 /** Where `volume` is mounted in the container. */
 export function volumeMountPath(volume: DeployVolume): string {
   return posix.isAbsolute(volume.path) ? volume.path : posix.join(APP_DIR, volume.path);

@@ -131,6 +131,15 @@ describe('DockerProvider', () => {
       })
     );
   });
+
+  it.each([
+    ['https://ghcr.io/acme', 'Run: docker login ghcr.io'],
+    ['localhost:5000/acme', 'Run: docker login localhost:5000'],
+    ['acme', 'Run: docker login'],
+  ])('names the host to log in to for %s', async (registry, fix) => {
+    const { checks } = await provider.preflight({ target: 'docker', registry }, process.cwd());
+    expect(checks.find((check) => check.name === 'Registry authentication')?.fix).toBe(fix);
+  });
 });
 
 describe('DockerProvider without a deployment', () => {

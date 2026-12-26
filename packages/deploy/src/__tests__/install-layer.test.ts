@@ -65,6 +65,18 @@ describe('install layer of the generated Dockerfile', () => {
     expect(beforeInstall).toMatch(/COPY fixes \.\/fixes/);
   });
 
+  it.each([
+    { optionalDependencies: { a: 'file:vendor/a.tgz' } },
+    { overrides: { b: { a: 'file:vendor/a.tgz' } } },
+    { resolutions: { a: 'link:vendor/a' } },
+    { pnpm: { overrides: { a: 'file:vendor/a.tgz' } } },
+  ])('copies the local packages of %j before the install', (fields) => {
+    write('package.json', JSON.stringify({ name: 'bot', ...SERVER_DEPS, ...fields }));
+    write('package-lock.json', '{}');
+    write('vendor/a.tgz', '');
+    expect(linesBefore(dockerfileOf(dir), /npm ci/)).toContain('COPY vendor ./vendor');
+  });
+
   it('copies only files that exist, so the build never fails on a missing optional file', () => {
     write('package.json', JSON.stringify({ name: 'bot', ...SERVER_DEPS }));
     write('package-lock.json', '{}');

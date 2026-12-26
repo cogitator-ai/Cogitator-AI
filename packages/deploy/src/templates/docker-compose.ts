@@ -1,6 +1,7 @@
 import type { DeployConfig } from '@cogitator-ai/types';
 import { volumeMountPath, volumeName } from '../volumes.js';
 import { servesHttp } from './health.js';
+import { isEnvName } from '../utils/env.js';
 import { trimTrailing } from '../utils/text.js';
 
 export const COMPOSE_DATABASE_URL = 'postgresql://cogitator:cogitator@postgres:5432/cogitator';
@@ -19,6 +20,11 @@ const OLLAMA_PULL_SCRIPT =
 
 function yamlString(value: string): string {
   return JSON.stringify(value);
+}
+
+/** A mapping key, quoted unless it is a plain variable name. */
+function yamlKey(key: string): string {
+  return isEnvName(key) ? key : yamlString(key);
 }
 
 /** `value` with `$` doubled, so docker compose keeps it instead of interpolating a variable. */
@@ -86,7 +92,7 @@ function ollamaServices(config: DeployConfig, models: readonly string[]): string
 export function imageTag(config: DeployConfig): string {
   const image = config.image ?? 'cogitator-app';
   return config.registry
-    ? `${trimTrailing(config.registry, '/')}/${image}:latest`
+    ? `${trimTrailing(config.registry.replace(/^https?:\/\//, ''), '/')}/${image}:latest`
     : `${image}:latest`;
 }
 
@@ -143,7 +149,9 @@ export function generateDockerCompose(config: DeployConfig): string {
     lines.push('      - "host.docker.internal:host-gateway"');
   }
   lines.push('    environment:');
-  for (const [key, value] of environment) lines.push(`      ${key}: ${value}`);
+  for (const [key, value] of environment) {
+    lines.push(`      ${yamlKey(key)}: ${value}`);
+  }
   if (appVolumes.length > 0) {
     lines.push('    volumes:');
     lines.push(...appVolumes);
