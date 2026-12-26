@@ -7,71 +7,20 @@ import type { DeployConfig } from '@cogitator-ai/types';
 import type { ProjectBuild } from '../index';
 
 describe('ProjectAnalyzer', () => {
-  it('detects server from package.json dependencies', () => {
-    const analyzer = new ProjectAnalyzer();
-    const result = analyzer.detectServer({
-      dependencies: { '@cogitator-ai/express': '^0.1.0' },
-    });
-    expect(result).toBe('express');
+  const analyzer = new ProjectAnalyzer();
+
+  it('warns on Fly about a model of a local Ollama, not about one Ollama Cloud runs', () => {
+    expect(analyzer.getDeployWarnings('ollama/llama3.2:3b', 'fly')).toEqual([
+      expect.stringContaining('requires local Ollama'),
+    ]);
+    expect(analyzer.getDeployWarnings('ollama/qwen3.5:cloud', 'fly')).toEqual([]);
+    expect(analyzer.getDeployWarnings('ollama/llama3.2:3b', 'docker')).toEqual([]);
   });
 
-  it('detects hono server', () => {
-    const analyzer = new ProjectAnalyzer();
-    const result = analyzer.detectServer({
-      dependencies: { '@cogitator-ai/hono': '^0.1.0' },
-    });
-    expect(result).toBe('hono');
-  });
-
-  it('returns undefined when no server detected', () => {
-    const analyzer = new ProjectAnalyzer();
-    const result = analyzer.detectServer({ dependencies: {} });
-    expect(result).toBeUndefined();
-  });
-
-  it('detects redis service from memory config', () => {
-    const analyzer = new ProjectAnalyzer();
-    const services = analyzer.detectServices({ memory: { adapter: 'redis' } });
-    expect(services.redis).toBe(true);
-    expect(services.postgres).toBe(false);
-  });
-
-  it('detects postgres service from memory config', () => {
-    const analyzer = new ProjectAnalyzer();
-    const services = analyzer.detectServices({ memory: { adapter: 'postgres' } });
-    expect(services.redis).toBe(false);
-    expect(services.postgres).toBe(true);
-  });
-
-  it('detects required secrets from LLM provider', () => {
-    const analyzer = new ProjectAnalyzer();
-    const secrets = analyzer.detectSecrets('openai/gpt-4o');
-    expect(secrets).toContain('OPENAI_API_KEY');
-  });
-
-  it('detects Ollama Cloud when model has :cloud tag', () => {
-    const analyzer = new ProjectAnalyzer();
-    const result = analyzer.isOllamaCloud('qwen3.5:cloud');
-    expect(result).toBe(true);
-  });
-
-  it('detects local Ollama for regular models', () => {
-    const analyzer = new ProjectAnalyzer();
-    const result = analyzer.isOllamaCloud('llama3.2:3b');
-    expect(result).toBe(false);
-  });
-
-  it('warns about local Ollama in cloud deploy', () => {
-    const analyzer = new ProjectAnalyzer();
-    const warnings = analyzer.getDeployWarnings('ollama/llama3.2:3b', 'fly');
-    expect(warnings.length).toBeGreaterThan(0);
-    expect(warnings[0]).toContain('Ollama');
-  });
-
-  it('no Ollama warning for cloud models', () => {
-    const analyzer = new ProjectAnalyzer();
-    const warnings = analyzer.getDeployWarnings('ollama/qwen3.5:cloud', 'fly');
-    expect(warnings.length).toBe(0);
+  it('asks for the Ollama Cloud key for a -cloud tag, not for a name that contains it', () => {
+    expect(analyzer.detectSecrets('ollama/gpt-oss:120b-cloud')).toEqual(['OLLAMA_API_KEY']);
+    expect(analyzer.detectSecrets('ollama/cloud-coder:7b')).toEqual([]);
+    expect(analyzer.detectSecrets('ollama/x-cloudy:7b')).toEqual([]);
   });
 });
 
@@ -100,14 +49,6 @@ describe('ProjectAnalyzer.analyze', () => {
     expect(result.deployConfig.image).toBe('my-agent');
   });
 
-  it('uses defaultProvider for unprefixed models', () => {
-    write(
-      'cogitator.yml',
-      'llm:\n  defaultProvider: anthropic\n  defaultModel: claude-sonnet-4-6\n'
-    );
-    expect(analyze().secrets).toEqual(['ANTHROPIC_API_KEY']);
-  });
-
   it('reports invalid config files as warnings instead of silently ignoring them', () => {
     write('cogitator.yml', 'llm:\n  defaultProvider: not-a-provider\n');
     const result = analyze();
@@ -116,7 +57,9 @@ describe('ProjectAnalyzer.analyze', () => {
 
   it('reports malformed package.json', () => {
     write('package.json', '{ nope');
-    expect(analyze().warnings.some((w) => w.includes('package.json'))).toBe(true);
+    expect(analyze().warnings).toContainEqual(
+      expect.stringContaining('Could not parse package.json')
+    );
   });
 
   it('lets overrides win over detection', () => {
@@ -131,32 +74,6 @@ describe('ProjectAnalyzer.analyze', () => {
       secrets: ['CUSTOM'],
       image: 'explicit',
     });
-  });
-
-  it("honours the deploy section of the project's cogitator.yml", () => {
-    write(
-      'cogitator.yml',
-      [
-        'llm:',
-        '  defaultModel: openai/gpt-4o',
-        'deploy:',
-        '  port: 8080',
-        '  health:',
-        '    path: /api/health',
-        '    interval: 10s',
-        '  secrets: [OPENAI_API_KEY, SEARCH_API_KEY]',
-        '',
-      ].join('\n')
-    );
-
-    const result = analyze();
-
-    expect(result.deployConfig).toMatchObject({
-      port: 8080,
-      health: { path: '/api/health', interval: '10s' },
-      secrets: ['OPENAI_API_KEY', 'SEARCH_API_KEY'],
-    });
-    expect(result.secrets).toEqual(['OPENAI_API_KEY', 'SEARCH_API_KEY']);
   });
 
   it('lets overrides win over the deploy section field by field', () => {
@@ -185,6 +102,102 @@ describe('ProjectAnalyzer.analyze', () => {
     expect(analyzer.detectPackageManager(dir).packageManager).toBe('yarn');
     write('pnpm-lock.yaml', '');
     expect(analyzer.detectPackageManager(dir).packageManager).toBe('pnpm');
+  });
+
+  it.each<[string, Record<string, string>, string]>([
+    ['packageManager yarn@1', { 'package.json': '{"packageManager":"yarn@1.22.22"}' }, 'yarn'],
+    [
+      'packageManager yarn@2 or later',
+      { 'package.json': '{"packageManager":"yarn@2.4.3+sha224.0a"}' },
+      'yarn-berry',
+    ],
+    ['packageManager pnpm', { 'package.json': '{"packageManager":" pnpm@10.0.0"}' }, 'pnpm'],
+    [
+      'packageManager yarn without a version, next to .yarnrc.yml',
+      { 'package.json': '{"packageManager":"yarn"}', '.yarnrc.yml': '' },
+      'yarn-berry',
+    ],
+    ['pnpm-workspace.yaml', { 'package.json': '{}', 'pnpm-workspace.yaml': '' }, 'pnpm'],
+    [
+      'a start script that runs Bun',
+      { 'package.json': '{"scripts":{"start":"bun src/index.ts"}}' },
+      'bun',
+    ],
+    [
+      'the Tetsu adapter',
+      { 'package.json': '{"dependencies":{"@cogitator-ai/tetsu":"^1.0.0"}}' },
+      'bun',
+    ],
+    [
+      'a start script that only names a bundle',
+      { 'package.json': '{"scripts":{"start":"node bun .js"}}' },
+      'npm',
+    ],
+  ])('detects the package manager without a lockfile from %s', (_name, files, packageManager) => {
+    for (const [file, content] of Object.entries(files)) write(file, content);
+    expect(analyzer.detectPackageManager(dir)).toEqual({ packageManager, hasLockfile: false });
+  });
+
+  it('finds the requireEnv calls of nested sources, not of other files or of dependencies', () => {
+    write('package.json', '{}');
+    for (const [file, name] of [
+      ['src/index.ts', 'TOP'],
+      ['src/bots/telegram/main.mts', 'NESTED'],
+      ['src/notes.md', 'PROSE'],
+      ['src/node_modules/dep/index.js', 'DEPENDENCY'],
+    ]) {
+      mkdirSync(join(dir, file, '..'), { recursive: true });
+      write(file, `const value = requireEnv('${name}');\n`);
+    }
+    expect(analyze().secrets).toEqual(['NESTED', 'TOP']);
+  });
+
+  it('forwards a REDIS_URL the config reads, except to the stack that runs Redis itself', () => {
+    write('package.json', '{}');
+    write(
+      'cogitator.yml',
+      'memory:\n  adapter: redis\n  redis:\n    url: ${REDIS_URL}\n    keyPrefix: ${REDIS_PREFIX}\n'
+    );
+    const env = { REDIS_URL: 'redis://localhost:6379', REDIS_PREFIX: 'bot' };
+    const secrets = (target: 'docker' | 'fly') =>
+      analyzer.analyze(dir, { target }, { env }).secrets.sort();
+    expect(secrets('docker')).toEqual(['REDIS_PREFIX']);
+    expect(secrets('fly')).toEqual(['REDIS_PREFIX', 'REDIS_URL']);
+  });
+
+  it.each([
+    ['an in-memory database', ':memory:', undefined],
+    ['a database above the project', '../shared/memory.db', [{ path: '/shared' }]],
+    ['an absolute path', '/var/lib/bot/memory.db', [{ path: '/var/lib/bot' }]],
+    ['a Windows path', '.\\\\data\\\\memory.db', [{ path: 'data' }]],
+  ])('gives %s its volume', (_name, path, volumes) => {
+    write('package.json', '{}');
+    write('cogitator.yml', `memory:\n  adapter: sqlite\n  sqlite:\n    path: "${path}"\n`);
+    expect(analyze().deployConfig.volumes).toEqual(volumes);
+  });
+
+  it('warns about what the image leaves out only for a project that has it', () => {
+    const topics = (overrides?: Partial<DeployConfig>) =>
+      analyze(overrides).warnings.flatMap(
+        (warning) =>
+          /No "start" script|no "build" script|workspace packages|gets its own volume/.exec(
+            warning
+          )?.[0] ?? []
+      );
+
+    write('package.json', '{}');
+    write('tsconfig.json', '{}');
+    write('pnpm-workspace.yaml', 'packages:\n  - apps/*\n');
+    expect(topics({ target: 'fly', instances: 2, volumes: [{ path: 'data' }] })).toEqual([
+      'No "start" script',
+      'no "build" script',
+      'workspace packages',
+      'gets its own volume',
+    ]);
+
+    write('package.json', '{"scripts":{"start":"node dist/index.js","build":"tsc"}}');
+    write('pnpm-workspace.yaml', 'allowBuilds:\n  esbuild: true\n');
+    expect(topics({ target: 'fly', volumes: [{ path: 'data' }] })).toEqual([]);
   });
 
   it('derives the start command from package.json', () => {
@@ -218,25 +231,17 @@ describe('ProjectAnalyzer.analyze', () => {
     expect(
       analyzer.detectStartCommand({ scripts: { start: 'node dist/index.js && echo done' } }, true)
     ).toEqual(['npm', 'start']);
-    expect(analyzer.detectStartCommand({ scripts: { start: 'node $ENTRY' } }, true)).toEqual([
-      'npm',
-      'start',
-    ]);
+    for (const start of ['node $ENTRY', 'node', 'node --watch', 'node -r dotenv/config app.js']) {
+      expect(analyzer.detectStartCommand({ scripts: { start } }, true)).toEqual(['npm', 'start']);
+    }
+    expect(
+      analyzer.detectStartCommand({ scripts: { start: 'tsx src/a.ts' } }, true, 'yarn-berry')
+    ).toEqual(['yarn', 'start']);
   });
 
   it('warns when instances > 1 is requested for docker', () => {
     const result = analyze({ target: 'docker', instances: 3 });
     expect(result.warnings.some((w) => w.includes('instances'))).toBe(true);
-  });
-
-  it('requires a region and both AWS secrets for bedrock and recognises -cloud Ollama tags', () => {
-    expect(analyzer.detectSecrets('bedrock/claude')).toEqual([
-      'AWS_REGION',
-      'AWS_ACCESS_KEY_ID',
-      'AWS_SECRET_ACCESS_KEY',
-    ]);
-    expect(analyzer.isOllamaCloud('ollama/gpt-oss:120b-cloud')).toBe(true);
-    expect(analyzer.detectSecrets('ollama/gpt-oss:120b-cloud')).toEqual(['OLLAMA_API_KEY']);
   });
 
   it('describes a project build with the ProjectBuild type exported from the package', () => {

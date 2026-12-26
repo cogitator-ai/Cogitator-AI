@@ -33,6 +33,10 @@ describe('calc plugin', () => {
     ['10 % 4', 2],
     ['.5 + 2.', 2.5],
     ['7 / 2', 3.5],
+    ['10 - 4 - 3', 3],
+    ['2 - -3', 5],
+    ['+4 / 2 * 3', 6],
+    ['((1))', 1],
   ])('evaluates %s', (expression, expected) => {
     expect(calc({ expression }).result).toBe(expected);
   });
@@ -53,6 +57,9 @@ describe('calc plugin', () => {
     expect(calc({ expression: '1.2.3' }).error).toBeDefined();
     expect(calc({ expression: '2 3' }).error).toContain('Unexpected token');
     expect(calc({ expression: '2 +' }).error).toContain('Unexpected end');
+    for (const expression of ['(1', '1)', '()', '.', '', '1 % 0']) {
+      expect(calc({ expression }).error, expression).toBeTruthy();
+    }
     expect(calc({ expression: '2^3' }).error).toContain('Invalid characters');
     expect(calc({ expression: '9'.repeat(400) + '*10' }).error).toContain('finite');
   });
@@ -69,6 +76,7 @@ describe('json plugin', () => {
       'key.with.dots': 1,
     },
     total: 0,
+    "a'b": 'quoted',
   });
 
   it('returns the parsed document without a query', () => {
@@ -79,6 +87,8 @@ describe('json plugin', () => {
     ['$.store.books[1].title', 'B'],
     ['store.books[-1].price', 30],
     ["$['store']['key.with.dots']", 1],
+    ['$[ "store" ]["key.with.dots"]', 1],
+    ["$['a\\'b']", 'quoted'],
     ['$.total', 0],
   ])('resolves single-value path %s', (query, expected) => {
     expect(json({ json: doc, query }).result).toEqual(expected);
@@ -90,14 +100,40 @@ describe('json plugin', () => {
     ['$.store.books[0:2].price', [10, 20]],
     ['$.store.books[::-1].title', ['C', 'B', 'A']],
     ['$.store.books.*.title', ['A', 'B', 'C']],
+    ["$..['title']", ['A', 'B', 'C']],
+    ['$..books[0].title', ['A']],
+    ['$.store.books[-2:].title', ['B', 'C']],
+    ['$.store.books[:-2].title', ['A']],
+    ['$.store.books[1:99].title', ['B', 'C']],
+    ['$.store.books[::2].title', ['A', 'C']],
+    ['$.store.books[1::-1].title', ['B', 'A']],
+    ['$.store.books[9:0:-1].title', ['C', 'B']],
+    ['$.store.books[-9:1].title', ['A']],
+    ['$.store.books[9:-9:-1].title', ['C', 'B', 'A']],
+    ['$.store.books[0].*', ['A', 10, ['x']]],
+    ['$.store.books[0:1]..*', ['A', 10, ['x'], 'x']],
+    ['$.store.books[0:1]..[*]', ['A', 10, ['x'], 'x']],
+    ['$..books[0]..[0]', ['x']],
   ])('resolves multi-value path %s', (query, expected) => {
     expect(json({ json: doc, query })).toEqual({ result: expected, type: 'array', found: true });
   });
 
-  it('reports missing paths explicitly', () => {
-    expect(json({ json: doc, query: '$.store.missing' })).toEqual({
+  it.each(['$.store.missing', '$.store.books[3]', '$.store.books[-4]', '$.store[0]', '$.toString'])(
+    'reports %s as missing',
+    (query) => {
+      expect(json({ json: doc, query })).toEqual({ result: null, type: 'undefined', found: false });
+    }
+  );
+
+  it('tells a null value from a missing one, and an empty search from an error', () => {
+    expect(json({ json: '{"a":null}', query: '$.a' })).toEqual({
       result: null,
-      type: 'undefined',
+      type: 'null',
+      found: true,
+    });
+    expect(json({ json: doc, query: '$..missing' })).toEqual({
+      result: [],
+      type: 'array',
       found: false,
     });
   });
@@ -106,7 +142,21 @@ describe('json plugin', () => {
     expect(json({ json: doc, query: '$.store.books[?(@.price>10)]' }).error).toContain(
       'Unsupported'
     );
+    for (const query of [
+      '$.',
+      '$..',
+      '$[',
+      "$['a",
+      "$['a'",
+      "$['a','b']",
+      '$[0:1:0]',
+      '$x',
+      '$.a]b[',
+    ]) {
+      expect(json({ json: doc, query }).error, query).toBeTruthy();
+    }
     expect(json({ json: '{bad', query: '$' }).type).toBe('error');
+    expect(json({ json: { a: 1 } }).error).toContain('must be a string');
   });
 });
 
@@ -154,6 +204,46 @@ describe('csv plugin', () => {
     expect(out.result).toBe('c1,c2,c3,c4,c5\n"a,b","say ""x""",,3,"{""k"":1}"\n"line\nbreak",true');
   });
 
+  it('counts rows and columns and skips blank lines', () => {
+    expect(csv({ data: 'a,b\r\r\n1,2\n\n3,4\n', operation: 'parse', headers: true })).toEqual({
+      result: [
+        ['1', '2'],
+        ['3', '4'],
+      ],
+      headers: ['a', 'b'],
+      rowCount: 2,
+      columnCount: 2,
+    });
+    expect(csv({ data: '', operation: 'parse', headers: true })).toMatchObject({
+      result: [],
+      rowCount: 0,
+      columnCount: 0,
+    });
+  });
+
+  it('reads back what it wrote with another delimiter and quote', () => {
+    const rows = [
+      ['a;b', "it's", 'line\r\nbreak', '', 'plain,comma'],
+      ['', '', '', '', 'x'],
+    ];
+    const dialect = { delimiter: ';', quote: "'" };
+    const written = csv({ data: rows, operation: 'stringify', ...dialect }).result;
+    expect(written).toBe("'a;b';'it''s';'line\r\nbreak';;plain,comma\n;;;;x");
+    expect(csv({ data: written, operation: 'parse', ...dialect }).result).toEqual(rows);
+  });
+
+  it.each([
+    [{ operation: 'parse', data: 'a', delimiter: ';;' }, 'single character'],
+    [{ operation: 'parse', data: 'a', quote: '' }, 'single character'],
+    [{ operation: 'parse', data: 'a', delimiter: '\n' }, 'line breaks'],
+    [{ operation: 'parse', data: 'a', quote: '\r' }, 'line breaks'],
+    [{ operation: 'stringify', data: ['a'] }, 'array of rows'],
+    [{ operation: 'stringify', data: [], headers: true }, 'column names'],
+    [{ operation: 'sort', data: 'a' }, 'Unknown operation'],
+  ])('refuses %j', (input, message) => {
+    expect(csv(input).error).toContain(message);
+  });
+
   it('validates data shape per operation', () => {
     expect(csv({ data: [['x']], operation: 'parse' }).error).toContain('CSV string');
     expect(csv({ data: 'x', operation: 'stringify' }).error).toContain('array of rows');
@@ -188,6 +278,56 @@ describe('xml plugin', () => {
   it('keeps literal ampersands that are not entities', () => {
     const out = xml({ xml: '<a>AT&T rocks; ok</a>', query: '/a/text()' });
     expect(out.result).toBe('AT&T rocks; ok');
+  });
+
+  it('decodes entities in text and attributes, and leaves those it does not know', () => {
+    const attribute = (value: string) => xml({ xml: `<a x="${value}"/>`, query: '/a/@x' }).result;
+    expect(attribute('&lt;&gt;&amp;&quot;&apos;&#65;&#x42;')).toBe('<>&"\'AB');
+    expect(attribute('&custom; & &;')).toBe('&custom; & &;');
+    expect(attribute('&amp;lt;')).toBe('&lt;');
+    for (const reference of ['&#0;', '&#xD800;', '&#x110000;']) {
+      expect(xml({ xml: `<a>${reference}</a>` }).error).toContain('Invalid character reference');
+    }
+  });
+
+  it('keeps CDATA as text, markup and entities untouched', () => {
+    const out = xml({ xml: '<a>1 <![CDATA[<b>&amp;</b>]]></a>', query: '/a/text()' });
+    expect(out.result).toBe('1<b>&amp;</b>');
+  });
+
+  it('never expands an entity a document declares', () => {
+    const bomb = '<!DOCTYPE a [<!ENTITY x "xxxx"><!ENTITY y "&x;&x;">]><a>&y;</a>';
+    expect(xml({ xml: bomb, query: '/a/text()' }).result).toBe('&y;');
+  });
+
+  it('reads attributes in either quote, without a value, and all with @*', () => {
+    const doc = `<a one = 'say "x"' flag two="2"/>`;
+    expect(xml({ xml: doc, query: '/a/@*' }).result).toEqual(['say "x"', 'true', '2']);
+    expect(xml({ xml: doc, query: '/a/@toString' })).toEqual({ result: null, type: 'empty' });
+  });
+
+  it('refuses queries it cannot read', () => {
+    expect(xml({ xml: doc, query: '/lib/shelf[0]' }).error).toContain('1-based');
+    expect(xml({ xml: doc, query: '/lib/shelf[last()]' }).error).toContain('Invalid query');
+    expect(xml({ xml: doc, query: '  ' }).error).toContain('Empty query');
+  });
+
+  it.each([
+    ['', 'Empty document'],
+    ['<!-- only -->', 'Empty document'],
+    ['<!-- open', 'Unclosed comment'],
+    ['<a><![CDATA[open</a>', 'Unclosed CDATA'],
+    ['<?pi <a/>', 'Unclosed processing instruction'],
+    ['<!DOCTYPE a', 'Unclosed declaration'],
+    ['</a>', 'Unexpected closing tag'],
+    ['<>', 'Expected element name'],
+    ['<a x=1/>', 'Expected quote'],
+    ['<a "x"/>', 'Invalid attribute name'],
+    ['<a / >', 'Expected >'],
+    ['<a></a x>', 'Expected >'],
+    ['text<a/>', 'outside the root'],
+  ])('refuses %j', (document, message) => {
+    expect(xml({ xml: document }).error).toContain(message);
   });
 
   it('rejects malformed documents', () => {

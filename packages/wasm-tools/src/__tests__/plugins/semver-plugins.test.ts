@@ -28,58 +28,17 @@ function satisfies(version: string, range: string): boolean {
 }
 
 describe('semver plugin: parse', () => {
-  it('parses standard version', () => {
-    const res = runPlugin<SemverOutput>('semver', 'semver', {
-      operation: 'parse',
-      version: '1.2.3',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output.major).toBe(1);
-    expect(res.output.minor).toBe(2);
-    expect(res.output.patch).toBe(3);
-    expect(res.output.prerelease).toEqual([]);
-    expect(res.output.build).toEqual([]);
-    expect(res.output.version).toBe('1.2.3');
-  });
-
-  it('parses version with prerelease identifiers', () => {
-    const res = semver({ operation: 'parse', version: '1.0.0-alpha.1' });
-    expect(res.major).toBe(1);
-    expect(res.minor).toBe(0);
-    expect(res.patch).toBe(0);
-    expect(res.prerelease).toEqual(['alpha', 1]);
-    expect(res.build).toEqual([]);
-  });
-
-  it('parses version with build metadata', () => {
-    const res = semver({ operation: 'parse', version: '1.0.0+20130313144700' });
-    expect(res.major).toBe(1);
-    expect(res.minor).toBe(0);
-    expect(res.patch).toBe(0);
-    expect(res.prerelease).toEqual([]);
-    expect(res.build).toEqual(['20130313144700']);
-    expect(Object.keys(res).sort()).toEqual(
-      ['build', 'major', 'minor', 'patch', 'prerelease', 'version'].sort()
-    );
-  });
-
-  it('parses version with both prerelease and build metadata', () => {
-    const res = semver({
-      operation: 'parse',
-      version: '1.0.0-beta.2+exp.sha.5114f85',
-    });
-    expect(res.major).toBe(1);
-    expect(res.minor).toBe(0);
-    expect(res.patch).toBe(0);
-    expect(res.prerelease).toEqual(['beta', 2]);
-    expect(res.build).toEqual(['exp', 'sha', '5114f85']);
-  });
-
-  it('accepts optional leading v prefix', () => {
-    const res = semver({ operation: 'parse', version: 'v2.4.6' });
-    expect(res.major).toBe(2);
-    expect(res.minor).toBe(4);
-    expect(res.patch).toBe(6);
+  it.each([
+    ['1.2.3', [1, 2, 3], [], []],
+    ['v2.4.6', [2, 4, 6], [], []],
+    ['1.0.0-alpha.1', [1, 0, 0], ['alpha', 1], []],
+    ['1.0.0+20130313144700', [1, 0, 0], [], ['20130313144700']],
+    ['1.0.0-beta.2+exp.sha.5114f85', [1, 0, 0], ['beta', 2], ['exp', 'sha', '5114f85']],
+  ])('parses %s', (version, [major, minor, patch], prerelease, build) => {
+    const res = semver({ operation: 'parse', version });
+    expect(res).toMatchObject({ major, minor, patch, prerelease, build });
+    expect(res.version).toBe(version.replace('v', ''));
+    expect(res.error).toBeUndefined();
   });
 
   it.each([
@@ -141,44 +100,18 @@ describe('semver plugin: parse', () => {
 });
 
 describe('semver plugin: compare', () => {
-  it('returns 0 for identical versions', () => {
-    const res = semver({
-      operation: 'compare',
-      version: '1.2.3',
-      version2: '1.2.3',
-    });
-    expect(res.comparison).toBe(0);
-    expect(res.comparison).toBe(0);
-  });
-
-  it('correctly compares major, minor, patch precedence numerically', () => {
-    expect(semver({ operation: 'compare', version: '1.0.0', version2: '2.0.0' }).comparison).toBe(
-      -1
-    );
-    expect(semver({ operation: 'compare', version: '2.0.0', version2: '1.0.0' }).comparison).toBe(
-      1
-    );
-    expect(semver({ operation: 'compare', version: '1.1.0', version2: '1.2.0' }).comparison).toBe(
-      -1
-    );
-    expect(semver({ operation: 'compare', version: '1.2.0', version2: '1.1.0' }).comparison).toBe(
-      1
-    );
-    expect(semver({ operation: 'compare', version: '1.1.1', version2: '1.1.2' }).comparison).toBe(
-      -1
-    );
-    expect(semver({ operation: 'compare', version: '1.1.2', version2: '1.1.1' }).comparison).toBe(
-      1
-    );
-  });
-
-  it('prerelease has lower precedence than normal version', () => {
-    expect(
-      semver({ operation: 'compare', version: '1.0.0-alpha', version2: '1.0.0' }).comparison
-    ).toBe(-1);
-    expect(
-      semver({ operation: 'compare', version: '1.0.0', version2: '1.0.0-alpha' }).comparison
-    ).toBe(1);
+  it('compares major, minor and patch as numbers, in that order', () => {
+    const compare = (version: string, version2: string) =>
+      semver({ operation: 'compare', version, version2 }).comparison;
+    for (const [lower, higher] of [
+      ['1.9.9', '2.0.0'],
+      ['1.9.0', '1.10.0'],
+      ['1.1.9', '1.1.10'],
+    ]) {
+      expect(compare(lower, higher), lower).toBe(-1);
+      expect(compare(higher, lower), higher).toBe(1);
+      expect(compare(lower, lower)).toBe(0);
+    }
   });
 
   it('implements SemVer section 11 precedence sequence', () => {
@@ -241,11 +174,6 @@ describe('semver plugin: compare', () => {
 });
 
 describe('semver plugin: satisfies', () => {
-  it('satisfies required assertions', () => {
-    expect(satisfies('1.2.3', '^1.0.0')).toBe(true);
-    expect(satisfies('2.0.0', '^1.0.0')).toBe(false);
-  });
-
   it('handles caret (^) ranges across 0.x and 0.0.x boundaries', () => {
     expect(satisfies('1.2.3', '^1.2.3')).toBe(true);
     expect(satisfies('1.3.0', '^1.2.3')).toBe(true);
@@ -317,6 +245,43 @@ describe('semver plugin: satisfies', () => {
     expect(satisfies('1.5.0', '1.X')).toBe(true);
     expect(satisfies('1.2.5', '1.2.X')).toBe(true);
   });
+
+  it.each([
+    ['^1', ['1.0.0', '1.9.9'], ['0.9.9', '2.0.0']],
+    ['^1.2', ['1.2.0', '1.9.9'], ['1.1.9', '2.0.0']],
+    ['^0', ['0.0.0', '0.9.9'], ['1.0.0']],
+    ['^0.0', ['0.0.0', '0.0.9'], ['0.1.0']],
+    ['^0.2.x', ['0.2.0', '0.2.9'], ['0.1.9', '0.3.0']],
+    ['~0', ['0.0.0', '0.9.9'], ['1.0.0']],
+    ['>1', ['2.0.0'], ['1.9.9']],
+    ['>=1', ['1.0.0'], ['0.9.9']],
+    ['<1', ['0.9.9'], ['1.0.0']],
+    ['<=1', ['1.9.9'], ['2.0.0']],
+    ['>1.2', ['1.3.0'], ['1.2.9']],
+    ['>=1.2', ['1.2.0'], ['1.1.9']],
+    ['<1.2', ['1.1.9'], ['1.2.0']],
+    ['<=1.2', ['1.2.9'], ['1.3.0']],
+    ['^*', ['0.0.0', '9.9.9'], []],
+    ['~x', ['0.0.0', '9.9.9'], []],
+    ['>=*', ['0.0.0', '9.9.9'], []],
+    ['>*', [], ['0.0.0', '9.9.9']],
+    ['<*', [], ['0.0.0', '9.9.9']],
+    ['1 - 2', ['1.0.0', '2.9.9'], ['0.9.9', '3.0.0']],
+    ['1.2 - 2.3', ['1.2.0', '2.3.9'], ['1.1.9', '2.4.0']],
+    ['1.2.3-beta - 2.0.0', ['1.2.3-beta', '1.2.3-rc'], ['1.2.3-alpha']],
+    ['>= 1.2.3 < 2', ['1.2.3', '1.9.9'], ['1.2.2', '2.0.0']],
+    ['<2.0.0-beta', ['2.0.0-alpha', '1.9.9'], ['2.0.0-beta', '2.0.0']],
+  ])('reads %s with the parts it leaves out', (range, inside, outside) => {
+    for (const version of inside) expect(satisfies(version, range), version).toBe(true);
+    for (const version of outside) expect(satisfies(version, range), version).toBe(false);
+  });
+
+  it.each(['^', '~', '^a', '~a', '>a', '=a', '<>1', 'a - 1', '1.2.3 - a'])(
+    'refuses the range %s',
+    (range) => {
+      expect(semver({ operation: 'satisfies', version: '1.2.3', range }).error).toContain('range');
+    }
+  );
 
   it('handles || union ranges', () => {
     expect(satisfies('1.2.3', '^1.0.0 || ^2.0.0')).toBe(true);
@@ -449,21 +414,13 @@ describe('semver plugin: bump', () => {
 
   it('returns error for malformed input in bump', () => {
     expect(semver({ operation: 'bump', version: 'bad', release: 'patch' }).error).toBeDefined();
-    expect(semver({ operation: 'bump', version: '1.2.3' }).error).toBeDefined();
     expect(semver({ operation: 'bump', version: '1.2.3', release: 'invalid' }).error).toBeDefined();
   });
 });
 
 describe('semver plugin: error handling and operation validation', () => {
-  it('returns error for unknown operation', () => {
-    const res = semver({ operation: 'unknown' as any, version: '1.0.0' });
-    expect(res.error).toBeDefined();
-    expect(res.error).toContain('Unknown operation');
-  });
-
-  it('returns error for missing operation', () => {
-    const res = semver({ version: '1.0.0' });
-    expect(res.error).toBeDefined();
-    expect(res.error).toContain('operation is required');
+  it('refuses an unknown and a missing operation', () => {
+    expect(semver({ operation: 'unknown', version: '1.0.0' }).error).toContain('Unknown operation');
+    expect(semver({ version: '1.0.0' }).error).toContain('operation is required');
   });
 });

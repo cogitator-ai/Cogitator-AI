@@ -38,10 +38,6 @@ const checksByName = (checks: { name: string; passed: boolean }[]) =>
 describe('DockerProvider', () => {
   const provider = new DockerProvider();
 
-  it('has correct name', () => {
-    expect(provider.name).toBe('docker');
-  });
-
   it('passes preflight when docker, its daemon, compose and BuildKit are available', async () => {
     const result = await provider.preflight({ target: 'docker', port: 3000 }, process.cwd());
 

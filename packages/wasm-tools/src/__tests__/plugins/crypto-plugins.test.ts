@@ -91,6 +91,52 @@ describe('compression plugin', () => {
     expect(notGzip.error).toContain('Invalid gzip header');
   });
 
+  it('reads every optional field a gzip header may have', () => {
+    const plain = gzipSync(Buffer.from('payload'));
+    const flags = 2 | 4 | 8 | 16;
+    const header = Buffer.concat([
+      plain.subarray(0, 3),
+      Buffer.from([flags]),
+      plain.subarray(4, 10),
+      Buffer.from([3, 0, 1, 2, 3]),
+      Buffer.from('name.txt\0a comment\0'),
+      Buffer.from([0, 0]),
+    ]);
+    const data = Buffer.concat([header, plain.subarray(10)]).toString('base64');
+    expect(compression({ data, operation: 'decompress' }).result).toBe('payload');
+  });
+
+  it('refuses a wrong checksum, a wrong size, another method and a cut stream', () => {
+    const change = (index: number, value: number) => {
+      const gz = gzipSync(Buffer.from('important data '.repeat(20)));
+      gz[index < 0 ? gz.length + index : index] ^= value;
+      return gz;
+    };
+    const open = (gz: Buffer) =>
+      compression({ data: gz.toString('base64'), operation: 'decompress' }).error;
+    expect(open(change(-8, 1))).toContain('CRC32 mismatch');
+    expect(open(change(-1, 1))).toContain('size mismatch');
+    expect(open(change(2, 1))).toContain('Unsupported compression method');
+    expect(open(change(3, 4))).toContain('Truncated');
+    const whole = change(0, 0);
+    for (const length of [0, 10, 17, 18, whole.length - 1]) {
+      expect(open(whole.subarray(0, length)), String(length)).toBeTruthy();
+    }
+  });
+
+  it('reports sizes and the ratio of compressed to plain', () => {
+    const data = 'abcd'.repeat(1000);
+    const packed = compression({ data, operation: 'compress' });
+    const size = Buffer.from(packed.result, 'base64').length;
+    const ratio = Math.round((size / 4000) * 100) / 100;
+    expect(packed).toMatchObject({ originalSize: 4000, resultSize: size, ratio });
+    expect(compression({ data: packed.result, operation: 'decompress' })).toMatchObject({
+      originalSize: size,
+      resultSize: 4000,
+      ratio,
+    });
+  });
+
   it('validates level and operation', () => {
     expect(compression({ data: 'x', operation: 'compress', level: 10 }).error).toContain('level');
     expect(compression({ data: 'x', operation: 'compress', level: 2.5 }).error).toContain('level');
@@ -133,10 +179,17 @@ describe('signing plugin', () => {
     expect(out.publicKey).toBe(nodeKeys(seed).rawPublic.toString('hex'));
   });
 
-  it('produces signatures identical to node:crypto and verifies them', () => {
-    const seed = randomBytes(32);
+  it.each([
+    [9, 0, 0],
+    [1, 0, 1],
+    [3, 1, 0],
+    [2, 1, 1],
+  ])('signs as node:crypto does and verifies it, seed %i', (byte, keySign, signatureSign) => {
+    const seed = Buffer.alloc(32, byte);
     const { privateKey, rawPublic } = nodeKeys(seed);
-    for (const message of ['hello', '', 'Привет 😀']) {
+    const [first] = nodeSign(null, Buffer.from('original'), privateKey).subarray(31);
+    expect([rawPublic[31] >> 7, first >> 7]).toEqual([keySign, signatureSign]);
+    for (const message of ['original', '', 'Привет 😀']) {
       const out = signing({
         operation: 'sign',
         algorithm: 'ed25519',
@@ -206,6 +259,55 @@ describe('signing plugin', () => {
         message: 'original',
       }).valid
     ).toBe(false);
+  });
+
+  it('refuses a signature moved to another value of the same point, or cut', () => {
+    const seed = randomBytes(32);
+    const { privateKey, rawPublic } = nodeKeys(seed);
+    const signature = nodeSign(null, Buffer.from('original'), privateKey);
+    const verify = (bytes: Buffer) =>
+      signing({
+        operation: 'verify',
+        algorithm: 'ed25519',
+        publicKey: rawPublic.toString('hex'),
+        signature: bytes.toString('hex'),
+        message: 'original',
+      }).valid;
+    expect(verify(signature)).toBe(true);
+    for (const index of [0, 31, 32, 63]) {
+      const tampered = Buffer.from(signature);
+      tampered[index] ^= 1;
+      expect(verify(tampered), String(index)).toBe(false);
+    }
+    const order = 0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3edn;
+    const s = BigInt(`0x${Buffer.from(signature.subarray(32)).reverse().toString('hex')}`) + order;
+    const malleable = Buffer.from(s.toString(16).padStart(64, '0'), 'hex').reverse();
+    expect(verify(Buffer.concat([signature.subarray(0, 32), malleable]))).toBe(false);
+    expect(verify(signature.subarray(0, 63))).not.toBe(true);
+  });
+
+  it.each([
+    [{ algorithm: 'rsa' }, 'Only ed25519'],
+    [{ operation: 'encrypt' }, 'Unknown operation'],
+    [{ encoding: 'utf8' }, 'Unsupported encoding'],
+    [{ operation: 'sign' }, 'privateKey required'],
+    [{ operation: 'sign', message: undefined, privateKey: 'ab' }, 'message required'],
+    [{ publicKey: undefined }, 'publicKey required'],
+    [{ signature: undefined }, 'signature required'],
+    [{ message: undefined }, 'message required'],
+    [{ publicKey: 'ab' }, 'Invalid public key length'],
+    [{ signature: 'ab' }, 'Invalid signature length'],
+  ])('answers an error, never a verdict, to %j', (change, message) => {
+    const out = signing({
+      operation: 'verify',
+      algorithm: 'ed25519',
+      publicKey: 'ab'.repeat(32),
+      signature: 'ab'.repeat(64),
+      message: 'x',
+      ...change,
+    });
+    expect(out.error).toContain(message);
+    expect(out.valid).toBeUndefined();
   });
 
   it('validates key and seed lengths', () => {

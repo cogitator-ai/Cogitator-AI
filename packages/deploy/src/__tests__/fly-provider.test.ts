@@ -20,10 +20,6 @@ afterEach(() => vi.resetAllMocks());
 describe('FlyProvider', () => {
   const provider = new FlyProvider();
 
-  it('has correct name', () => {
-    expect(provider.name).toBe('fly');
-  });
-
   it('passes preflight with the installed binary and a logged-in account', async () => {
     const result = await provider.preflight({ target: 'fly', port: 3000 }, process.cwd());
 

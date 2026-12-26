@@ -1,26 +1,25 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import { FileWatcher } from '../manager/file-watcher.js';
 
-vi.mock('chokidar', () => {
-  const mockWatcher = {
-    on: vi.fn().mockReturnThis(),
-    close: vi.fn().mockResolvedValue(undefined),
-  };
-  return {
-    default: {
-      watch: vi.fn().mockReturnValue(mockWatcher),
-    },
-  };
-});
+const chokidar = vi.hoisted(() => ({ watch: vi.fn() }));
+vi.mock('chokidar', () => ({ default: chokidar }));
+
+class FakeFsWatcher extends EventEmitter {
+  close = vi.fn(async () => undefined);
+}
 
 describe('FileWatcher', () => {
+  let source: FakeFsWatcher;
   let watcher: FileWatcher;
-  let chokidarMock: typeof import('chokidar');
+  const callbacks = { onAdd: vi.fn(), onChange: vi.fn(), onUnlink: vi.fn(), onError: vi.fn() };
 
-  beforeEach(async () => {
+  beforeEach(() => {
     vi.useFakeTimers();
-    chokidarMock = await import('chokidar');
+    source = new FakeFsWatcher();
+    chokidar.watch.mockReturnValue(source);
     watcher = new FileWatcher(100);
+    watcher.watch('plugins', callbacks);
   });
 
   afterEach(async () => {
@@ -29,106 +28,46 @@ describe('FileWatcher', () => {
     vi.clearAllMocks();
   });
 
-  it('creates a watcher with chokidar', () => {
-    const callbacks = {
-      onAdd: vi.fn(),
-      onChange: vi.fn(),
-      onUnlink: vi.fn(),
-    };
-
-    watcher.watch('./test/*.wasm', callbacks);
-
-    expect(chokidarMock.default.watch).toHaveBeenCalledWith(
-      './test/*.wasm',
-      expect.objectContaining({
-        persistent: true,
-        ignoreInitial: false,
-      })
-    );
-  });
-
-  it('throws if watch is called twice without close', () => {
-    const callbacks = {
-      onAdd: vi.fn(),
-      onChange: vi.fn(),
-      onUnlink: vi.fn(),
-    };
-
-    watcher.watch('./test/*.wasm', callbacks);
-    expect(() => watcher.watch('./other/*.wasm', callbacks)).toThrow('Watcher already started');
-  });
-
-  it('debounces add events', async () => {
-    const onAdd = vi.fn();
-    const callbacks = { onAdd, onChange: vi.fn(), onUnlink: vi.fn() };
-
-    watcher.watch('./test/*.wasm', callbacks);
-
-    const mockWatcher = (chokidarMock.default.watch as ReturnType<typeof vi.fn>).mock.results[0]
-      .value;
-    const addHandler = mockWatcher.on.mock.calls.find((c: unknown[]) => c[0] === 'add')?.[1];
-
-    addHandler('/path/test.wasm');
-    addHandler('/path/test.wasm');
-    addHandler('/path/test.wasm');
-
-    expect(onAdd).not.toHaveBeenCalled();
-
-    vi.advanceTimersByTime(100);
-
-    expect(onAdd).toHaveBeenCalledTimes(1);
-    expect(onAdd).toHaveBeenCalledWith('/path/test.wasm');
-  });
-
-  it('debounces change events', async () => {
-    const onChange = vi.fn();
-    const callbacks = { onAdd: vi.fn(), onChange, onUnlink: vi.fn() };
-
-    watcher.watch('./test/*.wasm', callbacks);
-
-    const mockWatcher = (chokidarMock.default.watch as ReturnType<typeof vi.fn>).mock.results[0]
-      .value;
-    const changeHandler = mockWatcher.on.mock.calls.find((c: unknown[]) => c[0] === 'change')?.[1];
-
-    changeHandler('/path/test.wasm');
-    vi.advanceTimersByTime(50);
-    changeHandler('/path/test.wasm');
-    vi.advanceTimersByTime(50);
-    changeHandler('/path/test.wasm');
-
-    expect(onChange).not.toHaveBeenCalled();
-
-    vi.advanceTimersByTime(100);
-
-    expect(onChange).toHaveBeenCalledTimes(1);
-  });
-
-  it('calls onUnlink immediately without debounce', () => {
-    const onUnlink = vi.fn();
-    const callbacks = { onAdd: vi.fn(), onChange: vi.fn(), onUnlink };
-
-    watcher.watch('./test/*.wasm', callbacks);
-
-    const mockWatcher = (chokidarMock.default.watch as ReturnType<typeof vi.fn>).mock.results[0]
-      .value;
-    const unlinkHandler = mockWatcher.on.mock.calls.find((c: unknown[]) => c[0] === 'unlink')?.[1];
-
-    unlinkHandler('/path/test.wasm');
-
-    expect(onUnlink).toHaveBeenCalledTimes(1);
-    expect(onUnlink).toHaveBeenCalledWith('/path/test.wasm');
-  });
-
-  it('closes chokidar watcher on close()', async () => {
-    const callbacks = { onAdd: vi.fn(), onChange: vi.fn(), onUnlink: vi.fn() };
-
-    watcher.watch('./test/*.wasm', callbacks);
-
-    const mockWatcher = (chokidarMock.default.watch as ReturnType<typeof vi.fn>).mock.results[0]
-      .value;
-
+  it('refuses a second watch until it is closed', async () => {
+    expect(() => watcher.watch('other', callbacks)).toThrow('Watcher already started');
     await watcher.close();
+    expect(source.close).toHaveBeenCalledTimes(1);
+    expect(() => watcher.watch('other', callbacks)).not.toThrow();
+  });
 
-    expect(mockWatcher.close).toHaveBeenCalled();
+  it('reports a burst of events of one file once, after it went quiet', () => {
+    source.emit('add', 'a.wasm');
+    vi.advanceTimersByTime(60);
+    source.emit('change', 'a.wasm');
+    source.emit('add', 'b.wasm');
+    vi.advanceTimersByTime(60);
+    expect(callbacks.onChange).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(40);
+    expect(callbacks.onChange.mock.calls).toEqual([['a.wasm']]);
+    expect(callbacks.onAdd.mock.calls).toEqual([['b.wasm']]);
+  });
+
+  it('reports a deletion at once and drops the event that was waiting for the file', () => {
+    source.emit('add', 'a.wasm');
+    source.emit('unlink', 'a.wasm');
+    expect(callbacks.onUnlink.mock.calls).toEqual([['a.wasm']]);
+
+    vi.advanceTimersByTime(1_000);
+    expect(callbacks.onAdd).not.toHaveBeenCalled();
+  });
+
+  it('reports nothing after close', async () => {
+    source.emit('add', 'a.wasm');
+    await watcher.close();
+    vi.advanceTimersByTime(1_000);
+    expect(callbacks.onAdd).not.toHaveBeenCalled();
+  });
+
+  it('hands over errors of the watch as Error objects', () => {
+    const error = new Error('EMFILE');
+    source.emit('error', error);
+    source.emit('error', 'gone');
+    expect(callbacks.onError.mock.calls).toEqual([[error], [new Error('gone')]]);
   });
 });

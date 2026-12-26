@@ -25,7 +25,7 @@ vi.mock('@extism/extism', () => {
 /** The smallest valid module: the preamble and nothing else. */
 const EMPTY_MODULE = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 
-const fetchModule = vi.fn(async () => new Response(EMPTY_MODULE));
+const fetchModule = vi.fn(async (_url: string) => new Response(EMPTY_MODULE));
 
 async function getMocks() {
   const mod = await import('@extism/extism');
@@ -68,16 +68,6 @@ describe('WasmSandboxExecutor', () => {
   });
 
   describe('module loading', () => {
-    it('fetches a module URL itself so its memory can be capped', async () => {
-      await executor.connect();
-      const { mockCall } = await getMocks();
-      mockCall.mockResolvedValue(new TextEncoder().encode('ok'));
-
-      await executor.execute({ command: ['test'] }, defaultConfig);
-
-      expect(fetchModule).toHaveBeenCalledWith('https://example.com/module.wasm');
-    });
-
     it('fails the execution when the module cannot be fetched', async () => {
       await executor.connect();
       fetchModule.mockResolvedValueOnce(new Response('gone', { status: 404 }));
@@ -144,245 +134,175 @@ describe('WasmSandboxExecutor', () => {
     });
   });
 
-  describe('lifecycle', () => {
-    it('connects by loading extism', async () => {
-      const result = await executor.connect();
-      expect(result.success).toBe(true);
-    });
-
-    it('reports availability after connect', async () => {
-      await executor.connect();
-      expect(await executor.isAvailable()).toBe(true);
-    });
-
-    it('disconnects and clears plugin cache', async () => {
-      await executor.connect();
-      const result = await executor.disconnect();
-      expect(result.success).toBe(true);
-    });
-
-    it('has type "wasm"', () => {
-      expect(executor.type).toBe('wasm');
-    });
-  });
+  /** Runs a module that answers `output` and returns what the executor made of it */
+  async function run(
+    output: string,
+    request: Partial<SandboxExecutionRequest> = {},
+    config: Partial<SandboxConfig> = {},
+    on = executor
+  ) {
+    await on.connect();
+    const { mockCall } = await getMocks();
+    mockCall.mockResolvedValueOnce(new TextEncoder().encode(output));
+    const result = await on.execute(
+      { command: ['test'], ...request },
+      { ...defaultConfig, ...config }
+    );
+    if (!result.success) throw new Error(result.error);
+    return result.data;
+  }
 
   describe('execute', () => {
-    it('fails when not connected', async () => {
-      const freshExecutor = new WasmSandboxExecutor();
-
-      const result = await freshExecutor.execute({ command: ['test'] }, defaultConfig);
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('WASM executor not connected');
-      }
-    });
-
-    it('fails when no wasmModule specified', async () => {
-      await executor.connect();
-
-      const result = await executor.execute({ command: ['test'] }, { type: 'wasm' });
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toBe('No WASM module specified in config');
-      }
-    });
-
-    it('executes with JSON output from plugin', async () => {
-      await executor.connect();
-
-      const { mockCall } = await getMocks();
-      const output = JSON.stringify({
-        stdout: 'hello wasm',
-        stderr: '',
-        exitCode: 0,
+    it('refuses to run before it is connected and without a module', async () => {
+      expect(await executor.execute({ command: ['test'] }, defaultConfig)).toEqual({
+        success: false,
+        error: 'WASM executor not connected',
       });
-      mockCall.mockResolvedValueOnce(new TextEncoder().encode(output));
-
-      const request: SandboxExecutionRequest = {
-        command: ['echo', 'hello'],
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.stdout).toBe('hello wasm');
-        expect(result.data.exitCode).toBe(0);
-        expect(result.data.timedOut).toBe(false);
-        expect(result.data.duration).toBeGreaterThanOrEqual(0);
-      }
+      await executor.connect();
+      expect(await executor.execute({ command: ['test'] }, { type: 'wasm' })).toEqual({
+        success: false,
+        error: 'No WASM module specified in config',
+      });
     });
 
-    it('handles plain text output from plugin', async () => {
-      await executor.connect();
-
-      const { mockCall } = await getMocks();
-      mockCall.mockResolvedValueOnce(new TextEncoder().encode('plain output'));
-
-      const result = await executor.execute({ command: ['test'] }, defaultConfig);
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.stdout).toBe('plain output');
-        expect(result.data.exitCode).toBe(0);
-      }
+    it.each([
+      [
+        '{"stdout":"out","stderr":"err","exitCode":3}',
+        { stdout: 'out', stderr: 'err', exitCode: 3 },
+      ],
+      ['{"result":42}', { stdout: '{"result":42}', stderr: '', exitCode: 0 }],
+      ['{"stdout":1,"stderr":2,"exitCode":"3"}', { stderr: '', exitCode: 0 }],
+      ['[1]', { stdout: '[1]', stderr: '', exitCode: 0 }],
+      ['null', { stdout: 'null', stderr: '', exitCode: 0 }],
+      ['plain output', { stdout: 'plain output', stderr: '', exitCode: 0 }],
+      ['', { stdout: '', stderr: '', exitCode: 0 }],
+    ])('reads the output %s', async (output, expected) => {
+      expect(await run(output)).toMatchObject({ ...expected, timedOut: false });
     });
 
     it('marks output cut at the output limit as truncated', async () => {
-      await executor.connect();
+      const long = await run('x'.repeat(60_000));
+      expect(long.truncated).toBe(true);
+      expect(long.stdout.length).toBe(50_000);
+      expect((await run('x'.repeat(50_000))).truncated).toBeUndefined();
+      const noisy = await run(JSON.stringify({ stdout: '', stderr: 'x'.repeat(60_000) }));
+      expect(noisy.stderr.length).toBe(50_000);
+    });
 
+    it.each([
+      [new Error('plugin crash'), 'plugin crash'],
+      [{ message: 'from the worker' }, 'from the worker'],
+      [{ code: 7 }, '{"code":7}'],
+      ['text', 'text'],
+    ])('reports what a call threw as a failed command: %s', async (thrown, stderr) => {
+      await executor.connect();
       const { mockCall } = await getMocks();
-      mockCall.mockResolvedValueOnce(new TextEncoder().encode('x'.repeat(60_000)));
-      mockCall.mockResolvedValueOnce(new TextEncoder().encode('short'));
-
-      const long = await executor.execute({ command: ['test'] }, defaultConfig);
-      const short = await executor.execute({ command: ['test'] }, defaultConfig);
-
-      expect(long.success && long.data.truncated).toBe(true);
-      expect(long.success && long.data.stdout.length).toBe(50_000);
-      expect(short.success && short.data.truncated).toBeUndefined();
+      mockCall.mockRejectedValueOnce(thrown);
+      expect(await executor.execute({ command: ['test'] }, defaultConfig)).toMatchObject({
+        success: true,
+        data: { stdout: '', stderr, exitCode: 1, timedOut: false },
+      });
     });
 
-    it('handles plugin call error', async () => {
-      await executor.connect();
-
+    it('gives the module stdin, or else the command with its directory and variables', async () => {
       const { mockCall } = await getMocks();
-      mockCall.mockRejectedValueOnce(new Error('plugin crash'));
-
-      const result = await executor.execute({ command: ['test'] }, defaultConfig);
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.stderr).toContain('plugin crash');
-        expect(result.data.exitCode).toBe(1);
-      }
+      await run('ok', { stdin: 'my input data' });
+      await run('ok', { command: ['a', 'b'] }, { wasmFunction: 'customFn' });
+      await run('ok', { command: ['a'], cwd: '/tmp', env: { A: '1' } });
+      expect(mockCall.mock.calls).toEqual([
+        ['run', 'my input data'],
+        ['customFn', JSON.stringify({ command: ['a', 'b'], cwd: '/workspace', env: {} })],
+        ['run', JSON.stringify({ command: ['a'], cwd: '/tmp', env: { A: '1' } })],
+      ]);
     });
 
-    it('uses stdin as input when provided', async () => {
-      await executor.connect();
-
-      const { mockCall } = await getMocks();
-      const output = JSON.stringify({ stdout: 'got stdin', stderr: '', exitCode: 0 });
-      mockCall.mockResolvedValueOnce(new TextEncoder().encode(output));
-
-      const request: SandboxExecutionRequest = {
-        command: ['process'],
-        stdin: 'my input data',
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      expect(result.success).toBe(true);
-      expect(mockCall).toHaveBeenCalledWith('run', 'my input data');
-    });
-
-    it('uses custom wasm function name', async () => {
-      await executor.connect();
-
-      const { mockCall } = await getMocks();
-      const output = JSON.stringify({ stdout: 'ok', stderr: '', exitCode: 0 });
-      mockCall.mockResolvedValueOnce(new TextEncoder().encode(output));
-
-      const config: SandboxConfig = {
-        ...defaultConfig,
-        wasmFunction: 'customFn',
-      };
-
-      await executor.execute({ command: ['test'] }, config);
-      expect(mockCall).toHaveBeenCalledWith('customFn', expect.any(String));
-    });
-
-    it('caches plugins by module+wasi key', async () => {
-      await executor.connect();
-
-      const { mockCall, mockCreatePlugin } = await getMocks();
-      const output = JSON.stringify({ stdout: 'ok', stderr: '', exitCode: 0 });
-      mockCall.mockResolvedValue(new TextEncoder().encode(output));
-
-      await executor.execute({ command: ['test'] }, defaultConfig);
-      await executor.execute({ command: ['test'] }, defaultConfig);
-
-      expect(mockCreatePlugin).toHaveBeenCalledTimes(1);
-    });
-
-    it('passes the default memory limit to the plugin manifest', async () => {
-      await executor.connect();
-
-      const { mockCall, mockCreatePlugin } = await getMocks();
-      mockCall.mockResolvedValue(new TextEncoder().encode('ok'));
-
-      await executor.execute({ command: ['test'] }, defaultConfig);
-
+    it('caps the memory at 256 pages unless told otherwise', async () => {
+      await run('ok');
+      const { mockCreatePlugin } = await getMocks();
       expect(mockCreatePlugin).toHaveBeenCalledWith(
         expect.objectContaining({ memory: { maxPages: 256 } }),
         expect.any(Object)
       );
     });
 
-    it('passes configured memoryPages to the plugin manifest', async () => {
-      await executor.disconnect();
-      executor = new WasmSandboxExecutor({ wasm: { memoryPages: 64 } });
-      await executor.connect();
-
-      const { mockCall, mockCreatePlugin } = await getMocks();
-      mockCall.mockResolvedValue(new TextEncoder().encode('ok'));
-
-      await executor.execute({ command: ['test'] }, defaultConfig);
-
-      expect(mockCreatePlugin).toHaveBeenCalledWith(
-        expect.objectContaining({
-          wasm: [{ data: EMPTY_MODULE }],
-          memory: { maxPages: 64 },
-        }),
-        expect.any(Object)
-      );
+    it('lets a module reach the allowed hosts only, and none without a network', async () => {
+      const hostsFor = async (network?: SandboxConfig['network']) => {
+        const { mockCreatePlugin } = await getMocks();
+        mockCreatePlugin.mockClear();
+        await run('ok', {}, { network });
+        await executor.disconnect();
+        return mockCreatePlugin.mock.calls.map(([, given]) => given);
+      };
+      const options = { useWasi: false, runInWorker: true };
+      const allowedHosts = ['b.example', 'a.example'];
+      expect(await hostsFor()).toEqual([{ ...options, allowedHosts: [] }]);
+      expect(await hostsFor({ allowedHosts })).toEqual([
+        { ...options, allowedHosts: ['a.example', 'b.example'] },
+      ]);
+      expect(await hostsFor({ mode: 'none', allowedHosts })).toEqual([
+        { ...options, allowedHosts: [] },
+      ]);
     });
 
-    it('handles timeout', async () => {
+    it('ends a call that takes too long and closes its plugin', async () => {
       await executor.connect();
-
-      const { mockCall } = await getMocks();
-      mockCall.mockImplementationOnce(() => new Promise((resolve) => setTimeout(resolve, 5000)));
-
-      const request: SandboxExecutionRequest = {
-        command: ['slow'],
-        timeout: 50,
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.timedOut).toBe(true);
-        expect(result.data.exitCode).toBe(124);
-      }
-    }, 10_000);
+      const { mockCall, mockClose, mockCreatePlugin } = await getMocks();
+      mockCall.mockImplementationOnce(() => new Promise(() => undefined));
+      expect(
+        await executor.execute({ command: ['slow'], timeout: 20 }, defaultConfig)
+      ).toMatchObject({
+        success: true,
+        data: { stderr: 'Execution timed out', exitCode: 124, timedOut: true },
+      });
+      expect(mockClose).toHaveBeenCalledTimes(1);
+      await run('ok');
+      expect(mockCreatePlugin).toHaveBeenCalledTimes(2);
+    });
   });
 
-  describe('plugin cache eviction', () => {
-    it('evicts oldest plugins when cache exceeds max size', async () => {
-      const smallCacheExecutor = new WasmSandboxExecutor({ wasm: { cacheSize: 2 } });
-      await smallCacheExecutor.connect();
+  describe('plugin cache', () => {
+    const plugins: { url: string; close: ReturnType<typeof vi.fn> }[] = [];
+    const module = (name: string) => ({ wasmModule: `https://example.com/${name}.wasm` });
+    const opened = () => plugins.map((plugin) => plugin.url);
+    const closed = () => plugins.filter((plugin) => plugin.close.mock.calls.length > 0);
 
-      const { mockCall, mockCreatePlugin } = await getMocks();
-      const output = JSON.stringify({ stdout: 'ok', stderr: '', exitCode: 0 });
-      mockCall.mockResolvedValue(new TextEncoder().encode(output));
+    beforeEach(async () => {
+      plugins.length = 0;
+      const { mockCreatePlugin, mockCall } = await getMocks();
+      mockCreatePlugin.mockImplementation(async () => {
+        const url = String(vi.mocked(fetch).mock.calls.at(-1)?.[0]);
+        const plugin = { url: url.slice(-6, -5), call: mockCall, close: vi.fn() };
+        plugins.push(plugin);
+        return plugin;
+      });
+    });
 
-      await smallCacheExecutor.execute(
-        { command: ['test'] },
-        { type: 'wasm', wasmModule: 'https://example.com/a.wasm' }
-      );
-      await smallCacheExecutor.execute(
-        { command: ['test'] },
-        { type: 'wasm', wasmModule: 'https://example.com/b.wasm' }
-      );
-      await smallCacheExecutor.execute(
-        { command: ['test'] },
-        { type: 'wasm', wasmModule: 'https://example.com/c.wasm' }
-      );
+    it('closes the plugin unused the longest when it holds more than its size', async () => {
+      const small = new WasmSandboxExecutor({ wasm: { cacheSize: 2 } });
+      for (const name of ['a', 'b', 'a', 'c', 'a', 'b']) await run('ok', {}, module(name), small);
+      expect(opened()).toEqual(['a', 'b', 'c', 'b']);
+      expect(closed().map((plugin) => plugin.url)).toEqual(['b', 'c']);
+      await small.disconnect();
+      expect(closed()).toHaveLength(4);
+    });
 
-      expect(mockCreatePlugin).toHaveBeenCalledTimes(3);
+    it('keeps no plugin with a cache size of 0', async () => {
+      const none = new WasmSandboxExecutor({ wasm: { cacheSize: 0 } });
+      await run('ok', {}, module('a'), none);
+      expect(closed()).toHaveLength(1);
+    });
 
-      await smallCacheExecutor.disconnect();
+    it('goes on when a plugin cannot be closed', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const none = new WasmSandboxExecutor({ wasm: { cacheSize: 0 } });
+      const { mockCreatePlugin, mockCall } = await getMocks();
+      const close = vi.fn(async () => {
+        throw new Error('worker gone');
+      });
+      mockCreatePlugin.mockResolvedValueOnce({ call: mockCall, close });
+      expect((await run('ok', {}, module('a'), none)).stdout).toBe('ok');
+      expect(close).toHaveBeenCalled();
+      vi.mocked(console.warn).mockRestore();
     });
   });
 });

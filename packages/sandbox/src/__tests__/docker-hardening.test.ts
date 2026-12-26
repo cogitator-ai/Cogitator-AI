@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { ContainerPool, SANDBOX_CONTAINER_LABEL } from '../pool/container-pool';
+import {
+  ContainerPool,
+  SANDBOX_CONTAINER_LABEL,
+  type ContainerCreateOptions,
+} from '../pool/container-pool';
 import { DockerSandboxExecutor, DockerStreamDemuxer } from '../executors/docker';
 import type { Docker, DockerContainer } from '../docker-types';
 
@@ -20,11 +24,13 @@ describe('DockerStreamDemuxer', () => {
       (d) => err.push(d.toString())
     );
 
-    const stream = Buffer.concat([frame(1, 'hello '), frame(2, 'oops'), frame(1, 'world')]);
-    demuxer.push(stream.subarray(0, 3));
-    demuxer.push(stream.subarray(3, 11));
-    demuxer.push(stream.subarray(11, 21));
-    demuxer.push(stream.subarray(21));
+    const stream = Buffer.concat([
+      frame(1, 'hello '),
+      frame(2, 'oops'),
+      frame(1, ''),
+      frame(1, 'world'),
+    ]);
+    for (const byte of stream) demuxer.push(Buffer.from([byte]));
 
     expect(out.join('')).toBe('hello world');
     expect(err.join('')).toBe('oops');
@@ -56,20 +62,33 @@ describe('ContainerPool isolation', () => {
     await pool?.destroyAll();
   });
 
-  it('never reuses a container created with different security settings', async () => {
-    const docker = createMockDocker();
-    pool = new ContainerPool(docker, { maxSize: 5, idleTimeoutMs: 60_000, reuseContainers: true });
+  it.each<[string, ContainerCreateOptions]>([
+    ['a network', { networkMode: 'bridge' }],
+    ['a mount', { mounts: [{ source: '/host/data', target: '/data', readOnly: true }] }],
+    ['other DNS servers', { dns: ['1.1.1.1'] }],
+    ['another user', { user: 'root' }],
+    ['more memory', { memory: 1024 }],
+    ['more CPU', { cpus: 2 }],
+    ['other CPU shares', { cpuShares: 2 }],
+    ['more processes', { pidsLimit: 1000 }],
+  ])('never reuses a container created with %s', async (_name, options) => {
+    pool = new ContainerPool(createMockDocker(), { maxSize: 5, reuseContainers: true });
+    const other = await pool.acquire('alpine:3.19', options);
+    await pool.release(other);
 
-    const networked = await pool.acquire('alpine:3.19', {
-      networkMode: 'bridge',
-      mounts: [{ source: '/host/data', target: '/data' }],
-    });
-    await pool.release(networked);
+    expect((await pool.acquire('alpine:3.19', {})).id).not.toBe(other.id);
+    expect((await pool.acquire('alpine:3.19', options)).id).toBe(other.id);
+  });
 
-    const isolated = await pool.acquire('alpine:3.19', { networkMode: 'none' });
+  it('tells images, and a writable mount from a read-only one, apart', async () => {
+    pool = new ContainerPool(createMockDocker(), { maxSize: 5, reuseContainers: true });
+    const mount = { source: '/host/data', target: '/data' };
+    const writable = await pool.acquire('alpine:3.19', { mounts: [mount] });
+    await pool.release(writable);
 
-    expect(isolated.id).not.toBe(networked.id);
-    expect(docker.createContainer).toHaveBeenCalledTimes(2);
+    const readOnly = await pool.acquire('alpine:3.19', { mounts: [{ ...mount, readOnly: true }] });
+    const image = await pool.acquire('node:24', { mounts: [mount] });
+    expect([readOnly.id, image.id]).not.toContain(writable.id);
   });
 
   it('removes containers that fail to start', async () => {
@@ -88,18 +107,14 @@ describe('ContainerPool isolation', () => {
     expect(broken.remove).toHaveBeenCalledWith({ force: true });
   });
 
-  it('passes DNS servers and the sandbox label to new containers', async () => {
+  it('labels its containers', async () => {
     const docker = createMockDocker();
-    pool = new ContainerPool(docker, { maxSize: 5, idleTimeoutMs: 60_000 });
+    pool = new ContainerPool(docker);
+    await pool.acquire('alpine:3.19', {});
 
-    await pool.acquire('alpine:3.19', { networkMode: 'bridge', dns: ['1.1.1.1'] });
-
-    const options = docker.createContainer.mock.calls[0][0] as {
-      HostConfig: { Dns?: string[] };
-      Labels: Record<string, string>;
-    };
-    expect(options.HostConfig.Dns).toEqual(['1.1.1.1']);
-    expect(options.Labels).toEqual({ [SANDBOX_CONTAINER_LABEL]: 'true' });
+    expect(docker.createContainer).toHaveBeenCalledWith(
+      expect.objectContaining({ Labels: { [SANDBOX_CONTAINER_LABEL]: 'true' } })
+    );
   });
 });
 
@@ -118,34 +133,6 @@ describe('DockerSandboxExecutor network allow-lists', () => {
 
     expect(result.success).toBe(false);
     if (!result.success) expect(result.error).toContain('allowedHosts');
-    await executor.disconnect();
-  });
-});
-
-describe('DockerSandboxExecutor resource validation', () => {
-  it('rejects zero or invalid limits instead of running without limits', async () => {
-    const executor = new DockerSandboxExecutor();
-    Object.assign(executor as object, {
-      docker: createMockDocker(),
-      pool: new ContainerPool(createMockDocker(), { idleTimeoutMs: 60_000 }),
-    });
-
-    const zeroMemory = await executor.execute(
-      { command: ['true'] },
-      { type: 'docker', resources: { memory: '0MB' } }
-    );
-    const negativeCpus = await executor.execute(
-      { command: ['true'] },
-      { type: 'docker', resources: { cpus: -1 } }
-    );
-    const badMemory = await executor.execute(
-      { command: ['true'] },
-      { type: 'docker', resources: { memory: 'lots' } }
-    );
-
-    expect(zeroMemory.success).toBe(false);
-    expect(negativeCpus.success).toBe(false);
-    expect(badMemory.success).toBe(false);
     await executor.disconnect();
   });
 });

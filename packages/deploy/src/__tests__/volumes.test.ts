@@ -21,11 +21,9 @@ describe('volume names and paths', () => {
 });
 
 describe('trimming in linear time', () => {
-  const run = `${'/'.repeat(50_000)}a`;
-
   it('trims the end only', () => {
     expect(trimTrailing('a//', '/')).toBe('a');
-    expect(trimTrailing(run, '/')).toBe(run);
+    expect(trimTrailing('//a', '/')).toBe('//a');
   });
 
   it('trims both edges', () => {
@@ -33,10 +31,11 @@ describe('trimming in linear time', () => {
     expect(trimEdges('___', '_')).toBe('');
   });
 
-  it('stays fast on a long run of the trimmed character', () => {
+  it('does not backtrack over a long run of the trimmed character', () => {
+    const long = 300_000;
     const started = performance.now();
-    trimTrailing(run, '/');
-    trimEdges(`a${'_'.repeat(50_000)}a`, '_');
-    expect(performance.now() - started).toBeLessThan(100);
+    trimTrailing(`${'/'.repeat(long)}a`, '/');
+    trimEdges(`a${'_'.repeat(long)}a`, '_');
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 });

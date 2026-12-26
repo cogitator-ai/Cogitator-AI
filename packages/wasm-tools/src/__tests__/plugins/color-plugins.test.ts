@@ -15,436 +15,100 @@ interface ContrastOutput {
   error?: string;
 }
 
+const convert = (color: string) =>
+  runPlugin<ConvertOutput>('color', 'color', { operation: 'convert', color });
+const contrast = (input: Record<string, unknown>) =>
+  runPlugin<ContrastOutput>('color', 'color', { operation: 'contrast', ...input });
+
 describe('color plugin: convert', () => {
-  it('parses #rgb format', () => {
-    const res = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: '#0f0',
-    });
+  it.each<[string, string, [number, number, number, number], [number, number, number, number]]>([
+    ['#0f0', '#00ff00', [0, 255, 0, 1], [120, 100, 50, 1]],
+    ['#0f0c', '#00ff00cc', [0, 255, 0, 0.8], [120, 100, 50, 0.8]],
+    ['#0000FF', '#0000ff', [0, 0, 255, 1], [240, 100, 50, 1]],
+    ['#ff000080', '#ff000080', [255, 0, 0, 0.5], [0, 100, 50, 0.5]],
+    ['rgb(255, 255, 0)', '#ffff00', [255, 255, 0, 1], [60, 100, 50, 1]],
+    ['rgba(255, 0, 255, 0.5)', '#ff00ff80', [255, 0, 255, 0.5], [300, 100, 50, 0.5]],
+    ['rgb(255 0 0 / 0.5)', '#ff000080', [255, 0, 0, 0.5], [0, 100, 50, 0.5]],
+    ['hsl(90, 100%, 40%)', '#66cc00', [102, 204, 0, 1], [90, 100, 40, 1]],
+    ['hsl(180, 100%, 50%)', '#00ffff', [0, 255, 255, 1], [180, 100, 50, 1]],
+    ['hsla(120, 100%, 50%, 0.25)', '#00ff0040', [0, 255, 0, 0.25], [120, 100, 50, 0.25]],
+    ['hsl(240deg 100% 50% / 50%)', '#0000ff80', [0, 0, 255, 0.5], [240, 100, 50, 0.5]],
+  ])('reads %s', (color, hex, [r, g, b, a], [h, s, l, hslAlpha]) => {
+    const res = convert(color);
     expect(res.code).toBe(0);
-    expect(res.output.hex).toBe('#00ff00');
-    expect(res.output.rgb).toEqual({ r: 0, g: 255, b: 0, a: 1 });
-    expect(res.output.hsl).toEqual({ h: 120, s: 100, l: 50, a: 1 });
+    expect(res.output).toMatchObject({ hex, rgb: { r, g, b, a }, hsl: { h, s, l, a: hslAlpha } });
   });
 
-  it('parses #rrggbb format', () => {
-    const res = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: '#0000ff',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output.hex).toBe('#0000ff');
-    expect(res.output.rgb).toEqual({ r: 0, g: 0, b: 255, a: 1 });
-    expect(res.output.hsl).toEqual({ h: 240, s: 100, l: 50, a: 1 });
-  });
-
-  it('parses #rrggbbaa format with alpha', () => {
-    const res = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: '#ff000080',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output.hex).toBe('#ff000080');
-    expect(res.output.rgb).toEqual({ r: 255, g: 0, b: 0, a: 0.5 });
-    expect(res.output.hsl).toEqual({ h: 0, s: 100, l: 50, a: 0.5 });
-  });
-
-  it('parses rgb() format', () => {
-    const res = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: 'rgb(255, 255, 0)',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output.hex).toBe('#ffff00');
-    expect(res.output.rgb).toEqual({ r: 255, g: 255, b: 0, a: 1 });
-    expect(res.output.hsl).toEqual({ h: 60, s: 100, l: 50, a: 1 });
-  });
-
-  it('parses rgba() format', () => {
-    const res = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: 'rgba(255, 0, 255, 0.5)',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output.hex).toBe('#ff00ff80');
-    expect(res.output.rgb).toEqual({ r: 255, g: 0, b: 255, a: 0.5 });
-    expect(res.output.hsl).toEqual({ h: 300, s: 100, l: 50, a: 0.5 });
-  });
-
-  it('parses hsl() format', () => {
-    const res = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: 'hsl(180, 100%, 50%)',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output.hex).toBe('#00ffff');
-    expect(res.output.rgb).toEqual({ r: 0, g: 255, b: 255, a: 1 });
-    expect(res.output.hsl).toEqual({ h: 180, s: 100, l: 50, a: 1 });
-  });
-
-  it('parses hsla() format', () => {
-    const res = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: 'hsla(120, 100%, 50%, 0.25)',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output.hex).toBe('#00ff0040');
-    expect(res.output.rgb).toEqual({ r: 0, g: 255, b: 0, a: 0.25 });
-    expect(res.output.hsl).toEqual({ h: 120, s: 100, l: 50, a: 0.25 });
-  });
-
-  it('parses modern space-separated and slash syntax', () => {
-    const rgbRes = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: 'rgb(255 0 0 / 0.5)',
-    });
-    expect(rgbRes.code).toBe(0);
-    expect(rgbRes.output.hex).toBe('#ff000080');
-    expect(rgbRes.output.rgb).toEqual({ r: 255, g: 0, b: 0, a: 0.5 });
-
-    const hslRes = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: 'hsl(240deg 100% 50% / 50%)',
-    });
-    expect(hslRes.code).toBe(0);
-    expect(hslRes.output.hex).toBe('#0000ff80');
-    expect(hslRes.output.rgb).toEqual({ r: 0, g: 0, b: 255, a: 0.5 });
-  });
-
-  it('preserves alpha across conversion round-trips', () => {
-    const original = 'rgba(255, 0, 0, 0.5)';
-    const first = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: original,
-    });
-    expect(first.code).toBe(0);
-    expect(first.output.hex).toBe('#ff000080');
-
-    // Round-trip from generated hex
-    const fromHex = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: first.output.hex,
-    });
-    expect(fromHex.code).toBe(0);
-    expect(fromHex.output.hex).toBe(first.output.hex);
-    expect(fromHex.output.rgb).toEqual(first.output.rgb);
-    expect(fromHex.output.hsl).toEqual(first.output.hsl);
-
-    // Round-trip from generated hsl
-    const hslString = `hsla(${first.output.hsl!.h}, ${first.output.hsl!.s}%, ${first.output.hsl!.l}%, ${first.output.hsl!.a})`;
-    const fromHsl = runPlugin<ConvertOutput>('color', 'color', {
-      operation: 'convert',
-      color: hslString,
-    });
-    expect(fromHsl.code).toBe(0);
-    expect(fromHsl.output.hex).toBe(first.output.hex);
-    expect(fromHsl.output.rgb).toEqual(first.output.rgb);
-  });
-
-  it('performs conversion round-trips for various standard colors', () => {
-    const testColors = [
-      '#ff0000', // red
-      '#00ff00', // green
-      '#0000ff', // blue
-      '#ffffff', // white
-      '#000000', // black
-      '#ffff00', // yellow
-      '#00ffff', // cyan
-      '#ff00ff', // magenta
-      '#123456', // custom navy
-      '#abcdef', // custom pastel blue
-    ];
-
-    for (const color of testColors) {
-      const conv = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color,
-      });
-      expect(conv.code).toBe(0);
-      expect(conv.output.hex).toBe(color);
-
-      // Round-trip through rgb()
-      const rgb = conv.output.rgb!;
-      const fromRgb = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`,
-      });
-      expect(fromRgb.code).toBe(0);
-      expect(fromRgb.output.hex).toBe(color);
-
-      // Round-trip through hsl()
-      const hsl = conv.output.hsl!;
-      const fromHsl = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: `hsl(${hsl.h}, ${hsl.s}%, ${hsl.l}%)`,
-      });
-      expect(fromHsl.code).toBe(0);
-      expect(fromHsl.output.hex).toBe(color);
+  it('comes back to the same color through rgb() and hsl()', () => {
+    for (const color of [
+      '#ff0000',
+      '#ffff00',
+      '#ffffff',
+      '#000000',
+      '#808080',
+      '#00ffff',
+      '#ff00ff',
+      '#123456',
+      '#abcdef',
+      '#ff000080',
+    ]) {
+      const { hex, rgb, hsl } = convert(color).output;
+      expect(hex).toBe(color);
+      expect(convert(`rgba(${rgb!.r}, ${rgb!.g}, ${rgb!.b}, ${rgb!.a})`).output.hex).toBe(color);
+      expect(convert(`hsla(${hsl!.h}, ${hsl!.s}%, ${hsl!.l}%, ${hsl!.a})`).output.hex).toBe(color);
     }
   });
 
-  describe('invalid inputs and boundary cases', () => {
-    it('returns structured error for invalid hex characters including #ggg', () => {
-      const res = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: '#ggg',
-      });
-      expect(res.code).toBe(1);
-      expect(res.output.error).toMatch(/hex/i);
-    });
-
-    it('returns structured error for out-of-range RGB including rgb(300, 0, 0)', () => {
-      const res = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: 'rgb(300, 0, 0)',
-      });
-      expect(res.code).toBe(1);
-      expect(res.output.error).toMatch(/between 0 and 255/i);
-    });
-
-    it('returns structured error for negative RGB', () => {
-      const res = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: 'rgb(-1, 0, 0)',
-      });
-      expect(res.code).toBe(1);
-      expect(res.output.error).toMatch(/between 0 and 255/i);
-    });
-
-    it('returns structured error for out-of-range alpha', () => {
-      const res1 = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: 'rgba(0, 0, 0, 1.5)',
-      });
-      expect(res1.code).toBe(1);
-      expect(res1.output.error).toMatch(/alpha/i);
-
-      const res2 = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: 'rgba(0, 0, 0, -0.2)',
-      });
-      expect(res2.code).toBe(1);
-      expect(res2.output.error).toMatch(/alpha/i);
-    });
-
-    it('returns structured error for out-of-range HSL values', () => {
-      const resHue = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: 'hsl(400, 100%, 50%)',
-      });
-      expect(resHue.code).toBe(1);
-      expect(resHue.output.error).toMatch(/hue/i);
-
-      const resSat = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: 'hsl(0, 150%, 50%)',
-      });
-      expect(resSat.code).toBe(1);
-      expect(resSat.output.error).toMatch(/saturation/i);
-
-      const resLight = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: 'hsl(0, 50%, -10%)',
-      });
-      expect(resLight.code).toBe(1);
-      expect(resLight.output.error).toMatch(/lightness/i);
-    });
-
-    it('returns structured error for malformed hex length', () => {
-      for (const badHex of ['#1', '#12', '#12345', '#1234567', '#123456789']) {
-        const res = runPlugin<ConvertOutput>('color', 'color', {
-          operation: 'convert',
-          color: badHex,
-        });
-        expect(res.code).toBe(1);
-        expect(res.output.error).toMatch(/hex/i);
-      }
-    });
-
-    it('returns structured error for unsupported color formats', () => {
-      const res = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: 'not-a-color',
-      });
-      expect(res.code).toBe(1);
-      expect(res.output.error).toMatch(/unsupported/i);
-    });
-
-    it('returns structured error for empty color input', () => {
-      const res = runPlugin<ConvertOutput>('color', 'color', {
-        operation: 'convert',
-        color: '   ',
-      });
-      expect(res.code).toBe(1);
-      expect(res.output.error).toMatch(/empty/i);
-    });
+  it.each([
+    ['#ggg', /hex/i],
+    ['#1', /hex/i],
+    ['#12', /hex/i],
+    ['#12345', /hex/i],
+    ['#1234567', /hex/i],
+    ['#123456789', /hex/i],
+    ['rgb(300, 0, 0)', /between 0 and 255/i],
+    ['rgb(-1, 0, 0)', /between 0 and 255/i],
+    ['rgba(0, 0, 0, 1.5)', /alpha/i],
+    ['rgba(0, 0, 0, -0.2)', /alpha/i],
+    ['hsl(400, 100%, 50%)', /hue/i],
+    ['hsl(0, 150%, 50%)', /saturation/i],
+    ['hsl(0, 50%, -10%)', /lightness/i],
+    ['not-a-color', /unsupported/i],
+    ['   ', /empty/i],
+  ])('refuses %j', (color, message) => {
+    const res = convert(color);
+    expect(res.code).toBe(1);
+    expect(res.output.error).toMatch(message);
   });
 });
 
 describe('color plugin: contrast', () => {
-  it('calculates known black/white contrast ratio = 21:1', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#000000',
-      color2: '#ffffff',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output).toEqual({
-      ratio: 21,
-      normalText: { aa: true, aaa: true },
-      largeText: { aa: true, aaa: true },
-    });
+  it.each([
+    ['black on white', '#000000', '#ffffff', 21, [true, true], [true, true]],
+    ['other color formats', 'rgb(0, 0, 0)', 'hsl(0, 0%, 100%)', 21, [true, true], [true, true]],
+    ['a color on itself', '#ffffff', '#ffffff', 1, [false, false], [false, false]],
+    ['just over 7 for AAA', '#595959', '#ffffff', 7, [true, true], [true, true]],
+    ['just over 4.5 for AA', '#767676', '#ffffff', 4.54, [true, false], [true, true]],
+    ['4.496, rounded to 4.5', '#6363f8', '#ffffff', 4.5, [false, false], [true, false]],
+    ['red, for large text only', '#ff0000', '#ffffff', 4, [false, false], [true, false]],
+  ])('rates %s in either order', (_name, color, color2, ratio, normal, large) => {
+    const expected = {
+      ratio,
+      normalText: { aa: normal[0], aaa: normal[1] },
+      largeText: { aa: large[0], aaa: large[1] },
+    };
+    expect(contrast({ color, color2 })).toMatchObject({ code: 0, output: expected });
+    expect(contrast({ color: color2, color2: color }).output).toEqual(expected);
   });
 
-  it('is symmetric regardless of color order', () => {
-    const res1 = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#000000',
-      color2: '#ffffff',
-    });
-    const res2 = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#ffffff',
-      color2: '#000000',
-    });
-    expect(res1.output).toEqual(res2.output);
-  });
-
-  it('calculates same-color contrast ratio = 1:1', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#ffffff',
-      color2: '#ffffff',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output).toEqual({
-      ratio: 1,
-      normalText: { aa: false, aaa: false },
-      largeText: { aa: false, aaa: false },
-    });
-  });
-
-  it('tests WCAG AA threshold with #767676 on white (ratio ~ 4.54:1)', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#767676',
-      color2: '#ffffff',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output).toEqual({
-      ratio: 4.54,
-      normalText: { aa: true, aaa: false },
-      largeText: { aa: true, aaa: true },
-    });
-  });
-
-  it('compares unrounded contrast against AA threshold: #6363f8 on #ffffff rounds to 4.5 but fails normal-text AA', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#6363f8',
-      color2: '#ffffff',
-    });
-    expect(res.code).toBe(0);
-    // Raw ratio is ~4.4961 which rounds to 4.5, but unrounded < 4.5 so normal-text AA fails and large-text AAA fails
-    expect(res.output).toEqual({
-      ratio: 4.5,
-      normalText: { aa: false, aaa: false },
-      largeText: { aa: true, aaa: false },
-    });
-  });
-
-  it('tests WCAG AAA threshold with #595959 on white (ratio ~ 7.00:1)', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#595959',
-      color2: '#ffffff',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output).toEqual({
-      ratio: 7,
-      normalText: { aa: true, aaa: true },
-      largeText: { aa: true, aaa: true },
-    });
-  });
-
-  it('tests large-text AA boundary with pure red on white (ratio ~ 4.00:1)', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#ff0000',
-      color2: '#ffffff',
-    });
-    expect(res.code).toBe(0);
-    // 4.00 < 4.5 (normal AA fail, normal AAA fail), >= 3.0 (large AA pass), < 4.5 (large AAA fail)
-    expect(res.output).toEqual({
-      ratio: 4,
-      normalText: { aa: false, aaa: false },
-      largeText: { aa: true, aaa: false },
-    });
-  });
-
-  it('accepts contrast between different color formats', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: 'rgb(0, 0, 0)',
-      color2: 'hsl(0, 0%, 100%)',
-    });
-    expect(res.code).toBe(0);
-    expect(res.output).toEqual({
-      ratio: 21,
-      normalText: { aa: true, aaa: true },
-      largeText: { aa: true, aaa: true },
-    });
-  });
-
-  it('returns strictly the documented shape { ratio, normalText, largeText }', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#000000',
-      color2: '#ffffff',
-    });
-    expect(res.code).toBe(0);
-    expect(Object.keys(res.output).sort()).toEqual(['largeText', 'normalText', 'ratio']);
-    expect(res.output).not.toHaveProperty('contrastRatio');
-    expect(res.output).not.toHaveProperty('aa');
-    expect(res.output).not.toHaveProperty('aaa');
-  });
-
-  it('rejects unsupported foreground and background aliases', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      foreground: '#000',
-      background: '#fff',
-    });
+  it.each([
+    ['a missing second color', { color: '#000000' }, /two colors/i],
+    ['foreground and background', { foreground: '#000', background: '#fff' }, /two colors/i],
+    ['color1', { color1: '#000', color2: '#fff' }, /two colors/i],
+    ['a color it cannot read', { color: '#ggg', color2: '#ffffff' }, /hex/i],
+  ])('refuses %s', (_name, input, message) => {
+    const res = contrast(input);
     expect(res.code).toBe(1);
-    expect(res.output.error).toMatch(/two colors/i);
-  });
-
-  it('rejects unsupported color1 alias without color', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color1: '#000',
-      color2: '#fff',
-    });
-    expect(res.code).toBe(1);
-    expect(res.output.error).toMatch(/two colors/i);
-  });
-
-  it('returns error if either color is invalid', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#ggg',
-      color2: '#ffffff',
-    });
-    expect(res.code).toBe(1);
-    expect(res.output.error).toMatch(/hex/i);
-  });
-
-  it('returns error if second color is missing', () => {
-    const res = runPlugin<ContrastOutput>('color', 'color', {
-      operation: 'contrast',
-      color: '#000000',
-    });
-    expect(res.code).toBe(1);
-    expect(res.output.error).toMatch(/two colors/i);
+    expect(res.output.error).toMatch(message);
   });
 });

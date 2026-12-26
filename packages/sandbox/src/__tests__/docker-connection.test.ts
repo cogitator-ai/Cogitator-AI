@@ -75,8 +75,44 @@ describe('dockerConnectionCandidates', () => {
     ]);
   });
 
-  it('falls back to the Dockerode default when nothing is found', () => {
-    expect(dockerConnectionCandidates({}, system({}))).toEqual([undefined]);
+  it('uses a configured host, and a rootless socket after the well-known ones', () => {
+    const files = { '/var/run/docker.sock': '', '/run/user/1000/docker.sock': '' };
+    expect(dockerConnectionCandidates({ host: '10.0.0.5', port: 2376 }, system(files))).toEqual([
+      { host: '10.0.0.5', port: 2376 },
+    ]);
+    const rootless = system(files, { XDG_RUNTIME_DIR: '/run/user/1000' });
+    expect(dockerConnectionCandidates({}, rootless)).toEqual([
+      { socketPath: '/var/run/docker.sock' },
+      { socketPath: '/run/user/1000/docker.sock' },
+    ]);
+  });
+
+  it('names a socket of the current context once', () => {
+    const files = {
+      '/var/run/docker.sock': '',
+      '/cfg/config.json': '{"currentContext":"local"}',
+      [contextMeta('local').replace(`${HOME}/.docker`, '/cfg')]: JSON.stringify({
+        Endpoints: { docker: { Host: 'unix:///var/run/docker.sock' } },
+      }),
+    };
+    expect(dockerConnectionCandidates({}, system(files, { DOCKER_CONFIG: '/cfg' }))).toEqual([
+      { socketPath: '/var/run/docker.sock' },
+    ]);
+  });
+
+  it.each([
+    ['nothing', undefined],
+    ['a broken file', '{'],
+    ['a list', '[]'],
+    ['no endpoints', '{}'],
+    ['no docker endpoint', '{"Endpoints":{}}'],
+    ['a host that is no text', '{"Endpoints":{"docker":{"Host":5}}}'],
+    ['an ssh endpoint', '{"Endpoints":{"docker":{"Host":"ssh://me@host"}}}'],
+  ])('falls back to the Dockerode default for a context with %s', (_name, meta) => {
+    const files = meta === undefined ? {} : { [contextMeta('odd')]: meta };
+    expect(dockerConnectionCandidates({}, system(files, { DOCKER_CONTEXT: 'odd' }))).toEqual([
+      undefined,
+    ]);
   });
 });
 

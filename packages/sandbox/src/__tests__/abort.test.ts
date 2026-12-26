@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SandboxConfig } from '@cogitator-ai/types';
@@ -77,23 +77,30 @@ describe('aborting a sandbox execution', () => {
     });
 
     it('kills the children of a shell command too', async () => {
-      const base = join(tmpdir(), `abort-${process.pid}-${Date.now()}`);
+      const pidFile = join(tmpdir(), `abort-${process.pid}-${Date.now()}.pid`);
+      const readPid = () => (existsSync(pidFile) ? readFileSync(pidFile, 'utf8') : '');
+      const controller = new AbortController();
       try {
-        await executor.execute(
+        const running = executor.execute(
           {
-            command: [`touch ${base}.started; (sleep 3; touch ${base}.finished) & wait`],
-            signal: abortAfter(300),
+            command: ['sleep 30 & echo $! > "$PID_FILE"; wait'],
+            env: { PID_FILE: pidFile },
+            signal: controller.signal,
           },
           config
         );
-        expect(existsSync(`${base}.started`)).toBe(true);
-        await new Promise((resolve) => setTimeout(resolve, 4000));
-        expect(existsSync(`${base}.finished`)).toBe(false);
+        await vi.waitFor(() => expect(readPid()).toMatch(/^\d+\n$/), { timeout: 5_000 });
+        const child = Number(readPid());
+        expect(process.kill(child, 0)).toBe(true);
+        controller.abort();
+        await running;
+        await vi.waitFor(() => expect(() => process.kill(child, 0)).toThrow('ESRCH'), {
+          timeout: 5_000,
+        });
       } finally {
-        rmSync(`${base}.started`, { force: true });
-        rmSync(`${base}.finished`, { force: true });
+        rmSync(pidFile, { force: true });
       }
-    }, 10_000);
+    }, 15_000);
 
     it('runs nothing when the signal is already aborted', async () => {
       const result = await executor.execute(
