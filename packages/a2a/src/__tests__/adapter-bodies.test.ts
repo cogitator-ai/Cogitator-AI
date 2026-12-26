@@ -142,6 +142,29 @@ describe('a body over the limit', () => {
       await close();
     }
   });
+
+  it('is refused with 413 on fastify', async () => {
+    const app = Fastify();
+    await app.register(a2aFastify(newServer()));
+    const post = (url: string) =>
+      app.inject({
+        method: 'POST',
+        url,
+        headers: { 'content-type': 'application/json', 'a2a-version': '1.0' },
+        payload: tooLarge,
+      });
+    try {
+      const rpc = await post('/a2a');
+      expect(rpc.statusCode).toBe(413);
+      expect(rpc.json()).toMatchObject({ id: null, error: { code: -32600 } });
+
+      const rest = await post('/a2a/rest/message:send');
+      expect(rest.statusCode).toBe(413);
+      expect(rest.json()).toMatchObject({ error: { code: 413, status: 'INVALID_ARGUMENT' } });
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 describe('an empty JSON-RPC body is invalid JSON', () => {

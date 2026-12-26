@@ -116,9 +116,8 @@ describe('SwarmCoordinator error recovery', () => {
 
         await vi.advanceTimersByTimeAsync(500);
         coordinator.abort();
-        await vi.runAllTimersAsync();
-
         await failed;
+        expect(vi.getTimerCount()).toBe(0);
         expect(run).toHaveBeenCalledTimes(1);
       }
     );

@@ -202,7 +202,9 @@ export class PipelineStrategy extends BaseStrategy {
     context: PipelineContext
   ): string {
     if (context.stageIndex === 0) {
-      return String(prevOutput);
+      return prevOutput === context.input
+        ? String(prevOutput)
+        : `${context.input}\n\nThe pipeline came back to this stage with this output:\n${prevOutput}`;
     }
 
     return `Previous stage output:\n${prevOutput}\n\nYour task as the ${stage.name} stage: Process and transform this input according to your role.`;

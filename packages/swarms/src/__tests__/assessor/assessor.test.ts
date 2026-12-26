@@ -167,6 +167,15 @@ describe('SwarmAssessor', () => {
       expect(result.totalEstimatedCost).toBeCloseTo(costOf(ASTRA, 500) + costOf(LUNA, 500), 10);
     });
 
+    it('should take a free model for a budget of 0', async () => {
+      const { assignments } = await assessor({ maxCostPerRun: 0, preferLocal: false }).analyze(
+        'Go home',
+        lead
+      );
+
+      expect(assignments[0].assignedModel).toBe('ollama/my-model');
+    });
+
     it('should leave the models alone within the budget', async () => {
       const result = await assessor({
         preferLocal: false,

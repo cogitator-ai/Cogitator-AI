@@ -312,13 +312,7 @@ export class TaskManager extends EventEmitter {
 
       return await this.completeTask(task.id, result, streamer);
     } catch (error) {
-      if (abortController.signal.aborted) {
-        const current = await this.store.get(task.id);
-        if (current && isTerminalState(current.status.state)) {
-          return current;
-        }
-        return await this.cancelTask(task.id);
-      }
+      if (abortController.signal.aborted) return await this.endAborted(task.id);
       return await this.failTask(
         task.id,
         errors.clientErrorMessage(error, `Task ${task.id} failed`)
@@ -362,6 +356,14 @@ export class TaskManager extends EventEmitter {
 
   cancelTask(taskId: string): Promise<A2ATask> {
     return this.exclusive(taskId, () => this.cancel(taskId));
+  }
+
+  /** The task of an aborted run: as it ended when a cancel is behind the abort, else canceled now */
+  private endAborted(taskId: string): Promise<A2ATask> {
+    return this.exclusive(taskId, async () => {
+      const current = await this.store.get(taskId);
+      return current && isTerminalState(current.status.state) ? current : this.cancel(taskId);
+    });
   }
 
   private async cancel(taskId: string): Promise<A2ATask> {

@@ -25,7 +25,7 @@ import { swarmJobQueueKey } from './queue-keys.js';
 import {
   BaseSwarmCoordinator,
   computeBackoffDelay,
-  toError,
+  abortableDelay,
   type AgentRunRequest,
 } from '../base-coordinator.js';
 
@@ -564,22 +564,4 @@ export class DistributedSwarmCoordinator extends BaseSwarmCoordinator<
       job.reject(error);
     }
   }
-}
-
-function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(toError(signal.reason));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(toError(signal.reason));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
 }

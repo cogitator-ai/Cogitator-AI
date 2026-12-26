@@ -166,7 +166,7 @@ export function createBlackboardTools(blackboard: Blackboard, currentAgent: stri
         };
       }
 
-      const entries = history.slice(-limit).map((entry) => ({
+      const entries = history.slice(limit > 0 ? -limit : history.length).map((entry) => ({
         version: entry.version,
         writtenBy: entry.writtenBy,
         timestamp: entry.timestamp,

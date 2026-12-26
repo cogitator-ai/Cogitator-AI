@@ -264,6 +264,17 @@ describe('PipelineStrategy', () => {
         expect(coordinator.getLastCall()?.input).toContain('bad');
       });
 
+      it('should give the first stage its task again, with the output that failed', async () => {
+        await pipeline(
+          { draft: ['d'], check: ['too long', 'good'] },
+          { gates: { check: gate('goto:draft') } }
+        );
+
+        const [first, second] = coordinator.getCallsFor('draft-agent').map((c) => c.input);
+        expect(first).toBe('start');
+        expect(second).toMatch(/^start\n[^]*too long$/);
+      });
+
       it('should abort a cycle after three jumps per stage', async () => {
         await expect(
           pipeline({ draft: ['d'], check: ['bad'] }, { gates: { check: gate('goto:draft') } })

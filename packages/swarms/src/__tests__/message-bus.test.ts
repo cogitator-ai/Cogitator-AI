@@ -49,6 +49,7 @@ describe.each([
 
     expect(contents(bus.getMessages('b'))).toEqual(['received', 'heard', 'sent']);
     expect(contents(bus.getMessages('b', 2))).toEqual(['heard', 'sent']);
+    expect(bus.getMessages('b', 0)).toEqual([]);
     expect(bus.getAllMessages()[2]).toMatchObject({
       to: 'broadcast',
       type: 'notification',

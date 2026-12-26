@@ -457,7 +457,7 @@ export abstract class BaseSwarmCoordinator<
                 this.blackboard,
                 this.events,
                 name,
-                swarmAgent.metadata.weight ?? this.config.negotiation?.weights?.[name] ?? 1
+                this.config.negotiation?.weights?.[name] ?? swarmAgent.metadata.weight ?? 1
               )
             );
       case 'team':
@@ -594,7 +594,8 @@ export abstract class BaseSwarmCoordinator<
     let lastError = initialError;
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      await sleep(computeBackoffDelay(backoff, attempt, initialDelay, maxDelay));
+      const delay = computeBackoffDelay(backoff, attempt, initialDelay, maxDelay);
+      await abortableDelay(delay, this.currentSignal());
       await this.ensureRunnable();
 
       try {
@@ -774,9 +775,27 @@ function minDefined(...values: (number | undefined)[]): number | undefined {
   return defined.length > 0 ? Math.min(...defined) : undefined;
 }
 
-function sleep(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Waits `ms`, or rejects with the reason as soon as `signal` aborts */
+export function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(toError(signal.reason));
+      return;
+    }
+    if (ms <= 0) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(toError(signal.reason));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export function toError(error: unknown): Error {

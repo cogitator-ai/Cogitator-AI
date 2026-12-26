@@ -13,6 +13,8 @@ interface ConsensusState {
   votes: { agentName: string; decision: string; weight: number; round: number }[];
   threshold: number;
   resolution: string;
+  voters?: number;
+  totalWeight?: number;
 }
 
 describe('voting tools', () => {
@@ -256,5 +258,36 @@ describe('voting tools', () => {
         });
       }
     );
+
+    it.each<[string, Partial<ConsensusState>, Record<string, [string, number?]>, boolean]>([
+      ['a tie', { threshold: 0.5 }, { a: ['X'], b: ['Y'] }, false],
+      ['a lead among those who voted only', { threshold: 0.5, voters: 5 }, { a: ['X'] }, false],
+      ['a lead among all voters', { threshold: 0.5, voters: 3 }, { a: ['X'], b: ['X'] }, true],
+      [
+        'too little of the whole weight',
+        { threshold: 0.5, resolution: 'weighted', totalWeight: 10 },
+        { a: ['X', 4] },
+        false,
+      ],
+      [
+        'one dissent from a unanimous vote',
+        { threshold: 0.5, resolution: 'unanimous', voters: 3 },
+        { a: ['X'], b: ['X'], c: ['Y'] },
+        false,
+      ],
+      [
+        'a unanimous vote',
+        { threshold: 0.5, resolution: 'unanimous', voters: 2 },
+        { a: ['X'], b: ['x'] },
+        true,
+      ],
+    ])('judges %s as the strategy does', async (_name, session, votes, reached) => {
+      openSession(session);
+      await castAll(votes);
+
+      expect(await voter('a').getConsensusStatus.execute({}, ctx)).toMatchObject({
+        wouldReachConsensus: reached,
+      });
+    });
   });
 });

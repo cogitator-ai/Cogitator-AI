@@ -219,14 +219,14 @@ const contentPipeline = swarm('content-pipeline')
 
 A stage is a gate when it has `gate: true` **and** an entry in `gates` under its name; the condition receives the gate stage's own output.
 
-| Gate `onFail` Option | Description                                                                                     |
-| -------------------- | ----------------------------------------------------------------------------------------------- |
-| `'abort'`            | Throw and stop the pipeline                                                                     |
-| `'skip'`             | Ignore the failed check and continue with the gate's output                                     |
-| `'retry-previous'`   | Re-run the previous stage, then the gate again; after `maxRetries` failures the pipeline throws |
-| `'goto:<stage>'`     | Jump to a named stage (e.g. `'goto:draft'`); at most `3 × stages` jumps per run                 |
+| Gate `onFail` Option | Description                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------ |
+| `'abort'`            | Throw and stop the pipeline                                                                            |
+| `'skip'`             | Ignore the failed check and continue with the gate's output                                            |
+| `'retry-previous'`   | Re-run the previous stage, then the gate again; after `maxRetries` failures the pipeline throws        |
+| `'goto:<stage>'`     | Jump to a named stage (e.g. `'goto:draft'`) with the gate's output; at most `3 × stages` jumps per run |
 
-Without `stageInput`, the first stage gets the swarm input and later stages get the previous output with a short instruction. `stageInput` receives the previous output, the stage and a `PipelineContext` (`input`, `stageIndex`, `stageName`, `previousOutputs`). The last stage's output is the swarm output; `result.pipelineOutputs` maps each stage name to its output, and `agentResults` is keyed by stage name. Events: `pipeline:stage`, `pipeline:stage:complete`, `pipeline:gate:pass`, `pipeline:gate:fail`.
+Without `stageInput`, the first stage gets the swarm input (after a `goto` back to it, together with the output of the gate) and later stages get the previous output with a short instruction. `stageInput` receives the previous output, the stage and a `PipelineContext` (`input`, `stageIndex`, `stageName`, `previousOutputs`). The last stage's output is the swarm output; `result.pipelineOutputs` maps each stage name to its output, and `agentResults` is keyed by stage name. Events: `pipeline:stage`, `pipeline:stage:complete`, `pipeline:gate:pass`, `pipeline:gate:fail`.
 
 **Best for:** Content creation, data processing, multi-step refinement.
 
@@ -307,21 +307,21 @@ Offers only count when an agent makes them through the tools — terms written i
 
 An offer becomes an agreement once **every recipient** has accepted it with `accept_offer` (and the agreement satisfies `quorum`). The first time progress stalls, the strategy publishes a weighted-average compromise as an offer from `mediator`; agents accept or counter it like any other offer. The negotiation is declared deadlocked when it keeps stagnating after that mediation, when convergence drops below 20% and keeps falling, or when `maxRounds` run out; `onDeadlock` then decides the outcome.
 
-| Option                     | Default         | Description                                                                            |
-| -------------------------- | --------------- | -------------------------------------------------------------------------------------- |
-| `maxRounds`                | required        | Maximum negotiation rounds (`10` in `DEFAULT_NEGOTIATION_CONFIG`)                      |
-| `onDeadlock`               | required        | What a deadlock resolves to (`'escalate'` in the defaults; see below)                  |
-| `turnOrder`                | `'round-robin'` | `'round-robin'`, `'priority'` (by `weights`) or `'dynamic'` (most pending offers)      |
-| `weights`                  | —               | Per-agent weights for turn priority and coalitions (or `agentMetadata` `weight`)       |
-| `maxOffersPerRound`        | `3`             | Offers (including counters) an agent may make per round                                |
-| `offerTimeout`             | `60000`         | Default offer expiry in ms; expired offers are marked `expired`                        |
-| `turnTimeout`              | `30000`         | Per-turn time limit; a timed-out turn is skipped instead of failing the negotiation    |
-| `allowCoalitions`          | `true`          | Whether `propose_coalition` is allowed                                                 |
-| `minCoalitionSize`         | `2`             | Members needed for a coalition to become active                                        |
-| `quorum`                   | `0.5`           | Share (≤ 1) or count (> 1) of negotiating agents an agreement must include             |
-| `stagnationThreshold`      | `0.05`          | Convergence delta below which a round counts as no progress                            |
-| `maxRoundsWithoutProgress` | `3`             | Rounds without progress before mediation / deadlock                                    |
-| `approvalGates`            | `[]`            | Approval gates: `agreement-reached`, `high-value-term`, `coalition-formed`, `deadlock` |
+| Option                     | Default         | Description                                                                                        |
+| -------------------------- | --------------- | -------------------------------------------------------------------------------------------------- |
+| `maxRounds`                | required        | Maximum negotiation rounds (`10` in `DEFAULT_NEGOTIATION_CONFIG`)                                  |
+| `onDeadlock`               | required        | What a deadlock resolves to (`'escalate'` in the defaults; see below)                              |
+| `turnOrder`                | `'round-robin'` | `'round-robin'`, `'priority'` (highest `weights` first) or `'dynamic'` (most pending offers first) |
+| `weights`                  | —               | Per-agent weights for turn priority and coalitions (or `agentMetadata` `weight`)                   |
+| `maxOffersPerRound`        | `3`             | Offers (including counters) an agent may make per round                                            |
+| `offerTimeout`             | `60000`         | Default offer expiry in ms; expired offers are marked `expired`                                    |
+| `turnTimeout`              | `30000`         | Per-turn time limit; a timed-out turn is skipped instead of failing the negotiation                |
+| `allowCoalitions`          | `true`          | Whether `propose_coalition` is allowed                                                             |
+| `minCoalitionSize`         | `2`             | Members needed for a coalition to become active                                                    |
+| `quorum`                   | `0.5`           | Share (≤ 1) or count (> 1) of negotiating agents an agreement must include                         |
+| `stagnationThreshold`      | `0.05`          | Convergence delta below which a round counts as no progress                                        |
+| `maxRoundsWithoutProgress` | `3`             | Rounds without progress before mediation / deadlock                                                |
+| `approvalGates`            | `[]`            | Approval gates: `agreement-reached`, `high-value-term`, `coalition-formed`, `deadlock`             |
 
 `onDeadlock` values:
 
@@ -329,7 +329,7 @@ An offer becomes an agreement once **every recipient** has accepted it with `acc
 | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `'escalate'`           | `outcome: 'escalated'`; a `deadlock` approval gate, if configured, is asked first                                                                               |
 | `'arbitrate'`          | Averages the numeric terms of the open offers (weighted by term priority) into a binding agreement — `outcome: 'arbitrated'`; with no open offers, `'deadlock'` |
-| `'majority-rules'`     | Takes the most common value of each term across the agents' latest offers — `outcome: 'agreement'`, `reachedVia: 'majority'`                                    |
+| `'majority-rules'`     | Takes the most common value of each term across the agents' latest offers — `outcome: 'agreement'`, `reachedVia: 'majority'`; with no offers, `'deadlock'`      |
 | `'supervisor-decides'` | Runs the supervisor (`.supervisor()`) on the open positions; its answer is in `agentResults` under `<name>_decision`, the outcome stays `'deadlock'`            |
 | `'fail'`               | `outcome: 'deadlock'` — the run returns normally                                                                                                                |
 

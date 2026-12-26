@@ -144,6 +144,7 @@ describe('ConsensusStrategy', () => {
       ['three different votes', ['yes', 'no', 'maybe'], {}, null],
       ['a tie at the threshold', ['red', 'red', 'blue', 'blue'], {}, null],
       ['one decision in other words', ['**Option A**', 'option a.', 'B'], {}, '**Option A**'],
+      ['one decision in sloppy quotes', ['"react. "', 'react', 'vue'], {}, '"react. "'],
       ['a threshold above 1 as all votes', ['yes', 'yes'], { threshold: 7 }, 'yes'],
       ['a threshold of 0 as a lead', ['yes', 'yes', 'no'], { threshold: 0 }, 'yes'],
       ['all alike as unanimous', ['Yes', 'YES', 'yes'], { resolution: 'unanimous' }, 'Yes'],

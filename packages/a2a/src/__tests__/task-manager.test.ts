@@ -138,7 +138,7 @@ describe('TaskManager', () => {
 
     expect(canceled.status.state).toBe('canceled');
     expect(signal?.aborted).toBe(true);
-    await Promise.allSettled([running]);
+    expect(await running).toMatchObject({ id: task.id, status: { state: 'canceled' } });
     expect((await manager.getTask(task.id)).status.state).toBe('canceled');
     expect(manager.isExecuting(task.id)).toBe(false);
     expect(states().filter(([, final]) => final === true)).toEqual([['canceled', true]]);

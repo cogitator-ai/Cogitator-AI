@@ -167,6 +167,38 @@ describe('NegotiationStrategy', () => {
       });
     });
 
+    describe('turnOrder', () => {
+      const speakers = (phase: string) =>
+        coordinator
+          .getCalls()
+          .filter((c) => (c.context?.negotiationContext as NegotiationState).phase === phase)
+          .map((c) => c.agent);
+
+      it('should start with the heaviest party on priority, by the config, then by the agent', async () => {
+        party('light', { proposal: offerTo(['heavy', 'expert'], price(1)) });
+        party('heavy', { proposal: offerTo('light', price(2)) });
+        party('expert');
+        coordinator.getAgent('expert')!.metadata.weight = 2;
+
+        await negotiate({ turnOrder: 'priority', weights: { heavy: 3 } });
+
+        expect(speakers('initialization')).toEqual(['heavy', 'expert', 'light']);
+        expect(speakers('proposal')).toEqual(['heavy', 'expert', 'light']);
+        expect(speakers('counter')).toEqual(['heavy', 'expert', 'light']);
+      });
+
+      it('should let the party with the most open offers answer first on dynamic', async () => {
+        party('a', { proposal: offerTo('c', price(1)) });
+        party('b', { proposal: offerTo(['a', 'c'], price(2)) });
+        party('c');
+
+        await negotiate({ turnOrder: 'dynamic' });
+
+        expect(speakers('proposal')).toEqual(['a', 'b', 'c']);
+        expect(speakers('counter')).toEqual(['c', 'a']);
+      });
+    });
+
     it('should publish rules that the tools hold the parties to', async () => {
       const outcomes: unknown[] = [];
       party('buyer', {
@@ -397,6 +429,16 @@ describe('NegotiationStrategy', () => {
         ['days', 7],
       ]);
       expect(outcome.agreement?.sourceOffers).toHaveLength(4);
+    });
+
+    it('should have nothing to agree on without offers on majority-rules', async () => {
+      party('a');
+      party('b');
+
+      const { negotiation: outcome } = await negotiate({ onDeadlock: 'majority-rules' });
+
+      expect(outcome.outcome).toBe('deadlock');
+      expect(outcome.agreement).toBeUndefined();
     });
 
     it('should average the open offers by priority on arbitrate', async () => {
