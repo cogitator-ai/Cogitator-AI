@@ -6,10 +6,8 @@ import { runEvals } from '../commands/eval.js';
 import { findEvalFiles, isEvalSuite, missingCredential, suitePassed } from '../utils/evals.js';
 
 const dirs: string[] = [];
-let cwd: string;
 
 afterEach(() => {
-  if (cwd) process.chdir(cwd);
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -45,8 +43,7 @@ function project(suites: Record<string, boolean[]>): string {
       };\n`
     );
   }
-  cwd = process.cwd();
-  process.chdir(dir);
+  vi.spyOn(process, 'cwd').mockReturnValue(dir);
   return dir;
 }
 
@@ -54,6 +51,10 @@ describe('eval files', () => {
   it('finds *.eval files recursively in a stable order', () => {
     const dir = project({ 'b.eval.mjs': [true], 'nested/a.eval.mjs': [true] });
     writeFileSync(join(dir, 'evals', 'helper.mjs'), '');
+    for (const skipped of ['node_modules', '.cache']) {
+      mkdirSync(join(dir, 'evals', skipped));
+      writeFileSync(join(dir, 'evals', skipped, 'c.eval.mjs'), '');
+    }
     expect(findEvalFiles(join(dir, 'evals')).map((f) => f.slice(dir.length + 1))).toEqual([
       'evals/b.eval.mjs',
       'evals/nested/a.eval.mjs',
@@ -123,9 +124,22 @@ describe('cogitator eval', () => {
     expect(String(log.mock.calls[0]?.[0])).toContain('Skipping evals: OPENAI_API_KEY is not set');
   });
 
-  it('refuses a project without eval files', async () => {
-    project({});
+  it('fails instead of passing when there is nothing it could run', async () => {
+    const dir = project({});
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
     await expect(runEvals([], {})).rejects.toThrow('No eval files found');
+    await expect(runEvals(['evals/typo.eval.mjs'], {})).rejects.toThrow(
+      'No eval file or directory'
+    );
+
+    writeFileSync(join(dir, 'evals', 'a.eval.mjs'), 'export const suite = {};\n');
+    await expect(runEvals([], {})).rejects.toThrow('must export an EvalSuite');
+  });
+
+  it('refuses a number of cases that would run none', async () => {
+    project({ 'a.eval.mjs': [true] });
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await expect(runEvals([], { maxCases: '0' })).rejects.toThrow('positive integer');
   });
 });
 

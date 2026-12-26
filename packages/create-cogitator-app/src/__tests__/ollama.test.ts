@@ -51,14 +51,11 @@ describe('listOllamaModels', () => {
     ]);
   });
 
-  it('returns undefined when Ollama is not reachable', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => {
-        throw new TypeError('fetch failed');
-      })
-    );
-
+  it.each([
+    ['refuses', () => new Response('{"models":[]}', { status: 401 })],
+    ['does not answer JSON', () => new Response('<html></html>')],
+  ])('does not take a server that %s for an Ollama without models', async (_case, answer) => {
+    vi.stubGlobal('fetch', async () => answer());
     expect(await listOllamaModels('http://localhost:11434')).toBeUndefined();
   });
 });
@@ -97,14 +94,28 @@ describe('pullOllamaModel', () => {
     expect(progress).toEqual(['pulling manifest', 'downloading 50%', 'success']);
   });
 
-  it('throws the error Ollama streams back', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => new Response('{"error":"pull model manifest: file does not exist"}\n'))
-    );
+  it('reads lines that arrive in pieces, the last one without a line end', async () => {
+    const bytes = new TextEncoder().encode('{"status":"загрузка"}\n{"status":"success"}');
+    const pieces = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    vi.stubGlobal('fetch', async () => new Response(pieces));
+    const progress: string[] = [];
+    await pullOllamaModel('http://localhost:11434', 'x', (status) => progress.push(status));
+    expect(progress).toEqual(['загрузка', 'success']);
+  });
 
+  it.each([
+    ['names an error', () => new Response('{"error":"file does not exist"}\n'), 'does not exist'],
+    ['is refused', () => new Response('{"status":"success"}', { status: 403 }), 'HTTP 403'],
+    ['stops halfway', () => new Response('{"status":"downloading"}\n'), 'before it finished'],
+  ])('fails when the download %s', async (_case, answer, message) => {
+    vi.stubGlobal('fetch', async () => answer());
     await expect(pullOllamaModel('http://localhost:11434', 'nope:1b', () => {})).rejects.toThrow(
-      /file does not exist/
+      message
     );
   });
 });

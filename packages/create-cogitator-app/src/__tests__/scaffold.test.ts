@@ -128,28 +128,54 @@ describe('scaffold', () => {
     expect(existsSync(directory)).toBe(false);
   });
 
-  it.runIf(hasGit())('commits to a new repository, but not inside an existing one', async () => {
-    const root = tempRoot();
-    const fresh = await scaffold(spec, { directory: join(root, 'fresh'), install: false });
-    expect(fresh.git).toEqual({ status: 'done' });
-    expect(
-      execFileSync('git', ['log', '--oneline'], { cwd: join(root, 'fresh'), encoding: 'utf8' })
-    ).toContain('initial project from create-cogitator-app');
+  it.runIf(hasGit())(
+    'commits to a new repository without the secrets, and not inside an existing one',
+    async () => {
+      const root = tempRoot();
+      const fresh = await scaffold(spec, {
+        directory: join(root, 'fresh'),
+        secrets: { OPENAI_API_KEY: 'sk-test' },
+        install: false,
+      });
+      expect(fresh.git).toEqual({ status: 'done' });
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd: join(root, 'fresh'), encoding: 'utf8' });
+      expect(git('log', '--oneline')).toContain('initial project from create-cogitator-app');
+      const committed = git('ls-files').split('\n');
+      expect(committed).toContain('package.json');
+      expect(committed).not.toContain('.env');
 
-    const nested = await scaffold(spec, {
-      directory: join(root, 'fresh', 'packages', 'inner'),
-      install: false,
-    });
-    expect(nested.git.status).toBe('skipped');
-    if (nested.git.status === 'skipped')
-      expect(nested.git.reason).toContain('inside the git repository');
-  });
+      const nested = await scaffold(spec, {
+        directory: join(root, 'fresh', 'packages', 'inner'),
+        install: false,
+      });
+      expect(nested.git.status).toBe('skipped');
+      if (nested.git.status === 'skipped')
+        expect(nested.git.reason).toContain('inside the git repository');
+    }
+  );
 
   it('notices a workspace it is created in', () => {
     const root = tempRoot();
     writeFileSync(join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n");
     expect(enclosingWorkspace(join(root, 'apps', 'bot'))).toBe(root);
     expect(enclosingWorkspace(join(tempRoot(), 'alone'))).toBeUndefined();
+
+    const npm = tempRoot();
+    mkdirSync(join(npm, 'apps'));
+    writeFileSync(join(npm, 'apps', 'package.json'), '{}');
+    writeFileSync(join(npm, 'package.json'), JSON.stringify({ workspaces: ['apps/*'] }));
+    expect(enclosingWorkspace(join(npm, 'apps', 'bot'))).toBe(npm);
+  });
+
+  it('refuses a lock it cannot trust to tell which files were edited', () => {
+    const directory = tempRoot();
+    expect(readLock(directory)).toBeUndefined();
+    mkdirSync(join(directory, '.cogitator'));
+    for (const broken of ['null', '{}', '{"files":null}']) {
+      writeFileSync(join(directory, LOCK_PATH), broken);
+      expect(() => readLock(directory), broken).toThrow('is not a scaffold lock');
+    }
   });
 
   it('reports an install that cannot run instead of throwing', async () => {
@@ -189,6 +215,52 @@ describe('scaffold', () => {
     } finally {
       process.env.PATH = path;
     }
+  });
+
+  it.runIf(process.platform !== 'win32').each([
+    ['formats what it wrote and locks the formatted files', 0, 'done'],
+    ['keeps the project and says so when the formatter fails', 1, 'failed'],
+  ])('%s', async (_case, code, status) => {
+    const launcher = join(tempRoot(), 'pnpm.cjs');
+    const biome = `#!/bin/sh\necho "// $*" >> src/index.ts\necho "line too long"\nexit ${code}\n`;
+    writeFileSync(
+      launcher,
+      `const fs = require('node:fs');
+fs.mkdirSync('node_modules/.bin', { recursive: true });
+fs.writeFileSync('node_modules/.bin/biome', ${JSON.stringify(biome)}, { mode: 0o755 });
+`
+    );
+    vi.stubEnv('npm_execpath', launcher);
+    vi.stubEnv('npm_config_user_agent', 'pnpm/11.0.0 npm/? node/v24.0.0 linux x64');
+    const directory = join(tempRoot(), 'demo');
+
+    const result = await scaffold(spec, { directory, git: false });
+
+    expect(result.install).toEqual({ status: 'done' });
+    expect(result.format.status).toBe(status);
+    if (result.format.status === 'failed') {
+      expect(result.format.error.message).toContain('line too long');
+    }
+    const index = readFileSync(join(directory, 'src/index.ts'), 'utf-8');
+    expect(index).toMatch(/\/\/ check --write .*\.\n$/);
+    expect(readLock(directory)?.files['src/index.ts']).toBe(hashContent(index));
+  });
+
+  it('reports the code and the output of an install that fails', async () => {
+    const launcher = join(tempRoot(), 'pnpm.cjs');
+    writeFileSync(
+      launcher,
+      "console.error('ERR_PNPM_NO_MATCHING_VERSION  No matching version'); process.exit(7);\n"
+    );
+    vi.stubEnv('npm_execpath', launcher);
+    vi.stubEnv('npm_config_user_agent', 'pnpm/11.0.0 npm/? node/v24.0.0 linux x64');
+    expect(await installDependencies(tempRoot(), 'pnpm', false)).toMatchObject({
+      status: 'failed',
+      error: {
+        code: 'ERR_PNPM_NO_MATCHING_VERSION',
+        message: expect.stringMatching(/pnpm install exited with 7:[\s\S]*No matching version/),
+      },
+    });
   });
 
   it('lets Yarn write the lockfile even under CI, where Yarn 2 and later refuse to', async () => {

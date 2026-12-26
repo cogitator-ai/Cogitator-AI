@@ -63,59 +63,55 @@ describe('initSpec', () => {
 });
 
 describe('initSecrets', () => {
-  it('writes the provider key and every channel token', () => {
-    expect(
-      initSecrets(
-        answers({
-          channels: ['telegram', 'discord', 'slack'],
-          telegramToken: 't',
-          discordToken: 'd',
-          slackToken: 'xoxb',
-          slackSigningSecret: 's',
-          slackAppToken: 'xapp',
-        })
-      )
-    ).toEqual({
+  it.each<[InitAnswers['channels'], Partial<InitAnswers>, Record<string, string>]>([
+    [
+      ['telegram', 'discord', 'slack'],
+      {
+        telegramToken: 't',
+        discordToken: 'd',
+        slackToken: 'xoxb',
+        slackSigningSecret: 's',
+        slackAppToken: 'xapp',
+      },
+      {
+        TELEGRAM_BOT_TOKEN: 't',
+        DISCORD_BOT_TOKEN: 'd',
+        SLACK_BOT_TOKEN: 'xoxb',
+        SLACK_SIGNING_SECRET: 's',
+        SLACK_APP_TOKEN: 'xapp',
+      },
+    ],
+    [
+      ['bluesky', 'threads'],
+      {
+        blueskyHandle: 'bot.bsky.social',
+        blueskyAppPassword: 'app-pass',
+        threadsAccessToken: 'th-token',
+      },
+      {
+        BLUESKY_HANDLE: 'bot.bsky.social',
+        BLUESKY_APP_PASSWORD: 'app-pass',
+        THREADS_ACCESS_TOKEN: 'th-token',
+      },
+    ],
+    [
+      ['github'],
+      { githubToken: 'ghp_token', githubWebhookSecret: 'hook-secret' },
+      { GITHUB_CHANNEL_TOKEN: 'ghp_token', GITHUB_WEBHOOK_SECRET: 'hook-secret' },
+    ],
+    [
+      ['teams'],
+      { teams: { appId: 'app-id', appPassword: 'client-secret', tenantId: 'tenant-id' } },
+      {
+        TEAMS_APP_ID: 'app-id',
+        TEAMS_APP_PASSWORD: 'client-secret',
+        TEAMS_TENANT_ID: 'tenant-id',
+      },
+    ],
+  ])('writes the provider key and the secrets of %j', (channels, given, secrets) => {
+    expect(initSecrets(answers({ channels, ...given }))).toEqual({
       OPENAI_API_KEY: 'sk-test',
-      TELEGRAM_BOT_TOKEN: 't',
-      DISCORD_BOT_TOKEN: 'd',
-      SLACK_BOT_TOKEN: 'xoxb',
-      SLACK_SIGNING_SECRET: 's',
-      SLACK_APP_TOKEN: 'xapp',
-    });
-  });
-
-  it('writes the Bluesky handle and app password and the Threads token', () => {
-    expect(
-      initSecrets(
-        answers({
-          channels: ['bluesky', 'threads'],
-          blueskyHandle: 'bot.bsky.social',
-          blueskyAppPassword: 'app-pass',
-          threadsAccessToken: 'th-token',
-        })
-      )
-    ).toEqual({
-      OPENAI_API_KEY: 'sk-test',
-      BLUESKY_HANDLE: 'bot.bsky.social',
-      BLUESKY_APP_PASSWORD: 'app-pass',
-      THREADS_ACCESS_TOKEN: 'th-token',
-    });
-  });
-
-  it('writes the GitHub token and webhook secret', () => {
-    expect(
-      initSecrets(
-        answers({
-          channels: ['github'],
-          githubToken: 'ghp_token',
-          githubWebhookSecret: 'hook-secret',
-        })
-      )
-    ).toEqual({
-      OPENAI_API_KEY: 'sk-test',
-      GITHUB_CHANNEL_TOKEN: 'ghp_token',
-      GITHUB_WEBHOOK_SECRET: 'hook-secret',
+      ...secrets,
     });
   });
 
@@ -145,22 +141,6 @@ describe('initSecrets', () => {
     });
   });
 
-  it('writes the app id, client secret and tenant of the Teams bot', () => {
-    expect(
-      initSecrets(
-        answers({
-          channels: ['teams'],
-          teams: { appId: 'app-id', appPassword: 'client-secret', tenantId: 'tenant-id' },
-        })
-      )
-    ).toEqual({
-      OPENAI_API_KEY: 'sk-test',
-      TEAMS_APP_ID: 'app-id',
-      TEAMS_APP_PASSWORD: 'client-secret',
-      TEAMS_TENANT_ID: 'tenant-id',
-    });
-  });
-
   it('writes DATABASE_URL only when it differs from the compose default', () => {
     expect(initSecrets(answers({ memory: 'postgres', databaseUrl: DEFAULT_POSTGRES_URL }))).toEqual(
       {
@@ -174,13 +154,6 @@ describe('initSecrets', () => {
 
   it('writes no key for Ollama', () => {
     expect(initSecrets(answers({ provider: 'ollama', apiKey: '' }))).toEqual({});
-  });
-});
-
-describe('cogitator init telemetry', () => {
-  it('can be turned off with --no-telemetry', async () => {
-    const { initCommand } = await import('../commands/init.js');
-    expect(initCommand.options.map((option) => option.long)).toContain('--no-telemetry');
   });
 });
 

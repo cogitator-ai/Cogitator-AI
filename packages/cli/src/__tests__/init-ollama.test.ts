@@ -52,13 +52,11 @@ const MODEL_LIST = { models: [{ name: 'qwen3:8b', size: 1, modified_at: '' }] };
 
 describe('cogitator init Ollama connection', () => {
   let dir: string;
-  let cwd: string;
   const saved = { ...process.env };
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'cli-init-ollama-'));
-    cwd = process.cwd();
-    process.chdir(dir);
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
     for (const key of Object.keys(process.env)) {
       if (/^(COGITATOR_|OLLAMA_|GATEWAY_)/.test(key)) delete process.env[key];
     }
@@ -76,11 +74,11 @@ describe('cogitator init Ollama connection', () => {
   });
 
   afterEach(() => {
-    process.chdir(cwd);
     rmSync(dir, { recursive: true, force: true });
     process.env = { ...saved };
     vi.unstubAllGlobals();
     vi.clearAllMocks();
+    vi.restoreAllMocks();
   });
 
   async function runInit(fetchMock: ReturnType<typeof vi.fn>): Promise<void> {
