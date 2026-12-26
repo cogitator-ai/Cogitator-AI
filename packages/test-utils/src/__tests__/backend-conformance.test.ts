@@ -288,7 +288,10 @@ const FAULTS: { fault: string; change: Fault; broken: string[]; says: RegExp }[]
     fault: 'sends every request twice',
     change: {
       send: async (url, mode, init) => {
-        await correct.send(url, mode, { ...init, signal: AbortSignal.timeout(50) }).catch(() => {});
+        await correct
+          .send(url, mode, init)
+          .then((reply) => reply.body?.cancel())
+          .catch(() => {});
         return correct.send(url, mode, init);
       },
     },
@@ -362,14 +365,15 @@ describe('backendConformanceCases', () => {
     expect(await failures(refusing)).toEqual({});
   });
 
-  it('finds each fault with the cases it breaks and no others, saying what is wrong', async () => {
-    for (const { fault, change, broken, says } of FAULTS) {
+  it.each(FAULTS)(
+    'finds a backend that $fault by the cases it breaks and no others, saying what is wrong',
+    async ({ change, broken, says }) => {
       const failed = await failures(targetWith(change));
 
-      expect(Object.keys(failed).sort(), `a backend that ${fault}`).toEqual([...broken].sort());
+      expect(Object.keys(failed).sort()).toEqual([...broken].sort());
       for (const message of Object.values(failed)) expect(message).toMatch(says);
     }
-  });
+  );
 
   it.each([
     {
