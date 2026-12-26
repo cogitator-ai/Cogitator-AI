@@ -76,6 +76,31 @@ describe('one trace for a workflow', () => {
     }
   });
 
+  it('marks the span of a failed workflow, reported or traced', async () => {
+    const spans: Span[] = [];
+    const cog = runtime(spans);
+    const workflow = new WorkflowBuilder('broken')
+      .addNode('fail', () => Promise.reject(new TypeError('no such field')))
+      .build();
+    await new WorkflowExecutor(cog).execute(workflow);
+    const reported = spans.find((span) => span.name === 'workflow.run');
+    expect(reported?.status).toBe('error');
+    expect(reported?.attributes).toMatchObject({
+      [GEN_AI.errorType]: 'TypeError',
+      error: 'no such field',
+    });
+    expect(reported).not.toHaveProperty('parentId');
+
+    const tracer = createTracer({ exporter: 'noop' });
+    const startWorkflowSpan = vi.spyOn(tracer, 'startWorkflowSpan');
+    await new WorkflowExecutor(cog).execute(workflow, {}, { tracer });
+    expect(startWorkflowSpan.mock.results[0].value.span).toMatchObject({
+      status: 'error',
+      statusMessage: 'no such field',
+      events: [{ name: 'exception' }],
+    });
+  });
+
   it('puts each agent run under its node span when a tracer is on', async () => {
     const spans: Span[] = [];
     const cog = runtime(spans);

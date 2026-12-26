@@ -3,18 +3,23 @@ import {
   InMemoryApprovalStore,
   ESCALATED,
   withDelegation,
-  ConsoleNotifier,
   WebhookNotifier,
   CompositeNotifier,
   executeHumanNode,
+  filteredNotifier,
+  priorityRouter,
+  slackNotifier,
   approvalNode,
   choiceNode,
   inputNode,
   ratingNode,
   chainNode,
   managementChain,
+  type HumanNodeContext,
 } from '../human/index';
 import type {
+  ApprovalChainStep,
+  ApprovalNotifier,
   ApprovalRequest,
   ApprovalResponse,
   ApprovalStore,
@@ -24,971 +29,585 @@ import type {
 
 interface TestState extends WorkflowState {
   value: number;
-  approved?: boolean;
 }
 
-describe('Human-in-the-Loop', () => {
-  describe('InMemoryApprovalStore', () => {
-    let store: InMemoryApprovalStore;
+type Approval = HumanNodeConfig<TestState>['approval'];
+
+const NOW = Date.parse('2026-01-01T00:00:00Z');
+
+const request = (overrides: Partial<ApprovalRequest> = {}): ApprovalRequest => ({
+  id: 'req-1',
+  workflowId: 'wf-1',
+  runId: 'run-1',
+  nodeId: 'node-1',
+  type: 'approve-reject',
+  title: 'Refund',
+  assignee: 'alice',
+  createdAt: NOW,
+  ...overrides,
+});
+
+const response = (
+  requestId: string,
+  decision: unknown,
+  overrides: Partial<ApprovalResponse> = {}
+): ApprovalResponse => ({
+  requestId,
+  decision,
+  respondedBy: 'manager',
+  respondedAt: NOW,
+  ...overrides,
+});
+
+/** A notifier that writes down what it was told. */
+function recorder() {
+  const told: unknown[][] = [];
+  const notifier: ApprovalNotifier = {
+    notify: async (r) => void told.push(['request', r.id]),
+    notifyTimeout: async (r) => void told.push(['timeout', r.id]),
+    notifyEscalation: async (r, reason) => void told.push(['escalation', r.id, reason]),
+    notifyDelegation: async (r, from, to) => void told.push(['delegation', r.id, from, to]),
+  };
+  return { told, notifier };
+}
+
+async function tellAll(notifier: ApprovalNotifier, about: ApprovalRequest) {
+  await notifier.notify(about);
+  await notifier.notifyTimeout(about);
+  await notifier.notifyEscalation(about, 'late');
+  await notifier.notifyDelegation(about, 'alice', 'bob');
+}
+
+const everything = [
+  ['request', 'req-1'],
+  ['timeout', 'req-1'],
+  ['escalation', 'req-1', 'late'],
+  ['delegation', 'req-1', 'alice', 'bob'],
+];
+
+beforeEach(() => {
+  vi.useFakeTimers({ now: NOW });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('withDelegation', () => {
+  it('asks the new assignee and takes the request off the old one', async () => {
+    const base = new InMemoryApprovalStore();
+    const onDelegation = vi.fn();
+    const store = withDelegation(base, { onDelegation });
+    await store.createRequest(request({ metadata: { amount: 5 } }));
+
+    await store.submitResponse(
+      response('req-1', null, {
+        respondedBy: 'alice',
+        delegatedTo: 'bob',
+        delegationReason: 'Out of office',
+      })
+    );
+
+    expect(await store.getPendingForAssignee('alice')).toEqual([]);
+    const [delegated] = await store.getPendingForAssignee('bob');
+    expect(delegated).toMatchObject({
+      title: 'Refund',
+      metadata: {
+        amount: 5,
+        originalRequestId: 'req-1',
+        delegatedFrom: 'alice',
+        delegationReason: 'Out of office',
+      },
+    });
+    expect(onDelegation).toHaveBeenCalledExactlyOnceWith(delegated, 'alice', 'bob');
+
+    await store.submitResponse(response(delegated.id, true));
+    expect((await store.getResponse(delegated.id))?.decision).toBe(true);
+    expect(onDelegation).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('notifiers', () => {
+  const urgent = request({ priority: 'urgent' });
+
+  it('CompositeNotifier reaches every channel, also past one that fails', async () => {
+    const { told, notifier } = recorder();
+    const down: ApprovalNotifier = {
+      notify: () => Promise.reject(new Error('down')),
+      notifyTimeout: () => Promise.reject(new Error('down')),
+      notifyEscalation: () => Promise.reject(new Error('down')),
+      notifyDelegation: () => Promise.reject(new Error('down')),
+    };
+
+    await tellAll(new CompositeNotifier([down, notifier]), request());
+    expect(told).toEqual(everything);
+    await expect(
+      new CompositeNotifier([down, notifier], { continueOnError: false }).notify(request())
+    ).rejects.toThrow('down');
+    expect(told).toHaveLength(4);
+  });
+
+  it('filteredNotifier passes on only what its filter takes', async () => {
+    const { told, notifier } = recorder();
+    const filtered = filteredNotifier(notifier, (r) => r.id === 'req-1');
+    await tellAll(filtered, request({ id: 'other' }));
+    expect(told).toEqual([]);
+    await tellAll(filtered, request());
+    expect(told).toEqual(everything);
+  });
+
+  it('priorityRouter picks the channel of the priority, else the default one', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const channels = { urgent: recorder(), high: recorder(), low: recorder(), default: recorder() };
+    const router = priorityRouter({
+      urgent: channels.urgent.notifier,
+      high: channels.high.notifier,
+      low: channels.low.notifier,
+      default: channels.default.notifier,
+    });
+    await tellAll(router, urgent);
+    for (const priority of ['high', 'normal', 'low', undefined] as const) {
+      await router.notify(request({ id: String(priority), priority }));
+    }
+
+    expect(channels.urgent.told).toEqual(everything);
+    expect(channels.high.told).toEqual([['request', 'high']]);
+    expect(channels.low.told).toEqual([['request', 'low']]);
+    expect(channels.default.told).toEqual([
+      ['request', 'normal'],
+      ['request', 'undefined'],
+    ]);
+    expect(warn).not.toHaveBeenCalled();
+
+    await tellAll(priorityRouter({}), urgent);
+    expect(warn).toHaveBeenCalledTimes(4);
+  });
+
+  describe('WebhookNotifier', () => {
+    type Fetch = (url: string, init: RequestInit) => Promise<Partial<Response>>;
+    const fetchMock = vi.fn<Fetch>();
+    const bodies = () =>
+      fetchMock.mock.calls.map(
+        ([, init]) => JSON.parse(String(init.body)) as Record<string, unknown>
+      );
 
     beforeEach(() => {
-      store = new InMemoryApprovalStore();
+      fetchMock.mockReset().mockResolvedValue({ ok: true });
+      vi.stubGlobal('fetch', fetchMock);
     });
 
-    afterEach(() => {
-      store.dispose();
-    });
-
-    it('creates and retrieves requests', async () => {
-      const request: ApprovalRequest = {
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Test Approval',
-        description: 'Please approve',
-        assignee: 'user@example.com',
-        createdAt: Date.now(),
-      };
-
-      await store.createRequest(request);
-      const retrieved = await store.getRequest('req-1');
-
-      expect(retrieved).toEqual(request);
-    });
-
-    it('lists pending requests', async () => {
-      await store.createRequest({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Pending',
-        createdAt: Date.now(),
+    it('posts every event with the request and what is special about it', async () => {
+      const notifier = new WebhookNotifier({
+        url: 'https://example.com/hook',
+        headers: { 'X-Key': 'k' },
       });
+      await tellAll(notifier, request({ timeoutAction: 'reject', metadata: { state: 'secret' } }));
 
-      await store.createRequest({
-        id: 'req-2',
-        workflowId: 'wf-2',
-        runId: 'run-2',
-        nodeId: 'node-2',
-        type: 'approve-reject',
-        title: 'Also Pending',
-        createdAt: Date.now(),
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(url).toBe('https://example.com/hook');
+      expect(init).toMatchObject({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Key': 'k' },
       });
-
-      const pending = await store.getPendingRequests();
-      expect(pending).toHaveLength(2);
-    });
-
-    it('filters pending by workflow', async () => {
-      await store.createRequest({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'WF1 Request',
-        createdAt: Date.now(),
-      });
-
-      await store.createRequest({
-        id: 'req-2',
-        workflowId: 'wf-2',
-        runId: 'run-2',
-        nodeId: 'node-2',
-        type: 'approve-reject',
-        title: 'WF2 Request',
-        createdAt: Date.now(),
-      });
-
-      const pending = await store.getPendingRequests('wf-1');
-      expect(pending).toHaveLength(1);
-      expect(pending[0].workflowId).toBe('wf-1');
-    });
-
-    it('gets pending for assignee', async () => {
-      await store.createRequest({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Request',
-        assignee: 'alice@example.com',
-        createdAt: Date.now(),
-      });
-
-      await store.createRequest({
-        id: 'req-2',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-2',
-        type: 'approve-reject',
-        title: 'Request',
-        assignee: 'bob@example.com',
-        createdAt: Date.now(),
-      });
-
-      const alicePending = await store.getPendingForAssignee('alice@example.com');
-      expect(alicePending).toHaveLength(1);
-    });
-
-    it('submits and retrieves responses', async () => {
-      await store.createRequest({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Request',
-        createdAt: Date.now(),
-      });
-
-      const response: ApprovalResponse = {
-        requestId: 'req-1',
-        decision: true,
-        respondedBy: 'user@example.com',
-        respondedAt: Date.now(),
-        comment: 'Looks good!',
-      };
-
-      await store.submitResponse(response);
-
-      const retrieved = await store.getResponse('req-1');
-      expect(retrieved?.decision).toBe(true);
-      expect(retrieved?.comment).toBe('Looks good!');
-
-      const pending = await store.getPendingRequests();
-      expect(pending).toHaveLength(0);
-    });
-
-    it('notifies on response', async () => {
-      const callback = vi.fn();
-
-      await store.createRequest({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Request',
-        createdAt: Date.now(),
-      });
-
-      const unsubscribe = store.onResponse('req-1', callback);
-
-      await store.submitResponse({
-        requestId: 'req-1',
-        decision: true,
-        respondedBy: 'user',
-        respondedAt: Date.now(),
-      });
-
-      expect(callback).toHaveBeenCalled();
-      unsubscribe();
-    });
-
-    it('immediately notifies if response already exists', async () => {
-      await store.createRequest({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Request',
-        createdAt: Date.now(),
-      });
-
-      await store.submitResponse({
-        requestId: 'req-1',
-        decision: true,
-        respondedBy: 'user',
-        respondedAt: Date.now(),
-      });
-
-      const callback = vi.fn();
-      store.onResponse('req-1', callback);
-
-      await new Promise<void>((resolve) => queueMicrotask(resolve));
-
-      expect(callback).toHaveBeenCalled();
-    });
-
-    it('deletes requests', async () => {
-      await store.createRequest({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Request',
-        createdAt: Date.now(),
-      });
-
-      await store.deleteRequest('req-1');
-
-      const retrieved = await store.getRequest('req-1');
-      expect(retrieved).toBeNull();
-    });
-  });
-
-  describe('Delegation', () => {
-    it('handles delegation', async () => {
-      const baseStore = new InMemoryApprovalStore();
-      const onDelegation = vi.fn();
-
-      const store = withDelegation(baseStore, { onDelegation });
-
-      await baseStore.createRequest({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Request',
-        assignee: 'alice@example.com',
-        createdAt: Date.now(),
-      });
-
-      await store.submitResponse({
-        requestId: 'req-1',
-        decision: null,
-        respondedBy: 'alice@example.com',
-        respondedAt: Date.now(),
-        delegatedTo: 'bob@example.com',
-        delegationReason: 'Out of office',
-      });
-
-      expect(onDelegation).toHaveBeenCalled();
-      const [_request, from, to] = onDelegation.mock.calls[0];
-      expect(from).toBe('alice@example.com');
-      expect(to).toBe('bob@example.com');
-
-      baseStore.dispose();
-    });
-  });
-
-  describe('Notifiers', () => {
-    it('ConsoleNotifier logs to console', async () => {
-      const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const notifier = new ConsoleNotifier();
-
-      await notifier.notify({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Test Request',
-        createdAt: Date.now(),
-      });
-
-      expect(consoleSpy).toHaveBeenCalled();
-      consoleSpy.mockRestore();
-    });
-
-    it('WebhookNotifier sends HTTP request', async () => {
-      const fetchMock = vi.fn().mockResolvedValue({ ok: true });
-      global.fetch = fetchMock;
-
-      const notifier = new WebhookNotifier({ url: 'https://example.com/hook' });
-
-      await notifier.notify({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Test Request',
-        createdAt: Date.now(),
-      });
-
-      expect(fetchMock).toHaveBeenCalledWith(
-        'https://example.com/hook',
-        expect.objectContaining({
-          method: 'POST',
-          headers: expect.objectContaining({
-            'Content-Type': 'application/json',
-          }),
-        })
+      expect(bodies()).toEqual(
+        [
+          { event: 'request' },
+          { event: 'timeout', action: 'reject' },
+          { event: 'escalation', reason: 'late' },
+          { event: 'delegation', from: 'alice', to: 'bob' },
+        ].map((extra) => ({ ...extra, request: request(), timestamp: NOW }))
       );
     });
 
-    it('CompositeNotifier calls all notifiers', async () => {
-      const notifier1 = {
-        notify: vi.fn(),
-        notifyTimeout: vi.fn(),
-        notifyEscalation: vi.fn(),
-        notifyDelegation: vi.fn(),
-      };
-      const notifier2 = {
-        notify: vi.fn(),
-        notifyTimeout: vi.fn(),
-        notifyEscalation: vi.fn(),
-        notifyDelegation: vi.fn(),
-      };
-
-      const composite = new CompositeNotifier([notifier1, notifier2]);
-
-      await composite.notify({
-        id: 'req-1',
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        type: 'approve-reject',
-        title: 'Test',
-        createdAt: Date.now(),
+    it.each<[string, () => Promise<Partial<Response>>, number, string]>([
+      ['a server error', async () => ({ ok: false, status: 503 }), 3, 'Webhook failed: 503'],
+      ['too many requests', async () => ({ ok: false, status: 429 }), 3, 'Webhook failed: 429'],
+      ['a network error', () => Promise.reject(new Error('refused')), 3, 'refused'],
+      ['a refusal', async () => ({ ok: false, status: 404 }), 1, 'Webhook failed: 404'],
+    ])('after %s tries as often as it makes sense', async (_name, answer, calls, message) => {
+      const start = Date.now();
+      const at: number[] = [];
+      fetchMock.mockImplementation(() => {
+        at.push(Date.now() - start);
+        return answer();
       });
+      const sent = new WebhookNotifier({ url: 'https://x/' }).notify(request());
+      const failure = expect(sent).rejects.toThrow(message);
+      await vi.runAllTimersAsync();
+      await failure;
 
-      expect(notifier1.notify).toHaveBeenCalled();
-      expect(notifier2.notify).toHaveBeenCalled();
-    });
-  });
-
-  describe('Human Node Factories', () => {
-    it('creates approval node', () => {
-      const config = approvalNode<TestState>('review', {
-        title: 'Review Changes',
-        description: 'Please review the changes',
-        assignee: 'reviewer@example.com',
-        timeout: 3600000,
-      });
-
-      expect(config.name).toBe('review');
-      expect(config.approval.type).toBe('approve-reject');
-      expect(config.approval.title).toBe('Review Changes');
+      expect(at).toEqual([0, 1000, 3000].slice(0, calls));
     });
 
-    it('creates choice node', () => {
-      const config = choiceNode<TestState>('select-option', {
-        title: 'Select Action',
-        choices: [
-          { id: 'approve', label: 'Approve', value: 'approve' },
-          { id: 'reject', label: 'Reject', value: 'reject' },
-          { id: 'defer', label: 'Defer', value: 'defer' },
+    it('gives up an attempt that takes too long and tries again', async () => {
+      fetchMock.mockImplementationOnce(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init.signal?.addEventListener('abort', () =>
+              reject(new DOMException('aborted', 'AbortError'))
+            );
+          })
+      );
+      const sent = new WebhookNotifier({ url: 'https://x/', timeout: 50 }).notify(request());
+      await vi.advanceTimersByTimeAsync(1050);
+
+      await expect(sent).resolves.toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('slackNotifier posts a Slack message for every event', async () => {
+      const notifier = slackNotifier('https://hooks.slack/x', { channel: '#ops' });
+      const about = request({
+        priority: 'urgent',
+        description: '5 EUR',
+        escalateTo: 'boss',
+        timeoutAction: 'fail',
+      });
+      await tellAll(notifier, about);
+
+      const [asked, timeout, escalation, delegation] = bodies();
+      expect(asked).toEqual({
+        channel: '#ops',
+        username: 'Approval Bot',
+        icon_emoji: ':clipboard:',
+        text: ':rotating_light: *New Approval Request*\n*Refund*\n5 EUR',
+        attachments: [
+          {
+            color: 'danger',
+            fields: [
+              { title: 'ID', value: 'req-1', short: true },
+              { title: 'Type', value: 'approve-reject', short: true },
+              { title: 'Assignee', value: 'alice', short: true },
+              { title: 'Priority', value: 'urgent', short: true },
+            ],
+          },
         ],
       });
-
-      expect(config.approval.type).toBe('multi-choice');
-      expect(config.approval.choices).toHaveLength(3);
-    });
-
-    it('creates input node', () => {
-      const config = inputNode<TestState>('get-reason', {
-        title: 'Enter Reason',
-        description: 'Please provide a reason',
-      });
-
-      expect(config.approval.type).toBe('free-form');
-    });
-
-    it('creates rating node', () => {
-      const config = ratingNode<TestState>('rate-quality', {
-        title: 'Rate Quality',
-        description: 'Rate from 1 to 5',
-      });
-
-      expect(config.approval.type).toBe('numeric-rating');
-    });
-
-    it('creates chain node', () => {
-      const config = chainNode<TestState>('approval-chain', {
-        title: 'Multi-level Approval',
-        chain: [
-          { assignee: 'manager@example.com', role: 'Manager', required: true },
-          { assignee: 'director@example.com', role: 'Director', required: true },
-        ],
-      });
-
-      expect(config.approval.chain).toHaveLength(2);
-    });
-
-    it('creates management chain', () => {
-      const config = managementChain<TestState>('budget-approval', {
-        title: 'Budget Approval',
-        manager: 'manager@example.com',
-        director: 'director@example.com',
-        vp: 'vp@example.com',
-      });
-
-      expect(config.approval.chain).toHaveLength(3);
-      expect(config.approval.chain![0].role).toBe('Manager');
-      expect(config.approval.chain![1].role).toBe('Director');
-      expect(config.approval.chain![2].role).toBe('VP');
-    });
-
-    it('supports dynamic description', () => {
-      const config = approvalNode<TestState>('dynamic', {
-        title: 'Dynamic Review',
-        description: (state) => `Review value: ${state.value}`,
-      });
-
-      const descFn = config.approval.description as (state: TestState) => string;
-      expect(descFn({ value: 42 })).toBe('Review value: 42');
-    });
-
-    it('supports dynamic assignee', () => {
-      const config = approvalNode<TestState>('dynamic-assignee', {
-        title: 'Review',
-        assignee: (state) => (state.value > 100 ? 'senior@example.com' : 'junior@example.com'),
-      });
-
-      const assigneeFn = config.approval.assignee as (state: TestState) => string;
-      expect(assigneeFn({ value: 50 })).toBe('junior@example.com');
-      expect(assigneeFn({ value: 150 })).toBe('senior@example.com');
+      expect(timeout.text).toContain('Action: fail');
+      expect(escalation.text).toContain('Reason: late\nEscalated to: boss');
+      expect(delegation.text).toMatch(/From: alice .* To: bob/);
     });
   });
+});
 
-  describe('executeHumanNode', () => {
-    it('executes simple approval', async () => {
-      const store = new InMemoryApprovalStore();
+describe('executeHumanNode', () => {
+  let store: InMemoryApprovalStore;
+  let requested: ApprovalRequest[];
+  const flush = () => vi.advanceTimersByTimeAsync(0);
 
-      const config: HumanNodeConfig<TestState> = {
-        name: 'test-approval',
-        approval: {
-          type: 'approve-reject',
-          title: 'Test Approval',
-        },
-      };
-
-      const context = {
+  const run = (approval: Partial<Approval> = {}, context: Partial<HumanNodeContext> = {}) =>
+    executeHumanNode<TestState>(
+      { value: 10 },
+      { name: 'ask', approval: { type: 'approve-reject', title: 'Refund', ...approval } },
+      {
         workflowId: 'wf-1',
         runId: 'run-1',
         nodeId: 'node-1',
         approvalStore: store,
-      };
-
-      const resultPromise = executeHumanNode({ value: 10 }, config, context);
-
-      await new Promise((resolve) => setTimeout(resolve, 10));
-
-      const pending = await store.getPendingRequests();
-      expect(pending).toHaveLength(1);
-
-      await store.submitResponse({
-        requestId: pending[0].id,
-        decision: true,
-        respondedBy: 'user',
-        respondedAt: Date.now(),
-      });
-
-      const result = await resultPromise;
-
-      expect(result.approved).toBe(true);
-      expect(result.decision).toBe(true);
-
-      store.dispose();
-    });
-
-    it('handles rejection', async () => {
-      const store = new InMemoryApprovalStore();
-
-      const config: HumanNodeConfig<TestState> = {
-        name: 'test-rejection',
-        approval: {
-          type: 'approve-reject',
-          title: 'Test',
-        },
-      };
-
-      const context = {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-      };
-
-      const resultPromise = executeHumanNode({ value: 10 }, config, context);
-
-      await new Promise((resolve) => setTimeout(resolve, 10));
-
-      const pending = await store.getPendingRequests();
-      await store.submitResponse({
-        requestId: pending[0].id,
-        decision: false,
-        respondedBy: 'user',
-        respondedAt: Date.now(),
-      });
-
-      const result = await resultPromise;
-
-      expect(result.approved).toBe(false);
-
-      store.dispose();
-    });
-
-    it('marks a request answered after a timeout escalation as escalated', async () => {
-      const store = new InMemoryApprovalStore();
-      const requested: ApprovalRequest[] = [];
-      const config: HumanNodeConfig<TestState> = {
-        name: 'escalating',
-        approval: {
-          type: 'approve-reject',
-          title: 'Refund',
-          assignee: 'agent',
-          timeout: 20,
-          timeoutAction: 'escalate',
-          escalateTo: 'supervisor',
-        },
-      };
-
-      const resultPromise = executeHumanNode({ value: 1 }, config, {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-        onApprovalRequired: (request) => requested.push(request),
-      });
-
-      while (requested.length < 2) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        onApprovalRequired: (r) => requested.push(r),
+        ...context,
       }
-      await store.submitResponse({
-        requestId: requested[1].id,
-        decision: true,
-        respondedBy: 'supervisor',
-        respondedAt: Date.now(),
-      });
+    );
 
-      const result = await resultPromise;
+  const answer = (decision: unknown, index = requested.length - 1) =>
+    store.submitResponse(response(requested[index].id, decision));
 
-      expect(requested.map((r) => r.assignee)).toEqual(['agent', 'supervisor']);
-      expect(result.approved).toBe(true);
-      expect(result.escalated).toBe(true);
-      expect(result.timedOut).toBe(false);
+  beforeEach(() => {
+    store = new InMemoryApprovalStore();
+    requested = [];
+  });
 
-      store.dispose();
+  afterEach(() => {
+    store.dispose();
+  });
+
+  it('asks with what the state says, and tells the notifier once', async () => {
+    const { told, notifier } = recorder();
+    const node = approvalNode<TestState>('review', {
+      title: 'Review',
+      description: (state) => `value ${state.value}`,
+      assignee: (state) => (state.value > 5 ? 'senior' : 'junior'),
+      timeout: 1000,
+      timeoutAction: 'reject',
+      priority: 'high',
     });
+    const running = run(node.approval, { approvalNotifier: notifier });
+    await flush();
 
-    describe('an escalation that was decided', () => {
-      const config: HumanNodeConfig<TestState> = {
-        name: 'escalating',
-        approval: {
-          type: 'approve-reject',
-          title: 'Refund',
-          assignee: 'agent',
-          timeout: 20,
-          timeoutAction: 'escalate',
-          escalateTo: 'supervisor',
-        },
-      };
-
-      async function decideEscalation(store: InMemoryApprovalStore, requested: ApprovalRequest[]) {
-        const resultPromise = executeHumanNode({ value: 1 }, config, {
-          workflowId: 'wf-1',
-          runId: 'run-1',
-          nodeId: 'node-1',
-          approvalStore: store,
-          onApprovalRequired: (request) => requested.push(request),
-        });
-
-        while (requested.length < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 5));
-        }
-        await store.submitResponse({
-          requestId: requested[1].id,
-          decision: true,
-          respondedBy: 'supervisor',
-          respondedAt: Date.now(),
-        });
-        return resultPromise;
-      }
-
-      it('takes the original request off the list of its first assignee', async () => {
-        const store = new InMemoryApprovalStore();
-        const requested: ApprovalRequest[] = [];
-
-        await decideEscalation(store, requested);
-
-        expect(await store.getPendingForAssignee('agent')).toEqual([]);
-        expect(await store.getPendingRequests()).toEqual([]);
-        expect(await store.getResponse(requested[0].id)).toMatchObject({
-          respondedBy: ESCALATED,
-        });
-
-        store.dispose();
-      });
-
-      it('gives a node that runs again the decision of the escalation', async () => {
-        const store = new InMemoryApprovalStore();
-        const requested: ApprovalRequest[] = [];
-        await decideEscalation(store, requested);
-
-        const again = await executeHumanNode({ value: 1 }, config, {
-          workflowId: 'wf-1',
-          runId: 'run-1',
-          nodeId: 'node-1',
-          approvalStore: store,
-          onApprovalRequired: (request) => requested.push(request),
-        });
-
-        expect(again).toMatchObject({ approved: true, escalated: true, timedOut: false });
-        expect(again.response.respondedBy).toBe('supervisor');
-        expect(requested).toHaveLength(2);
-
-        store.dispose();
-      });
+    const [pending] = await store.getPendingForAssignee('senior');
+    expect(pending).toMatchObject({
+      workflowId: 'wf-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      type: 'approve-reject',
+      title: 'Review',
+      description: 'value 10',
+      deadline: NOW + 1000,
+      timeoutAction: 'reject',
+      priority: 'high',
+      metadata: { state: { value: 10 } },
     });
+    expect(told).toEqual([['request', pending.id]]);
 
-    it('does not mark a directly answered request as escalated', async () => {
-      const store = new InMemoryApprovalStore();
-      const config: HumanNodeConfig<TestState> = {
-        name: 'direct',
-        approval: {
-          type: 'approve-reject',
-          title: 'Refund',
-          timeout: 1000,
-          timeoutAction: 'escalate',
-          escalateTo: 'supervisor',
-        },
-      };
-
-      const resultPromise = executeHumanNode({ value: 1 }, config, {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-        onApprovalRequired: (request) => {
-          void store.submitResponse({
-            requestId: request.id,
-            decision: true,
-            respondedBy: 'agent',
-            respondedAt: Date.now(),
-          });
-        },
-      });
-
-      const result = await resultPromise;
-      expect(result.escalated).toBe(false);
-
-      store.dispose();
+    await answer(true);
+    expect(await running).toMatchObject({
+      approved: true,
+      decision: true,
+      state: { value: 10 },
+      timedOut: false,
+      escalated: false,
+      withdrawn: false,
     });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(told).toHaveLength(1);
+  });
 
-    it('handles timeout with auto-approve', async () => {
-      const store = new InMemoryApprovalStore();
+  const choices = [
+    { id: 'a', label: 'A', value: 'a' },
+    { id: 'b', label: 'B', value: 'b' },
+  ];
+  it.each<[string, Approval, unknown, boolean]>([
+    ['approval', approvalNode('n', { title: 'T' }).approval, true, true],
+    ['approval', approvalNode('n', { title: 'T' }).approval, 'approve', true],
+    ['approval', approvalNode('n', { title: 'T' }).approval, false, false],
+    ['approval', approvalNode('n', { title: 'T' }).approval, 'yes', false],
+    ['choice', choiceNode('n', { title: 'T', choices }).approval, 'b', true],
+    ['choice', choiceNode('n', { title: 'T', choices }).approval, null, false],
+    ['input', inputNode('n', { title: 'T' }).approval, 'my text', true],
+    ['input', inputNode('n', { title: 'T' }).approval, '  ', false],
+    ['rating', ratingNode('n', { title: 'T' }).approval, 0, true],
+    ['rating', ratingNode('n', { title: 'T' }).approval, '4', false],
+  ])(
+    'takes %s nodes answered as %o %o for approved: %s',
+    async (_n, approval, decision, approved) => {
+      const running = run(approval);
+      await flush();
+      expect(requested[0].choices).toEqual(approval.choices);
+      await answer(decision);
+      expect(await running).toMatchObject({ approved, decision });
+    }
+  );
 
-      const config: HumanNodeConfig<TestState> = {
-        name: 'test-timeout',
-        approval: {
-          type: 'approve-reject',
-          title: 'Test',
-          timeout: 50,
-          timeoutAction: 'approve',
-        },
-      };
-
-      const context = {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-      };
-
-      const result = await executeHumanNode({ value: 10 }, config, context);
-
-      expect(result.approved).toBe(true);
-      expect(result.timedOut).toBe(true);
-
-      store.dispose();
-    });
-
-    it('does not approve a multi-choice request nobody answered', async () => {
-      const store = new InMemoryApprovalStore();
-      const config: HumanNodeConfig<TestState> = {
-        name: 'pick',
-        approval: {
-          type: 'multi-choice',
-          title: 'Pick one',
-          choices: [{ id: 'a', label: 'A', value: 'a' }],
-          timeout: 20,
-          timeoutAction: 'fail',
-        },
-      };
-
-      const result = await executeHumanNode({ value: 1 }, config, {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-      });
-
-      expect(result.approved).toBe(false);
-      expect(result.timedOut).toBe(true);
-      store.dispose();
-    });
-
-    it('keeps an answer that beat the timeout from another process', async () => {
-      const shared = new InMemoryApprovalStore();
-      const unseen: ApprovalStore = {
-        createRequest: (request) => shared.createRequest(request),
-        getRequest: (id) => shared.getRequest(id),
-        getPendingRequests: (workflowId) => shared.getPendingRequests(workflowId),
-        getPendingForAssignee: (assignee) => shared.getPendingForAssignee(assignee),
-        submitResponse: (response) => shared.submitResponse(response),
-        getResponse: (requestId) => shared.getResponse(requestId),
-        deleteRequest: (id) => shared.deleteRequest(id),
-        onResponse: () => () => {},
-      };
-      const config: HumanNodeConfig<TestState> = {
-        name: 'race',
-        approval: { type: 'approve-reject', title: 'Race', timeout: 30, timeoutAction: 'reject' },
-      };
-
-      const resultPromise = executeHumanNode({ value: 1 }, config, {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: unseen,
-      });
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      const [pending] = await shared.getPendingRequests();
-      await shared.submitResponse({
-        requestId: pending.id,
-        decision: true,
-        respondedBy: 'manager',
-        respondedAt: Date.now(),
-      });
-
-      const result = await resultPromise;
-
-      expect(result.approved).toBe(true);
-      expect(result.timedOut).toBe(false);
-      expect(result.response.respondedBy).toBe('manager');
-      shared.dispose();
-    });
-
-    it('reports a request deleted while waiting as withdrawn', async () => {
-      const store = new InMemoryApprovalStore();
-      const config: HumanNodeConfig<TestState> = {
-        name: 'withdrawn',
-        approval: { type: 'approve-reject', title: 'Withdrawn' },
-      };
-
-      const resultPromise = executeHumanNode({ value: 1 }, config, {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-      });
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      const [pending] = await store.getPendingRequests();
-      await store.deleteRequest(pending.id);
-
-      const result = await resultPromise;
-
-      expect(result).toMatchObject({ approved: false, withdrawn: true });
-      store.dispose();
-    });
-
-    it('aborts a waiting human node and withdraws the request', async () => {
-      const store = new InMemoryApprovalStore();
-      const controller = new AbortController();
-      const config: HumanNodeConfig<TestState> = {
-        name: 'aborted',
-        approval: { type: 'approve-reject', title: 'Aborted' },
-      };
-
-      const resultPromise = executeHumanNode({ value: 1 }, config, {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-        signal: controller.signal,
-      });
-      await new Promise((resolve) => setTimeout(resolve, 5));
+  it.each<[Partial<Approval>, boolean, unknown]>([
+    [{ timeoutAction: 'approve' }, true, true],
+    [{ timeoutAction: 'reject' }, false, false],
+    [{ timeoutAction: 'fail' }, false, { error: 'Timeout exceeded, no response received' }],
+    [{ timeoutAction: 'escalate' }, false, { error: 'Timeout exceeded, no response received' }],
+    [{ type: 'multi-choice', choices }, false, { error: 'Timeout exceeded, no response received' }],
+  ])(
+    'when nobody answers in time, %o makes it approved: %s',
+    async (approval, approved, decision) => {
+      const { told, notifier } = recorder();
+      const running = run({ timeout: 50, ...approval }, { approvalNotifier: notifier });
+      await vi.advanceTimersByTimeAsync(49);
       expect(await store.getPendingRequests()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
 
-      controller.abort();
+      expect(await running).toMatchObject({ approved, decision, timedOut: true, escalated: false });
+      expect(told.map(([event]) => event)).toEqual(['request', 'timeout']);
+      expect(await store.getPendingRequests()).toEqual([]);
+    }
+  );
 
-      await expect(resultPromise).rejects.toMatchObject({ name: 'AbortError' });
-      expect(await store.getPendingRequests()).toHaveLength(0);
-      store.dispose();
+  it('keeps an answer that beat the timeout from another process', async () => {
+    const unseen: ApprovalStore = Object.assign(Object.create(store) as InMemoryApprovalStore, {
+      onResponse: () => () => undefined,
+    });
+    const running = run({ timeout: 30, timeoutAction: 'reject' }, { approvalStore: unseen });
+    await flush();
+    await answer(true);
+    await vi.advanceTimersByTimeAsync(30);
+
+    expect(await running).toMatchObject({
+      approved: true,
+      timedOut: false,
+      response: { respondedBy: 'manager' },
+    });
+  });
+
+  it('reports a request deleted while waiting as withdrawn', async () => {
+    const running = run({ type: 'free-form' });
+    await flush();
+    await store.deleteRequest(requested[0].id);
+
+    expect(await running).toMatchObject({ approved: false, withdrawn: true });
+  });
+
+  it('withdraws the request when the run is aborted, and asks again after it resumes', async () => {
+    const controller = new AbortController();
+    const running = run({ timeout: 1000 }, { signal: controller.signal });
+    const failure = expect(running).rejects.toMatchObject({ name: 'AbortError' });
+    await flush();
+    controller.abort();
+    await failure;
+    expect(await store.getPendingRequests()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const again = run();
+    await flush();
+    await answer(true);
+    expect((await again).approved).toBe(true);
+    expect(requested).toHaveLength(2);
+  });
+
+  it('asks nothing in a run that is already aborted', async () => {
+    await expect(run({}, { signal: AbortSignal.abort() })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(await store.getPendingRequests()).toEqual([]);
+    expect(requested).toEqual([]);
+  });
+
+  it('is not stopped by an observer that throws', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const running = run(
+      {},
+      {
+        onApprovalRequired: (r) => {
+          requested.push(r);
+          throw new Error('observer down');
+        },
+      }
+    );
+    await flush();
+    await answer(true);
+    expect((await running).approved).toBe(true);
+  });
+
+  describe('escalation', () => {
+    const HALF_AN_HOUR = 30 * 60_000;
+    const escalating: Partial<Approval> = {
+      assignee: 'agent',
+      assigneeGroup: ['agents'],
+      timeout: 20,
+      timeoutAction: 'escalate',
+      escalateTo: 'supervisor',
+    };
+
+    it('hands a request nobody answered to the next person, whose answer counts', async () => {
+      const { told, notifier } = recorder();
+      const running = run(escalating, { approvalNotifier: notifier });
+      await vi.advanceTimersByTimeAsync(20);
+
+      const [first, second] = requested;
+      expect(second).toMatchObject({
+        assignee: 'supervisor',
+        assigneeGroup: undefined,
+        deadline: NOW + 20 + HALF_AN_HOUR,
+        metadata: { state: { value: 10 }, escalatedFrom: 'agent' },
+      });
+      expect(told).toEqual([
+        ['request', first.id],
+        ['timeout', first.id],
+        ['escalation', first.id, 'Timeout exceeded'],
+        ['request', second.id],
+      ]);
+
+      await answer(true);
+      expect(await running).toMatchObject({
+        approved: true,
+        escalated: true,
+        timedOut: false,
+        response: { respondedBy: 'manager' },
+      });
+      expect(await store.getPendingRequests()).toEqual([]);
+      expect(await store.getResponse(first.id)).toMatchObject({ respondedBy: ESCALATED });
     });
 
-    it('aborts an escalated wait and withdraws the escalated request', async () => {
-      const store = new InMemoryApprovalStore();
+    it('gives a node that runs again the decision of the escalation', async () => {
+      const running = run(escalating);
+      await vi.advanceTimersByTimeAsync(20);
+      await answer(true);
+      await running;
+
+      expect(await run(escalating)).toMatchObject({ approved: true, escalated: true });
+      expect(requested).toHaveLength(2);
+    });
+
+    it('fails when the next person does not answer in half an hour either', async () => {
+      const running = run(escalating);
+      await vi.advanceTimersByTimeAsync(20 + HALF_AN_HOUR - 1);
+      expect(await store.getPendingForAssignee('supervisor')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(await running).toMatchObject({ approved: false, escalated: true, timedOut: true });
+      expect(await store.getPendingRequests()).toEqual([]);
+    });
+
+    it('withdraws the escalated request when the run is aborted', async () => {
       const controller = new AbortController();
-      const requested: ApprovalRequest[] = [];
-      const config: HumanNodeConfig<TestState> = {
-        name: 'escalated-abort',
-        approval: {
-          type: 'approve-reject',
-          title: 'Refund',
-          assignee: 'agent',
-          timeout: 20,
-          timeoutAction: 'escalate',
-          escalateTo: 'supervisor',
-        },
-      };
+      const running = run(escalating, { signal: controller.signal });
+      const failure = expect(running).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.advanceTimersByTimeAsync(20);
+      controller.abort();
+      await failure;
 
-      const resultPromise = executeHumanNode({ value: 1 }, config, {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-        signal: controller.signal,
-        onApprovalRequired: (request) => requested.push(request),
-      });
+      expect(await store.getPendingForAssignee('supervisor')).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
 
-      while (requested.length < 2) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+  describe('chains', () => {
+    const step = (assignee: string, overrides: Partial<ApprovalChainStep> = {}) => ({
+      assignee,
+      required: true,
+      ...overrides,
+    });
+    const chain = (...steps: ApprovalChainStep[]) =>
+      chainNode<TestState>('chain', { title: 'Budget', chain: steps }).approval;
+
+    it('asks one person after the other, each seeing the answers before', async () => {
+      const running = run(
+        managementChain<TestState>('budget', {
+          title: 'Budget',
+          manager: 'm',
+          director: 'd',
+          vp: 'v',
+          timeoutPerStep: 1000,
+        }).approval
+      );
+      for (const [i, assignee] of ['m', 'd', 'v'].entries()) {
+        await flush();
+        expect((await store.getPendingRequests()).map((r) => r.assignee)).toEqual([assignee]);
+        expect(requested[i]).toMatchObject({
+          title: `Budget (Step ${i + 1}/3)`,
+          deadline: NOW + 1000,
+          metadata: { chainStep: i, chainTotal: 3, role: ['Manager', 'Director', 'VP'][i] },
+        });
+        expect(requested[i].metadata?.previousResponses).toHaveLength(i);
+        await answer(true);
       }
 
-      controller.abort();
-
-      await expect(resultPromise).rejects.toMatchObject({ name: 'AbortError' });
-      const remaining = await store.getPendingRequests();
-      expect(remaining.map((r) => r.id)).not.toContain(requested[1].id);
-      store.dispose();
+      expect(await running).toMatchObject({ approved: true, decision: true });
     });
 
-    it('handles timeout with auto-reject', async () => {
-      const store = new InMemoryApprovalStore();
+    it('stops at the first required person who says no', async () => {
+      const running = run(chain(step('m'), step('d')));
+      await flush();
+      await answer(false);
 
-      const config: HumanNodeConfig<TestState> = {
-        name: 'test-timeout-reject',
-        approval: {
-          type: 'approve-reject',
-          title: 'Test',
-          timeout: 50,
-          timeoutAction: 'reject',
-        },
-      };
-
-      const context = {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-      };
-
-      const result = await executeHumanNode({ value: 10 }, config, context);
-
-      expect(result.approved).toBe(false);
-      expect(result.timedOut).toBe(true);
-
-      store.dispose();
+      expect(await running).toMatchObject({ approved: false, decision: false, timedOut: false });
+      expect(requested).toHaveLength(1);
     });
 
-    it('handles multi-choice', async () => {
-      const store = new InMemoryApprovalStore();
+    it('goes on past an optional no and a skipped timeout, not past a required timeout', async () => {
+      const running = run(
+        chain(
+          step('optional', { required: false }),
+          step('away', { timeout: 50, timeoutAction: 'skip' }),
+          step('needed', { timeout: 50 }),
+          step('never asked')
+        )
+      );
+      await flush();
+      await answer(false);
+      await vi.advanceTimersByTimeAsync(100);
 
-      const config: HumanNodeConfig<TestState> = {
-        name: 'test-choice',
-        approval: {
-          type: 'multi-choice',
-          title: 'Select',
-          choices: [
-            { id: 'a', label: 'A', value: 'a' },
-            { id: 'b', label: 'B', value: 'b' },
-          ],
-        },
-      };
-
-      const context = {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-      };
-
-      const resultPromise = executeHumanNode({ value: 10 }, config, context);
-
-      await new Promise((resolve) => setTimeout(resolve, 10));
-
-      const pending = await store.getPendingRequests();
-      await store.submitResponse({
-        requestId: pending[0].id,
-        decision: 'b',
-        respondedBy: 'user',
-        respondedAt: Date.now(),
-      });
-
-      const result = await resultPromise;
-
-      expect(result.approved).toBe(true);
-      expect(result.decision).toBe('b');
-
-      store.dispose();
-    });
-
-    it('handles free-form input', async () => {
-      const store = new InMemoryApprovalStore();
-
-      const config: HumanNodeConfig<TestState> = {
-        name: 'test-freeform',
-        approval: {
-          type: 'free-form',
-          title: 'Enter Text',
-        },
-      };
-
-      const context = {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-      };
-
-      const resultPromise = executeHumanNode({ value: 10 }, config, context);
-
-      await new Promise((resolve) => setTimeout(resolve, 10));
-
-      const pending = await store.getPendingRequests();
-      await store.submitResponse({
-        requestId: pending[0].id,
-        decision: 'This is my input',
-        respondedBy: 'user',
-        respondedAt: Date.now(),
-      });
-
-      const result = await resultPromise;
-
-      expect(result.approved).toBe(true);
-      expect(result.decision).toBe('This is my input');
-
-      store.dispose();
-    });
-
-    it('handles numeric rating', async () => {
-      const store = new InMemoryApprovalStore();
-
-      const config: HumanNodeConfig<TestState> = {
-        name: 'test-rating',
-        approval: {
-          type: 'numeric-rating',
-          title: 'Rate',
-        },
-      };
-
-      const context = {
-        workflowId: 'wf-1',
-        runId: 'run-1',
-        nodeId: 'node-1',
-        approvalStore: store,
-      };
-
-      const resultPromise = executeHumanNode({ value: 10 }, config, context);
-
-      await new Promise((resolve) => setTimeout(resolve, 10));
-
-      const pending = await store.getPendingRequests();
-      await store.submitResponse({
-        requestId: pending[0].id,
-        decision: 4,
-        respondedBy: 'user',
-        respondedAt: Date.now(),
-      });
-
-      const result = await resultPromise;
-
-      expect(result.approved).toBe(true);
-      expect(result.decision).toBe(4);
-
-      store.dispose();
+      expect(await running).toMatchObject({ approved: false, timedOut: true });
+      expect(requested.map((r) => r.assignee)).toEqual(['optional', 'away', 'needed']);
     });
   });
 });

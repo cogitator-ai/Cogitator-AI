@@ -1,726 +1,765 @@
+import { createHmac } from 'node:crypto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type {
+  CronTriggerConfig,
+  TriggerContext,
+  WebhookTriggerConfig,
+  WorkflowTrigger,
+} from '@cogitator-ai/types';
 import {
   TokenBucket,
-  type RateLimiter,
+  RateLimiter,
   SlidingWindowRateLimiter,
-  createRateLimiter,
   CronTriggerExecutor,
-  createCronTrigger,
   validateCronTriggerConfig,
   WebhookTriggerExecutor,
-  createWebhookTrigger,
   validateWebhookTriggerConfig,
   type DefaultTriggerManager,
   createTriggerManager,
+  InMemoryTriggerStore,
   cronTrigger,
   webhookTrigger,
   eventTrigger,
+  type WebhookRequest,
 } from '../triggers/index';
-import type { CronTriggerConfig, WebhookTriggerConfig, TriggerContext } from '@cogitator-ai/types';
 
-describe('Triggers', () => {
-  describe('Rate Limiter', () => {
-    describe('TokenBucket', () => {
-      it('allows requests within capacity', () => {
-        const bucket = new TokenBucket({
-          capacity: 10,
-          window: 1000,
-        });
+type Fire = (trigger: WorkflowTrigger, context: TriggerContext) => Promise<string>;
 
-        for (let i = 0; i < 10; i++) {
-          const result = bucket.consume();
-          expect(result.allowed).toBe(true);
-          expect(result.remaining).toBe(9 - i);
-        }
-      });
+const firing = () => vi.fn<Fire>().mockResolvedValue('run-123');
 
-      it('rejects requests when exhausted', () => {
-        const bucket = new TokenBucket({
-          capacity: 3,
-          window: 1000,
-        });
+beforeEach(() => {
+  vi.useFakeTimers({ now: new Date('2026-01-01T00:00:30Z') });
+});
 
-        bucket.consume();
-        bucket.consume();
-        bucket.consume();
+afterEach(() => {
+  vi.useRealTimers();
+});
 
-        const result = bucket.consume();
-        expect(result.allowed).toBe(false);
-        expect(result.retryAfter).toBeDefined();
-      });
+describe('TokenBucket', () => {
+  it('counts down to an empty bucket and says when the next request fits', () => {
+    const bucket = new TokenBucket({ capacity: 2, window: 1000 });
 
-      it('refills over time', async () => {
-        const bucket = new TokenBucket({
-          capacity: 2,
-          window: 100,
-        });
-
-        bucket.consume();
-        bucket.consume();
-
-        await new Promise((resolve) => setTimeout(resolve, 150));
-
-        const result = bucket.consume();
-        expect(result.allowed).toBe(true);
-      });
-
-      it('respects burst limit', () => {
-        const bucket = new TokenBucket({
-          capacity: 10,
-          window: 1000,
-          burstLimit: 3,
-        });
-
-        const result = bucket.consume(5);
-        expect(result.allowed).toBe(false);
-      });
+    expect(bucket.consume()).toMatchObject({ allowed: true, remaining: 1 });
+    expect(bucket.consume()).toEqual({
+      allowed: true,
+      remaining: 0,
+      resetAt: Date.now() + 1000,
+    });
+    expect(bucket.consume()).toEqual({
+      allowed: false,
+      remaining: 0,
+      resetAt: Date.now() + 1000,
+      retryAfter: 500,
     });
 
-    describe('RateLimiter', () => {
-      let limiter: RateLimiter;
+    vi.advanceTimersByTime(499);
+    expect(bucket.consume().allowed).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(bucket.consume().allowed).toBe(true);
+  });
 
-      beforeEach(() => {
-        limiter = createRateLimiter({
-          capacity: 5,
-          window: 1000,
-        });
-      });
+  it('never refills past its capacity', () => {
+    const bucket = new TokenBucket({ capacity: 2, window: 1000 });
+    vi.advanceTimersByTime(60_000);
+    expect(bucket.consume().remaining).toBe(1);
+  });
 
-      afterEach(() => {
-        limiter.dispose();
-      });
+  it('refuses more than the burst limit at once, whatever is left', () => {
+    const bucket = new TokenBucket({ capacity: 10, window: 1000, burstLimit: 3 });
+    expect(bucket.consume(4)).toMatchObject({ allowed: false, remaining: 10 });
+    expect(bucket.consume(3)).toMatchObject({ allowed: true, remaining: 7 });
+  });
 
-      it('tracks separate buckets per key', () => {
-        for (let i = 0; i < 5; i++) {
-          limiter.consume('client-a');
-        }
+  it('checks without taking a token', () => {
+    const bucket = new TokenBucket({ capacity: 1, window: 1000 });
+    expect(bucket.check().allowed).toBe(true);
+    expect(bucket.consume().allowed).toBe(true);
+    expect(bucket.check()).toMatchObject({ allowed: false, retryAfter: 1000 });
+  });
+});
 
-        expect(limiter.consume('client-a').allowed).toBe(false);
+describe('RateLimiter', () => {
+  it('keeps a bucket for each key, and refills one on reset', () => {
+    const limiter = new RateLimiter({ capacity: 1, window: 1000 });
+    limiter.consume('a');
 
-        expect(limiter.consume('client-b').allowed).toBe(true);
-      });
+    expect(limiter.consume('a').allowed).toBe(false);
+    expect(limiter.consume('b').allowed).toBe(true);
 
-      it('resets specific keys', () => {
-        for (let i = 0; i < 5; i++) {
-          limiter.consume('client');
-        }
+    limiter.reset('a');
+    expect(limiter.consume('a').allowed).toBe(true);
+    limiter.dispose();
+  });
 
-        expect(limiter.consume('client').allowed).toBe(false);
+  it('forgets the keys that are back at full capacity, and only those', () => {
+    const limiter = new RateLimiter({ capacity: 2, window: 10_000 }, 1000);
+    limiter.consume('idle');
+    vi.advanceTimersByTime(4500);
+    limiter.consume('busy');
+    vi.advanceTimersByTime(1500);
 
-        limiter.reset('client');
+    expect(limiter.getKeys()).toEqual(['busy']);
+    limiter.dispose();
+  });
+});
 
-        expect(limiter.consume('client').allowed).toBe(true);
-      });
-    });
+describe('SlidingWindowRateLimiter', () => {
+  it('lets a request in again once the oldest one leaves the window', () => {
+    const limiter = new SlidingWindowRateLimiter(2, 100);
+    limiter.consume('key');
+    vi.advanceTimersByTime(40);
+    expect(limiter.consume('key')).toMatchObject({ allowed: true, remaining: 0 });
 
-    describe('SlidingWindowRateLimiter', () => {
-      let limiter: SlidingWindowRateLimiter;
+    expect(limiter.consume('key')).toMatchObject({ allowed: false, retryAfter: 60 });
+    expect(limiter.check('key')).toMatchObject({ allowed: false, retryAfter: 60 });
+    expect(limiter.consume('other').allowed).toBe(true);
 
-      beforeEach(() => {
-        limiter = new SlidingWindowRateLimiter(3, 100);
-      });
+    vi.advanceTimersByTime(60);
+    expect(limiter.check('key')).toMatchObject({ allowed: true, remaining: 1 });
+    expect(limiter.consume('key').allowed).toBe(true);
+    expect(limiter.consume('key').allowed).toBe(false);
+    limiter.dispose();
+  });
+});
 
-      afterEach(() => {
-        limiter.dispose();
-      });
+describe('Cron trigger', () => {
+  let executor: CronTriggerExecutor;
+  let onFire: ReturnType<typeof firing>;
+  const everyMinute: CronTriggerConfig = { expression: '* * * * *', enabled: true };
 
-      it('limits requests per window', () => {
-        expect(limiter.consume('key').allowed).toBe(true);
-        expect(limiter.consume('key').allowed).toBe(true);
-        expect(limiter.consume('key').allowed).toBe(true);
-        expect(limiter.consume('key').allowed).toBe(false);
-      });
+  beforeEach(() => {
+    onFire = firing();
+    executor = new CronTriggerExecutor({ onFire });
+  });
 
-      it('allows requests after window expires', async () => {
-        limiter.consume('key');
-        limiter.consume('key');
-        limiter.consume('key');
+  afterEach(() => {
+    executor.dispose();
+  });
 
-        await new Promise((resolve) => setTimeout(resolve, 150));
+  it.each<[string, Partial<CronTriggerConfig>, string[]]>([
+    ['a good config', { timezone: 'Europe/Berlin', maxConcurrent: 1 }, []],
+    ['no expression', { expression: '' }, ['Cron expression is required']],
+    ['a bad expression', { expression: 'nope' }, ['Invalid cron expression: nope']],
+    ['a bad time zone', { timezone: 'Mars/Base' }, ['Invalid timezone: Mars/Base']],
+    ['no concurrency at all', { maxConcurrent: 0 }, ['maxConcurrent must be at least 1']],
+  ])('validates %s', (_name, config, errors) => {
+    expect(validateCronTriggerConfig({ ...everyMinute, ...config })).toEqual(errors);
+  });
 
-        expect(limiter.consume('key').allowed).toBe(true);
-      });
+  it('refuses to register a bad expression', () => {
+    expect(() => executor.register('wf', { ...everyMinute, expression: 'nope' })).toThrow(
+      'Invalid cron expression: nope'
+    );
+    expect(executor.getAll()).toEqual([]);
+  });
+
+  it('fires only while it is registered and enabled', async () => {
+    const id = executor.register('wf', { ...everyMinute, enabled: false });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(onFire).not.toHaveBeenCalled();
+
+    executor.enable(id);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onFire).toHaveBeenCalledTimes(1);
+
+    executor.unregister(id);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(onFire).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(executor.fire(id)).resolves.toEqual({
+      triggered: false,
+      reason: 'Trigger not found',
     });
   });
 
-  describe('Cron Trigger', () => {
-    let executor: CronTriggerExecutor;
+  it('fires at once with runImmediately, unless it is disabled', async () => {
+    executor.register('wf', { ...everyMinute, runImmediately: true, enabled: false });
+    executor.register('wf', { ...everyMinute, runImmediately: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onFire).toHaveBeenCalledTimes(1);
+  });
 
-    beforeEach(() => {
-      executor = createCronTrigger();
+  it('hands the input to the run, built from the context when it is a function', async () => {
+    const id = executor.register('wf', {
+      ...everyMinute,
+      timezone: 'UTC',
+      input: (context) => ({ day: new Date(context.timestamp).toISOString().slice(0, 10) }),
     });
 
-    afterEach(() => {
-      executor.dispose();
-    });
-
-    it('validates cron configs', () => {
-      const valid: CronTriggerConfig = {
+    await expect(executor.fire(id)).resolves.toMatchObject({ triggered: true, runId: 'run-123' });
+    expect(onFire.mock.calls[0][1]).toEqual({
+      triggerId: id,
+      triggerType: 'cron',
+      timestamp: Date.now(),
+      payload: { day: '2026-01-01' },
+      metadata: {
         expression: '* * * * *',
-        enabled: true,
-      };
-      expect(validateCronTriggerConfig(valid)).toHaveLength(0);
+        timezone: 'UTC',
+        scheduled: Date.parse('2026-01-01T00:01:00Z'),
+      },
+    });
+    expect(executor.getState(id)).toMatchObject({ runCount: 1, activeRuns: 0 });
+  });
 
-      const invalid: CronTriggerConfig = {
-        expression: 'invalid',
-        enabled: true,
-      };
-      expect(validateCronTriggerConfig(invalid).length).toBeGreaterThan(0);
+  it('skips a fire whose condition is not met', async () => {
+    const id = executor.register('wf', { ...everyMinute, condition: () => false });
+
+    await expect(executor.fire(id)).resolves.toMatchObject({
+      triggered: false,
+      skipped: true,
+      reason: 'Condition not met',
+    });
+    expect(onFire).not.toHaveBeenCalled();
+  });
+
+  it('records a failed run and is free for the next one', async () => {
+    const id = executor.register('wf', { ...everyMinute, maxConcurrent: 1 });
+    onFire.mockRejectedValueOnce(new Error('queue down'));
+
+    await expect(executor.fire(id)).resolves.toMatchObject({
+      triggered: false,
+      reason: 'queue down',
+    });
+    expect(executor.getState(id)).toMatchObject({
+      runCount: 0,
+      errorCount: 1,
+      lastError: 'queue down',
+      activeRuns: 0,
+    });
+    await expect(executor.fire(id)).resolves.toMatchObject({ triggered: true });
+  });
+
+  it.each([
+    [1, 'Max concurrent runs reached: 1'],
+    [undefined, 'Fire already in progress'],
+  ])('skips a fire while one is in flight (maxConcurrent %s)', async (maxConcurrent, reason) => {
+    let finish!: (runId: string) => void;
+    onFire.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    const id = executor.register('wf', { ...everyMinute, maxConcurrent });
+
+    const first = executor.fire(id);
+    await expect(executor.fire(id)).resolves.toMatchObject({
+      triggered: false,
+      skipped: true,
+      reason,
     });
 
-    it('registers and unregisters triggers', () => {
-      const id = executor.register('test-workflow', {
-        expression: '* * * * *',
-        enabled: true,
-      });
+    finish('run-1');
+    await expect(first).resolves.toMatchObject({ triggered: true, runId: 'run-1' });
+    await expect(executor.fire(id)).resolves.toMatchObject({ triggered: true });
+  });
 
-      expect(executor.getState(id)).toBeDefined();
+  it.each([
+    [
+      true,
+      [
+        '2026-01-01T00:01:00.000Z',
+        '2026-01-01T00:02:00.000Z',
+        '2026-01-01T00:03:00.000Z',
+        '2026-01-01T00:04:00.000Z',
+      ],
+    ],
+    [false, ['2026-01-01T00:04:00.000Z']],
+  ])('fires what a late timer missed when catchUp is %s', async (catchUp, expected) => {
+    executor.register('wf', { ...everyMinute, catchUp });
 
-      executor.unregister(id);
+    vi.setSystemTime(new Date('2026-01-01T00:03:30Z'));
+    await vi.advanceTimersByTimeAsync(30_000);
 
-      expect(executor.getState(id)).toBeUndefined();
+    expect(onFire.mock.calls.map(([, c]) => new Date(c.timestamp).toISOString())).toEqual(expected);
+  });
+
+  it('replays the occurrences since a moment, up to a limit and only with catchUp', async () => {
+    const since = Date.parse('2025-12-31T23:57:30Z');
+    const plain = executor.register('wf', everyMinute);
+    const catching = executor.register('wf', { ...everyMinute, catchUp: true });
+
+    expect(await executor.catchUp(plain, since)).toEqual([]);
+    await executor.catchUp(catching, since, 2);
+    const replayed = onFire.mock.calls.map(([, c]) => new Date(c.timestamp).toISOString());
+    expect(replayed).toEqual(['2025-12-31T23:58:00.000Z', '2025-12-31T23:59:00.000Z']);
+  });
+});
+
+describe('Webhook trigger', () => {
+  let executor: WebhookTriggerExecutor;
+  let onFire: ReturnType<typeof firing>;
+
+  beforeEach(() => {
+    onFire = firing();
+    executor = new WebhookTriggerExecutor({ onFire });
+  });
+
+  afterEach(() => {
+    executor.dispose();
+  });
+
+  const listen = (config: Partial<WebhookTriggerConfig> = {}) =>
+    executor.register('wf', { path: '/hook', method: 'POST', ...config });
+  const send = (request: Partial<WebhookRequest> = {}) =>
+    executor.handle({ method: 'POST', path: '/hook', headers: {}, ...request });
+  const status = async (request?: Partial<WebhookRequest>) =>
+    (await send(request))?.response.status;
+
+  it.each<[string, Partial<WebhookTriggerConfig>, string[]]>([
+    ['a good config', { auth: { type: 'bearer', secret: 's' } }, []],
+    ['open access', { auth: { type: 'none' } }, []],
+    ['no path', { path: '' }, ['Path is required']],
+    ['a relative path', { path: 'hook' }, ['Path must start with /']],
+    [
+      'an unknown method',
+      { method: 'TRACE' as WebhookTriggerConfig['method'] },
+      ['Invalid method: TRACE'],
+    ],
+    [
+      'auth without a secret',
+      { auth: { type: 'hmac' } },
+      ['Auth secret is required for non-none auth types'],
+    ],
+    [
+      'a rate limit of nothing',
+      { rateLimit: { requests: 0, window: 999 } },
+      ['Rate limit requests must be at least 1', 'Rate limit window must be at least 1000ms'],
+    ],
+  ])('validates %s', (_name, config, errors) => {
+    expect(validateWebhookTriggerConfig({ path: '/hook', method: 'POST', ...config })).toEqual(
+      errors
+    );
+  });
+
+  it('accepts a request and hands the run its payload, headers and origin', async () => {
+    const id = listen({ transformPayload: (body) => ({ wrapped: body }) });
+
+    const result = await send({
+      method: 'post',
+      headers: { 'X-Id': ['a', 'b'], 'x-none': undefined },
+      body: { order: 1 },
+      query: { v: '2' },
+      ip: '10.0.0.1',
     });
 
-    it('enables and disables triggers', () => {
-      const id = executor.register('test-workflow', {
-        expression: '* * * * *',
-        enabled: false,
-      });
-
-      expect(executor.getState(id)?.enabled).toBe(false);
-
-      executor.enable(id);
-      expect(executor.getState(id)?.enabled).toBe(true);
-
-      executor.disable(id);
-      expect(executor.getState(id)?.enabled).toBe(false);
+    expect(result).toEqual({
+      triggered: true,
+      runId: 'run-123',
+      response: { status: 202, body: { accepted: true, runId: 'run-123', triggerId: id } },
     });
-
-    it('fires triggers and tracks count', async () => {
-      const onFire = vi.fn().mockResolvedValue('run-123');
-      const execWithFire = new CronTriggerExecutor({ onFire });
-
-      const id = execWithFire.register('test-workflow', {
-        expression: '* * * * *',
-        enabled: true,
-      });
-
-      await execWithFire.fire(id);
-
-      expect(onFire).toHaveBeenCalled();
-      expect(execWithFire.getState(id)?.runCount).toBe(1);
-
-      execWithFire.dispose();
-    });
-
-    it('respects condition', async () => {
-      const onFire = vi.fn().mockResolvedValue('run-123');
-      const execWithFire = new CronTriggerExecutor({ onFire });
-
-      const id = execWithFire.register('test-workflow', {
-        expression: '* * * * *',
-        enabled: true,
-        condition: () => false,
-      });
-
-      const result = await execWithFire.fire(id);
-
-      expect(result.skipped).toBe(true);
-      expect(onFire).not.toHaveBeenCalled();
-
-      execWithFire.dispose();
-    });
-
-    it('respects maxConcurrent', async () => {
-      const onFire = vi.fn(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        return 'run-id';
-      });
-      const execWithFire = new CronTriggerExecutor({ onFire });
-
-      const id = execWithFire.register('test-workflow', {
-        expression: '* * * * *',
-        enabled: true,
-        maxConcurrent: 1,
-      });
-
-      const fire1 = execWithFire.fire(id);
-
-      const result2 = await execWithFire.fire(id);
-
-      expect(result2.skipped).toBe(true);
-      expect(result2.reason).toContain('Max concurrent');
-
-      await fire1;
-      execWithFire.dispose();
-    });
-
-    describe('missed occurrences', () => {
-      afterEach(() => {
-        vi.useRealTimers();
-      });
-
-      async function fireLate(catchUp: boolean): Promise<number[]> {
-        vi.useFakeTimers({ now: new Date('2026-01-01T00:00:30Z') });
-        const fired: number[] = [];
-        const execWithFire = new CronTriggerExecutor({
-          onFire: async (_trigger, context) => {
-            fired.push(context.timestamp);
-            return 'run-id';
-          },
-        });
-        execWithFire.register('test-workflow', { expression: '* * * * *', enabled: true, catchUp });
-
-        vi.setSystemTime(new Date('2026-01-01T00:03:30Z'));
-        await vi.advanceTimersByTimeAsync(30_000);
-        execWithFire.dispose();
-        return fired;
-      }
-
-      it('fires every occurrence missed by a late timer when catchUp is set', async () => {
-        const fired = await fireLate(true);
-
-        expect(fired.map((t) => new Date(t).toISOString())).toEqual([
-          '2026-01-01T00:01:00.000Z',
-          '2026-01-01T00:02:00.000Z',
-          '2026-01-01T00:03:00.000Z',
-          '2026-01-01T00:04:00.000Z',
-        ]);
-      });
-
-      it('fires a late occurrence once without catchUp', async () => {
-        const fired = await fireLate(false);
-
-        expect(fired).toHaveLength(1);
-      });
+    expect(onFire.mock.calls[0][0]).toMatchObject({ id, workflowName: 'wf', triggerCount: 1 });
+    expect(onFire.mock.calls[0][1]).toEqual({
+      triggerId: id,
+      triggerType: 'webhook',
+      timestamp: Date.now(),
+      payload: { wrapped: { order: 1 } },
+      headers: { 'x-id': 'a, b' },
+      metadata: { path: '/hook', method: 'post', query: { v: '2' }, ip: '10.0.0.1' },
     });
   });
 
-  describe('Webhook Trigger', () => {
-    let executor: WebhookTriggerExecutor;
+  it('answers only for a registered, enabled path and method', async () => {
+    const id = listen();
+    expect(await send({ path: '/other' })).toBeNull();
+    expect(await send({ method: 'GET' })).toBeNull();
 
-    beforeEach(() => {
-      executor = createWebhookTrigger();
-    });
+    executor.disable(id);
+    expect(await send()).toBeNull();
+    executor.enable(id);
+    expect(await status()).toBe(202);
 
-    afterEach(() => {
-      executor.dispose();
-    });
-
-    it('validates webhook configs', () => {
-      const valid: WebhookTriggerConfig = {
-        path: '/webhook',
-        method: 'POST',
-      };
-      expect(validateWebhookTriggerConfig(valid)).toHaveLength(0);
-
-      const invalid: WebhookTriggerConfig = {
-        path: 'no-slash',
-        method: 'POST',
-      };
-      expect(validateWebhookTriggerConfig(invalid).length).toBeGreaterThan(0);
-    });
-
-    it('registers webhooks and handles requests', async () => {
-      const onFire = vi.fn().mockResolvedValue('run-123');
-      const exec = new WebhookTriggerExecutor({ onFire });
-
-      exec.register('test-workflow', {
-        path: '/test',
-        method: 'POST',
-      });
-
-      const result = await exec.handle({
-        method: 'POST',
-        path: '/test',
-        headers: {},
-        body: { data: 'test' },
-      });
-
-      expect(result?.triggered).toBe(true);
-      expect(result?.response.status).toBe(202);
-      expect(onFire).toHaveBeenCalled();
-
-      exec.dispose();
-    });
-
-    it('returns null for unregistered paths', async () => {
-      const result = await executor.handle({
-        method: 'POST',
-        path: '/unknown',
-        headers: {},
-      });
-
-      expect(result).toBeNull();
-    });
-
-    it('authenticates with bearer token', async () => {
-      const exec = createWebhookTrigger();
-
-      exec.register('test-workflow', {
-        path: '/secure',
-        method: 'POST',
-        auth: {
-          type: 'bearer',
-          secret: 'my-secret-token',
-        },
-      });
-
-      const noAuth = await exec.handle({
-        method: 'POST',
-        path: '/secure',
-        headers: {},
-      });
-      expect(noAuth?.response.status).toBe(401);
-
-      const wrongToken = await exec.handle({
-        method: 'POST',
-        path: '/secure',
-        headers: { authorization: 'Bearer wrong-token' },
-      });
-      expect(wrongToken?.response.status).toBe(401);
-
-      const correct = await exec.handle({
-        method: 'POST',
-        path: '/secure',
-        headers: { authorization: 'Bearer my-secret-token' },
-      });
-      expect(correct?.response.status).toBe(202);
-
-      exec.dispose();
-    });
-
-    it('authenticates with API key', async () => {
-      const exec = createWebhookTrigger();
-
-      exec.register('test-workflow', {
-        path: '/api-secure',
-        method: 'POST',
-        auth: {
-          type: 'api-key',
-          secret: 'api-key-123',
-          headerName: 'x-api-key',
-        },
-      });
-
-      const result = await exec.handle({
-        method: 'POST',
-        path: '/api-secure',
-        headers: { 'x-api-key': 'api-key-123' },
-      });
-
-      expect(result?.response.status).toBe(202);
-
-      exec.dispose();
-    });
-
-    it('applies rate limiting', async () => {
-      const exec = createWebhookTrigger();
-
-      exec.register('test-workflow', {
-        path: '/limited',
-        method: 'POST',
-        rateLimit: {
-          requests: 2,
-          window: 1000,
-        },
-      });
-
-      await exec.handle({ method: 'POST', path: '/limited', headers: {}, ip: 'client1' });
-      await exec.handle({ method: 'POST', path: '/limited', headers: {}, ip: 'client1' });
-
-      const result = await exec.handle({
-        method: 'POST',
-        path: '/limited',
-        headers: {},
-        ip: 'client1',
-      });
-
-      expect(result?.response.status).toBe(429);
-
-      exec.dispose();
-    });
-
-    it('deduplicates requests', async () => {
-      const onFire = vi.fn().mockResolvedValue('run-123');
-      const exec = new WebhookTriggerExecutor({ onFire });
-
-      exec.register('test-workflow', {
-        path: '/dedup',
-        method: 'POST',
-        deduplicationKey: (payload: unknown) => (payload as { id: string }).id,
-        deduplicationWindow: 1000,
-      });
-
-      await exec.handle({
-        method: 'POST',
-        path: '/dedup',
-        headers: {},
-        body: { id: 'same-id', data: 'first' },
-      });
-
-      const result = await exec.handle({
-        method: 'POST',
-        path: '/dedup',
-        headers: {},
-        body: { id: 'same-id', data: 'second' },
-      });
-
-      expect(result?.triggered).toBe(false);
-      expect(onFire).toHaveBeenCalledTimes(1);
-
-      exec.dispose();
-    });
-
-    it('validates payload', async () => {
-      const exec = createWebhookTrigger();
-
-      exec.register('test-workflow', {
-        path: '/validated',
-        method: 'POST',
-        validatePayload: (payload) => {
-          const p = payload as { required?: string };
-          return typeof p?.required === 'string';
-        },
-      });
-
-      const invalid = await exec.handle({
-        method: 'POST',
-        path: '/validated',
-        headers: {},
-        body: { wrong: 'field' },
-      });
-      expect(invalid?.response.status).toBe(400);
-
-      const valid = await exec.handle({
-        method: 'POST',
-        path: '/validated',
-        headers: {},
-        body: { required: 'value' },
-      });
-      expect(valid?.response.status).toBe(202);
-
-      exec.dispose();
-    });
-
-    it('transforms payload', async () => {
-      const onFire = vi.fn().mockResolvedValue('run-123');
-      const exec = new WebhookTriggerExecutor({ onFire });
-
-      exec.register('test-workflow', {
-        path: '/transform',
-        method: 'POST',
-        transformPayload: (payload) => ({
-          transformed: true,
-          original: payload,
-        }),
-      });
-
-      await exec.handle({
-        method: 'POST',
-        path: '/transform',
-        headers: {},
-        body: { data: 'original' },
-      });
-
-      const context = onFire.mock.calls[0][1] as TriggerContext;
-      expect(context.payload).toEqual({
-        transformed: true,
-        original: { data: 'original' },
-      });
-
-      exec.dispose();
-    });
+    executor.unregister(id);
+    expect(await send()).toBeNull();
+    expect(onFire).toHaveBeenCalledTimes(1);
   });
 
-  describe('Trigger Manager', () => {
-    let manager: DefaultTriggerManager;
+  const body = { order: 1 };
+  const raw = '{ "order": 1 }';
+  const sign = (algorithm: 'sha256' | 'sha512', payload: string, secret = 's3cret') =>
+    createHmac(algorithm, secret).update(payload).digest('hex');
+  const basic = (credentials: string) => `Basic ${Buffer.from(credentials).toString('base64')}`;
 
-    beforeEach(() => {
-      manager = createTriggerManager();
-      manager.start();
-    });
+  it.each<
+    [string, WebhookTriggerConfig['auth'], Partial<WebhookRequest>, Partial<WebhookRequest>[]]
+  >([
+    [
+      'bearer',
+      { type: 'bearer', secret: 's3cret' },
+      { headers: { Authorization: 'Bearer s3cret' } },
+      [
+        {},
+        { headers: { authorization: 'Bearer wrong' } },
+        { headers: { authorization: 'Bearer ' } },
+        { headers: { authorization: 's3cret' } },
+      ],
+    ],
+    [
+      'basic',
+      { type: 'basic', secret: 'ann:pw' },
+      { headers: { authorization: basic('ann:pw') } },
+      [
+        {},
+        { headers: { authorization: basic('ann:no') } },
+        { headers: { authorization: 'Bearer ann:pw' } },
+      ],
+    ],
+    [
+      'api-key',
+      { type: 'api-key', secret: 's3cret' },
+      { headers: { 'X-Api-Key': ['s3cret'] } },
+      [{}, { headers: { 'x-api-key': 'wrong' } }, { headers: { 'x-api-key': '' } }],
+    ],
+    [
+      'api-key in a header of its own',
+      { type: 'api-key', secret: 's3cret', headerName: 'x-key' },
+      { headers: { 'x-key': 's3cret' } },
+      [{ headers: { 'x-api-key': 's3cret' } }],
+    ],
+    [
+      'hmac',
+      { type: 'hmac', secret: 's3cret' },
+      { body, headers: { 'x-signature': sign('sha256', JSON.stringify(body)) } },
+      [
+        { body },
+        { body: { order: 2 }, headers: { 'x-signature': sign('sha256', JSON.stringify(body)) } },
+        {
+          body,
+          headers: { 'x-signature': sign('sha256', JSON.stringify(body), 'other') },
+        },
+        { body, headers: { 'x-signature': sign('sha512', JSON.stringify(body)) } },
+      ],
+    ],
+    [
+      'hmac of the raw body with sha512 in a header of its own',
+      { type: 'hmac', secret: 's3cret', algorithm: 'sha512', headerName: 'x-hub' },
+      { body, rawBody: raw, headers: { 'x-hub': sign('sha512', raw) } },
+      [
+        {
+          body,
+          rawBody: raw,
+          headers: { 'x-hub': sign('sha512', JSON.stringify(body)) },
+        },
+        { body, rawBody: raw, headers: { 'x-hub': sign('sha256', raw) } },
+      ],
+    ],
+  ])('lets in only requests that pass %s auth', async (_name, auth, good, bad) => {
+    const id = listen({ auth });
+    for (const request of bad) expect(await status(request)).toBe(401);
+    expect(onFire).not.toHaveBeenCalled();
+    expect(executor.getState(id)?.errorCount).toBe(bad.length);
 
-    afterEach(() => {
-      manager.dispose();
-    });
-
-    it('registers and lists triggers', async () => {
-      const id = await manager.register({
-        workflowName: 'test-workflow',
-        type: 'cron',
-        config: cronTrigger('* * * * *'),
-        enabled: true,
-      });
-
-      const triggers = await manager.list();
-      expect(triggers).toHaveLength(1);
-      expect(triggers[0].id).toBe(id);
-    });
-
-    it('enables and disables triggers', async () => {
-      const id = await manager.register({
-        workflowName: 'test-workflow',
-        type: 'cron',
-        config: cronTrigger('* * * * *'),
-        enabled: true,
-      });
-
-      await manager.disable(id);
-      let trigger = await manager.get(id);
-      expect(trigger?.enabled).toBe(false);
-
-      await manager.enable(id);
-      trigger = await manager.get(id);
-      expect(trigger?.enabled).toBe(true);
-    });
-
-    it('unregisters triggers', async () => {
-      const id = await manager.register({
-        workflowName: 'test-workflow',
-        type: 'webhook',
-        config: webhookTrigger('/test'),
-        enabled: true,
-      });
-
-      await manager.unregister(id);
-
-      const trigger = await manager.get(id);
-      expect(trigger).toBeNull();
-    });
-
-    it('fires triggers manually', async () => {
-      const callback = vi.fn();
-      manager.onTrigger(callback);
-
-      const id = await manager.register({
-        workflowName: 'test-workflow',
-        type: 'cron',
-        config: cronTrigger('* * * * *'),
-        enabled: true,
-      });
-
-      await manager.fire(id);
-
-      expect(callback).toHaveBeenCalled();
-      const [trigger, context] = callback.mock.calls[0];
-      expect(trigger.id).toBe(id);
-      expect(context.triggerType).toBe('manual');
-    });
-
-    it('handles webhook requests', async () => {
-      await manager.register({
-        workflowName: 'test-workflow',
-        type: 'webhook',
-        config: webhookTrigger('/api/webhook', 'POST'),
-        enabled: true,
-      });
-
-      const result = await manager.handleWebhook({
-        method: 'POST',
-        path: '/api/webhook',
-        headers: {},
-        body: { test: true },
-      });
-
-      expect(result?.triggered).toBe(true);
-    });
-
-    it('emits events for event triggers', async () => {
-      const callback = vi.fn();
-      manager.onTrigger(callback);
-
-      await manager.register({
-        workflowName: 'test-workflow',
-        type: 'event',
-        config: eventTrigger('user.created'),
-        enabled: true,
-      });
-
-      manager.emitEvent('user.created', { userId: '123' });
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-
-      expect(callback).toHaveBeenCalled();
-    });
-
-    it('filters events by source', async () => {
-      const callback = vi.fn();
-      manager.onTrigger(callback);
-
-      await manager.register({
-        workflowName: 'test-workflow',
-        type: 'event',
-        config: eventTrigger('user.created', { source: 'api' }),
-        enabled: true,
-      });
-
-      manager.emitEvent('user.created', { source: 'webhook', userId: '123' });
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(callback).not.toHaveBeenCalled();
-
-      manager.emitEvent('user.created', { source: 'api', userId: '456' });
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(callback).toHaveBeenCalled();
-    });
-
-    it('provides stats', async () => {
-      await manager.register({
-        workflowName: 'wf1',
-        type: 'cron',
-        config: cronTrigger('* * * * *'),
-        enabled: true,
-      });
-
-      await manager.register({
-        workflowName: 'wf2',
-        type: 'webhook',
-        config: webhookTrigger('/test'),
-        enabled: false,
-      });
-
-      const stats = await manager.getStats();
-
-      expect(stats.total).toBe(2);
-      expect(stats.enabled).toBe(1);
-      expect(stats.byType.cron).toBe(1);
-      expect(stats.byType.webhook).toBe(1);
-    });
-
-    it('exposes isRunning status', () => {
-      expect(manager.isRunning).toBe(true);
-
-      manager.stop();
-      expect(manager.isRunning).toBe(false);
-    });
+    expect(await status(good)).toBe(202);
   });
 
-  describe('Trigger Config Helpers', () => {
-    it('creates cron trigger config', () => {
-      const config = cronTrigger('0 9 * * 1-5', { timezone: 'America/New_York' });
+  it.each<WebhookTriggerConfig['auth']>([
+    { type: 'bearer' },
+    { type: 'basic' },
+    { type: 'hmac' },
+    { type: 'api-key' },
+    { type: 'oauth' as 'bearer', secret: 's' },
+  ])('refuses every request when its auth cannot be checked: %o', async (auth) => {
+    listen({ auth });
+    const headers = {
+      authorization: auth?.type === 'basic' ? basic('') : 'Bearer ',
+      'x-signature': 'x',
+      'x-api-key': 'x',
+    };
+    expect(await status({ headers })).toBe(401);
+    expect(onFire).not.toHaveBeenCalled();
+  });
 
-      expect(config.expression).toBe('0 9 * * 1-5');
-      expect(config.timezone).toBe('America/New_York');
-      expect(config.enabled).toBe(true);
+  it('limits each client apart and tells it when to come back', async () => {
+    listen({ rateLimit: { requests: 1, window: 4000 } });
+    expect(await status({ ip: 'a' })).toBe(202);
+
+    const refused = await send({ ip: 'a' });
+    expect(refused?.triggered).toBe(false);
+    expect(refused?.response).toEqual({
+      status: 429,
+      headers: {
+        'Retry-After': '4',
+        'X-RateLimit-Remaining': '0',
+        'X-RateLimit-Reset': String(Math.ceil((Date.now() + 4000) / 1000)),
+      },
+      body: { error: 'Rate limit exceeded', retryAfter: 4000 },
+    });
+    expect(await status({ ip: 'b' })).toBe(202);
+
+    vi.advanceTimersByTime(4000);
+    expect(await status({ ip: 'a' })).toBe(202);
+  });
+
+  it('runs a delivery once within the window, for each trigger apart', async () => {
+    const dedup = {
+      deduplicationKey: (payload: unknown) => (payload as { id: string }).id,
+      deduplicationWindow: 1000,
+    };
+    listen(dedup);
+    listen({ ...dedup, path: '/other' });
+
+    expect((await send({ body: { id: 'x' } }))?.triggered).toBe(true);
+    expect(await send({ body: { id: 'x' } })).toEqual({
+      triggered: false,
+      response: {
+        status: 200,
+        body: { deduplicated: true, message: 'Request already processed' },
+      },
+    });
+    expect((await send({ body: { id: 'y' } }))?.triggered).toBe(true);
+    expect((await send({ path: '/other', body: { id: 'x' } }))?.triggered).toBe(true);
+
+    vi.advanceTimersByTime(1000);
+    expect((await send({ body: { id: 'x' } }))?.triggered).toBe(true);
+  });
+
+  it('refuses a payload its validator turns down', async () => {
+    listen({ validatePayload: (payload) => (payload as { ok?: boolean }).ok === true });
+
+    expect(await status({ body: { ok: false } })).toBe(400);
+    expect(onFire).not.toHaveBeenCalled();
+    expect(await status({ body: { ok: true } })).toBe(202);
+  });
+
+  it('answers 500 without the reason when the run cannot start', async () => {
+    const id = listen();
+    onFire.mockRejectedValueOnce(new Error('password of the db is wrong'));
+
+    const result = await send();
+    expect(result).toEqual({
+      triggered: false,
+      response: { status: 500, body: { error: 'Internal server error' } },
+    });
+    expect(executor.getState(id)).toMatchObject({
+      errorCount: 1,
+      lastError: 'password of the db is wrong',
+    });
+  });
+});
+
+describe('Trigger manager', () => {
+  let manager: DefaultTriggerManager;
+  let onTriggerFire: ReturnType<typeof firing>;
+
+  beforeEach(async () => {
+    onTriggerFire = firing();
+    manager = createTriggerManager({ onTriggerFire });
+    await manager.start();
+  });
+
+  afterEach(() => {
+    manager.dispose();
+  });
+
+  const add = (type: WorkflowTrigger['type'], config: WorkflowTrigger['config'], enabled = true) =>
+    manager.register({ workflowName: 'wf', type, config, enabled });
+  const post = { method: 'POST', path: '/hook', headers: {}, body: { n: 1 } };
+
+  it('runs a cron trigger until it is disabled, and again once enabled', async () => {
+    const id = await add('cron', cronTrigger('* * * * *'));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(onTriggerFire).toHaveBeenCalledTimes(1);
+    expect(await manager.get(id)).toMatchObject({ triggerCount: 1, lastTriggered: Date.now() });
+
+    await manager.disable(id);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(onTriggerFire).toHaveBeenCalledTimes(1);
+    expect(await manager.listEnabled()).toEqual([]);
+
+    await manager.enable(id);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onTriggerFire).toHaveBeenCalledTimes(2);
+  });
+
+  it('answers a webhook until it is disabled or removed', async () => {
+    const id = await add('webhook', webhookTrigger('/hook'));
+    expect(await manager.handleWebhook(post)).toMatchObject({
+      triggered: true,
+      runId: 'run-123',
     });
 
-    it('creates webhook trigger config', () => {
-      const config = webhookTrigger('/api/hook', 'POST', {
-        auth: { type: 'bearer', secret: 'test' },
-      });
+    await manager.disable(id);
+    expect(await manager.handleWebhook(post)).toBeNull();
+    await manager.enable(id);
+    expect((await manager.handleWebhook(post))?.triggered).toBe(true);
 
-      expect(config.path).toBe('/api/hook');
-      expect(config.method).toBe('POST');
-      expect(config.auth?.type).toBe('bearer');
+    await manager.unregister(id);
+    expect(await manager.handleWebhook(post)).toBeNull();
+    expect(await manager.get(id)).toBeNull();
+  });
+
+  it('runs an event trigger for the events it asks for, until it is disabled or removed', async () => {
+    const id = await add(
+      'event',
+      eventTrigger('user.created', {
+        source: 'api',
+        filter: (payload) => (payload as { age: number }).age > 17,
+        transform: (payload) => ({ user: (payload as { id: number }).id }),
+      })
+    );
+    const emit = async (type: string, payload: unknown) => {
+      manager.emitEvent(type, payload);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const adult = { source: 'api', age: 18, id: 7 };
+
+    await emit('user.deleted', adult);
+    await emit('user.created', { ...adult, source: 'import' });
+    await emit('user.created', { ...adult, age: 17 });
+    expect(onTriggerFire).not.toHaveBeenCalled();
+
+    await emit('user.created', adult);
+    expect(onTriggerFire).toHaveBeenCalledTimes(1);
+    expect(onTriggerFire.mock.calls[0][1]).toMatchObject({
+      triggerId: id,
+      triggerType: 'event',
+      payload: { user: 7 },
+      metadata: { eventType: 'user.created', source: 'api' },
     });
+    expect((await manager.get(id))?.triggerCount).toBe(1);
 
-    it('creates event trigger config', () => {
-      const config = eventTrigger('order.created', { source: 'api' });
+    await manager.disable(id);
+    await emit('user.created', adult);
+    expect(onTriggerFire).toHaveBeenCalledTimes(1);
 
-      expect(config.eventType).toBe('order.created');
-      expect(config.source).toBe('api');
+    await manager.enable(id);
+    await emit('user.created', adult);
+    expect(onTriggerFire).toHaveBeenCalledTimes(2);
+
+    await manager.unregister(id);
+    await emit('user.created', adult);
+    expect(onTriggerFire).toHaveBeenCalledTimes(2);
+  });
+
+  it('fires by hand with the context given, and tells the subscribers', async () => {
+    const seen: [string, string][] = [];
+    const unsubscribe = manager.onTrigger((trigger, context) =>
+      seen.push([trigger.id, context.triggerType])
+    );
+    const id = await add('cron', cronTrigger('0 0 1 1 *'));
+
+    expect(await manager.fire(id, { payload: { by: 'ann' } })).toBe('run-123');
+    expect(onTriggerFire.mock.calls[0][1]).toEqual({
+      triggerId: id,
+      triggerType: 'manual',
+      timestamp: Date.now(),
+      payload: { by: 'ann' },
+    });
+    unsubscribe();
+    await manager.fire(id);
+
+    expect(seen).toEqual([[id, 'manual']]);
+    expect((await manager.get(id))?.triggerCount).toBe(2);
+    await expect(manager.fire('gone')).rejects.toThrow('Trigger not found: gone');
+  });
+
+  it('does nothing before it is started', async () => {
+    const idle = createTriggerManager();
+    await expect(
+      idle.register({
+        workflowName: 'wf',
+        type: 'cron',
+        config: cronTrigger('* * * * *'),
+        enabled: true,
+      })
+    ).rejects.toThrow('not started');
+    await expect(idle.handleWebhook(post)).rejects.toThrow('not started');
+    await expect(idle.fire('x')).rejects.toThrow('not started');
+    idle.dispose();
+  });
+
+  it('brings back the triggers of its store after a restart, past one that is broken', async () => {
+    const store = new InMemoryTriggerStore();
+    const before = createTriggerManager({ store });
+    await before.start();
+    const register = (type: WorkflowTrigger['type'], config: WorkflowTrigger['config']) =>
+      before.register({ workflowName: 'wf', type, config, enabled: true });
+    const broken = await register('webhook', webhookTrigger('/broken'));
+    const cron = await register('cron', cronTrigger('* * * * *'));
+    await register('webhook', webhookTrigger('/hook'));
+    await register('event', eventTrigger('user.created'));
+    const off: string[] = [];
+    for (const [type, config] of [
+      ['cron', cronTrigger('*/2 * * * *')],
+      ['webhook', webhookTrigger('/off')],
+      ['event', eventTrigger('user.deleted')],
+    ] as const) {
+      off.push(await register(type, config));
+      await before.disable(off.at(-1)!);
+    }
+    before.dispose();
+    await store.update(broken, { config: webhookTrigger('no-slash') });
+
+    manager.dispose();
+    manager = createTriggerManager({ store, onTriggerFire });
+    await manager.start();
+
+    expect(await manager.get(broken)).toMatchObject({
+      errorCount: 1,
+      lastError: expect.stringContaining('Invalid webhook trigger config'),
+    });
+    expect((await manager.handleWebhook(post))?.triggered).toBe(true);
+    expect(await manager.handleWebhook({ ...post, path: '/off' })).toBeNull();
+    manager.emitEvent('user.created', {});
+    manager.emitEvent('user.deleted', {});
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(onTriggerFire.mock.calls.map(([, context]) => context.triggerType).sort()).toEqual([
+      'cron',
+      'cron',
+      'event',
+      'webhook',
+    ]);
+    expect((await manager.get(cron))?.triggerCount).toBe(2);
+
+    for (const id of off) await manager.enable(id);
+    expect((await manager.handleWebhook({ ...post, path: '/off' }))?.triggered).toBe(true);
+  });
+
+  it('takes over a trigger registered again, with the enabled given', async () => {
+    const id = await add('webhook', webhookTrigger('/hook'));
+    expect(await add('webhook', webhookTrigger('/hook'), false)).toBe(id);
+    expect(await manager.handleWebhook(post)).toBeNull();
+    expect(await add('webhook', webhookTrigger('/hook'))).toBe(id);
+    expect((await manager.handleWebhook(post))?.triggered).toBe(true);
+  });
+
+  it('refuses a webhook it could not serve', async () => {
+    await expect(add('webhook', webhookTrigger('no-slash'))).rejects.toThrow(
+      'Invalid webhook trigger config'
+    );
+  });
+
+  it('tells its subscribers of every kind of trigger, without a workflow to run', async () => {
+    const quiet = createTriggerManager();
+    await quiet.start();
+    const seen: string[] = [];
+    quiet.onTrigger(() => {
+      throw new Error('subscriber bug');
+    });
+    quiet.onTrigger((_trigger, context) => seen.push(context.triggerType));
+    const register = (type: WorkflowTrigger['type'], config: WorkflowTrigger['config']) =>
+      quiet.register({ workflowName: 'wf', type, config, enabled: true });
+    const id = await register('webhook', webhookTrigger('/hook'));
+    await register('event', eventTrigger('user.created'));
+
+    expect(await quiet.handleWebhook(post)).toMatchObject({
+      triggered: true,
+      runId: expect.any(String),
+    });
+    quiet.emitEvent('user.created', {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await quiet.fire(id)).toEqual(expect.any(String));
+    expect(seen).toEqual(['webhook', 'event', 'manual']);
+    expect((await quiet.getStats()).totalFired).toBe(3);
+    quiet.dispose();
+  });
+
+  it('counts its triggers by type and what they fired', async () => {
+    const id = await add('cron', cronTrigger('0 0 1 1 *'));
+    await add('webhook', webhookTrigger('/hook'), false);
+    await manager.fire(id);
+
+    expect(await manager.getStats()).toEqual({
+      total: 2,
+      enabled: 1,
+      byType: { cron: 1, webhook: 1, event: 0 },
+      totalFired: 1,
+      totalErrors: 0,
     });
   });
 });

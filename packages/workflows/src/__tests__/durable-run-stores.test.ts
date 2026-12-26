@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { readFile, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { RunStore, WorkflowRun } from '@cogitator-ai/types';
-import { InMemoryRunStore } from '../manager/run-store';
+import { FileRunStore, InMemoryRunStore } from '../manager/run-store';
 import {
   PostgresRunStore,
   RedisRunStore,
@@ -377,6 +381,52 @@ function runStoreContract(name: string, createStore: () => RunStore | Promise<Ru
 
 runStoreContract('InMemoryRunStore', () => new InMemoryRunStore());
 runStoreContract('RedisRunStore', () => new RedisRunStore({ client: fakeRedis() }));
+
+const directories: string[] = [];
+function runDirectory(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'cogitator-runs-'));
+  directories.push(directory);
+  return directory;
+}
+
+afterEach(() => {
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true });
+});
+
+runStoreContract('FileRunStore', () => new FileRunStore({ directory: runDirectory() }));
+
+describe('InMemoryRunStore', () => {
+  it('hands out copies, so changing a returned run leaves the stored one alone', async () => {
+    const store = new InMemoryRunStore();
+    await store.save(makeRun('r1'));
+
+    (await store.get('r1'))?.completedNodes.push('sneaky');
+    (await store.list())[0].tags.push('sneaky');
+
+    expect(await store.get('r1')).toEqual(makeRun('r1'));
+  });
+});
+
+describe('FileRunStore', () => {
+  it('keeps each run as JSON in a file another process can read', async () => {
+    const directory = runDirectory();
+    const run = fixtures()[1];
+    await new FileRunStore({ directory }).save(run);
+
+    expect(await readdir(directory)).toEqual(['r2.json']);
+    expect(JSON.parse(await readFile(join(directory, 'r2.json'), 'utf8'))).toEqual(run);
+    expect(await new FileRunStore({ directory }).get('r2')).toEqual(run);
+  });
+
+  it('sees what another process wrote once its cached copy is too old', async () => {
+    const directory = runDirectory();
+    const reader = new FileRunStore({ directory, cacheTTL: 0 });
+    await reader.save(makeRun('r1', { status: 'running' }));
+    await new FileRunStore({ directory }).update('r1', { status: 'completed' });
+
+    expect((await reader.get('r1'))?.status).toBe('completed');
+  });
+});
 
 describe('RedisRunStore', () => {
   it('keeps every key under its prefix and leaves none behind once runs are gone', async () => {

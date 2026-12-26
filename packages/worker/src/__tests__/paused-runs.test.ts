@@ -163,6 +163,22 @@ describe('agent jobs that pause for approval', () => {
     expect(result.threadId).toBe('t1');
   });
 
+  it('are not resumed for another user than the one the run belongs to', async () => {
+    const job = { type: 'agent' as const, jobId: 'j1', agentConfig, threadId: 't1' };
+    const paused = roundTrip(
+      await processAgentJob({ ...job, input: 'Refund A-1', userId: 'alice' }, worker())
+    );
+    const resume = { checkpoint: paused.checkpoint, decisions: { c1: { approved: true } } };
+
+    await expect(
+      processAgentJob({ ...job, input: '', userId: 'bob', resume }, worker())
+    ).rejects.toThrow('belongs to another user');
+    expect(refundImpl).not.toHaveBeenCalled();
+
+    await processAgentJob({ ...job, input: '', userId: 'alice', resume }, worker());
+    expect(refundImpl).toHaveBeenCalledTimes(1);
+  });
+
   it('resume by thread from the worker store, and decline with the reason', async () => {
     const runtime = worker();
     await processAgentJob(
@@ -200,7 +216,12 @@ describe('JobQueue.resumeAgentJob', () => {
     const { JobQueue } = await import('../queue');
     const queue = new JobQueue({ redis: { host: 'h', port: 1 } });
 
-    await queue.resumeAgentJob(agentConfig, paused, { decisions: { c1: { approved: true } } });
+    const answers = {
+      decisions: { c1: { approved: true } },
+      defaultDecision: { approved: false },
+      responses: { q1: 'yes' },
+    };
+    await queue.resumeAgentJob(agentConfig, paused, { ...answers, userId: 'alice' });
 
     const [name, payload] = mocks.queueAdd.mock.calls[0] as [string, JobPayload];
     expect(name).toBe('agent');
@@ -208,12 +229,13 @@ describe('JobQueue.resumeAgentJob', () => {
       type: 'agent',
       agentConfig,
       threadId: 't1',
-      resume: { checkpoint: paused.checkpoint, decisions: { c1: { approved: true } } },
+      userId: 'alice',
+      resume: { checkpoint: paused.checkpoint, ...answers },
     });
     await queue.close();
   });
 
-  it('refuses a job whose run completed', async () => {
+  it('refuses a job whose run completed or that names no run', async () => {
     const { JobQueue } = await import('../queue');
     const queue = new JobQueue({ redis: { host: 'h', port: 1 } });
     const completed: Pick<AgentJobResult, 'status' | 'threadId'> = {
@@ -224,6 +246,9 @@ describe('JobQueue.resumeAgentJob', () => {
     await expect(queue.resumeAgentJob(agentConfig, completed)).rejects.toThrow(
       'whose run is completed, not paused'
     );
+    await expect(
+      queue.resumeAgentJob(agentConfig, { status: 'paused', threadId: '' })
+    ).rejects.toThrow('without the checkpoint or thread');
     expect(mocks.queueAdd).not.toHaveBeenCalled();
     await queue.close();
   });

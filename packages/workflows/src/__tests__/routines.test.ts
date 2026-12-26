@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Cogitator } from '@cogitator-ai/core';
-import type { RoutineDefinition } from '@cogitator-ai/types';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Cogitator, experimental_Inbox } from '@cogitator-ai/core';
+import type { ApprovalRequest, RoutineDefinition } from '@cogitator-ai/types';
 import { WorkflowBuilder } from '../builder';
-import { approvalNode } from '../human';
+import { InMemoryApprovalStore, approvalNode } from '../human';
 import { humanWorkflowNode } from '../nodes/adapters';
 import {
   experimental_approvalItemId,
@@ -12,10 +12,6 @@ import {
 import { InMemoryTriggerStore, cronTrigger, createTriggerManager, eventTrigger } from '../triggers';
 import { JobScheduler } from '../manager/scheduler';
 import { InMemoryRunStore } from '../manager/run-store';
-import { CronTriggerExecutor } from '../triggers/cron-trigger';
-import { InMemoryTimerStore, FileTimerStore } from '../timers/timer-store';
-import * as core from '@cogitator-ai/core';
-import type { ApprovalRequest } from '@cogitator-ai/types';
 
 type Booking = {
   input?: string;
@@ -129,6 +125,41 @@ describe('routines as workflows', () => {
       expect.arrayContaining(['charge: node charge failed', 'booking failed'])
     );
   });
+
+  it('runs under the limits and the retry policy of the routine, for its user', async () => {
+    let calls = 0;
+    const workflow = new WorkflowBuilder<Booking>('poll')
+      .initialState({})
+      .addNode('ask', async () => {
+        if (calls++ === 0) throw new Error('ECONNRESET');
+        return {};
+      })
+      .addLoop('again', { condition: () => true, back: 'ask', exit: 'done', after: ['ask'] })
+      .addNode('done', async () => ({}))
+      .build();
+    const target = experimental_routineWorkflow({
+      workflow,
+      runtime: new Cogitator({}),
+      defaultRetry: { maxRetries: 1, backoff: 'constant', initialDelay: 1 },
+      maxIterations: 4,
+    });
+    const manager = new Cogitator({
+      experimental_triggers: {
+        workflows: { poll: target },
+        routines: [{ ...routine('poll'), userId: 'alice' }],
+      },
+    });
+    runtimes.push(manager);
+    const triggers = manager.experimental_triggers!;
+    await triggers.start();
+    await triggers.fire('booking.api');
+    await triggers.idle();
+
+    expect(calls).toBe(3);
+    expect(await triggers.inbox.list()).toMatchObject([
+      { kind: 'failure', userId: 'alice', summary: 'Workflow exceeded max iterations (4)' },
+    ]);
+  });
 });
 
 describe('routine workflows and what came from outside', () => {
@@ -174,6 +205,16 @@ describe('routine workflows and what came from outside', () => {
     await expect(target.respond!('req_1', false, 'bob')).rejects.toMatchObject({
       code: 'INBOX_ITEM_ANSWERED',
     });
+
+    const approvalStore = new InMemoryApprovalStore();
+    const down = new Error('store down');
+    vi.spyOn(approvalStore, 'submitResponse').mockRejectedValue(down);
+    const other = experimental_routineWorkflow({
+      workflow,
+      runtime: new Cogitator({}),
+      approvalStore,
+    });
+    await expect(other.respond!('req_1', true)).rejects.toBe(down);
   });
 });
 
@@ -192,7 +233,7 @@ describe('experimental_inboxNotifier', () => {
   }
 
   it('keeps one item per request: a timeout and an escalation close it, the escalated one is new', async () => {
-    const inbox = new core.experimental_Inbox();
+    const inbox = new experimental_Inbox();
     const notifier = experimental_inboxNotifier(inbox, { routineId: 'r' });
     const asked = request('req_1', { assignee: 'alice', timeoutAction: 'fail' });
     await notifier.notify(asked);
@@ -211,7 +252,7 @@ describe('experimental_inboxNotifier', () => {
   });
 
   it('puts a request in the inbox of its assignee, the routine user kept beside it', async () => {
-    const inbox = new core.experimental_Inbox();
+    const inbox = new experimental_Inbox();
     const notifier = experimental_inboxNotifier(inbox, { routineId: 'r', userId: 'alice' });
     await notifier.notify(request('req_1', { assignee: 'bob' }));
     await notifier.notify(request('req_2'));
@@ -225,8 +266,30 @@ describe('experimental_inboxNotifier', () => {
     expect((await inbox.get(experimental_approvalItemId('req_1_esc')))?.userId).toBe('carol');
   });
 
+  it('shows what to choose from, until when, and that a request was escalated', async () => {
+    const inbox = new experimental_Inbox();
+    const notifier = experimental_inboxNotifier(inbox);
+    const choices = [{ id: 'eu', label: 'Europe', value: 'eu' }];
+    const asked = request('req_1', { type: 'multi-choice', choices, deadline: 99 });
+    const item = () => inbox.get(experimental_approvalItemId('req_1'));
+    await notifier.notify(asked);
+    expect(await item()).toMatchObject({
+      summary: 'The workflow waits for a multi-choice answer',
+      workflowRunId: 'wf_1',
+    });
+    expect((await item())?.metadata).toEqual({
+      nodeId: 'approve',
+      approvalType: 'multi-choice',
+      choices,
+      deadline: 99,
+    });
+
+    await notifier.notifyEscalation(asked, 'Too late');
+    expect(await item()).toMatchObject({ kind: 'failure', title: 'Escalated: Ship it' });
+  });
+
   it('closes the request a delegation came from and asks the new assignee', async () => {
-    const inbox = new core.experimental_Inbox();
+    const inbox = new experimental_Inbox();
     const notifier = experimental_inboxNotifier(inbox);
     await notifier.notify(request('req_1', { assignee: 'alice' }));
     await notifier.notifyDelegation(
@@ -248,6 +311,14 @@ describe('experimental_inboxNotifier', () => {
 });
 
 describe('workflows on the core scheduler', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: new Date('2026-01-01T10:00:00Z') });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('takes over a trigger the store brought back instead of adding it again', async () => {
     const store = new InMemoryTriggerStore();
     const definition = {
@@ -289,7 +360,7 @@ describe('workflows on the core scheduler', () => {
     await second.start();
     await vi.waitFor(() => expect(fired).toHaveBeenCalledTimes(1));
     await second.register(definition);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(fired).toHaveBeenCalledTimes(1);
     second.dispose();
   });
@@ -310,7 +381,7 @@ describe('workflows on the core scheduler', () => {
     const starting = second.start();
     second.stop();
     await starting;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(fired).not.toHaveBeenCalled();
     expect(second.isRunning).toBe(false);
     second.dispose();
@@ -354,41 +425,6 @@ describe('workflows on the core scheduler', () => {
     manager.dispose();
   });
 
-  it('re-exports the core timer stores', () => {
-    expect(InMemoryTimerStore).toBe(core.InMemoryTimerStore);
-    expect(FileTimerStore).toBe(core.FileTimerStore);
-  });
-
-  it('brings the triggers of its store back when it starts again', async () => {
-    const store = new InMemoryTriggerStore();
-    const fired = vi.fn(async (_trigger: { id: string }) => 'run_1');
-    const first = createTriggerManager({ store, onTriggerFire: fired });
-    await first.start();
-    const id = await first.register({
-      workflowName: 'w',
-      type: 'event',
-      config: eventTrigger('order.created'),
-      enabled: true,
-    });
-    const paused = await first.register({
-      workflowName: 'w',
-      type: 'cron',
-      config: cronTrigger('0 9 * * *'),
-      enabled: true,
-    });
-    await first.disable(paused);
-    first.dispose();
-
-    const second = createTriggerManager({ store, onTriggerFire: fired });
-    await second.start();
-    second.emitEvent('order.created', { id: 1 });
-    await vi.waitFor(() => expect(fired).toHaveBeenCalledOnce());
-    expect(fired.mock.calls[0][0]).toMatchObject({ id });
-    await second.enable(paused);
-    expect((await second.get(paused))?.enabled).toBe(true);
-    second.dispose();
-  });
-
   it('refuses a cron job it cannot run and reports runs it could not schedule', () => {
     const onError = vi.fn();
     const scheduler = new JobScheduler({ runStore: new InMemoryRunStore(), onError });
@@ -399,15 +435,5 @@ describe('workflows on the core scheduler', () => {
     ).toThrow(/Unknown time zone/);
     expect(scheduler.registerCronJob(workflow, '@weekdays')).toBeTypeOf('string');
     scheduler.dispose();
-  });
-
-  it('catches up missed occurrences of a cron trigger', async () => {
-    const onFire = vi.fn(async () => 'run');
-    const executor = new CronTriggerExecutor({ onFire });
-    const id = executor.register('w', { expression: '0 * * * *', enabled: false, catchUp: true });
-    const results = await executor.catchUp(id, Date.now() - 3 * 3_600_000);
-    expect(results.length).toBeGreaterThanOrEqual(2);
-    expect(results.length).toBeLessThanOrEqual(3);
-    executor.dispose();
   });
 });

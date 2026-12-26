@@ -1,10 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
-import { WorkflowBuilder } from '../index';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
+  InMemoryCheckpointStore,
+  WorkflowBuilder,
   executeSubworkflow,
-  subworkflowNode,
-  simpleSubworkflow,
+  conditionalSubworkflow,
   nestedSubworkflow,
+  simpleSubworkflow,
   MaxDepthExceededError,
   executeParallelSubworkflows,
   raceSubworkflows,
@@ -12,1092 +13,518 @@ import {
   fanOutFanIn,
   scatterGather,
 } from '../index';
-import type { SubworkflowContext, SubworkflowConfig } from '../index';
+import type {
+  ParallelProgress,
+  ParallelSubworkflowsConfig,
+  SubworkflowConfig,
+  SubworkflowContext,
+} from '../index';
+import type { ExtendedNodeContext } from '../nodes/base';
 import type { Cogitator } from '@cogitator-ai/core';
-import type { Workflow, WorkflowResult, WorkflowState } from '@cogitator-ai/types';
+import type { WorkflowState } from '@cogitator-ai/types';
 
 interface TestState extends WorkflowState {
   value: number;
-  items?: string[];
 }
 
-interface ChildState extends WorkflowState {
-  result: number;
-}
+type Options = Partial<SubworkflowConfig<TestState, TestState>>;
+type NodeContext = ExtendedNodeContext<TestState>;
 
-const mockCogitator = {} as Cogitator;
+const context = (overrides: Partial<SubworkflowContext> = {}): SubworkflowContext => ({
+  cogitator: {} as Cogitator,
+  parentWorkflowId: 'parent-wf',
+  parentRunId: 'parent-run',
+  parentNodeId: 'parent-node',
+  depth: 0,
+  ...overrides,
+});
 
-function createContext(overrides: Partial<SubworkflowContext> = {}): SubworkflowContext {
-  return {
-    cogitator: mockCogitator,
-    parentWorkflowId: 'parent-wf',
-    parentRunId: 'parent-run',
-    parentNodeId: 'parent-node',
-    depth: 0,
-    ...overrides,
-  };
-}
-
-function buildChildWorkflow(multiplier = 10) {
-  return new WorkflowBuilder<ChildState>('child')
-    .initialState({ result: 0 })
-    .addNode('compute', async (ctx) => ({
-      state: { result: (ctx.state.result || 1) * multiplier },
-    }))
-    .build();
-}
-
-function buildPassthroughWorkflow() {
-  return new WorkflowBuilder<TestState>('passthrough')
+const workflowOf = (run: (ctx: NodeContext) => Promise<number>) =>
+  new WorkflowBuilder<TestState>('child')
     .initialState({ value: 0 })
-    .addNode('step', async (ctx) => ({
-      state: { value: ctx.state.value + 1 },
-    }))
+    .addNode('step', async (ctx) => ({ state: { value: await run(ctx as NodeContext) } }))
     .build();
-}
 
-function stateValue(state: WorkflowState): number {
-  if (typeof state.value !== 'number') {
-    throw new Error('Child state has no numeric value');
-  }
-  return state.value;
-}
+const addOne = workflowOf(async (ctx) => ctx.state.value + 1);
 
-function buildParallelChildWorkflow(): Workflow<WorkflowState> {
-  return new WorkflowBuilder<WorkflowState>('passthrough')
-    .initialState({ value: 0 })
-    .addNode('step', async (ctx) => ({
-      state: { value: stateValue(ctx.state) + 1 },
-    }))
-    .build();
-}
+const child = (run: (ctx: NodeContext) => Promise<number>, options: Options = {}) =>
+  simpleSubworkflow('child', workflowOf(run), options);
+const adding = (amount: number, options: Options = {}) =>
+  child(async (ctx) => ctx.state.value + amount, options);
+const failing = (message: string, options: Options = {}) =>
+  child(async () => {
+    throw new Error(message);
+  }, options);
+const skipped = () => adding(1, { condition: () => false });
 
-describe('Subworkflows', () => {
-  describe('executeSubworkflow', () => {
-    it('executes a child workflow and maps state', async () => {
-      const childWorkflow = buildChildWorkflow();
+/** Runs until its signal fires, which it notes in `aborted`. */
+const hanging = (aborted: string[], name: string, options: Options = {}) =>
+  child(
+    (ctx) =>
+      new Promise((_resolve, reject) => {
+        ctx.signal?.addEventListener('abort', () => {
+          aborted.push(name);
+          reject(new Error('stopped'));
+        });
+      }),
+    options
+  );
 
-      const config: SubworkflowConfig<TestState, ChildState> = {
-        name: 'test-sub',
-        workflow: childWorkflow,
-        inputMapper: (parentState) => ({ result: parentState.value }),
-        outputMapper: (childResult, parentState) => ({
-          ...parentState,
-          value: childResult.state.result,
-        }),
-      };
+beforeEach(() => {
+  vi.useFakeTimers();
+});
 
-      const result = await executeSubworkflow({ value: 5 }, config, createContext());
+afterEach(() => {
+  vi.useRealTimers();
+});
 
-      expect(result.success).toBe(true);
-      expect(result.skipped).toBe(false);
-      expect(result.parentState.value).toBe(50);
-      expect(result.childResult).toBeDefined();
-      expect(result.duration).toBeGreaterThanOrEqual(0);
-      expect(result.depth).toBe(0);
-    });
+describe('executeSubworkflow', () => {
+  it('maps the parent state in and the child result out, telling the hooks', async () => {
+    const onStart = vi.fn();
+    const onComplete = vi.fn();
+    const ctx = context({ depth: 7 });
 
-    it('skips execution when condition returns false', async () => {
-      const childWorkflow = buildChildWorkflow();
-
-      const config: SubworkflowConfig<TestState, ChildState> = {
-        name: 'conditional',
-        workflow: childWorkflow,
-        inputMapper: (s) => ({ result: s.value }),
-        outputMapper: (r, s) => ({ ...s, value: r.state.result }),
-        condition: (state) => state.value > 100,
-      };
-
-      const result = await executeSubworkflow({ value: 5 }, config, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.skipped).toBe(true);
-      expect(result.parentState.value).toBe(5);
-      expect(result.childResult).toBeUndefined();
-    });
-
-    it('calls onStart and onComplete callbacks', async () => {
-      const onStart = vi.fn();
-      const onComplete = vi.fn();
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'callbacks',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: (r) => r.state,
+    const result = await executeSubworkflow(
+      { total: 5, label: 'kept' },
+      {
+        name: 'child',
+        workflow: addOne,
+        inputMapper: (parent) => ({ value: parent.total }),
+        outputMapper: (childResult, parent) => ({ ...parent, total: childResult.state.value }),
         onStart,
         onComplete,
-      };
+      },
+      ctx
+    );
 
-      await executeSubworkflow({ value: 0 }, config, createContext());
+    expect(result).toMatchObject({
+      success: true,
+      skipped: false,
+      parentState: { total: 6, label: 'kept' },
+      childResult: { state: { value: 6 } },
+      depth: 7,
+    });
+    expect(onStart).toHaveBeenCalledExactlyOnceWith({ value: 5 }, ctx);
+    expect(onComplete).toHaveBeenCalledExactlyOnceWith(result.childResult, ctx);
+  });
 
-      expect(onStart).toHaveBeenCalledOnce();
-      expect(onComplete).toHaveBeenCalledOnce();
+  it('runs only when its condition holds', async () => {
+    const config = conditionalSubworkflow('cond', {
+      ...adding(1),
+      condition: (state: TestState) => state.value > 1,
     });
 
-    it('propagates errors by default when outputMapper throws', async () => {
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'propagate',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: () => {
-          throw new Error('mapper exploded');
-        },
-      };
-
-      await expect(executeSubworkflow({ value: 1 }, config, createContext())).rejects.toThrow(
-        'mapper exploded'
-      );
+    expect(await executeSubworkflow({ value: 1 }, config, context())).toMatchObject({
+      success: true,
+      skipped: true,
+      parentState: { value: 1 },
     });
-
-    it('catches errors with onError=catch', async () => {
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'catch',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: () => {
-          throw new Error('mapper error');
-        },
-        onError: 'catch',
-      };
-
-      const result = await executeSubworkflow({ value: 1 }, config, createContext());
-
-      expect(result.success).toBe(false);
-      expect(result.error).toBeDefined();
-      expect(result.error!.message).toBe('mapper error');
-      expect(result.parentState.value).toBe(1);
-    });
-
-    it('ignores errors with onError=ignore', async () => {
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'ignore',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: () => {
-          throw new Error('ignored error');
-        },
-        onError: 'ignore',
-      };
-
-      const result = await executeSubworkflow({ value: 1 }, config, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.error).toBeDefined();
-      expect(result.parentState.value).toBe(1);
-    });
-
-    it('calls onChildError on failure', async () => {
-      const onChildError = vi.fn();
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'error-cb',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: () => {
-          throw new Error('output fail');
-        },
-        onError: 'catch',
-        onChildError,
-      };
-
-      await executeSubworkflow({ value: 0 }, config, createContext());
-
-      expect(onChildError).toHaveBeenCalledOnce();
-      expect(onChildError.mock.calls[0][0]).toBeInstanceOf(Error);
-      expect(onChildError.mock.calls[0][0].message).toBe('output fail');
-    });
-
-    it('retries on error with retry config', async () => {
-      let attempts = 0;
-
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'retry',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: (r) => {
-          attempts++;
-          if (attempts < 3) throw new Error('not yet');
-          return r.state;
-        },
-        onError: 'retry',
-        retryConfig: { maxAttempts: 3, delay: 10 },
-      };
-
-      const result = await executeSubworkflow({ value: 0 }, config, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.parentState.value).toBe(1);
-      expect(attempts).toBe(3);
-    });
-
-    it('handles timeout via config.timeout', async () => {
-      const slowWorkflow = new WorkflowBuilder<TestState>('slow')
-        .initialState({ value: 0 })
-        .addNode('slow-step', async () => {
-          await new Promise((r) => setTimeout(r, 5000));
-          return { state: { value: 999 } };
-        })
-        .build();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'timeout-sub',
-        workflow: slowWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: (r) => r.state,
-        timeout: 50,
-        onError: 'catch',
-      };
-
-      const result = await executeSubworkflow({ value: 0 }, config, createContext());
-
-      expect(result.success).toBe(false);
-      expect(result.error).toBeDefined();
-      expect(result.error!.message).toContain('timeout');
-    });
-
-    it('passes metadata to executor options', async () => {
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'metadata',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: (r) => r.state,
-      };
-
-      const ctx = createContext({
-        metadata: { customKey: 'customValue' },
-      });
-
-      const result = await executeSubworkflow({ value: 0 }, config, ctx);
-      expect(result.success).toBe(true);
-    });
-
-    it('runs condition when provided and passes when true', async () => {
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'cond-pass',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: (r) => r.state,
-        condition: (state) => state.value > 0,
-      };
-
-      const result = await executeSubworkflow({ value: 5 }, config, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.skipped).toBe(false);
-      expect(result.parentState.value).toBe(6);
+    expect(await executeSubworkflow({ value: 2 }, config, context())).toMatchObject({
+      skipped: false,
+      parentState: { value: 3 },
     });
   });
 
-  describe('MaxDepthExceededError', () => {
-    it('is thrown when depth exceeds maxDepth', async () => {
-      const childWorkflow = buildPassthroughWorkflow();
+  it('works on one key of the parent state with nestedSubworkflow', async () => {
+    const config = nestedSubworkflow<{ inner: TestState; label: string }, 'inner', TestState>(
+      'nested',
+      addOne,
+      'inner'
+    );
+    const result = await executeSubworkflow(
+      { inner: { value: 5 }, label: 'kept' },
+      config,
+      context()
+    );
+    expect(result.parentState).toEqual({ inner: { value: 6 }, label: 'kept' });
+  });
 
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'deep',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: (r) => r.state,
-        maxDepth: 3,
-      };
+  it.each([
+    ['its own limit', 3, 3],
+    ['10 by default', undefined, 10],
+  ])('refuses to nest deeper than %s', async (_name, maxDepth, limit) => {
+    const config = adding(1, { maxDepth, onError: 'ignore' });
 
-      const ctx = createContext({ depth: 4 });
+    await expect(
+      executeSubworkflow({ value: 0 }, config, context({ depth: limit }))
+    ).resolves.toMatchObject({ success: true });
+    const tooDeep = executeSubworkflow({ value: 0 }, config, context({ depth: limit + 1 }));
+    await expect(tooDeep).rejects.toBeInstanceOf(MaxDepthExceededError);
+    await expect(tooDeep).rejects.toMatchObject({ depth: limit + 1, maxDepth: limit });
+  });
 
-      await expect(executeSubworkflow({ value: 0 }, config, ctx)).rejects.toThrow(
-        MaxDepthExceededError
-      );
+  it('throws what the child or its output mapper threw, and tells onChildError', async () => {
+    const onChildError = vi.fn();
+    const mapper = adding(1, {
+      onChildError,
+      outputMapper: () => {
+        throw new Error('mapper exploded');
+      },
     });
 
-    it('stores depth and maxDepth on the error', () => {
-      const err = new MaxDepthExceededError(5, 3);
+    await expect(
+      executeSubworkflow({ value: 1 }, failing('child down', { onChildError }), context())
+    ).rejects.toThrow('child down');
+    await expect(executeSubworkflow({ value: 1 }, mapper, context())).rejects.toThrow(
+      'mapper exploded'
+    );
+    expect(onChildError.mock.calls.map(([error]) => (error as Error).message)).toEqual([
+      'child down',
+      'mapper exploded',
+    ]);
+  });
 
-      expect(err.depth).toBe(5);
-      expect(err.maxDepth).toBe(3);
-      expect(err.name).toBe('MaxDepthExceededError');
-      expect(err.message).toContain('5');
-      expect(err.message).toContain('3');
-    });
-
-    it('uses default maxDepth of 10', async () => {
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'default-depth',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: (r) => r.state,
-      };
-
-      await expect(
-        executeSubworkflow({ value: 0 }, config, createContext({ depth: 11 }))
-      ).rejects.toThrow(MaxDepthExceededError);
-
-      const result = await executeSubworkflow({ value: 0 }, config, createContext({ depth: 9 }));
-      expect(result.success).toBe(true);
-    });
-
-    it('depth equal to maxDepth is allowed', async () => {
-      const childWorkflow = buildPassthroughWorkflow();
-
-      const config: SubworkflowConfig<TestState, TestState> = {
-        name: 'boundary',
-        workflow: childWorkflow,
-        inputMapper: (s) => s,
-        outputMapper: (r) => r.state,
-        maxDepth: 5,
-      };
-
-      const result = await executeSubworkflow({ value: 0 }, config, createContext({ depth: 5 }));
-      expect(result.success).toBe(true);
-
-      await expect(
-        executeSubworkflow({ value: 0 }, config, createContext({ depth: 6 }))
-      ).rejects.toThrow(MaxDepthExceededError);
+  it.each([
+    ['catch', false],
+    ['ignore', true],
+  ] as const)('keeps the parent state with onError %s', async (onError, success) => {
+    const result = await executeSubworkflow(
+      { value: 1 },
+      failing('child down', { onError }),
+      context()
+    );
+    expect(result).toMatchObject({
+      success,
+      skipped: false,
+      parentState: { value: 1 },
+      error: { message: 'child down' },
     });
   });
 
-  describe('subworkflowNode', () => {
-    it('creates a SubworkflowConfig with the given name', () => {
-      const childWorkflow = buildChildWorkflow();
-      const inputMapper = (s: TestState) => ({ result: s.value });
-      const outputMapper = (r: { state: ChildState }, s: TestState) => ({
-        ...s,
-        value: r.state.result,
-      });
+  it.each([
+    ['three times by default', undefined, [0, 1000, 3000]],
+    ['with a linear delay', { maxAttempts: 4, delay: 10 }, [0, 10, 30, 60]],
+    [
+      'with an exponential delay',
+      { maxAttempts: 4, delay: 10, backoff: 'exponential' as const },
+      [0, 10, 30, 70],
+    ],
+  ])('retries %s, then throws the last error', async (_name, retryConfig, expected) => {
+    const start = Date.now();
+    const attempts: number[] = [];
+    const run = executeSubworkflow(
+      { value: 0 },
+      child(
+        async () => {
+          attempts.push(Date.now() - start);
+          throw new Error(`attempt ${attempts.length}`);
+        },
+        { onError: 'retry', retryConfig }
+      ),
+      context()
+    );
+    run.catch(() => undefined);
+    await vi.runAllTimersAsync();
 
-      const config = subworkflowNode<TestState, ChildState>('my-sub', {
-        workflow: childWorkflow,
-        inputMapper,
-        outputMapper,
-        maxDepth: 5,
-      });
-
-      expect(config.name).toBe('my-sub');
-      expect(config.workflow).toBe(childWorkflow);
-      expect(config.inputMapper).toBe(inputMapper);
-      expect(config.outputMapper).toBe(outputMapper);
-      expect(config.maxDepth).toBe(5);
-    });
-
-    it('preserves all optional fields', () => {
-      const childWorkflow = buildChildWorkflow();
-      const onStart = vi.fn();
-      const condition = () => true;
-
-      const config = subworkflowNode<TestState, ChildState>('full', {
-        workflow: childWorkflow,
-        inputMapper: () => ({ result: 0 }),
-        outputMapper: (_r, s) => s,
-        onError: 'retry',
-        retryConfig: { maxAttempts: 2, delay: 100, backoff: 'exponential' },
-        maxDepth: 7,
-        timeout: 5000,
-        shareCheckpoints: false,
-        onStart,
-        condition,
-      });
-
-      expect(config.onError).toBe('retry');
-      expect(config.retryConfig).toEqual({ maxAttempts: 2, delay: 100, backoff: 'exponential' });
-      expect(config.timeout).toBe(5000);
-      expect(config.shareCheckpoints).toBe(false);
-      expect(config.onStart).toBe(onStart);
-      expect(config.condition).toBe(condition);
-    });
+    await expect(run).rejects.toThrow(`attempt ${expected.length}`);
+    expect(attempts).toEqual(expected);
   });
 
-  describe('simpleSubworkflow', () => {
-    it('passes state through with identity mappers', async () => {
-      const childWorkflow = buildPassthroughWorkflow();
-      const config = simpleSubworkflow('simple', childWorkflow);
+  it('stops retrying once an attempt succeeds', async () => {
+    let attempts = 0;
+    const run = executeSubworkflow(
+      { value: 0 },
+      child(
+        async () => {
+          if (++attempts < 2) throw new Error('not yet');
+          return 9;
+        },
+        { retryConfig: { maxAttempts: 5, delay: 10 } }
+      ),
+      context()
+    );
+    await vi.runAllTimersAsync();
 
-      expect(config.name).toBe('simple');
-
-      const result = await executeSubworkflow({ value: 10 }, config, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.parentState.value).toBe(11);
-    });
-
-    it('accepts additional options', () => {
-      const childWorkflow = buildPassthroughWorkflow();
-      const config = simpleSubworkflow('with-opts', childWorkflow, {
-        maxDepth: 3,
-        onError: 'catch',
-      });
-
-      expect(config.maxDepth).toBe(3);
-      expect(config.onError).toBe('catch');
-    });
+    expect((await run).parentState.value).toBe(9);
+    expect(attempts).toBe(2);
   });
 
-  describe('nestedSubworkflow', () => {
-    interface ParentState extends WorkflowState {
-      nested: ChildState;
-      label: string;
-    }
+  it('stops the child when its timeout passes', async () => {
+    const aborted: string[] = [];
+    const run = executeSubworkflow(
+      { value: 0 },
+      hanging(aborted, 'slow', { timeout: 50, onError: 'catch' }),
+      context()
+    );
+    await vi.advanceTimersByTimeAsync(49);
+    expect(aborted).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
 
-    it('extracts and maps a nested state key', async () => {
-      const childWorkflow = buildChildWorkflow(2);
-      const config = nestedSubworkflow<ParentState, 'nested', ChildState>(
-        'nested-sub',
-        childWorkflow,
-        'nested'
-      );
-
-      expect(config.name).toBe('nested-sub');
-
-      const parentState: ParentState = { nested: { result: 5 }, label: 'test' };
-      const result = await executeSubworkflow(parentState, config, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.parentState.label).toBe('test');
-      expect(result.parentState.nested.result).toBe(10);
+    expect(await run).toMatchObject({
+      success: false,
+      error: { message: 'Subworkflow timeout exceeded' },
     });
-
-    it('tracks depth via context', async () => {
-      const childWorkflow = buildChildWorkflow(1);
-      const config = nestedSubworkflow<ParentState, 'nested', ChildState>(
-        'depth-track',
-        childWorkflow,
-        'nested'
-      );
-
-      const parentState: ParentState = { nested: { result: 1 }, label: 'x' };
-      const ctx = createContext({ depth: 7 });
-      const result = await executeSubworkflow(parentState, config, ctx);
-
-      expect(result.depth).toBe(7);
-    });
-
-    it('preserves other parent state keys on output', async () => {
-      const childWorkflow = buildChildWorkflow(3);
-      const config = nestedSubworkflow<ParentState, 'nested', ChildState>(
-        'preserve',
-        childWorkflow,
-        'nested'
-      );
-
-      const parentState: ParentState = { nested: { result: 4 }, label: 'preserved' };
-      const result = await executeSubworkflow(parentState, config, createContext());
-
-      expect(result.parentState.label).toBe('preserved');
-      expect(result.parentState.nested.result).toBe(12);
-    });
+    expect(aborted).toEqual(['slow']);
   });
 
-  describe('executeParallelSubworkflows', () => {
-    it('runs multiple subworkflows concurrently', async () => {
-      const wfA = buildParallelChildWorkflow();
-      const wfB = buildParallelChildWorkflow();
+  it('stops the child when the parent run is aborted, and does not try again', async () => {
+    const aborted: string[] = [];
+    const controller = new AbortController();
+    const run = executeSubworkflow(
+      { value: 0 },
+      hanging(aborted, 'child', { retryConfig: { maxAttempts: 3, delay: 10 }, onError: 'catch' }),
+      context({ signal: controller.signal })
+    );
+    await vi.advanceTimersByTimeAsync(5);
+    controller.abort();
+    await vi.runAllTimersAsync();
 
-      const result = await executeParallelSubworkflows(
-        { value: 0 },
-        {
-          name: 'parallel',
-          subworkflows: [
-            {
-              id: 'a',
-              config: {
-                name: 'sub-a',
-                workflow: wfA,
-                inputMapper: (s: TestState) => ({ value: s.value + 10 }),
-                outputMapper: (_r, s) => s,
-              },
-            },
-            {
-              id: 'b',
-              config: {
-                name: 'sub-b',
-                workflow: wfB,
-                inputMapper: (s: TestState) => ({ value: s.value + 20 }),
-                outputMapper: (_r, s) => s,
-              },
-            },
-          ],
-          aggregator: (results, state) => {
-            let total = 0;
-            for (const [, r] of results) {
-              if (r.childResult) {
-                total += (r.childResult.state as TestState).value;
-              }
-            }
-            return { ...state, value: total };
-          },
-        },
-        createContext()
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.stats.total).toBe(2);
-      expect(result.stats.successful).toBe(2);
-      expect(result.stats.failed).toBe(0);
-      expect(result.parentState.value).toBe(11 + 21);
+    expect(await run).toMatchObject({
+      success: false,
+      error: { message: 'Subworkflow aborted' },
     });
-
-    it('handles dynamic subworkflow definitions', async () => {
-      const wf = buildParallelChildWorkflow();
-
-      const result = await executeParallelSubworkflows(
-        { value: 3 },
-        {
-          name: 'dynamic',
-          subworkflows: (state) =>
-            Array.from({ length: state.value }, (_, i) => ({
-              id: `sub-${i}`,
-              config: {
-                name: `sub-${i}`,
-                workflow: wf,
-                inputMapper: () => ({ value: i }),
-                outputMapper: (_r: WorkflowResult<WorkflowState>, s: TestState) => s,
-              },
-            })),
-          aggregator: (_results, state) => state,
-        },
-        createContext()
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.stats.total).toBe(3);
-    });
-
-    it('continues on error when configured', async () => {
-      const goodWf = buildParallelChildWorkflow();
-
-      const result = await executeParallelSubworkflows(
-        { value: 0 },
-        {
-          name: 'continue-error',
-          subworkflows: [
-            {
-              id: 'good',
-              config: {
-                name: 'good-sub',
-                workflow: goodWf,
-                inputMapper: (s: TestState) => s,
-                outputMapper: (_r, s) => s,
-              },
-            },
-            {
-              id: 'bad',
-              config: {
-                name: 'bad-sub',
-                workflow: goodWf,
-                inputMapper: (s: TestState) => s,
-                outputMapper: () => {
-                  throw new Error('bad output');
-                },
-                onError: 'propagate',
-              },
-            },
-          ],
-          continueOnError: true,
-          aggregator: (results, state) => {
-            let count = 0;
-            for (const [, r] of results) {
-              if (r.success) count++;
-            }
-            return { ...state, value: count };
-          },
-        },
-        createContext()
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.errors.size).toBeGreaterThanOrEqual(1);
-    });
-
-    it('reports progress events', async () => {
-      const wf = buildParallelChildWorkflow();
-      const progressEvents: { completed: number; total: number }[] = [];
-
-      await executeParallelSubworkflows(
-        { value: 0 },
-        {
-          name: 'progress',
-          subworkflows: [
-            {
-              id: 'a',
-              config: {
-                name: 'sub-a',
-                workflow: wf,
-                inputMapper: (s: TestState) => s,
-                outputMapper: (_r, s) => s,
-              },
-            },
-          ],
-          aggregator: (_r, s) => s,
-          onProgress: (p) => progressEvents.push({ completed: p.completed, total: p.total }),
-        },
-        createContext()
-      );
-
-      expect(progressEvents.length).toBeGreaterThanOrEqual(1);
-      expect(progressEvents[0].total).toBe(1);
-    });
-
-    it('increments depth for child subworkflows', async () => {
-      const wf = buildParallelChildWorkflow();
-      const depths: number[] = [];
-
-      await executeParallelSubworkflows(
-        { value: 0 },
-        {
-          name: 'depth-check',
-          subworkflows: [
-            {
-              id: 'a',
-              config: {
-                name: 'sub-a',
-                workflow: wf,
-                inputMapper: (s: TestState) => s,
-                outputMapper: (_r, s) => s,
-              },
-            },
-          ],
-          aggregator: (results, state) => {
-            for (const [, r] of results) {
-              depths.push(r.depth);
-            }
-            return state;
-          },
-        },
-        createContext({ depth: 2 })
-      );
-
-      expect(depths[0]).toBe(3);
-    });
-
-    it('calls onSubworkflowStart and onSubworkflowComplete', async () => {
-      const wf = buildParallelChildWorkflow();
-      const started: string[] = [];
-      const completed: string[] = [];
-
-      await executeParallelSubworkflows(
-        { value: 0 },
-        {
-          name: 'lifecycle',
-          subworkflows: [
-            {
-              id: 'x',
-              config: {
-                name: 'sub-x',
-                workflow: wf,
-                inputMapper: (s: TestState) => s,
-                outputMapper: (_r, s) => s,
-              },
-            },
-          ],
-          aggregator: (_r, s) => s,
-          onSubworkflowStart: (id) => started.push(id),
-          onSubworkflowComplete: (id) => completed.push(id),
-        },
-        createContext()
-      );
-
-      expect(started).toContain('x');
-      expect(completed).toContain('x');
-    });
+    expect(aborted).toEqual(['child']);
   });
 
-  describe('raceSubworkflows', () => {
-    it('returns the first successful result', async () => {
-      const fastWf = new WorkflowBuilder<TestState>('fast')
-        .initialState({ value: 0 })
-        .addNode('fast-step', async () => ({
-          state: { value: 1 },
-        }))
-        .build();
+  it.each([
+    [undefined, 1],
+    [false, 0],
+  ])('checkpoints into the parent store with shareCheckpoints %s', async (share, count) => {
+    const checkpointStore = new InMemoryCheckpointStore();
+    await executeSubworkflow(
+      { value: 0 },
+      adding(1, { shareCheckpoints: share }),
+      context({ checkpointStore })
+    );
+    expect(await checkpointStore.list('child')).toHaveLength(count);
+  });
+});
 
-      const slowWf = new WorkflowBuilder<TestState>('slow')
-        .initialState({ value: 0 })
-        .addNode('slow-step', async () => {
-          await new Promise((r) => setTimeout(r, 200));
-          return { state: { value: 2 } };
-        })
-        .build();
+describe('executeParallelSubworkflows', () => {
+  const parallel = (
+    children: Record<string, SubworkflowConfig<TestState, TestState>>,
+    options: Partial<ParallelSubworkflowsConfig<TestState, TestState>> = {},
+    ctx = context()
+  ) =>
+    executeParallelSubworkflows<TestState, TestState>(
+      { value: 0 },
+      {
+        name: 'parallel',
+        subworkflows: Object.entries(children).map(([id, config]) => ({ id, config })),
+        aggregator: (results, state) => ({
+          value: [...results.values()].reduce(
+            (sum, r) => sum + (r.childResult?.state.value ?? 0),
+            state.value
+          ),
+        }),
+        ...options,
+      },
+      ctx
+    );
 
-      const configs: SubworkflowConfig<TestState, TestState>[] = [
-        {
-          name: 'fast',
-          workflow: fastWf,
-          inputMapper: (s) => s,
-          outputMapper: (r) => r.state,
-        },
-        {
-          name: 'slow',
-          workflow: slowWf,
-          inputMapper: (s) => s,
-          outputMapper: (r) => r.state,
-        },
-      ];
+  it('runs every child one level down and aggregates what they returned', async () => {
+    const started: string[] = [];
+    const completed: string[] = [];
+    const progress: ParallelProgress[] = [];
+    const result = await parallel(
+      { a: adding(10), b: adding(20) },
+      {
+        onSubworkflowStart: (id) => started.push(id),
+        onSubworkflowComplete: (id) => completed.push(id),
+        onProgress: (p) => progress.push(p),
+      },
+      context({ depth: 2 })
+    );
 
-      const result = await raceSubworkflows({ value: 0 }, configs, createContext());
-
-      expect(result).not.toBeNull();
-      expect(result!.success).toBe(true);
-      expect(result!.parentState.value).toBe(1);
+    expect(result).toMatchObject({
+      success: true,
+      parentState: { value: 30 },
+      stats: { total: 2, successful: 2, failed: 0, skipped: 0 },
     });
-
-    it('returns null when all subworkflows produce unsuccessful results', async () => {
-      const wf = buildPassthroughWorkflow();
-
-      const configs: SubworkflowConfig<TestState, TestState>[] = [
-        {
-          name: 'skip-1',
-          workflow: wf,
-          inputMapper: (s) => s,
-          outputMapper: (r) => r.state,
-          condition: () => false,
-        },
-        {
-          name: 'skip-2',
-          workflow: wf,
-          inputMapper: (s) => s,
-          outputMapper: (r) => r.state,
-          condition: () => false,
-        },
-      ];
-
-      const result = await raceSubworkflows({ value: 0 }, configs, createContext());
-
-      expect(result).toBeNull();
-    });
-
-    it('returns null when all subworkflows throw', async () => {
-      const wf = buildPassthroughWorkflow();
-
-      const configs: SubworkflowConfig<TestState, TestState>[] = [
-        {
-          name: 'fail-1',
-          workflow: wf,
-          inputMapper: (s) => s,
-          outputMapper: () => {
-            throw new Error('fail 1');
-          },
-        },
-        {
-          name: 'fail-2',
-          workflow: wf,
-          inputMapper: (s) => s,
-          outputMapper: () => {
-            throw new Error('fail 2');
-          },
-        },
-      ];
-
-      const result = await raceSubworkflows({ value: 0 }, configs, createContext());
-
-      expect(result).toBeNull();
-    });
+    expect(result.results.get('a')?.depth).toBe(3);
+    expect(started).toEqual(['a', 'b']);
+    expect(completed).toEqual(['a', 'b']);
+    expect(progress).toEqual([
+      { total: 2, completed: 0, successful: 0, failed: 0, pending: 2, running: 2 },
+      { total: 2, completed: 1, successful: 1, failed: 0, pending: 1, running: 1 },
+      { total: 2, completed: 2, successful: 2, failed: 0, pending: 0, running: 0 },
+    ]);
   });
 
-  describe('fallbackSubworkflows', () => {
-    it('returns result from first successful workflow', async () => {
-      const goodWf = buildPassthroughWorkflow();
-
-      const configs: SubworkflowConfig<TestState, TestState>[] = [
-        {
-          name: 'primary',
-          workflow: goodWf,
-          inputMapper: (s) => ({ value: s.value + 100 }),
-          outputMapper: (r) => r.state,
-        },
-        {
-          name: 'fallback',
-          workflow: goodWf,
-          inputMapper: (s) => ({ value: s.value + 200 }),
-          outputMapper: (r) => r.state,
-        },
-      ];
-
-      const result = await fallbackSubworkflows({ value: 0 }, configs, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.parentState.value).toBe(101);
-    });
-
-    it('falls back to next workflow when first throws', async () => {
-      const goodWf = buildPassthroughWorkflow();
-
-      const configs: SubworkflowConfig<TestState, TestState>[] = [
-        {
-          name: 'primary',
-          workflow: goodWf,
-          inputMapper: (s) => s,
-          outputMapper: () => {
-            throw new Error('primary failed');
-          },
-        },
-        {
-          name: 'fallback',
-          workflow: goodWf,
-          inputMapper: (s) => ({ value: s.value + 50 }),
-          outputMapper: (r) => r.state,
-        },
-      ];
-
-      const result = await fallbackSubworkflows({ value: 0 }, configs, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.parentState.value).toBe(51);
-    });
-
-    it('skips workflows that are skipped (condition=false) and continues', async () => {
-      const wf = buildPassthroughWorkflow();
-
-      const configs: SubworkflowConfig<TestState, TestState>[] = [
-        {
-          name: 'skip-me',
-          workflow: wf,
-          inputMapper: (s) => s,
-          outputMapper: (r) => r.state,
-          condition: () => false,
-        },
-        {
-          name: 'run-me',
-          workflow: wf,
-          inputMapper: (s) => ({ value: s.value + 10 }),
-          outputMapper: (r) => r.state,
-        },
-      ];
-
-      const result = await fallbackSubworkflows({ value: 0 }, configs, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.parentState.value).toBe(11);
-    });
-
-    it('throws when all subworkflows throw', async () => {
-      const wf = buildPassthroughWorkflow();
-
-      const configs: SubworkflowConfig<TestState, TestState>[] = [
-        {
-          name: 'a',
-          workflow: wf,
-          inputMapper: (s) => s,
-          outputMapper: () => {
-            throw new Error('a failed');
-          },
-        },
-        {
-          name: 'b',
-          workflow: wf,
-          inputMapper: (s) => s,
-          outputMapper: () => {
-            throw new Error('b failed');
-          },
-        },
-      ];
-
-      await expect(fallbackSubworkflows({ value: 0 }, configs, createContext())).rejects.toThrow(
-        'b failed'
-      );
-    });
+  it('starts no further child after one fails, and throws its error', async () => {
+    const started: string[] = [];
+    await expect(
+      parallel(
+        { bad: failing('child down'), next: adding(1) },
+        { concurrency: 1, onSubworkflowStart: (id) => started.push(id) }
+      )
+    ).rejects.toThrow('child down');
+    expect(started).toEqual(['bad']);
   });
 
-  describe('fanOutFanIn', () => {
-    it('fans out to multiple inputs and aggregates results', async () => {
-      const childWf = new WorkflowBuilder<{ result: number }>('fan-child')
-        .initialState({ result: 0 })
-        .addNode('double', async (ctx) => ({
-          state: { result: ctx.state.result * 2 },
-        }))
-        .build();
+  it('goes on after a failure with continueOnError and reports each one', async () => {
+    const result = await parallel(
+      {
+        bad: failing('child down'),
+        caught: failing('caught', { onError: 'catch' }),
+        good: adding(5),
+      },
+      { concurrency: 1, continueOnError: true }
+    );
 
-      const config = fanOutFanIn<TestState, { result: number }>('fan-test', {
-        workflow: childWf,
-        getInputs: (state) =>
-          (state.items ?? []).map((item, i) => ({
-            id: `item-${i}`,
-            input: { result: parseInt(item) },
-          })),
-        aggregator: (results, state) => {
-          let sum = 0;
-          for (const [, r] of results) {
-            sum += r.state.result;
-          }
-          return { ...state, value: sum };
-        },
-      });
-
-      const parentState: TestState = { value: 0, items: ['3', '5', '7'] };
-      const result = await executeParallelSubworkflows(parentState, config, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.parentState.value).toBe(6 + 10 + 14);
-      expect(result.stats.total).toBe(3);
+    expect(result).toMatchObject({
+      success: true,
+      parentState: { value: 5 },
+      stats: { total: 3, successful: 1, failed: 2 },
     });
+    expect([...result.errors].map(([id, error]) => [id, error.message])).toEqual([
+      ['bad', 'child down'],
+    ]);
+    expect([...result.results.keys()]).toEqual(['caught', 'good']);
+  });
 
-    it('returns empty results when no inputs', async () => {
-      const childWf = buildChildWorkflow();
+  it('keeps the parent state when every child failed', async () => {
+    const result = await parallel({ bad: failing('down') }, { continueOnError: true });
+    expect(result).toMatchObject({ success: false, parentState: { value: 0 } });
+  });
 
-      const config = fanOutFanIn<TestState, ChildState>('empty-fan', {
-        workflow: childWf,
-        getInputs: () => [],
-        aggregator: (_results, state) => state,
-      });
+  it('gives its error strategy and depth limit to the children that set none', async () => {
+    const result = await parallel(
+      { inherits: failing('a'), own: failing('b', { onError: 'catch' }) },
+      { onError: 'ignore' }
+    );
+    expect(result.results.get('inherits')?.success).toBe(true);
+    expect(result.results.get('own')?.success).toBe(false);
 
-      const result = await executeParallelSubworkflows({ value: 99 }, config, createContext());
+    await expect(
+      parallel({ a: adding(1) }, { maxDepth: 2 }, context({ depth: 2 }))
+    ).rejects.toBeInstanceOf(MaxDepthExceededError);
+  });
+});
 
-      expect(result.success).toBe(true);
-      expect(result.stats.total).toBe(0);
-      expect(result.parentState.value).toBe(99);
-    });
+describe('fanOutFanIn', () => {
+  const fan = (
+    inputs: number[],
+    run: (ctx: NodeContext) => Promise<number>,
+    concurrency?: number
+  ) =>
+    executeParallelSubworkflows(
+      { value: 0 },
+      fanOutFanIn<TestState, TestState>('fan', {
+        workflow: workflowOf(run),
+        getInputs: () => inputs.map((value) => ({ id: `item-${value}`, input: { value } })),
+        aggregator: (results, state) => ({
+          value: [...results.values()].reduce((sum, r) => sum + r.state.value, state.value),
+        }),
+        concurrency,
+      }),
+      context()
+    );
 
-    it('respects concurrency setting', async () => {
-      let concurrent = 0;
-      let maxConcurrent = 0;
+  it('runs one workflow for every input and folds the results', async () => {
+    const result = await fan([3, 5, 7], async (ctx) => ctx.state.value * 2);
+    expect(result).toMatchObject({ parentState: { value: 30 }, stats: { total: 3 } });
+    expect(await fan([], async () => 1)).toMatchObject({ success: true, stats: { total: 0 } });
+  });
 
-      const slowWf = new WorkflowBuilder<{ result: number }>('slow-fan')
-        .initialState({ result: 0 })
-        .addNode('work', async (ctx) => {
-          concurrent++;
-          maxConcurrent = Math.max(maxConcurrent, concurrent);
-          await new Promise((r) => setTimeout(r, 20));
-          concurrent--;
-          return { state: { result: ctx.state.result } };
-        })
-        .build();
+  it('runs as many at once as its concurrency allows', async () => {
+    let running = 0;
+    let peak = 0;
+    const run = fan(
+      [1, 2, 3, 4, 5],
+      async (ctx) => {
+        peak = Math.max(peak, ++running);
+        await new Promise((resolve) => setTimeout(resolve, ctx.state.value));
+        running--;
+        return 1;
+      },
+      2
+    );
+    await vi.runAllTimersAsync();
 
-      const config = fanOutFanIn<TestState, { result: number }>('conc-fan', {
-        workflow: slowWf,
-        getInputs: () => [
-          { id: 'a', input: { result: 1 } },
-          { id: 'b', input: { result: 2 } },
-          { id: 'c', input: { result: 3 } },
-          { id: 'd', input: { result: 4 } },
+    expect((await run).parentState.value).toBe(5);
+    expect(peak).toBe(2);
+  });
+});
+
+describe('scatterGather', () => {
+  it('runs every workflow on the state and gathers those that did not fail', async () => {
+    const config = scatterGather<TestState, TestState>('scatter', {
+      workflows: new Map([
+        ['adder', workflowOf(async (ctx) => ctx.state.value + 100)],
+        ['tripler', workflowOf(async (ctx) => ctx.state.value * 3)],
+        [
+          'broken',
+          workflowOf(async () => {
+            throw new Error('scatter fail');
+          }),
         ],
-        aggregator: (_r, state) => state,
-        concurrency: 2,
-      });
-
-      await executeParallelSubworkflows({ value: 0 }, config, createContext());
-
-      expect(maxConcurrent).toBeLessThanOrEqual(2);
+        ['stuck', hanging([], 'stuck').workflow],
+      ]),
+      inputMapper: (state, id) => ({ value: id === 'adder' ? state.value : state.value + 1 }),
+      outputMapper: (results, state) => ({
+        ...state,
+        got: [...results].map(([id, r]) => [id, r.state.value]),
+      }),
+      timeout: 50,
     });
+    const run = executeParallelSubworkflows({ value: 5 }, config, context());
+    await vi.runAllTimersAsync();
+
+    const result = await run;
+    expect(result).toMatchObject({
+      success: true,
+      parentState: {
+        got: [
+          ['adder', 105],
+          ['tripler', 18],
+        ],
+      },
+      stats: { total: 4, successful: 2, failed: 2 },
+    });
+    expect([...result.errors.keys()]).toEqual(['broken', 'stuck']);
+  });
+});
+
+describe('raceSubworkflows', () => {
+  it('returns the first success and stops the ones still running', async () => {
+    const aborted: string[] = [];
+    const winner = child(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return 7;
+    });
+    const race = raceSubworkflows(
+      { value: 0 },
+      [failing('too fast'), skipped(), winner, hanging(aborted, 'loser')],
+      context()
+    );
+    await vi.advanceTimersByTimeAsync(20);
+
+    expect(await race).toMatchObject({ success: true, parentState: { value: 7 }, depth: 1 });
+    expect(aborted).toEqual(['loser']);
   });
 
-  describe('scatterGather', () => {
-    it('scatters work across multiple workflows and gathers results', async () => {
-      const addWf = new WorkflowBuilder<{ result: number }>('adder')
-        .initialState({ result: 0 })
-        .addNode('add', async (ctx) => ({
-          state: { result: ctx.state.result + 100 },
-        }))
-        .build();
+  it('returns null when none succeeds', async () => {
+    const entrants = [skipped(), failing('a'), failing('b', { onError: 'catch' })];
+    expect(await raceSubworkflows({ value: 0 }, entrants, context())).toBeNull();
+  });
+});
 
-      const mulWf = new WorkflowBuilder<{ result: number }>('multiplier')
-        .initialState({ result: 0 })
-        .addNode('mul', async (ctx) => ({
-          state: { result: ctx.state.result * 3 },
-        }))
-        .build();
+describe('fallbackSubworkflows', () => {
+  it('returns the first success and does not run the rest', async () => {
+    const last = vi.fn(async () => 0);
+    const result = await fallbackSubworkflows(
+      { value: 0 },
+      [failing('a'), failing('b', { onError: 'catch' }), skipped(), adding(50), child(last)],
+      context()
+    );
 
-      const workflows = new Map([
-        ['adder', addWf],
-        ['multiplier', mulWf],
-      ]);
+    expect(result).toMatchObject({ success: true, parentState: { value: 50 }, depth: 1 });
+    expect(last).not.toHaveBeenCalled();
+  });
 
-      const config = scatterGather<TestState, { result: number }>('scatter-test', {
-        workflows,
-        inputMapper: (state) => ({ result: state.value }),
-        outputMapper: (results, state) => {
-          let sum = 0;
-          for (const [, r] of results) {
-            sum += r.state.result;
-          }
-          return { ...state, value: sum };
-        },
-      });
+  it('throws the last error when every one throws', async () => {
+    await expect(
+      fallbackSubworkflows({ value: 0 }, [failing('first'), failing('second')], context())
+    ).rejects.toThrow('second');
+  });
 
-      const result = await executeParallelSubworkflows({ value: 5 }, config, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.parentState.value).toBe(105 + 15);
-      expect(result.stats.total).toBe(2);
-    });
-
-    it('provides workflowId to inputMapper', async () => {
-      const wf = new WorkflowBuilder<{ result: number }>('scatter-wf')
-        .initialState({ result: 0 })
-        .addNode('pass', async (ctx) => ({
-          state: { result: ctx.state.result },
-        }))
-        .build();
-
-      const receivedIds: string[] = [];
-
-      const workflows = new Map([
-        ['alpha', wf],
-        ['beta', wf],
-      ]);
-
-      const config = scatterGather<TestState, { result: number }>('id-test', {
-        workflows,
-        inputMapper: (state, workflowId) => {
-          receivedIds.push(workflowId);
-          return { result: state.value };
-        },
-        outputMapper: (_r, state) => state,
-      });
-
-      await executeParallelSubworkflows({ value: 0 }, config, createContext());
-
-      expect(receivedIds).toContain('alpha');
-      expect(receivedIds).toContain('beta');
-    });
-
-    it('handles partial failures with continueOnError=true', async () => {
-      const goodWf = new WorkflowBuilder<{ result: number }>('good-scatter')
-        .initialState({ result: 0 })
-        .addNode('ok', async (ctx) => ({
-          state: { result: ctx.state.result + 1 },
-        }))
-        .build();
-
-      const badWf = new WorkflowBuilder<{ result: number }>('bad-scatter')
-        .initialState({ result: 0 })
-        .addNode('fail', async () => {
-          throw new Error('scatter fail');
-        })
-        .build();
-
-      const workflows = new Map([
-        ['good', goodWf],
-        ['bad', badWf],
-      ]);
-
-      const config = scatterGather<TestState, { result: number }>('scatter-partial', {
-        workflows,
-        inputMapper: (state) => ({ result: state.value }),
-        outputMapper: (results, state) => {
-          let sum = 0;
-          for (const [, r] of results) {
-            sum += r.state.result;
-          }
-          return { ...state, value: sum };
-        },
-      });
-
-      const result = await executeParallelSubworkflows({ value: 5 }, config, createContext());
-
-      expect(result.success).toBe(true);
-      expect(result.stats.total).toBe(2);
-    });
+  it('returns the last caught failure when none succeeds', async () => {
+    const result = await fallbackSubworkflows(
+      { value: 0 },
+      [failing('a', { onError: 'catch' }), failing('b', { onError: 'catch' })],
+      context()
+    );
+    expect(result).toMatchObject({ success: false, error: { message: 'b' } });
   });
 });

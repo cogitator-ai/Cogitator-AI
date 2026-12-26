@@ -3,14 +3,13 @@ import type { Cogitator } from '@cogitator-ai/core';
 import type {
   ApprovalRequest,
   DeadLetterEntry,
-  NodeContext,
   NodeResult,
   TimerEntry,
   WorkflowState,
 } from '@cogitator-ai/types';
 import { WorkflowBuilder } from '../builder';
 import { WorkflowExecutor, NodeTimeoutError } from '../executor';
-import { functionNode, customNode } from '../nodes';
+import { customNode } from '../nodes';
 import { humanWorkflowNode, timerWorkflowNode } from '../nodes/adapters';
 import { createTracer, setGlobalTracer } from '../observability/tracer';
 import { createMetricsCollector, setGlobalMetrics } from '../observability/metrics';
@@ -56,6 +55,35 @@ describe('WorkflowExecutor join semantics', () => {
     expect(runs.filter((r) => r === 'merge')).toHaveLength(1);
     expect(runs.indexOf('merge')).toBeGreaterThan(runs.indexOf('b3'));
     expect(result.nodeResults.get('merge')?.output).toBe('merge');
+  });
+
+  it.each<[string, (builder: WorkflowBuilder) => WorkflowBuilder]>([
+    ['a condition', (builder) => builder.addConditional('route', () => 'b', { after: ['pre'] })],
+    ['a fan-out', (builder) => builder.addParallel('route', ['b'], { after: ['pre'] })],
+    [
+      'the exit of a loop',
+      (builder) =>
+        builder.addLoop('route', {
+          condition: () => false,
+          back: 'pre',
+          exit: 'b',
+          after: ['pre'],
+        }),
+    ],
+  ])('runs the join once, after a longer branch that comes through %s', async (kind, route) => {
+    const { runs, node } = recorder();
+    const workflow = route(new WorkflowBuilder('join').addParallel('fan', ['a', 'pre']))
+      .addNode('a', node('a'))
+      .addNode('pre', node('pre'))
+      .addNode('b', node('b'), kind === 'a condition' ? { after: ['route'] } : {})
+      .addNode('b2', node('b2'), { after: ['b'] })
+      .addNode('merge', node('merge'), { after: ['a', 'b2'] })
+      .build();
+
+    const result = await new WorkflowExecutor(cogitator).execute(workflow);
+
+    expect(result.error).toBeUndefined();
+    expect(runs).toEqual(['a', 'pre', 'b', 'b2', 'merge']);
   });
 
   it('gives the join node the outputs of all its dependencies', async () => {
@@ -127,18 +155,7 @@ describe('WorkflowExecutor node config', () => {
     expect(attempts).toBe(3);
   });
 
-  it('fails a node that exceeds config.timeout', async () => {
-    const workflow = new WorkflowBuilder('timeout')
-      .addNode('slow', () => new Promise(() => {}), { config: { timeout: 20 } })
-      .build();
-
-    const result = await new WorkflowExecutor(cogitator).execute(workflow);
-
-    expect(result.error).toBeInstanceOf(NodeTimeoutError);
-    expect(result.error?.message).toBe("Node 'slow' timed out after 20ms");
-  });
-
-  it('aborts the node signal when the attempt times out', async () => {
+  it('fails a node that exceeds config.timeout and aborts its signal', async () => {
     let seen: AbortSignal | undefined;
     const workflow = new WorkflowBuilder('timeout-abort')
       .addNode(
@@ -154,6 +171,7 @@ describe('WorkflowExecutor node config', () => {
     const result = await new WorkflowExecutor(cogitator).execute(workflow);
 
     expect(result.error).toBeInstanceOf(NodeTimeoutError);
+    expect(result.error?.message).toBe("Node 'slow' timed out after 20ms");
     expect(seen?.aborted).toBe(true);
     expect(seen?.reason).toBe(result.error);
   });
@@ -217,53 +235,9 @@ describe('WorkflowExecutor node config', () => {
     expect(result.error).toBeUndefined();
     expect(result.nodeResults.get('factory')?.output).toBe('second');
   });
-
-  it('passes the run signal to nodes', async () => {
-    let received: AbortSignal | undefined;
-    const controller = new AbortController();
-    const workflow = new WorkflowBuilder('signal')
-      .addNode('n', async (ctx: NodeContext) => {
-        received = (ctx as NodeContext & { signal?: AbortSignal }).signal;
-        return {};
-      })
-      .build();
-
-    await new WorkflowExecutor(cogitator).execute(workflow, {}, { signal: controller.signal });
-
-    expect(received).toBe(controller.signal);
-  });
 });
 
-describe('WorkflowBuilder', () => {
-  it('accepts node factories directly', () => {
-    const workflow = new WorkflowBuilder('factories')
-      .addNode(
-        'double',
-        functionNode('double', async () => 2)
-      )
-      .build();
-
-    expect(workflow.nodes.get('double')?.fn).toBeTypeOf('function');
-  });
-
-  it('starts at a root parallel node', () => {
-    const workflow = new WorkflowBuilder('fan')
-      .addParallel('fan', ['a', 'b'])
-      .addNode('a', async () => ({}))
-      .addNode('b', async () => ({}))
-      .build();
-
-    expect(workflow.entryPoint).toBe('fan');
-  });
-
-  it('requires an explicit entry point when independent roots exist', () => {
-    const builder = new WorkflowBuilder('two-roots')
-      .addNode('a', async () => ({}))
-      .addNode('b', async () => ({}));
-
-    expect(() => builder.build()).toThrow('multiple root nodes: a, b');
-  });
-
+describe('WorkflowExecutor routing', () => {
   it('routes conditional branches to conditionals and parallels', async () => {
     const { runs, node } = recorder();
     const workflow = new WorkflowBuilder<{ go: boolean }>('nested')
@@ -281,16 +255,6 @@ describe('WorkflowBuilder', () => {
     await new WorkflowExecutor(cogitator).execute(workflow);
 
     expect(runs.sort()).toEqual(['start', 'x', 'y']);
-  });
-
-  it('rejects nodes that hang off a loop without being its back or exit', () => {
-    const builder = new WorkflowBuilder('bad-loop')
-      .addNode('work', async () => ({}))
-      .addLoop('loop', { condition: () => false, back: 'work', exit: 'end', after: ['work'] })
-      .addNode('end', async () => ({}))
-      .addNode('orphan', async () => ({}), { after: ['loop'] });
-
-    expect(() => builder.build()).toThrow("'orphan' runs after loop 'loop'");
   });
 });
 

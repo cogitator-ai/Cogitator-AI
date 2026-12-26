@@ -1,25 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   WorkflowTracer,
-  createTracer,
   getGlobalTracer,
-  setGlobalTracer,
   WorkflowMetricsCollector,
-  createMetricsCollector,
   getGlobalMetrics,
-  setGlobalMetrics,
   ConsoleSpanExporter,
   OTLPSpanExporter,
+  ZipkinSpanExporter,
   CompositeSpanExporter,
-  NoopSpanExporter,
   createSpanExporter,
 } from '../index';
 import {
-  WORKFLOW_NAME,
-  WORKFLOW_ID,
-  WORKFLOW_RUN_ID,
-  SERVICE_NAME,
-  SERVICE_VERSION,
   workflowSpanAttributes,
   nodeSpanAttributes,
   llmSpanAttributes,
@@ -28,306 +19,263 @@ import {
   retrySpanAttributes,
 } from '../observability/span-attributes';
 import type { SpanExporterInstance } from '../index';
-import type { TracingConfig } from '@cogitator-ai/types';
+import type { TracingConfig, WorkflowSpan } from '@cogitator-ai/types';
 
-function createNoopTracer(config: Omit<Partial<TracingConfig>, 'exporter'> = {}): WorkflowTracer {
-  return new WorkflowTracer({ ...config, exporter: 'noop' });
-}
+const TRACE = 'a'.repeat(32);
+const SPAN = 'b'.repeat(16);
+
+const span = (overrides: Partial<WorkflowSpan> = {}): WorkflowSpan => ({
+  traceId: TRACE,
+  spanId: SPAN,
+  name: 'step',
+  kind: 'internal',
+  startTime: 1000,
+  endTime: 2000,
+  attributes: {},
+  events: [],
+  links: [],
+  status: 'ok',
+  ...overrides,
+});
+
+type Fetch = (url: string, init: RequestInit) => Promise<Pick<Response, 'ok'>>;
+const fetchMock = vi.fn<Fetch>();
+const sent = (call = 0): unknown => JSON.parse(String(fetchMock.mock.calls[call][1].body));
+
+beforeEach(() => {
+  fetchMock.mockReset().mockResolvedValue({ ok: true });
+  vi.stubGlobal('fetch', fetchMock);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe('WorkflowTracer', () => {
-  let tracer: WorkflowTracer;
+  /** Exports to `fetch` in the Zipkin format, which keeps names, parents and tags as they are. */
+  const tracing = (config: Partial<TracingConfig> = {}) =>
+    new WorkflowTracer({ exporter: 'zipkin', ...config });
+  const exported = async (tracer: WorkflowTracer) => {
+    await tracer.flush();
+    return fetchMock.mock.calls.flatMap(
+      (_call, i) => sent(i) as { id: string; name: string; tags: Record<string, string> }[]
+    );
+  };
 
-  beforeEach(() => {
-    tracer = createNoopTracer({ enabled: true });
+  it('nests the spans of a run and names them after what they cover', async () => {
+    const tracer = tracing({ serviceName: 'shop', attributes: { region: 'eu' } });
+    const run = tracer.startWorkflowSpan('orders', 'wf-1', 'run-1', { tier: 'gold' });
+    const node = tracer.startNodeSpan('charge', 'function', { attempt: 1 });
+    const tool = tracer.startToolSpan('stripe', { mode: 'test' });
+    const custom = tracer.startSpan('parse', 'server', { size: 2 });
+    const inner = tracer.startSpan('inner');
+    for (const scope of [inner, custom, tool, node, run]) scope.end();
+
+    expect(inner.span.parentSpanId).toBe(custom.span.spanId);
+    expect(run.span).toMatchObject({
+      name: 'workflow:orders',
+      parentSpanId: undefined,
+      attributes: {
+        'service.name': 'shop',
+        'service.version': '1.0.0',
+        'workflow.name': 'orders',
+        'workflow.id': 'wf-1',
+        'workflow.run.id': 'run-1',
+        region: 'eu',
+        tier: 'gold',
+      },
+    });
+    expect(node.span).toMatchObject({
+      name: 'node:charge',
+      kind: 'internal',
+      parentSpanId: run.span.spanId,
+      attributes: { 'node.name': 'charge', 'node.type': 'function', attempt: 1 },
+    });
+    expect(tool.span).toMatchObject({
+      name: 'tool:stripe',
+      kind: 'client',
+      parentSpanId: node.span.spanId,
+      attributes: { 'tool.name': 'stripe', mode: 'test' },
+    });
+    expect(custom.span).toMatchObject({
+      name: 'parse',
+      kind: 'server',
+      parentSpanId: tool.span.spanId,
+      attributes: { size: 2 },
+    });
+    expect(run.span.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(run.span.spanId).toMatch(/^[0-9a-f]{16}$/);
+    expect(new Set([node, tool, custom].map((scope) => scope.span.traceId))).toEqual(
+      new Set([run.span.traceId])
+    );
+    expect(tracer.getCurrentSpan()).toBeUndefined();
+    expect((await exported(tracer)).map((s) => s.name)).toEqual([
+      'inner',
+      'parse',
+      'tool:stripe',
+      'node:charge',
+      'workflow:orders',
+    ]);
   });
 
-  describe('createSpan / startSpan', () => {
-    it('creates a custom span with default kind', () => {
-      const scope = tracer.startSpan('test-span');
-      expect(scope.span).toBeDefined();
-      expect(scope.span.name).toBe('test-span');
-      expect(scope.span.kind).toBe('internal');
-      expect(scope.span.status).toBe('unset');
-      expect(scope.span.traceId).toHaveLength(32);
-      expect(scope.span.spanId).toHaveLength(16);
-      scope.end();
-    });
+  it('records what a span is told: attributes, events, links, its end', () => {
+    const tracer = tracing();
+    const scope = tracer.startSpan('s', 'internal', { existing: true });
+    const link = { traceId: TRACE, spanId: SPAN, attributes: { rel: 'caused-by' } };
+    scope.setAttribute('a', 1);
+    scope.setAttributes({ b: 2 });
+    scope.addEvent('checkpoint', { step: 3 });
+    tracer.addLink(scope.span, link);
+    expect(scope.span.endTime).toBeUndefined();
+    scope.end('ok', 'done');
 
-    it('creates a custom span with explicit kind', () => {
-      const scope = tracer.startSpan('client-span', 'client', { key: 'val' });
-      expect(scope.span.kind).toBe('client');
-      expect(scope.span.attributes.key).toBe('val');
-      scope.end();
-    });
-
-    it('creates a workflow span with service attributes', () => {
-      const scope = tracer.startWorkflowSpan('my-wf', 'wf-123', 'run-456');
-      expect(scope.span.name).toBe('workflow:my-wf');
-      expect(scope.span.attributes[SERVICE_NAME]).toBe('cogitator-workflow');
-      expect(scope.span.attributes[SERVICE_VERSION]).toBe('1.0.0');
-      expect(scope.span.attributes[WORKFLOW_NAME]).toBe('my-wf');
-      expect(scope.span.attributes[WORKFLOW_ID]).toBe('wf-123');
-      expect(scope.span.attributes[WORKFLOW_RUN_ID]).toBe('run-456');
-      scope.end();
-    });
-
-    it('creates a node span as child of workflow span', () => {
-      const wfScope = tracer.startWorkflowSpan('wf', 'id', 'run');
-      const nodeScope = tracer.startNodeSpan('process', 'function');
-      expect(nodeScope.span.parentSpanId).toBe(wfScope.span.spanId);
-      expect(nodeScope.span.traceId).toBe(wfScope.span.traceId);
-      expect(nodeScope.span.name).toBe('node:process');
-      expect(nodeScope.span.attributes['node.name']).toBe('process');
-      expect(nodeScope.span.attributes['node.type']).toBe('function');
-      nodeScope.end();
-      wfScope.end();
-    });
-
-    it('creates a tool span as child of current span', () => {
-      const wfScope = tracer.startWorkflowSpan('wf', 'id', 'run');
-      const toolScope = tracer.startToolSpan('calculator', { precision: 'high' });
-      expect(toolScope.span.parentSpanId).toBe(wfScope.span.spanId);
-      expect(toolScope.span.name).toBe('tool:calculator');
-      expect(toolScope.span.kind).toBe('client');
-      expect(toolScope.span.attributes['tool.name']).toBe('calculator');
-      expect(toolScope.span.attributes.precision).toBe('high');
-      toolScope.end();
-      wfScope.end();
-    });
-  });
-
-  describe('endSpan', () => {
-    it('sets endTime and status on end', () => {
-      const scope = tracer.startSpan('s');
-      expect(scope.span.endTime).toBeUndefined();
-      scope.end('ok', 'done');
-      expect(scope.span.endTime).toBeGreaterThanOrEqual(scope.span.startTime);
-      expect(scope.span.status).toBe('ok');
-      expect(scope.span.statusMessage).toBe('done');
-    });
-
-    it('defaults status to ok', () => {
-      const scope = tracer.startSpan('s');
-      scope.end();
-      expect(scope.span.status).toBe('ok');
-    });
-
-    it('removes span from active stack on end', () => {
-      const scope = tracer.startSpan('s');
-      expect(tracer.getCurrentSpan()).toBe(scope.span);
-      scope.end();
-      expect(tracer.getCurrentSpan()).toBeUndefined();
-    });
-
-    it('restores parent as current span after child ends', () => {
-      const parent = tracer.startSpan('parent');
-      const child = tracer.startSpan('child');
-      expect(tracer.getCurrentSpan()).toBe(child.span);
-      child.end();
-      expect(tracer.getCurrentSpan()).toBe(parent.span);
-      parent.end();
+    expect(scope.span).toMatchObject({
+      attributes: { existing: true, a: 1, b: 2 },
+      events: [{ name: 'checkpoint', attributes: { step: 3 }, timestamp: expect.any(Number) }],
+      links: [link],
+      status: 'ok',
+      statusMessage: 'done',
+      endTime: expect.any(Number),
     });
   });
 
-  describe('getActiveSpan / getCurrentSpan', () => {
-    it('returns undefined when no spans active', () => {
-      expect(tracer.getCurrentSpan()).toBeUndefined();
-    });
+  it('trace() ends its span either way and passes the result or the error on', async () => {
+    const tracer = tracing();
+    await expect(tracer.trace('good', async () => 42)).resolves.toBe(42);
+    await expect(
+      tracer.trace('bad', async () => {
+        throw new TypeError('boom');
+      })
+    ).rejects.toThrow('boom');
 
-    it('returns the most recently started span', () => {
-      const s1 = tracer.startSpan('first');
-      const s2 = tracer.startSpan('second');
-      expect(tracer.getCurrentSpan()).toBe(s2.span);
-      s2.end();
-      expect(tracer.getCurrentSpan()).toBe(s1.span);
-      s1.end();
-    });
-  });
-
-  describe('span scope operations', () => {
-    it('addEvent adds timestamped event', () => {
-      const scope = tracer.startSpan('s');
-      scope.addEvent('checkpoint', { step: 3 });
-      expect(scope.span.events).toHaveLength(1);
-      expect(scope.span.events[0].name).toBe('checkpoint');
-      expect(scope.span.events[0].attributes?.step).toBe(3);
-      expect(scope.span.events[0].timestamp).toBeGreaterThan(0);
-      scope.end();
-    });
-
-    it('setAttribute sets a single attribute', () => {
-      const scope = tracer.startSpan('s');
-      scope.setAttribute('key', 'value');
-      expect(scope.span.attributes.key).toBe('value');
-      scope.end();
-    });
-
-    it('setAttributes merges multiple attributes', () => {
-      const scope = tracer.startSpan('s', 'internal', { existing: true });
-      scope.setAttributes({ a: 1, b: 2 });
-      expect(scope.span.attributes.existing).toBe(true);
-      expect(scope.span.attributes.a).toBe(1);
-      expect(scope.span.attributes.b).toBe(2);
-      scope.end();
-    });
-
-    it('recordException sets error status and adds exception event', () => {
-      const scope = tracer.startSpan('s');
-      const err = new Error('something broke');
-      scope.recordException(err);
-      expect(scope.span.status).toBe('error');
-      expect(scope.span.statusMessage).toBe('something broke');
-      expect(scope.span.events).toHaveLength(1);
-      expect(scope.span.events[0].name).toBe('exception');
-      expect(scope.span.events[0].attributes?.['exception.type']).toBe('Error');
-      expect(scope.span.events[0].attributes?.['exception.message']).toBe('something broke');
-      scope.end();
+    expect(tracer.getCurrentSpan()).toBeUndefined();
+    const [good, bad] = await exported(tracer);
+    expect(good.tags).toEqual({});
+    expect(bad).toMatchObject({
+      name: 'bad',
+      tags: { error: 'true', 'error.message': 'boom' },
+      annotations: [{ value: 'exception' }],
     });
   });
 
-  describe('trace helper', () => {
-    it('auto-creates and ends span on success', async () => {
-      const result = await tracer.trace('auto-span', async (scope) => {
-        expect(scope.span.name).toBe('auto-span');
-        return 42;
+  it('keeps branches that run at once under the span they started from', async () => {
+    const tracer = tracing();
+    const run = tracer.startWorkflowSpan('wf', 'id', 'run');
+    const branch = (name: string) =>
+      tracer.runInContext(async () => {
+        const node = tracer.startNodeSpan(name, 'function');
+        await Promise.resolve();
+        const tool = tracer.startToolSpan(name);
+        await Promise.resolve();
+        tool.end();
+        node.end();
+        return { node: node.span, tool: tool.span };
       });
-      expect(result).toBe(42);
-    });
 
-    it('records exception and re-throws on failure', async () => {
-      await expect(
-        tracer.trace('fail-span', async () => {
-          throw new Error('boom');
-        })
-      ).rejects.toThrow('boom');
-    });
+    for (const { node, tool } of await Promise.all([branch('a'), branch('b')])) {
+      expect(node.parentSpanId).toBe(run.span.spanId);
+      expect(tool.parentSpanId).toBe(node.spanId);
+    }
   });
 
-  describe('W3C context propagation', () => {
-    it('parses and propagates traceparent header', () => {
-      const traceId = 'a'.repeat(32);
-      const spanId = 'b'.repeat(16);
-      tracer.setContextFromHeaders({
-        traceparent: `00-${traceId}-${spanId}-01`,
-      });
-      const ctx = tracer.getTraceContext();
-      expect(ctx).toBeDefined();
-      expect(ctx!.traceId).toBe(traceId);
-      expect(ctx!.spanId).toBe(spanId);
-    });
+  describe('trace context headers', () => {
+    it('continues the trace of the caller and passes it on', () => {
+      const tracer = tracing();
+      const incoming = { traceparent: `00-${TRACE}-${SPAN}-01`, tracestate: 'vendor=value' };
+      tracer.setContextFromHeaders(incoming);
+      tracer.setContextFromHeaders({});
+      expect(tracer.getContextHeaders()).toEqual(incoming);
 
-    it('rejects invalid traceparent', () => {
-      tracer.setContextFromHeaders({ traceparent: 'invalid' });
-      expect(tracer.getTraceContext()).toBeNull();
-    });
-
-    it('parses tracestate header', () => {
-      const traceId = 'a'.repeat(32);
-      const spanId = 'b'.repeat(16);
-      tracer.setContextFromHeaders({
-        traceparent: `00-${traceId}-${spanId}-01`,
+      const run = tracer.startWorkflowSpan('wf', 'id', 'run');
+      expect(run.span).toMatchObject({ traceId: TRACE, parentSpanId: SPAN });
+      expect(tracer.getContextHeaders()).toEqual({
+        traceparent: `00-${TRACE}-${run.span.spanId}-01`,
         tracestate: 'vendor=value',
       });
-      expect(tracer.getTraceContext()!.traceState).toBe('vendor=value');
     });
 
-    it('propagates context in outgoing headers', () => {
-      const traceId = 'c'.repeat(32);
-      const spanId = 'd'.repeat(16);
-      tracer.setContextFromHeaders({
-        traceparent: `00-${traceId}-${spanId}-01`,
-        tracestate: 'k=v',
-      });
-      const headers = tracer.getContextHeaders();
-      expect(headers.traceparent).toBe(`00-${traceId}-${spanId}-01`);
-      expect(headers.tracestate).toBe('k=v');
+    it('records nothing of a trace its caller did not sample, and says so', async () => {
+      const tracer = tracing();
+      tracer.setContextFromHeaders({ traceparent: `00-${TRACE}-${SPAN}-00` });
+      const run = tracer.startWorkflowSpan('wf', 'id', 'run');
+      const node = tracer.startNodeSpan('n', 'function');
+      expect(tracer.getContextHeaders().traceparent).toBe(`00-${TRACE}-${node.span.spanId}-00`);
+      node.end();
+      run.end();
+
+      expect(await exported(tracer)).toEqual([]);
     });
 
-    it('uses inherited traceId for workflow spans', () => {
-      const traceId = 'e'.repeat(32);
-      const spanId = 'f'.repeat(16);
+    it.each([
+      'invalid',
+      `ff-${TRACE}-${SPAN}-01`,
+      `0-${TRACE}-${SPAN}-01`,
+      `00-${'0'.repeat(32)}-${SPAN}-01`,
+      `00-${TRACE}-${'0'.repeat(16)}-01`,
+      `00-${TRACE.slice(1)}-${SPAN}-01`,
+      `00-${TRACE}-${SPAN.slice(1)}-01`,
+      `00-${TRACE.toUpperCase()}-${SPAN}-01`,
+      `00-${TRACE}-${'x'.repeat(16)}-01`,
+      `00-${TRACE}-${SPAN}-01-more`,
+    ])('ignores the traceparent %s', (traceparent) => {
+      const tracer = tracing();
+      tracer.setContextFromHeaders({ traceparent, tracestate: 'k=v' });
+      expect(tracer.getTraceContext()).toBeNull();
+      expect(tracer.getContextHeaders()).toEqual({});
+    });
+
+    it('carries baggage in and out, encoded, next to its own', () => {
+      const tracer = tracing({ propagateContext: false });
       tracer.setContextFromHeaders({
-        traceparent: `00-${traceId}-${spanId}-01`,
+        traceparent: `00-${TRACE}-${SPAN}-01`,
+        baggage: 'user = J%C3%BCrgen%2C%20K, broken, empty=, a=b=c',
       });
+      tracer.setBaggage('tenant', 'x,y');
+
+      expect(tracer.getBaggage('user')).toBe('Jürgen, K');
+      expect(tracer.getBaggage('a')).toBe('b=c');
+      expect(tracer.getContextHeaders()).toEqual({
+        baggage: 'user=J%C3%BCrgen%2C%20K,a=b%3Dc,tenant=x%2Cy',
+      });
+    });
+  });
+
+  it.each([
+    ['disabled', { enabled: false }, false],
+    ['with a rate of 0', { sampleRate: 0 }, false],
+    ['by default', {}, true],
+  ])('samples runs when %s', async (_name, config, sampled) => {
+    const tracer = tracing(config);
+    const run = tracer.startWorkflowSpan('wf', 'id', 'run');
+    run.end();
+
+    expect(tracer.isSampled()).toBe(sampled);
+    expect(await exported(tracer)).toHaveLength(sampled ? 1 : 0);
+  });
+
+  it('samples the share of runs its rate asks for', () => {
+    const tracer = tracing({ sampleRate: 0.25 });
+    const random = vi.spyOn(Math, 'random');
+    const sampled = (value: number) => {
+      random.mockReturnValueOnce(value);
       const scope = tracer.startWorkflowSpan('wf', 'id', 'run');
-      expect(scope.span.traceId).toBe(traceId);
-      expect(scope.span.parentSpanId).toBe(spanId);
       scope.end();
-    });
+      return scope.sampled;
+    };
+    expect([0.24, 0.25].map(sampled)).toEqual([true, false]);
   });
 
-  describe('baggage', () => {
-    it('sets and gets baggage values', () => {
-      tracer.setBaggage('tenant', 'acme');
-      expect(tracer.getBaggage('tenant')).toBe('acme');
-      expect(tracer.getBaggage('missing')).toBeUndefined();
-    });
+  it('exports a span once, also when it shuts down', async () => {
+    const tracer = tracing({ exporter: 'otlp', exporterEndpoint: 'http://otel/v1/traces' });
+    tracer.startSpan('s').end();
+    await tracer.flush();
+    expect(fetchMock).not.toHaveBeenCalled();
+    await tracer.shutdown();
+    await tracer.shutdown();
 
-    it('parses baggage from headers', () => {
-      tracer.setContextFromHeaders({
-        baggage: 'user=alice,env=prod',
-      });
-      expect(tracer.getBaggage('user')).toBe('alice');
-      expect(tracer.getBaggage('env')).toBe('prod');
-    });
-
-    it('includes baggage in outgoing headers', () => {
-      tracer.setBaggage('key', 'value');
-      const headers = tracer.getContextHeaders();
-      expect(headers.baggage).toBe('key=value');
-    });
-  });
-
-  describe('sampling', () => {
-    it('respects enabled=false', () => {
-      const disabled = new WorkflowTracer({ enabled: false });
-      expect(disabled.isSampled()).toBe(false);
-    });
-
-    it('samples at rate 1.0 by default', () => {
-      const t = createNoopTracer({ enabled: true });
-      expect(t.isSampled()).toBe(true);
-    });
-
-    it('samples at rate 0 always rejects', () => {
-      const t = createNoopTracer({ enabled: true, sampleRate: 0 });
-      expect(t.isSampled()).toBe(false);
-    });
-  });
-
-  describe('flush and shutdown', () => {
-    it('flush exports completed spans', async () => {
-      const scope = tracer.startSpan('s');
-      scope.end();
-      await tracer.flush();
-    });
-
-    it('flush is noop when not sampled', async () => {
-      const t = createNoopTracer({ enabled: true, sampleRate: 0 });
-      const scope = t.startSpan('s');
-      scope.end();
-      await t.flush();
-    });
-
-    it('shutdown flushes and shuts down exporter', async () => {
-      const scope = tracer.startSpan('s');
-      scope.end();
-      await tracer.shutdown();
-    });
-  });
-
-  describe('addLink', () => {
-    it('adds a link to a span', () => {
-      const scope = tracer.startSpan('s');
-      tracer.addLink(scope.span, {
-        traceId: 'x'.repeat(32),
-        spanId: 'y'.repeat(16),
-        attributes: { rel: 'caused-by' },
-      });
-      expect(scope.span.links).toHaveLength(1);
-      expect(scope.span.links[0].attributes?.rel).toBe('caused-by');
-      scope.end();
-    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe('http://otel/v1/traces');
   });
 });
 
@@ -338,557 +286,457 @@ describe('WorkflowMetricsCollector', () => {
     metrics = new WorkflowMetricsCollector({ prefix: 'test' });
   });
 
-  describe('workflow recording', () => {
-    it('records workflow start and completion', () => {
-      metrics.recordWorkflowStart('wf-a');
-      metrics.recordWorkflowComplete('wf-a', 150, 'success');
-
-      const summary = metrics.getWorkflowMetrics('wf-a');
-      expect(summary).toBeDefined();
-      expect(summary!.workflowName).toBe('wf-a');
-      expect(summary!.latency.avg).toBe(150);
-      expect(summary!.latency.min).toBe(150);
-      expect(summary!.latency.max).toBe(150);
-    });
-
-    it('tracks multiple completions', () => {
+  it('sums up the runs of a workflow by outcome and duration', () => {
+    const run = (duration: number, status: 'success' | 'failure' | 'cancelled') => {
       metrics.recordWorkflowStart('wf');
-      metrics.recordWorkflowComplete('wf', 100, 'success');
-      metrics.recordWorkflowStart('wf');
-      metrics.recordWorkflowComplete('wf', 200, 'success');
-      metrics.recordWorkflowStart('wf');
-      metrics.recordWorkflowComplete('wf', 300, 'failure');
+      metrics.recordWorkflowComplete('wf', duration, status);
+    };
+    for (let i = 1; i <= 97; i++) run(i, 'success');
+    run(98, 'failure');
+    run(99, 'failure');
+    run(200, 'cancelled');
+    metrics.recordWorkflowStart('other');
+    metrics.recordWorkflowComplete('other', 5000, 'failure');
 
-      const summary = metrics.getWorkflowMetrics('wf');
-      expect(summary!.latency.avg).toBe(200);
-      expect(summary!.latency.min).toBe(100);
-      expect(summary!.latency.max).toBe(300);
+    expect(metrics.getWorkflowMetrics('wf')).toMatchObject({
+      workflowName: 'wf',
+      executionCount: 100,
+      successCount: 97,
+      failureCount: 2,
+      cancelledCount: 1,
+      latency: { avg: 51.5, p50: 50, p90: 90, p99: 99, min: 1, max: 200 },
     });
-
-    it('returns null for unknown workflow', () => {
-      expect(metrics.getWorkflowMetrics('unknown')).toBeNull();
-    });
+    expect(metrics.getWorkflowNames()).toEqual(['wf', 'other']);
   });
 
-  describe('node recording', () => {
-    it('records node execution metrics', () => {
-      metrics.recordWorkflowStart('wf');
-      metrics.recordNodeExecution('wf', 'parse', 'function', 50, true, 0);
-      metrics.recordNodeExecution('wf', 'parse', 'function', 70, true, 1);
-      metrics.recordNodeExecution('wf', 'parse', 'function', 0, false, 0);
-      metrics.recordWorkflowComplete('wf', 120, 'success');
-
-      const summary = metrics.getWorkflowMetrics('wf');
-      const nodeMet = summary!.nodeMetrics.get('parse');
-      expect(nodeMet).toBeDefined();
-      expect(nodeMet!.executionCount).toBe(3);
-      expect(nodeMet!.successCount).toBe(2);
-      expect(nodeMet!.failureCount).toBe(1);
-      expect(nodeMet!.retryCount).toBe(1);
-      expect(nodeMet!.avgDuration).toBe(40);
-    });
+  it('keeps percentiles over the last 1000 runs and nodes', () => {
+    for (let i = 0; i < 1001; i++) {
+      metrics.recordNodeExecution('wf', 'n', 'function', i === 0 ? 9999 : 1, true);
+      metrics.recordWorkflowComplete('wf', i === 0 ? 9999 : 1, 'success');
+    }
+    const summary = metrics.getWorkflowMetrics('wf');
+    expect(summary?.latency.max).toBe(1);
+    expect(summary?.nodeMetrics.get('n')).toMatchObject({ executionCount: 1001, maxDuration: 1 });
   });
 
-  describe('token and cost tracking', () => {
-    it('tracks token usage per workflow', () => {
-      metrics.recordWorkflowStart('wf');
-      metrics.recordTokenUsage('wf', 100, 50);
-      metrics.recordTokenUsage('wf', 200, 100);
-      metrics.recordWorkflowComplete('wf', 500, 'success');
+  it('sums up nodes, tokens and cost', () => {
+    metrics.recordNodeExecution('wf', 'parse', 'function', 70, true, 1);
+    metrics.recordNodeExecution('wf', 'parse', 'function', 50, true);
+    metrics.recordNodeExecution('wf', 'parse', 'function', 0, false, 2);
+    metrics.recordTokenUsage('wf', 100, 50);
+    metrics.recordTokenUsage('wf', 200, 100);
+    metrics.recordCost('wf', 0.5);
+    metrics.recordCost('wf', 0.25);
+    expect(metrics.getWorkflowMetrics('wf')).toBeNull();
+    metrics.recordWorkflowComplete('wf', 120, 'success');
 
-      const summary = metrics.getWorkflowMetrics('wf');
-      expect(summary!.tokenUsage.input).toBe(300);
-      expect(summary!.tokenUsage.output).toBe(150);
-      expect(summary!.tokenUsage.total).toBe(450);
+    const summary = metrics.getWorkflowMetrics('wf');
+    expect(summary?.nodeMetrics.get('parse')).toEqual({
+      executionCount: 3,
+      successCount: 2,
+      failureCount: 1,
+      retryCount: 3,
+      avgDuration: 40,
+      p50Duration: 50,
+      p95Duration: 70,
+      p99Duration: 70,
+      minDuration: 0,
+      maxDuration: 70,
     });
-
-    it('tracks cost per workflow', () => {
-      metrics.recordWorkflowStart('wf');
-      metrics.recordCost('wf', 0.05);
-      metrics.recordCost('wf', 0.1);
-      metrics.recordWorkflowComplete('wf', 200, 'success');
-
-      const summary = metrics.getWorkflowMetrics('wf');
-      expect(summary!.totalCost).toBeCloseTo(0.15);
-    });
+    expect(summary?.tokenUsage).toEqual({ input: 300, output: 150, total: 450 });
+    expect(summary?.totalCost).toBe(0.75);
   });
 
-  describe('reset', () => {
-    it('clears all metrics', () => {
-      metrics.recordWorkflowStart('wf');
-      metrics.recordWorkflowComplete('wf', 100, 'success');
-      expect(metrics.getWorkflowNames()).toContain('wf');
-
-      metrics.reset();
-      expect(metrics.getWorkflowNames()).toHaveLength(0);
-      expect(metrics.getWorkflowMetrics('wf')).toBeNull();
+  it('writes the Prometheus text format, buckets cumulative and labels escaped', () => {
+    metrics = new WorkflowMetricsCollector({
+      prefix: 'test',
+      labels: { env: 'a"b\\c\nd' },
+      latencyBuckets: [10, 100],
+      tokenBuckets: [1000],
+      costBuckets: [1],
     });
+    metrics.recordWorkflowStart('wf');
+    metrics.recordWorkflowStart('wf', { tenant: 'x' });
+    metrics.recordWorkflowStart('busy');
+    metrics.recordWorkflowComplete('wf', 5, 'success');
+    metrics.recordWorkflowComplete('wf', 100, 'success');
+    metrics.recordWorkflowComplete('wf', 101, 'success');
+    metrics.recordTokenUsage('wf', 900, 101);
+    metrics.recordCost('wf', 0.5);
+
+    const env = 'env="a\\"b\\\\c\\nd"';
+    expect(metrics.toPrometheusFormat().split('\n')).toEqual([
+      '# TYPE test_executions_total counter',
+      `test_executions_total{${env},workflow="wf"} 1`,
+      `test_executions_total{${env},workflow="wf",tenant="x"} 1`,
+      `test_executions_total{${env},workflow="busy"} 1`,
+      '# TYPE test_executions_success_total counter',
+      `test_executions_success_total{${env},workflow="wf"} 3`,
+      '# TYPE test_active_workflows gauge',
+      `test_active_workflows{${env},workflow="wf"} 0`,
+      `test_active_workflows{${env},workflow="busy"} 1`,
+      '# TYPE test_execution_duration_ms histogram',
+      'test_execution_duration_ms_bucket{workflow="wf",le="10"} 1',
+      'test_execution_duration_ms_bucket{workflow="wf",le="100"} 2',
+      'test_execution_duration_ms_bucket{workflow="wf",le="+Inf"} 3',
+      'test_execution_duration_ms_sum{workflow="wf"} 206',
+      'test_execution_duration_ms_count{workflow="wf"} 3',
+      '# TYPE test_tokens_total histogram',
+      'test_tokens_total_bucket{workflow="wf",le="1000"} 0',
+      'test_tokens_total_bucket{workflow="wf",le="+Inf"} 1',
+      'test_tokens_total_sum{workflow="wf"} 1001',
+      'test_tokens_total_count{workflow="wf"} 1',
+      '# TYPE test_cost_usd histogram',
+      'test_cost_usd_bucket{workflow="wf",le="1"} 1',
+      'test_cost_usd_bucket{workflow="wf",le="+Inf"} 1',
+      'test_cost_usd_sum{workflow="wf"} 0.5',
+      'test_cost_usd_count{workflow="wf"} 1',
+    ]);
   });
 
-  describe('getWorkflowNames', () => {
-    it('returns all tracked workflow names', () => {
-      metrics.recordWorkflowStart('alpha');
-      metrics.recordWorkflowComplete('alpha', 100, 'success');
-      metrics.recordWorkflowStart('beta');
-      metrics.recordWorkflowComplete('beta', 200, 'success');
+  it.each(['disabled', 'reset'])('holds nothing when it is %s', (how) => {
+    metrics = new WorkflowMetricsCollector({ enabled: how !== 'disabled' });
+    metrics.recordWorkflowStart('wf');
+    metrics.recordNodeExecution('wf', 'n', 'function', 1, true);
+    metrics.recordTokenUsage('wf', 1, 1);
+    metrics.recordCost('wf', 1);
+    metrics.recordWorkflowComplete('wf', 1, 'success');
+    if (how === 'reset') metrics.reset();
 
-      const names = metrics.getWorkflowNames();
-      expect(names).toContain('alpha');
-      expect(names).toContain('beta');
-    });
-  });
-
-  describe('toPrometheusFormat', () => {
-    it('emits counter lines', () => {
-      metrics.recordWorkflowStart('wf');
-      const prom = metrics.toPrometheusFormat();
-      expect(prom).toContain('# TYPE test_executions_total counter');
-      expect(prom).toContain('test_executions_total');
-    });
-
-    it('emits gauge lines', () => {
-      metrics.recordWorkflowStart('wf');
-      const prom = metrics.toPrometheusFormat();
-      expect(prom).toContain('# TYPE test_active_workflows gauge');
-      expect(prom).toContain('test_active_workflows');
-    });
-
-    it('emits histogram lines with buckets', () => {
-      metrics.recordWorkflowStart('wf');
-      metrics.recordWorkflowComplete('wf', 150, 'success');
-      const prom = metrics.toPrometheusFormat();
-      expect(prom).toContain('# TYPE test_execution_duration_ms histogram');
-      expect(prom).toContain('test_execution_duration_ms_bucket');
-      expect(prom).toContain('le="+Inf"');
-      expect(prom).toContain('test_execution_duration_ms_sum');
-      expect(prom).toContain('test_execution_duration_ms_count');
-    });
-
-    it('deduplicates TYPE lines for same metric name', () => {
-      metrics.recordWorkflowStart('wf-a');
-      metrics.recordWorkflowStart('wf-b');
-      const prom = metrics.toPrometheusFormat();
-      const typeLines = prom
-        .split('\n')
-        .filter((l) => l.startsWith('# TYPE test_executions_total'));
-      expect(typeLines).toHaveLength(1);
-    });
-
-    it('returns empty string when no metrics recorded', () => {
-      expect(metrics.toPrometheusFormat()).toBe('');
-    });
+    expect(metrics.toPrometheusFormat()).toBe('');
+    expect(metrics.getWorkflowNames()).toEqual([]);
+    expect(metrics.getWorkflowMetrics('wf')).toBeNull();
   });
 });
 
-describe('Span Exporters', () => {
-  describe('ConsoleSpanExporter', () => {
-    it('logs spans to console', async () => {
-      const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const exporter = new ConsoleSpanExporter(false);
+describe('OTLPSpanExporter', () => {
+  const exporters: SpanExporterInstance[] = [];
+  const otlp = (config: ConstructorParameters<typeof OTLPSpanExporter>[0] = {}) => {
+    const exporter = new OTLPSpanExporter({ batchSize: 1, flushInterval: 5000, ...config });
+    exporters.push(exporter);
+    return exporter;
+  };
+  const names = (call: number) =>
+    (
+      sent(call) as { resourceSpans: { scopeSpans: { spans: { name: string }[] }[] }[] }
+    ).resourceSpans[0].scopeSpans[0].spans.map((s) => s.name);
 
-      await exporter.export([
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(async () => {
+    for (const exporter of exporters.splice(0)) await exporter.shutdown();
+    vi.useRealTimers();
+  });
+
+  it('sends the status of a span as its OTLP code', async () => {
+    const statuses = ['unset', 'ok', 'error'] as const;
+    await otlp({ endpoint: 'http://test/', batchSize: 3 }).export(
+      statuses.map((status) => span({ status }))
+    );
+    expect(sent()).toMatchObject({
+      resourceSpans: [
         {
-          traceId: 'a'.repeat(32),
-          spanId: 'b'.repeat(16),
-          name: 'test',
-          kind: 'internal',
-          startTime: 1000,
-          endTime: 2000,
-          attributes: {},
-          events: [],
-          links: [],
-          status: 'ok',
+          scopeSpans: [
+            { spans: [{ status: { code: 0 } }, { status: { code: 1 } }, { status: { code: 2 } }] },
+          ],
         },
-      ]);
-
-      expect(spy).toHaveBeenCalledTimes(1);
-      expect(spy.mock.calls[0][0]).toContain('test');
-      expect(spy.mock.calls[0][0]).toContain('1000ms');
-
-      spy.mockRestore();
-    });
-
-    it('logs verbose details when enabled', async () => {
-      const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const exporter = new ConsoleSpanExporter(true);
-
-      await exporter.export([
-        {
-          traceId: 'a'.repeat(32),
-          spanId: 'b'.repeat(16),
-          name: 'verbose-test',
-          kind: 'internal',
-          startTime: 1000,
-          endTime: 2000,
-          attributes: { key: 'val' },
-          events: [{ name: 'evt', timestamp: 1500 }],
-          links: [],
-          status: 'error',
-          statusMessage: 'oops',
-        },
-      ]);
-
-      expect(spy).toHaveBeenCalledTimes(4);
-      spy.mockRestore();
-    });
-
-    it('shutdown is a noop', async () => {
-      const exporter = new ConsoleSpanExporter();
-      await exporter.shutdown();
+      ],
     });
   });
 
-  describe('NoopSpanExporter', () => {
-    it('export and shutdown do nothing', async () => {
-      const exporter: SpanExporterInstance = new NoopSpanExporter();
-      await exporter.export([
+  it('sends spans as OTLP JSON with its headers', async () => {
+    await otlp({
+      endpoint: 'http://test/v1/traces',
+      headers: { Authorization: 'Bearer t' },
+    }).export([
+      span({
+        kind: 'client',
+        parentSpanId: 'c'.repeat(16),
+        startTime: 1_700_000_000_000,
+        endTime: 1_700_000_000_005,
+        attributes: { str: 'x', int: 42, float: 0.5, flag: true, list: [1, 'a'], obj: { a: 1 } },
+        events: [
+          { name: 'ev', timestamp: 1_700_000_000_001, attributes: { n: 1 } },
+          { name: 'bare', timestamp: 1_700_000_000_002 },
+        ],
+        links: [
+          { traceId: TRACE, spanId: SPAN, attributes: { r: 'l' } },
+          { traceId: TRACE, spanId: SPAN },
+        ],
+        status: 'error',
+        statusMessage: 'broken',
+      }),
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('http://test/v1/traces');
+    expect(init).toMatchObject({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer t' },
+    });
+    expect(sent()).toEqual({
+      resourceSpans: [
         {
-          traceId: 'a'.repeat(32),
-          spanId: 'b'.repeat(16),
-          name: 'noop',
-          kind: 'internal',
-          startTime: 0,
-          attributes: {},
-          events: [],
-          links: [],
-          status: 'ok',
+          resource: { attributes: [] },
+          scopeSpans: [
+            {
+              scope: { name: '@cogitator-ai/workflows', version: '1.0.0' },
+              spans: [
+                {
+                  traceId: TRACE,
+                  spanId: SPAN,
+                  parentSpanId: 'c'.repeat(16),
+                  name: 'step',
+                  kind: 3,
+                  startTimeUnixNano: '1700000000000000000',
+                  endTimeUnixNano: '1700000000005000000',
+                  attributes: [
+                    { key: 'str', value: { stringValue: 'x' } },
+                    { key: 'int', value: { intValue: '42' } },
+                    { key: 'float', value: { doubleValue: 0.5 } },
+                    { key: 'flag', value: { boolValue: true } },
+                    {
+                      key: 'list',
+                      value: { arrayValue: { values: [{ intValue: '1' }, { stringValue: 'a' }] } },
+                    },
+                    { key: 'obj', value: { stringValue: '{"a":1}' } },
+                  ],
+                  events: [
+                    {
+                      name: 'ev',
+                      timeUnixNano: '1700000000001000000',
+                      attributes: [{ key: 'n', value: { intValue: '1' } }],
+                    },
+                    { name: 'bare', timeUnixNano: '1700000000002000000', attributes: [] },
+                  ],
+                  links: [
+                    {
+                      traceId: TRACE,
+                      spanId: SPAN,
+                      attributes: [{ key: 'r', value: { stringValue: 'l' } }],
+                    },
+                    { traceId: TRACE, spanId: SPAN, attributes: [] },
+                  ],
+                  status: { code: 2, message: 'broken' },
+                },
+              ],
+            },
+          ],
         },
-      ]);
-      await exporter.shutdown();
+      ],
     });
   });
 
-  describe('CompositeSpanExporter', () => {
-    it('delegates to all child exporters', async () => {
-      const e1 = new NoopSpanExporter();
-      const e2 = new NoopSpanExporter();
-      const spy1 = vi.spyOn(e1, 'export');
-      const spy2 = vi.spyOn(e2, 'export');
+  it('collects spans until a batch is full, its interval passes or it shuts down', async () => {
+    const exporter = otlp({ batchSize: 2 });
+    await exporter.export([span({ name: 'a' })]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await exporter.export([span({ name: 'b' }), span({ name: 'c' })]);
+    expect(names(0)).toEqual(['a', 'b']);
 
-      const composite = new CompositeSpanExporter([e1, e2]);
-      const spans = [
-        {
-          traceId: 'a'.repeat(32),
-          spanId: 'b'.repeat(16),
-          name: 'test',
-          kind: 'internal' as const,
-          startTime: 0,
-          attributes: {},
-          events: [],
-          links: [],
-          status: 'ok' as const,
-        },
-      ];
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(names(1)).toEqual(['c']);
 
-      await composite.export(spans);
-      expect(spy1).toHaveBeenCalledWith(spans);
-      expect(spy2).toHaveBeenCalledWith(spans);
-    });
-
-    it('shutdown delegates to all child exporters', async () => {
-      const e1 = new NoopSpanExporter();
-      const e2 = new NoopSpanExporter();
-      const spy1 = vi.spyOn(e1, 'shutdown');
-      const spy2 = vi.spyOn(e2, 'shutdown');
-
-      const composite = new CompositeSpanExporter([e1, e2]);
-      await composite.shutdown();
-      expect(spy1).toHaveBeenCalled();
-      expect(spy2).toHaveBeenCalled();
-    });
-
-    it('continues if one exporter fails', async () => {
-      const failing = {
-        export: vi.fn().mockRejectedValue(new Error('fail')),
-        shutdown: vi.fn(),
-      };
-      const passing = new NoopSpanExporter();
-      const spy = vi.spyOn(passing, 'export');
-
-      const composite = new CompositeSpanExporter([failing, passing]);
-      await composite.export([
-        {
-          traceId: 'a'.repeat(32),
-          spanId: 'b'.repeat(16),
-          name: 'test',
-          kind: 'internal',
-          startTime: 0,
-          attributes: {},
-          events: [],
-          links: [],
-          status: 'ok',
-        },
-      ]);
-
-      expect(failing.export).toHaveBeenCalled();
-      expect(spy).toHaveBeenCalled();
-    });
+    await exporter.export([span({ name: 'd' })]);
+    await exporter.shutdown();
+    expect(names(2)).toEqual(['d']);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  describe('OTLPSpanExporter', () => {
-    let fetchMock: ReturnType<typeof vi.fn>;
+  it.each([
+    ['the network fails', () => Promise.reject(new Error('network'))],
+    ['the collector refuses them', () => Promise.resolve({ ok: false })],
+  ])(
+    'sends spans again, first in line, when %s, and drops them in the end',
+    async (_name, fail) => {
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      fetchMock.mockImplementation(fail);
+      const exporter = otlp({ maxRetries: 2, batchSize: 2 });
+      await exporter.export([span({ name: 'a' }), span({ name: 'b' })]);
+      await exporter.export([span({ name: 'c' })]);
+      await vi.advanceTimersByTimeAsync(5000);
 
-    beforeEach(() => {
-      fetchMock = vi.fn().mockResolvedValue({ ok: true });
-      vi.stubGlobal('fetch', fetchMock);
-    });
-
-    afterEach(() => {
-      vi.unstubAllGlobals();
-    });
-
-    it('batches and sends spans as OTLP JSON', async () => {
-      const exporter = new OTLPSpanExporter({
-        endpoint: 'http://test:4318/v1/traces',
-        batchSize: 1,
-        flushInterval: 999999,
-      });
-
-      await exporter.export([
-        {
-          traceId: 'a'.repeat(32),
-          spanId: 'b'.repeat(16),
-          name: 'otlp-test',
-          kind: 'internal',
-          startTime: 1000,
-          endTime: 2000,
-          attributes: { str: 'hello', num: 42, flag: true, arr: [1, 2] },
-          events: [{ name: 'ev', timestamp: 1500, attributes: { x: 1 } }],
-          links: [{ traceId: 'c'.repeat(32), spanId: 'd'.repeat(16), attributes: { r: 'link' } }],
-          status: 'ok',
-          statusMessage: 'success',
-        },
+      expect([0, 1, 2].map(names)).toEqual([
+        ['a', 'b'],
+        ['a', 'b'],
+        ['a', 'b'],
       ]);
+      expect(errors.mock.calls.at(-1)?.[0]).toContain('dropping 2 span(s)');
 
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      const [url, opts] = fetchMock.mock.calls[0];
-      expect(url).toBe('http://test:4318/v1/traces');
-      expect(opts.method).toBe('POST');
+      fetchMock.mockResolvedValue({ ok: true });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(names(3)).toEqual(['c']);
+    }
+  );
 
-      const body = JSON.parse(opts.body);
-      expect(body.resourceSpans).toHaveLength(1);
-      const otlpSpan = body.resourceSpans[0].scopeSpans[0].spans[0];
-      expect(otlpSpan.name).toBe('otlp-test');
-      expect(otlpSpan.kind).toBe(1);
-      expect(otlpSpan.status.code).toBe(1);
-
-      await exporter.shutdown();
-    });
-
-    it('retries on fetch failure', async () => {
+  it('starts the count of failures over after a success', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const exporter = otlp({ maxRetries: 1 });
+    for (const name of ['a', 'b']) {
       fetchMock.mockRejectedValueOnce(new Error('network'));
-      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      await exporter.export([span({ name })]);
+      await vi.advanceTimersByTimeAsync(5000);
+    }
+    expect([0, 1, 2, 3].map(names)).toEqual([['a'], ['a'], ['b'], ['b']]);
+  });
+});
 
-      const exporter = new OTLPSpanExporter({
-        batchSize: 1,
-        flushInterval: 999999,
-      });
+describe('ZipkinSpanExporter', () => {
+  it('sends spans as Zipkin v2 JSON', async () => {
+    await new ZipkinSpanExporter({
+      endpoint: 'http://zipkin/api/v2/spans',
+      headers: { 'X-Key': 'k' },
+      serviceName: 'shop',
+    }).export([
+      span({
+        kind: 'client',
+        parentSpanId: 'c'.repeat(16),
+        attributes: { n: 1 },
+        events: [{ name: 'ev', timestamp: 1500 }],
+        status: 'error',
+        statusMessage: 'broken',
+      }),
+      span({ endTime: undefined }),
+    ]);
 
-      await exporter.export([
-        {
-          traceId: 'a'.repeat(32),
-          spanId: 'b'.repeat(16),
-          name: 's',
-          kind: 'internal',
-          startTime: 0,
-          attributes: {},
-          events: [],
-          links: [],
-          status: 'ok',
-        },
-      ]);
-
-      expect(spy).toHaveBeenCalled();
-      spy.mockRestore();
-
-      fetchMock.mockResolvedValueOnce({ ok: true });
-      await exporter.shutdown();
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('http://zipkin/api/v2/spans');
+    expect(init).toMatchObject({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Key': 'k' },
     });
+    const common = { traceId: TRACE, id: SPAN, name: 'step', timestamp: 1_000_000 };
+    expect(sent()).toEqual([
+      {
+        ...common,
+        parentId: 'c'.repeat(16),
+        kind: 'CLIENT',
+        duration: 1_000_000,
+        localEndpoint: { serviceName: 'shop' },
+        tags: { n: '1', error: 'true', 'error.message': 'broken' },
+        annotations: [{ timestamp: 1_500_000, value: 'ev' }],
+      },
+      { ...common, localEndpoint: { serviceName: 'shop' }, tags: {}, annotations: [] },
+    ]);
+  });
 
-    it('retries on non-ok response', async () => {
-      fetchMock.mockResolvedValueOnce({ ok: false, status: 503, statusText: 'Unavailable' });
-      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  it('does not fail the run when the collector cannot be reached', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    fetchMock.mockRejectedValueOnce(new Error('network'));
+    await new ZipkinSpanExporter({}).export([span()]);
+    expect(errors).toHaveBeenCalledTimes(1);
+  });
+});
 
-      const exporter = new OTLPSpanExporter({
-        batchSize: 1,
-        flushInterval: 999999,
-        maxRetries: 0,
-      });
+describe('ConsoleSpanExporter', () => {
+  it('prints a line per span, and its details when verbose', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await new ConsoleSpanExporter().export([
+      span(),
+      span({ name: 'child', parentSpanId: SPAN, status: 'error', endTime: undefined }),
+    ]);
+    expect(log.mock.calls.flat()).toEqual([
+      '[aaaaaaaa] ✓ step (1000ms)',
+      '  └─[aaaaaaaa] ✗ child (ongoing)',
+    ]);
 
-      await exporter.export([
-        {
-          traceId: 'a'.repeat(32),
-          spanId: 'b'.repeat(16),
-          name: 's',
-          kind: 'internal',
-          startTime: 0,
-          attributes: {},
-          events: [],
-          links: [],
-          status: 'ok',
-        },
-      ]);
+    log.mockClear();
+    await new ConsoleSpanExporter(true).export([
+      span({ statusMessage: 'oops', events: [{ name: 'evt', timestamp: 1500 }] }),
+    ]);
+    expect(log).toHaveBeenCalledWith('  Events:', 'evt');
+    expect(log).toHaveBeenCalledWith('  Message:', 'oops');
+  });
+});
 
-      expect(spy).toHaveBeenCalled();
-      spy.mockRestore();
+describe('CompositeSpanExporter', () => {
+  it('reaches every exporter even when one fails', async () => {
+    const failing: SpanExporterInstance = {
+      export: () => Promise.reject(new Error('fail')),
+      shutdown: () => Promise.reject(new Error('fail')),
+    };
+    const reached: string[] = [];
+    const working: SpanExporterInstance = {
+      export: async (spans) => void reached.push(...spans.map((s) => s.name)),
+      shutdown: async () => void reached.push('shutdown'),
+    };
+    const composite = new CompositeSpanExporter([failing, working]);
 
-      fetchMock.mockResolvedValueOnce({ ok: true });
+    await composite.export([span()]);
+    await composite.shutdown();
+    expect(reached).toEqual(['step', 'shutdown']);
+  });
+});
+
+describe('createSpanExporter', () => {
+  it.each([
+    ['otlp', 'http://localhost:4318/v1/traces'],
+    ['jaeger', 'http://localhost:4318/v1/traces'],
+    ['zipkin', 'http://localhost:9411/api/v2/spans'],
+  ] as const)('sends %s spans to %s unless told otherwise', async (type, url) => {
+    for (const endpoint of [undefined, 'http://custom/']) {
+      const exporter = createSpanExporter({ type, endpoint, headers: { 'X-Key': 'k' } });
+      await exporter.export([span()]);
       await exporter.shutdown();
-    });
+    }
+    expect(fetchMock.mock.calls.map(([to]) => to)).toEqual([url, 'http://custom/']);
+    expect(fetchMock.mock.calls[0][1].headers).toMatchObject({ 'X-Key': 'k' });
+  });
 
-    it('sends custom headers', async () => {
-      const exporter = new OTLPSpanExporter({
-        batchSize: 1,
-        flushInterval: 999999,
-        headers: { Authorization: 'Bearer token' },
-      });
-
-      await exporter.export([
-        {
-          traceId: 'a'.repeat(32),
-          spanId: 'b'.repeat(16),
-          name: 's',
-          kind: 'internal',
-          startTime: 0,
-          attributes: {},
-          events: [],
-          links: [],
-          status: 'ok',
-        },
-      ]);
-
-      const [, opts] = fetchMock.mock.calls[0];
-      expect(opts.headers.Authorization).toBe('Bearer token');
-      expect(opts.headers['Content-Type']).toBe('application/json');
-
-      await exporter.shutdown();
-    });
+  it('prints console spans and drops noop spans', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await createSpanExporter({ type: 'noop' }).export([span()]);
+    expect(log).not.toHaveBeenCalled();
+    await createSpanExporter({ type: 'console' }).export([span()]);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
-describe('createSpanExporter factory', () => {
-  it('creates ConsoleSpanExporter for "console"', () => {
-    const exporter = createSpanExporter({ type: 'console' });
-    expect(exporter).toBeInstanceOf(ConsoleSpanExporter);
-  });
-
-  it('creates OTLPSpanExporter for "otlp"', () => {
-    const exporter = createSpanExporter({ type: 'otlp' });
-    expect(exporter).toBeInstanceOf(OTLPSpanExporter);
-    void (exporter as OTLPSpanExporter).shutdown();
-  });
-
-  it('creates OTLPSpanExporter for "jaeger"', () => {
-    const exporter = createSpanExporter({ type: 'jaeger' });
-    expect(exporter).toBeInstanceOf(OTLPSpanExporter);
-    void (exporter as OTLPSpanExporter).shutdown();
-  });
-
-  it('creates NoopSpanExporter for unknown type', () => {
-    const exporter = createSpanExporter({ type: 'noop' as never });
-    expect(exporter).toBeInstanceOf(NoopSpanExporter);
-  });
+it('the global tracer and metrics record nothing until they are replaced', () => {
+  expect(getGlobalTracer().isSampled()).toBe(false);
+  expect(getGlobalMetrics().isEnabled()).toBe(false);
 });
 
-describe('Factory functions', () => {
-  it('createTracer returns WorkflowTracer', () => {
-    const t = createTracer({ enabled: false });
-    expect(t).toBeInstanceOf(WorkflowTracer);
+it('the attribute helpers use the published attribute names', () => {
+  const extra = { custom: true };
+  expect(workflowSpanAttributes('wf', 'id', 'run', extra)).toEqual({
+    'workflow.name': 'wf',
+    'workflow.id': 'id',
+    'workflow.run.id': 'run',
+    custom: true,
   });
-
-  it('createMetricsCollector returns WorkflowMetricsCollector', () => {
-    const m = createMetricsCollector({ prefix: 'custom' });
-    expect(m).toBeInstanceOf(WorkflowMetricsCollector);
+  expect(nodeSpanAttributes('parser', 'function', 0)).toEqual({
+    'node.name': 'parser',
+    'node.type': 'function',
+    'node.index': 0,
   });
-});
-
-describe('Global tracer', () => {
-  afterEach(() => {
-    setGlobalTracer(new WorkflowTracer({ enabled: false }));
+  const llm = {
+    'llm.system': 'openai',
+    'llm.request.model': 'gpt',
+    'llm.usage.input_tokens': 100,
+    'llm.usage.output_tokens': 50,
+    'llm.usage.total_tokens': 150,
+  };
+  expect(llmSpanAttributes('openai', 'gpt', 100, 50)).toStrictEqual(llm);
+  expect(llmSpanAttributes('openai', 'gpt', 100, 50, 0)).toEqual({ ...llm, 'llm.usage.cost': 0 });
+  expect(toolSpanAttributes('search', true, 250)).toEqual({
+    'tool.name': 'search',
+    'tool.success': true,
+    'tool.duration_ms': 250,
   });
-
-  it('getGlobalTracer returns a disabled tracer by default', () => {
-    setGlobalTracer(null as unknown as WorkflowTracer);
-    const t = getGlobalTracer();
-    expect(t).toBeInstanceOf(WorkflowTracer);
-    expect(t.isSampled()).toBe(false);
+  const error = new TypeError('bad input');
+  expect(errorSpanAttributes(error)).toEqual({
+    'error.type': 'TypeError',
+    'error.message': 'bad input',
+    'error.stack': error.stack,
   });
-
-  it('setGlobalTracer / getGlobalTracer round-trips', () => {
-    const custom = createNoopTracer({ enabled: true });
-    setGlobalTracer(custom);
-    expect(getGlobalTracer()).toBe(custom);
-  });
-});
-
-describe('Global metrics', () => {
-  afterEach(() => {
-    setGlobalMetrics(new WorkflowMetricsCollector({ enabled: false }));
-  });
-
-  it('getGlobalMetrics returns a collector by default', () => {
-    setGlobalMetrics(null as unknown as WorkflowMetricsCollector);
-    const m = getGlobalMetrics();
-    expect(m).toBeInstanceOf(WorkflowMetricsCollector);
-  });
-
-  it('setGlobalMetrics / getGlobalMetrics round-trips', () => {
-    const custom = new WorkflowMetricsCollector({ prefix: 'global' });
-    setGlobalMetrics(custom);
-    expect(getGlobalMetrics()).toBe(custom);
-  });
-});
-
-describe('Span attribute helpers', () => {
-  it('workflowSpanAttributes builds correct attributes', () => {
-    const attrs = workflowSpanAttributes('wf', 'id-1', 'run-1', { custom: true });
-    expect(attrs[WORKFLOW_NAME]).toBe('wf');
-    expect(attrs[WORKFLOW_ID]).toBe('id-1');
-    expect(attrs[WORKFLOW_RUN_ID]).toBe('run-1');
-    expect(attrs.custom).toBe(true);
-  });
-
-  it('nodeSpanAttributes builds correct attributes', () => {
-    const attrs = nodeSpanAttributes('parser', 'function', 0);
-    expect(attrs['node.name']).toBe('parser');
-    expect(attrs['node.type']).toBe('function');
-    expect(attrs['node.index']).toBe(0);
-  });
-
-  it('llmSpanAttributes includes token totals', () => {
-    const attrs = llmSpanAttributes('openai', 'gpt-4', 100, 50, 0.01);
-    expect(attrs['llm.system']).toBe('openai');
-    expect(attrs['llm.request.model']).toBe('gpt-4');
-    expect(attrs['llm.usage.input_tokens']).toBe(100);
-    expect(attrs['llm.usage.output_tokens']).toBe(50);
-    expect(attrs['llm.usage.total_tokens']).toBe(150);
-    expect(attrs['llm.usage.cost']).toBe(0.01);
-  });
-
-  it('llmSpanAttributes omits cost when undefined', () => {
-    const attrs = llmSpanAttributes('openai', 'gpt-4', 10, 5);
-    expect(attrs).not.toHaveProperty('llm.usage.cost');
-  });
-
-  it('toolSpanAttributes builds correct attributes', () => {
-    const attrs = toolSpanAttributes('search', true, 250);
-    expect(attrs['tool.name']).toBe('search');
-    expect(attrs['tool.success']).toBe(true);
-    expect(attrs['tool.duration_ms']).toBe(250);
-  });
-
-  it('errorSpanAttributes captures error details', () => {
-    const err = new TypeError('bad input');
-    const attrs = errorSpanAttributes(err);
-    expect(attrs['error.type']).toBe('TypeError');
-    expect(attrs['error.message']).toBe('bad input');
-    expect(attrs['error.stack']).toBeDefined();
-  });
-
-  it('retrySpanAttributes builds correct attributes', () => {
-    const attrs = retrySpanAttributes(2, 5, 1000);
-    expect(attrs['retry.attempt']).toBe(2);
-    expect(attrs['retry.max']).toBe(5);
-    expect(attrs['retry.delay_ms']).toBe(1000);
+  expect(retrySpanAttributes(2, 5, 1000)).toEqual({
+    'retry.attempt': 2,
+    'retry.max': 5,
+    'retry.delay_ms': 1000,
   });
 });

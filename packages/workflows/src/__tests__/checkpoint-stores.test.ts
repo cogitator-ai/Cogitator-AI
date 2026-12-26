@@ -1,4 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { readdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it, expect } from 'vitest';
 import type { CheckpointStore, WorkflowCheckpoint } from '@cogitator-ai/types';
 import {
   PostgresCheckpointStore,
@@ -7,7 +11,7 @@ import {
   type CheckpointRedisClient,
 } from '../checkpoint-stores';
 import { WorkflowBuilder } from '../builder';
-import { InMemoryCheckpointStore } from '../checkpoint';
+import { FileCheckpointStore, InMemoryCheckpointStore } from '../checkpoint';
 import { WorkflowExecutor } from '../executor';
 import { createWorkflowManager } from '../manager/index';
 
@@ -89,7 +93,20 @@ const checkpoint = (id: string, workflowName: string, timestamp: number): Workfl
   timestamp,
 });
 
+const directories: string[] = [];
+function checkpointDirectory(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'cogitator-checkpoints-'));
+  directories.push(directory);
+  return directory;
+}
+
+afterEach(() => {
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true });
+});
+
 describe.each<[string, () => CheckpointStore]>([
+  ['InMemoryCheckpointStore', () => new InMemoryCheckpointStore()],
+  ['FileCheckpointStore', () => new FileCheckpointStore(join(checkpointDirectory(), 'new', 'dir'))],
   ['RedisCheckpointStore', () => new RedisCheckpointStore({ client: fakeRedis() })],
   ['PostgresCheckpointStore', () => new PostgresCheckpointStore({ client: fakePostgres() })],
 ])('%s', (_name, createStore) => {
@@ -107,6 +124,19 @@ describe.each<[string, () => CheckpointStore]>([
     expect(await store.load('c2')).toBeNull();
     expect((await store.list('orders')).map((c) => c.id)).toEqual(['c1']);
     expect(await store.load('missing')).toBeNull();
+    await expect(store.delete('missing')).resolves.toBeUndefined();
+    expect(await store.list('unknown')).toEqual([]);
+  });
+
+  it('is not changed through a checkpoint it was given or handed out', async () => {
+    const store = createStore();
+    const given = checkpoint('c1', 'orders', 100);
+    await store.save(given);
+    given.completedNodes.push('sneaky');
+    (await store.load('c1'))?.completedNodes.push('sneaky');
+    (await store.list('orders'))[0].completedNodes.push('sneaky');
+
+    expect(await store.load('c1')).toEqual(checkpoint('c1', 'orders', 100));
   });
 
   it('overwrites a checkpoint saved again under the same id', async () => {
@@ -117,6 +147,37 @@ describe.each<[string, () => CheckpointStore]>([
     expect((await store.load('c1'))?.completedNodes).toEqual(['a', 'b']);
     expect(await store.list('orders')).toEqual([]);
     expect((await store.list('refunds')).map((c) => c.id)).toEqual(['c1']);
+  });
+});
+
+it('InMemoryCheckpointStore forgets everything once cleared', async () => {
+  const store = new InMemoryCheckpointStore();
+  await store.save(checkpoint('c1', 'orders', 1));
+  store.clear();
+  expect(await store.list('orders')).toEqual([]);
+});
+
+describe('FileCheckpointStore', () => {
+  it('keeps an id that looks like a path inside its directory', async () => {
+    const outside = checkpointDirectory();
+    const directory = join(outside, 'store');
+    const store = new FileCheckpointStore(directory);
+    await store.save(checkpoint('../../escaped', 'orders', 1));
+
+    expect(await readdir(outside)).toEqual(['store']);
+    expect(await readdir(directory)).toEqual(['escaped.json']);
+    expect((await store.load('../../escaped'))?.id).toBe('../../escaped');
+  });
+
+  it('lists the checkpoints it can read, but does not hide a broken one that is asked for', async () => {
+    const directory = checkpointDirectory();
+    const store = new FileCheckpointStore(directory);
+    await store.save(checkpoint('c1', 'orders', 1));
+    await writeFile(join(directory, 'torn.json'), '{"id":"torn","workflowName":"ord');
+    await writeFile(join(directory, 'notes.txt'), 'not a checkpoint');
+
+    expect((await store.list('orders')).map((c) => c.id)).toEqual(['c1']);
+    await expect(store.load('torn')).rejects.toThrow(SyntaxError);
   });
 });
 
@@ -170,6 +231,19 @@ describe('PostgresCheckpointStore', () => {
     const creates = client.statements.filter((sql) => sql.startsWith('CREATE'));
     expect(creates).toHaveLength(2);
     expect(creates[0]).toContain('CREATE TABLE IF NOT EXISTS app.checkpoints');
+  });
+
+  it('creates its table at the next query when Postgres was not up at the first', async () => {
+    const { query, statements } = fakePostgres();
+    let up = false;
+    const client: CheckpointPgClient = {
+      query: (...args) => (up ? query(...args) : Promise.reject(new Error('connection refused'))),
+    };
+    const store = new PostgresCheckpointStore({ client });
+    await expect(store.load('c1')).rejects.toThrow('connection refused');
+    up = true;
+    expect(await store.load('c1')).toBeNull();
+    expect(statements[0]).toContain('CREATE TABLE IF NOT EXISTS');
   });
 
   it('refuses table names that are not plain identifiers', () => {

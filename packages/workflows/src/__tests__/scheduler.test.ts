@@ -1,231 +1,156 @@
 import { describe, it, expect } from 'vitest';
+import type { WorkflowState } from '@cogitator-ai/types';
 import { WorkflowScheduler } from '../scheduler';
 import { WorkflowBuilder } from '../builder';
-import type { WorkflowState } from '@cogitator-ai/types';
 
 interface TestState extends WorkflowState {
   value: number;
 }
 
-describe('WorkflowScheduler', () => {
-  const scheduler = new WorkflowScheduler();
+const scheduler = new WorkflowScheduler();
+const noop = async () => ({});
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-  describe('buildDependencyGraph', () => {
-    it('builds correct dependency graph', () => {
-      const workflow = new WorkflowBuilder<TestState>('deps')
-        .initialState({ value: 0 })
-        .addNode('a', async () => ({}))
-        .addNode('b', async () => ({}), { after: ['a'] })
-        .addNode('c', async () => ({}), { after: ['a'] })
-        .addNode('d', async () => ({}), { after: ['b', 'c'] })
-        .build();
+describe('getExecutionLevels', () => {
+  it('groups the nodes that can run together, also behind a fan-out', () => {
+    const workflow = new WorkflowBuilder('levels')
+      .addNode('a', noop)
+      .addParallel('fan', ['b', 'c'], { after: ['a'] })
+      .addNode('b', noop)
+      .addNode('c', noop)
+      .addNode('d', noop, { after: ['b', 'c'] })
+      .build();
 
-      const graph = scheduler.buildDependencyGraph(workflow);
-
-      expect(graph.dependencies.get('a')?.size).toBe(0);
-
-      expect(graph.dependencies.get('b')?.has('a')).toBe(true);
-
-      expect(graph.dependencies.get('c')?.has('a')).toBe(true);
-
-      expect(graph.dependencies.get('d')?.has('b')).toBe(true);
-      expect(graph.dependencies.get('d')?.has('c')).toBe(true);
-
-      expect(graph.dependents.get('a')?.has('b')).toBe(true);
-      expect(graph.dependents.get('a')?.has('c')).toBe(true);
-    });
+    const levels = scheduler.getExecutionLevels(workflow).map((level) => [...level].sort());
+    expect(levels).toEqual([['a'], ['fan'], ['b', 'c'], ['d']]);
   });
 
-  describe('getReadyNodes', () => {
-    it('returns nodes with all dependencies completed', () => {
-      const workflow = new WorkflowBuilder<TestState>('ready')
-        .initialState({ value: 0 })
-        .addNode('a', async () => ({}))
-        .addNode('b', async () => ({}), { after: ['a'] })
-        .addNode('c', async () => ({}), { after: ['a'] })
-        .build();
+  it('names the nodes of a cycle', () => {
+    const workflow = new WorkflowBuilder('cycle')
+      .addNode('a', noop, { after: ['b'] })
+      .addNode('b', noop, { after: ['a'] })
+      .addNode('start', noop)
+      .build();
+    expect(() => scheduler.getExecutionLevels(workflow)).toThrow(/unreachable nodes: a, b$/);
+  });
+});
 
-      const graph = scheduler.buildDependencyGraph(workflow);
+describe('getNextNodes', () => {
+  it('follows only the branches a condition names, and no node outside them', () => {
+    const workflow = new WorkflowBuilder<TestState>('conditional')
+      .initialState({ value: 0 })
+      .addNode('start', noop)
+      .addConditional(
+        'router',
+        (state) => [['low'], ['high', 'low'], ['start'], 'high'][state.value],
+        { after: ['start'] }
+      )
+      .addNode('high', noop, { after: ['router'] })
+      .addNode('low', noop, { after: ['router'] })
+      .build();
 
-      const pending1 = new Set(['a', 'b', 'c']);
-      const ready1 = scheduler.getReadyNodes(graph, new Set(), pending1);
-      expect(ready1).toEqual(['a']);
-
-      const completed = new Set(['a']);
-      const pending2 = new Set(['b', 'c']);
-      const ready2 = scheduler.getReadyNodes(graph, completed, pending2);
-      expect(ready2).toContain('b');
-      expect(ready2).toContain('c');
-    });
+    const next = [0, 1, 2, 3].map((value) => scheduler.getNextNodes(workflow, 'router', { value }));
+    expect(next).toEqual([['low'], ['high', 'low'], [], ['high']]);
   });
 
-  describe('getExecutionLevels', () => {
-    it('returns nodes grouped by execution level', () => {
-      const workflow = new WorkflowBuilder<TestState>('levels')
-        .initialState({ value: 0 })
-        .addNode('a', async () => ({}))
-        .addNode('b', async () => ({}), { after: ['a'] })
-        .addNode('c', async () => ({}), { after: ['a'] })
-        .addNode('d', async () => ({}), { after: ['b', 'c'] })
-        .build();
+  it('goes back while the loop condition holds, then exits', () => {
+    const workflow = new WorkflowBuilder<TestState>('loop')
+      .initialState({ value: 0 })
+      .addNode('process', noop)
+      .addLoop('check', {
+        condition: (state) => state.value < 5,
+        back: 'process',
+        exit: 'done',
+        after: ['process'],
+      })
+      .addNode('done', noop)
+      .build();
 
-      const levels = scheduler.getExecutionLevels(workflow);
-
-      expect(levels[0]).toEqual(['a']);
-
-      expect(levels[1]).toContain('b');
-      expect(levels[1]).toContain('c');
-      expect(levels[1].length).toBe(2);
-
-      expect(levels[2]).toEqual(['d']);
-    });
+    expect(scheduler.getNextNodes(workflow, 'check', { value: 3 })).toEqual(['process']);
+    expect(scheduler.getNextNodes(workflow, 'check', { value: 5 })).toEqual(['done']);
   });
+});
 
-  describe('getNextNodes', () => {
-    it('returns next nodes for sequential edges', () => {
-      const workflow = new WorkflowBuilder<TestState>('sequential')
-        .initialState({ value: 0 })
-        .addNode('a', async () => ({}))
-        .addNode('b', async () => ({}), { after: ['a'] })
-        .build();
+describe('running tasks', () => {
+  const noCallback = async () => undefined;
 
-      const nextNodes = scheduler.getNextNodes(workflow, 'a', { value: 0 });
-      expect(nextNodes).toEqual(['b']);
-    });
-
-    it('returns correct node for conditional edges', () => {
-      const workflow = new WorkflowBuilder<TestState>('conditional')
-        .initialState({ value: 0 })
-        .addNode('start', async () => ({}))
-        .addConditional('router', (state: TestState) => (state.value > 5 ? 'high' : 'low'), {
-          after: ['start'],
-        })
-        .addNode('high', async () => ({}), { after: ['router'] })
-        .addNode('low', async () => ({}), { after: ['router'] })
-        .build();
-
-      const nextLow = scheduler.getNextNodes(workflow, 'router', { value: 3 });
-      expect(nextLow).toEqual(['low']);
-
-      const nextHigh = scheduler.getNextNodes(workflow, 'router', { value: 10 });
-      expect(nextHigh).toEqual(['high']);
-    });
-
-    it('handles loop edges correctly', () => {
-      const workflow = new WorkflowBuilder<TestState>('loop')
-        .initialState({ value: 0 })
-        .addNode('process', async () => ({}))
-        .addLoop('check', {
-          condition: (state) => state.value < 5,
-          back: 'process',
-          exit: 'done',
-          after: ['process'],
-        })
-        .addNode('done', async () => ({}))
-        .entryPoint('process')
-        .build();
-
-      const loopBack = scheduler.getNextNodes(workflow, 'check', { value: 3 });
-      expect(loopBack).toEqual(['process']);
-
-      const loopExit = scheduler.getNextNodes(workflow, 'check', { value: 5 });
-      expect(loopExit).toEqual(['done']);
-    });
-  });
-
-  describe('runParallel', () => {
-    it('runs tasks in parallel with concurrency limit', async () => {
-      const results: number[] = [];
-      const tasks = [1, 2, 3, 4, 5].map((n) => async () => {
-        await new Promise((r) => setTimeout(r, 10));
-        results.push(n);
-        return n;
-      });
-
-      const output = await scheduler.runParallel(tasks, 2);
-
-      expect(output).toHaveLength(5);
-      expect(output.sort()).toEqual([1, 2, 3, 4, 5]);
-    });
-
-    it('respects concurrency limit', async () => {
-      let concurrent = 0;
-      let maxConcurrent = 0;
-
-      const tasks = [1, 2, 3, 4].map(() => async () => {
-        concurrent++;
-        maxConcurrent = Math.max(maxConcurrent, concurrent);
-        await new Promise((r) => setTimeout(r, 20));
-        concurrent--;
-        return true;
-      });
-
-      await scheduler.runParallel(tasks, 2);
-
-      expect(maxConcurrent).toBeLessThanOrEqual(2);
-    });
-  });
-
-  describe('runParallelWithCallback', () => {
-    it('calls back as each task finishes, keeping the task order in the results', async () => {
-      const finished: number[] = [];
-      const tasks = [30, 10, 20].map((ms) => async () => {
-        await new Promise((r) => setTimeout(r, ms));
+  it.each([
+    ['runParallel', scheduler.runParallel.bind(scheduler)],
+    [
+      'runParallelWithCallback',
+      <T>(tasks: (() => Promise<T>)[], limit: number) =>
+        scheduler.runParallelWithCallback(tasks, limit, noCallback),
+    ],
+  ])('%s fills its limit but never exceeds it, keeping the task order', async (_name, run) => {
+    const peak = async (limit: number) => {
+      let running = 0;
+      let most = 0;
+      const tasks = [4, 1, 3, 2].map((ms) => async () => {
+        most = Math.max(most, ++running);
+        await sleep(ms);
+        running--;
         return ms;
       });
+      expect(await run(tasks, limit)).toEqual([4, 1, 3, 2]);
+      return most;
+    };
+    expect([await peak(0), await peak(2), await peak(9)]).toEqual([1, 2, 4]);
+  });
 
-      const output = await scheduler.runParallelWithCallback(tasks, 3, async (ms) => {
-        finished.push(ms);
-      });
-
-      expect(output).toEqual([30, 10, 20]);
-      expect(finished).toEqual([10, 20, 30]);
+  it('calls back as each task finishes', async () => {
+    const finished: [number, number][] = [];
+    const tasks = [30, 10, 20].map((ms) => async () => {
+      await sleep(ms);
+      return ms;
     });
-
-    it('rejects with the first failure only once the tasks in flight settled', async () => {
-      let slowSettled = false;
-      let started = 0;
-      const tasks = [
-        async () => {
-          started++;
-          throw new Error('bad');
-        },
-        async () => {
-          started++;
-          await new Promise((r) => setTimeout(r, 30));
-          slowSettled = true;
-          return 'slow';
-        },
-        async () => {
-          started++;
-          return 'never';
-        },
-      ];
-
-      await expect(scheduler.runParallelWithCallback(tasks, 2, async () => {})).rejects.toThrow(
-        'bad'
-      );
-      expect(slowSettled).toBe(true);
-      expect(started).toBe(2);
+    await scheduler.runParallelWithCallback(tasks, 3, async (ms, index) => {
+      finished.push([ms, index]);
     });
+    expect(finished).toEqual([
+      [10, 1],
+      [20, 2],
+      [30, 0],
+    ]);
+  });
 
-    it('stops at a failing callback and waits for the tasks in flight', async () => {
-      let otherSettled = false;
-      const tasks = [
-        async () => 'first',
-        async () => {
-          await new Promise((r) => setTimeout(r, 30));
-          otherSettled = true;
-          return 'second';
-        },
-      ];
+  it.each([
+    ['runParallel', scheduler.runParallel.bind(scheduler)],
+    [
+      'runParallelWithCallback',
+      <T>(tasks: (() => Promise<T>)[], limit: number) =>
+        scheduler.runParallelWithCallback(tasks, limit, noCallback),
+    ],
+  ])('%s starts nothing after a failure and waits for what is in flight', async (_name, run) => {
+    const log: string[] = [];
+    const tasks = [
+      () => Promise.reject(new Error('bad')),
+      async () => {
+        await sleep(10);
+        log.push('slow settled');
+      },
+      async () => void log.push('never'),
+    ];
 
-      await expect(
-        scheduler.runParallelWithCallback(tasks, 2, async (result) => {
-          if (result === 'first') throw new Error('save failed');
-        })
-      ).rejects.toThrow('save failed');
-      expect(otherSettled).toBe(true);
-    });
+    await expect(run<void>(tasks, 2)).rejects.toThrow('bad');
+    expect(log).toEqual(['slow settled']);
+  });
+
+  it('stops at a failing callback and waits for the tasks in flight', async () => {
+    let otherSettled = false;
+    const tasks = [
+      async () => 'first',
+      async () => {
+        await sleep(10);
+        otherSettled = true;
+        return 'second';
+      },
+    ];
+
+    await expect(
+      scheduler.runParallelWithCallback(tasks, 2, async (result) => {
+        if (result === 'first') throw new Error('save failed');
+      })
+    ).rejects.toThrow('save failed');
+    expect(otherSettled).toBe(true);
   });
 });

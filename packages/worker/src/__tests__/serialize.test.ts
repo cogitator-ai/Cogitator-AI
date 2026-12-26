@@ -2,7 +2,7 @@ import { Agent, Cogitator, tool } from '@cogitator-ai/core';
 import { MockLLMBackend } from '@cogitator-ai/test-utils';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { resolveRedisOptions } from '../connection';
+import { createBullConnection, createRedisClient } from '../connection';
 import { processAgentJob } from '../processors/agent';
 import { createAgentFromConfig, resolveRuntime } from '../processors/shared';
 import { serializeAgent } from '../serialize';
@@ -125,37 +125,8 @@ describe('processAgentJob', () => {
   });
 });
 
-describe('resolveRedisOptions', () => {
-  it('reads a url with credentials, a database and TLS, explicit fields winning', () => {
-    expect(resolveRedisOptions({ url: 'rediss://news:p%40ss@cache.example:6380/3' })).toEqual({
-      host: 'cache.example',
-      port: 6380,
-      username: 'news',
-      password: 'p@ss',
-      db: 3,
-      tls: {},
-    });
-    expect(resolveRedisOptions({ url: 'redis://cache.example', db: 5, port: 7000 })).toEqual({
-      host: 'cache.example',
-      port: 7000,
-      db: 5,
-    });
-    expect(resolveRedisOptions({})).toEqual({ host: 'localhost', port: 6379 });
-  });
-
-  it('refuses a url that is not redis', () => {
-    expect(() => resolveRedisOptions({ url: 'http://cache.example' })).toThrow(
-      /redis:\/\/ or rediss:\/\//
-    );
-    expect(() => resolveRedisOptions({ url: 'redis://cache.example/main' })).toThrow(
-      /must be a number/
-    );
-  });
-});
-
 describe('redis cluster connections', () => {
   it('give every node the url credentials and TLS', async () => {
-    const { createBullConnection } = await import('../connection');
     const connection = createBullConnection({
       url: 'rediss://news:secret@ignored.example:6380',
       cluster: { nodes: [{ host: 'node-1', port: 7000 }] },
@@ -170,5 +141,11 @@ describe('redis cluster connections', () => {
     });
     expect(cluster.options.redisOptions).not.toHaveProperty('host');
     await connection.dispose();
+  });
+
+  it('need a node to connect to', () => {
+    const redis = { cluster: { nodes: [] } };
+    expect(() => createBullConnection(redis)).toThrow('at least one node');
+    expect(() => createRedisClient(redis)).toThrow('at least one node');
   });
 });
