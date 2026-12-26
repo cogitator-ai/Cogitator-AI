@@ -12,6 +12,7 @@ import {
   type MessageExtraInfo,
   type Transport,
 } from '@modelcontextprotocol/client';
+import { abortReason } from './abort';
 
 /** The `_meta` a request of protocol 2026-07-28 carries */
 export type RequestFraming = () => Record<string, unknown>;
@@ -80,7 +81,7 @@ export class RawDispatcher {
       return Promise.reject(new SdkError(SdkErrorCode.NotConnected, 'Not connected'));
     }
     if (options.signal?.aborted) {
-      return Promise.reject(abortError(options.signal));
+      return Promise.reject(abortReason(options.signal));
     }
     const id = `cogitator:${++this.next}`;
     const meta = isRecord(params._meta) ? params._meta : {};
@@ -104,7 +105,7 @@ export class RawDispatcher {
       }, timeoutMs);
       const onAbort = (): void => {
         this.cancel(id, 'aborted', streamAbort);
-        reject(abortError(options.signal));
+        reject(abortReason(options.signal));
       };
       options.signal?.addEventListener('abort', onAbort, { once: true });
       const cleanup = (): void => {
@@ -167,13 +168,6 @@ export class RawDispatcher {
       entry.reject(error);
     }
   }
-}
-
-function abortError(signal: AbortSignal | undefined): Error {
-  const reason: unknown = signal?.reason;
-  return reason instanceof Error
-    ? reason
-    : new DOMException('The operation was aborted', 'AbortError');
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

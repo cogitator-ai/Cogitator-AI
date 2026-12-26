@@ -299,6 +299,11 @@ describe('MCPServer <-> MCPClient over HTTP', () => {
     const response = await fetch(baseUrl.replace('/mcp', '/other'));
     expect(response.status).toBe(404);
   });
+
+  it('answers a request whose target is no URL with 400', async () => {
+    const response = await fetch(`${new URL(baseUrl).origin}//`);
+    expect(response.status).toBe(400);
+  });
 });
 
 describe('MCPServer HTTP lifecycle', () => {

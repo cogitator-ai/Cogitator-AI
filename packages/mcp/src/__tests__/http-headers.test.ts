@@ -115,6 +115,7 @@ describe('CORS and origins', () => {
         headers: { ...(origin && { Origin: origin }) },
       });
     expect((await post('http://evil.test')).status).toBe(403);
+    expect((await post('http://127.0.0.1.evil.test')).status).toBe(403);
     expect((await post('http://127.0.0.1:3000')).status).toBe(204);
     expect((await post('http://localhost:8080')).status).toBe(204);
     expect((await post()).status).toBe(204);

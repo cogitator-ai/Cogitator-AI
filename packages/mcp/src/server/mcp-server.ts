@@ -8,6 +8,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
+import { isIPv4 } from 'node:net';
 import {
   CLIENT_CAPABILITIES_META_KEY,
   CLIENT_INFO_META_KEY,
@@ -1310,7 +1311,12 @@ export class MCPServer {
         return;
       }
 
-      const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+      const pathname = pathnameOf(req);
+      if (pathname === undefined) {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        res.end('Bad Request');
+        return;
+      }
       const protectedResource = this.config.protectedResource;
       if (protectedResource && pathname.startsWith(PRM_PATH) && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1550,10 +1556,20 @@ function ownerOfAuthInfo(authInfo: AuthInfo | undefined): string {
   return typeof owner === 'string' ? owner : '';
 }
 
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+/** The path a request names, undefined for a target that is no URL, such as `//` */
+function pathnameOf(req: IncomingMessage): string | undefined {
+  try {
+    return new URL(req.url ?? '/', 'http://localhost').pathname;
+  } catch {
+    return undefined;
+  }
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '[::1]', '::1']);
 
 function isLoopbackHost(host: string): boolean {
-  return LOOPBACK_HOSTS.has(host) || host.startsWith('127.') || host.endsWith('.localhost');
+  if (LOOPBACK_HOSTS.has(host) || host.endsWith('.localhost')) return true;
+  return isIPv4(host) && host.startsWith('127.');
 }
 
 /**

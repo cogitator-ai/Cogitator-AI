@@ -166,6 +166,17 @@ describe('ProjectAnalyzer.analyze', () => {
   });
 
   it.each([
+    ['redis://127.0.0.2:6379', []],
+    ['redis://127.0.0.1.nip.example:6379', ['REDIS_URL']],
+  ])('of the REDIS_URL the project asks for, %s goes to the stack as %j', (url, secrets) => {
+    write('package.json', '{}');
+    write('cogitator.yml', 'memory:\n  adapter: redis\n');
+    write('.env.example', 'REDIS_URL=\n');
+    const env = { REDIS_URL: url };
+    expect(analyzer.analyze(dir, { target: 'docker' }, { env }).secrets).toEqual(secrets);
+  });
+
+  it.each([
     ['an in-memory database', ':memory:', undefined],
     ['a database above the project', '../shared/memory.db', [{ path: '/shared' }]],
     ['an absolute path', '/var/lib/bot/memory.db', [{ path: '/var/lib/bot' }]],

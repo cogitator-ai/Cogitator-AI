@@ -72,7 +72,7 @@ function voiceEntry(spec: ProjectSpec): string {
     voice.on('error', (error) => console.error(\`voice: \${error.message}\`));
 
     const server = createServer((req, res) => {
-      const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+      const path = (req.url ?? '/').split('?')[0];
       if (path === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"ok"}');
       } else if (path === '/config') {

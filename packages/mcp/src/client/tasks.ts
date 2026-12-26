@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import type { MCPClientTaskRecord, MCPClientTaskStore } from '../types';
+import { delay } from './abort';
 import { answerElicitation, toElicitRequest, type InputAnswerer } from './input';
 
 export const TASKS_EXTENSION = 'io.modelcontextprotocol/tasks';
@@ -78,8 +79,11 @@ export interface TaskHost {
     params: Record<string, unknown>,
     signal?: AbortSignal
   ): Promise<Record<string, unknown>>;
-  /** Restores a lost connection, so polling the same task goes on */
-  restore(error: unknown): Promise<boolean>;
+  /**
+   * Restores the connection `error` says is lost, so polling the same task goes on. False when it
+   * is not lost, or was after `attempt` restores (0 at first) and is not worth another
+   */
+  restore(error: unknown, attempt: number): Promise<boolean>;
 }
 
 export interface SettleTaskOptions {
@@ -193,40 +197,16 @@ async function answerTaskInput(
 }
 
 async function withRestore<T>(host: TaskHost, operation: () => Promise<T>): Promise<T> {
-  try {
-    return await operation();
-  } catch (error) {
-    if (await host.restore(error)) return operation();
-    throw error;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!(await host.restore(error, attempt))) throw error;
+    }
   }
 }
 
 function pollInterval(task: ClientTask, max: number): number {
   const suggested = task.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   return Math.min(Math.max(suggested, MIN_POLL_INTERVAL_MS), max);
-}
-
-function delay(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(abortReason(signal));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(abortReason(signal));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-function abortReason(signal: AbortSignal | undefined): Error {
-  const reason: unknown = signal?.reason;
-  return reason instanceof Error
-    ? reason
-    : new DOMException('The operation was aborted', 'AbortError');
 }

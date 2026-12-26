@@ -5,6 +5,7 @@
 
 import { z } from 'zod';
 import type { SubagentMcpConnection, SubagentMcpConnector, Tool } from '@cogitator-ai/types';
+import { untilAborted } from './abort';
 import { MCPClient } from './mcp-client';
 import type { MCPClientConfig } from '../types';
 
@@ -81,7 +82,7 @@ function namePart(name: string): string {
  * `subagents.mcp`. Each server's tools are named `mcp__<server>__<tool>` (so a plugin server
  * `plugin:deploy:api` gives `mcp__plugin_deploy_api__<tool>`, as in Claude Code) and carry their
  * server in `mcp`, so permission rules and hook matchers name them. A server that fails to connect
- * closes the ones connected before it and fails the call
+ * closes the ones connected before it and fails the call, and so does aborting the signal
  *
  * @example
  * ```ts
@@ -101,14 +102,18 @@ export function experimental_mcpConnector(options: McpConnectorOptions = {}): Su
       for (const server of servers) {
         context.signal.throwIfAborted();
         const client = await MCPClient.connect(
-          mcpClientConfigOf(server.name, server.config, options)
+          mcpClientConfigOf(server.name, server.config, options),
+          { signal: context.signal }
         );
         clients.push(client);
         tools.push(
-          ...(await client.getTools({
-            namePrefix: `mcp__${namePart(server.name)}__`,
-            server: server.name,
-          }))
+          ...(await untilAborted(
+            client.getTools({
+              namePrefix: `mcp__${namePart(server.name)}__`,
+              server: server.name,
+            }),
+            context.signal
+          ))
         );
       }
     } catch (error) {

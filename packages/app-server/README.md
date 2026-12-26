@@ -45,7 +45,7 @@ await serveStdio(createAppServer(host));
 await host.close();
 ```
 
-The host needs memory (`memory.adapter`), since threads live there. `serveStdio` reads NDJSON from `process.stdin` (`jsonrpc` may be left out, as Codex's clients do), writes one message per line to `process.stdout` in order and waits for the stream to drain. When the input ends it answers the requests still being handled, interrupts the turns of the client, waits for them and resolves.
+The host needs memory (`memory.adapter`), since threads live there. `serveStdio` reads NDJSON from `process.stdin` (`jsonrpc` may be left out, as Codex's clients do), writes one message per line to `process.stdout` in order and waits for the stream to drain. When the input ends it stops the workflows and swarms the client started (their `signal` aborts), answers the requests still being handled, interrupts the turns of the client, waits for them and resolves. Over another transport call `connection.endInput()` when the client sends nothing more, and `connection.close()` when it left.
 
 ### Drive it with the generated client
 

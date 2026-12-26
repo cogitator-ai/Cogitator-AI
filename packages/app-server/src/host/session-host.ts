@@ -97,7 +97,7 @@ import type { SessionProvider, SessionProviderResult } from './provider.js';
 /** What a workflow or swarm run gets besides its input */
 export interface AppServerRunContext {
   runId: string;
-  /** Aborts when the host closes */
+  /** Aborts when the host closes, and when the client that started the run goes away */
   signal: AbortSignal;
   /** Sends an event of the run to the clients */
   emit(event: unknown): void;
@@ -765,11 +765,15 @@ export class SessionHost {
     };
   }
 
-  /** Runs a workflow or a swarm by name, its events sent as `_cogitator/<kind>/event` */
+  /**
+   * Runs a workflow or a swarm by name, its events sent as `_cogitator/<kind>/event`. Aborting
+   * `signal` stops it, as closing the host does
+   */
   async run(
     kind: 'workflow' | 'swarm',
     name: string,
-    input: unknown
+    input: unknown,
+    signal?: AbortSignal
   ): Promise<{ runId: string; result?: unknown }> {
     const runner = this.runner(kind);
     if (!runner) throw notFound(kind, name);
@@ -779,7 +783,7 @@ export class SessionHost {
     const method = kind === 'workflow' ? '_cogitator/workflow/event' : '_cogitator/swarm/event';
     const result = await runner.run(name, input, {
       runId,
-      signal: this.closing.signal,
+      signal: signal ? AbortSignal.any([this.closing.signal, signal]) : this.closing.signal,
       emit: (event) => this.emit({ method, params: { runId, name, event } }),
     });
     return { runId, ...(result !== undefined && { result }) };
@@ -877,7 +881,7 @@ export class SessionHost {
     entryId: string
   ): Promise<boolean> {
     const entry = this.unwrap(await memory.getEntry(entryId));
-    return entry !== null && entry.threadId === threadId;
+    return entry?.threadId === threadId;
   }
 
   private emit(notification: AppServerNotification): void {

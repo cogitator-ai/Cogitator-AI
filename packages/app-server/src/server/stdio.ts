@@ -110,8 +110,9 @@ export class OrderedLineWriter {
  * Serves `server` to one client over stdio: JSON-RPC 2.0 messages as NDJSON, one per line,
  * `jsonrpc` optional on what the client sends. Lines go out in the order they were made,
  * waiting for the output to drain. A line that is not JSON is answered with a parse error. When
- * the input ends the requests still being handled are answered, the turns this client started
- * are interrupted and waited for, every line is written, and the promise resolves.
+ * the input ends the workflows and swarms this client started are stopped, the requests still
+ * being handled are answered, the turns it started are interrupted and waited for, every line is
+ * written, and the promise resolves.
  */
 export async function serveStdio(
   server: AppServer,
@@ -137,6 +138,7 @@ export async function serveStdio(
       else track(connection.receiveUnreadable(`Line ${line.error.line}: ${line.error.message}`));
     }
   } finally {
+    connection.endInput();
     await Promise.all([...handling]);
     await connection.close();
     await writer.drained();

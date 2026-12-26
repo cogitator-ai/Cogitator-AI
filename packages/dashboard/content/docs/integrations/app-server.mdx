@@ -48,7 +48,7 @@ await serveStdio(createAppServer(host));
 await host.close();
 ```
 
-The host needs memory, since threads live there. `SessionHost` takes `defaultAgent`, `review` (`agent`, `cwd`, `context`), `workflows` and `swarms` runners, `serverInfo`, and `exposeErrors` to show clients the message of errors that are not the runtime's own. `createAppServer(host).connect(send)` gives a connection for any other transport that moves whole messages.
+The host needs memory, since threads live there. `SessionHost` takes `defaultAgent`, `review` (`agent`, `cwd`, `context`), `workflows` and `swarms` runners, `serverInfo`, and `exposeErrors` to show clients the message of errors that are not the runtime's own. `createAppServer(host).connect(send)` gives a connection for any other transport that moves whole messages: call its `close()` when the client left, which interrupts the turns, workflows and swarms it started.
 
 ## The client
 
