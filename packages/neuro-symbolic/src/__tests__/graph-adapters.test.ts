@@ -1,757 +1,222 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import type { Evidence, GraphAdapter, GraphNode, MemoryResult } from '@cogitator-ai/types';
-import { MemoryGraphAdapter } from '../knowledge-graph/adapters/memory-adapter';
-import { PostgresGraphAdapter } from '../knowledge-graph/adapters/postgres-adapter';
-import { Neo4jGraphAdapter } from '../knowledge-graph/adapters/neo4j-adapter';
-
-const TEST_AGENT_ID = 'test-agent-123';
-
-function unwrap<T>(result: MemoryResult<T>): T {
-  if (!result.success) throw new Error(result.error);
-  return result.data;
-}
-
-function failureOf<T>(result: MemoryResult<T>): string {
-  if (result.success) throw new Error('Expected a failed result');
-  return result.error;
-}
-
-function runAdapterTests(name: string, createAdapter: () => GraphAdapter) {
-  describe(`${name} - GraphAdapter interface`, () => {
-    let adapter: GraphAdapter;
-
-    beforeEach(() => {
-      adapter = createAdapter();
-    });
-
-    describe('Node operations', () => {
-      it('adds a node', async () => {
-        const result = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'Alice',
-          aliases: ['Ali'],
-          description: 'Test person',
-          properties: { age: 30 },
-          confidence: 0.9,
-          source: 'user',
-          metadata: { test: true },
-        });
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).id).toBeDefined();
-        expect(unwrap(result).name).toBe('Alice');
-        expect(unwrap(result).type).toBe('person');
-        expect(unwrap(result).accessCount).toBe(0);
-      });
-
-      it('gets a node by id', async () => {
-        const addResult = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'Bob',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const getResult = await adapter.getNode(unwrap(addResult).id);
-
-        expect(getResult.success).toBe(true);
-        expect(unwrap(getResult)?.name).toBe('Bob');
-        expect(unwrap(getResult)?.accessCount).toBe(1);
-      });
-
-      it('gets a node by name', async () => {
-        await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'Charlie',
-          aliases: ['Chuck'],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const result = await adapter.getNodeByName(TEST_AGENT_ID, 'Charlie');
-        expect(result.success).toBe(true);
-        expect(unwrap(result)?.name).toBe('Charlie');
-
-        const aliasResult = await adapter.getNodeByName(TEST_AGENT_ID, 'Chuck');
-        expect(aliasResult.success).toBe(true);
-        expect(unwrap(aliasResult)?.name).toBe('Charlie');
-      });
-
-      it('updates a node', async () => {
-        const addResult = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'David',
-          aliases: [],
-          properties: { age: 25 },
-          confidence: 0.8,
-          source: 'user',
-        });
-
-        const updateResult = await adapter.updateNode(unwrap(addResult).id, {
-          name: 'Dave',
-          confidence: 0.95,
-          properties: { age: 26, city: 'NYC' },
-        });
-
-        expect(updateResult.success).toBe(true);
-        expect(unwrap(updateResult).name).toBe('Dave');
-        expect(unwrap(updateResult).confidence).toBe(0.95);
-      });
-
-      it('deletes a node', async () => {
-        const addResult = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'Eve',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const deleteResult = await adapter.deleteNode(unwrap(addResult).id);
-        expect(deleteResult.success).toBe(true);
-
-        const getResult = await adapter.getNode(unwrap(addResult).id);
-        expect(unwrap(getResult)).toBeNull();
-      });
-
-      it('queries nodes with filters', async () => {
-        await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'Frank',
-          aliases: [],
-          properties: {},
-          confidence: 0.9,
-          source: 'user',
-        });
-
-        await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'organization',
-          name: 'TechCorp',
-          aliases: [],
-          properties: {},
-          confidence: 0.8,
-          source: 'user',
-        });
-
-        const personQuery = await adapter.queryNodes({
-          agentId: TEST_AGENT_ID,
-          types: ['person'],
-        });
-
-        expect(personQuery.success).toBe(true);
-        expect(unwrap(personQuery).length).toBeGreaterThanOrEqual(1);
-        expect(unwrap(personQuery).every((n) => n.type === 'person')).toBe(true);
-      });
-
-      it('queries nodes with name pattern', async () => {
-        await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'TestPattern123',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const result = await adapter.queryNodes({
-          agentId: TEST_AGENT_ID,
-          namePattern: 'Pattern',
-        });
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).some((n) => n.name === 'TestPattern123')).toBe(true);
-      });
-
-      it('queries nodes with min confidence', async () => {
-        await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'HighConfidence',
-          aliases: [],
-          properties: {},
-          confidence: 0.95,
-          source: 'user',
-        });
-
-        await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'LowConfidence',
-          aliases: [],
-          properties: {},
-          confidence: 0.3,
-          source: 'user',
-        });
-
-        const result = await adapter.queryNodes({
-          agentId: TEST_AGENT_ID,
-          minConfidence: 0.9,
-        });
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).every((n) => n.confidence >= 0.9)).toBe(true);
-      });
-    });
-
-    describe('Edge operations', () => {
-      let node1Id: string;
-      let node2Id: string;
-
-      beforeEach(async () => {
-        const n1 = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'Node1',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-        const n2 = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'Node2',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-        node1Id = unwrap(n1).id;
-        node2Id = unwrap(n2).id;
-      });
-
-      it('adds an edge', async () => {
-        const result = await adapter.addEdge({
-          agentId: TEST_AGENT_ID,
-          sourceNodeId: node1Id,
-          targetNodeId: node2Id,
-          type: 'knows',
-          label: 'friends',
-          weight: 0.8,
-          bidirectional: true,
-          properties: { since: 2020 },
-          confidence: 0.9,
-          source: 'user',
-          metadata: {},
-        });
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).id).toBeDefined();
-        expect(unwrap(result).type).toBe('knows');
-      });
-
-      it('gets an edge by id', async () => {
-        const addResult = await adapter.addEdge({
-          agentId: TEST_AGENT_ID,
-          sourceNodeId: node1Id,
-          targetNodeId: node2Id,
-          type: 'works_at',
-          weight: 1,
-          bidirectional: false,
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const getResult = await adapter.getEdge(unwrap(addResult).id);
-
-        expect(getResult.success).toBe(true);
-        expect(unwrap(getResult)?.type).toBe('works_at');
-      });
-
-      it('gets edges between nodes', async () => {
-        await adapter.addEdge({
-          agentId: TEST_AGENT_ID,
-          sourceNodeId: node1Id,
-          targetNodeId: node2Id,
-          type: 'knows',
-          weight: 1,
-          bidirectional: false,
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const result = await adapter.getEdgesBetween(node1Id, node2Id);
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).length).toBeGreaterThanOrEqual(1);
-      });
-
-      it('updates an edge', async () => {
-        const addResult = await adapter.addEdge({
-          agentId: TEST_AGENT_ID,
-          sourceNodeId: node1Id,
-          targetNodeId: node2Id,
-          type: 'related_to',
-          weight: 0.5,
-          bidirectional: false,
-          properties: {},
-          confidence: 0.7,
-          source: 'user',
-        });
-
-        const updateResult = await adapter.updateEdge(unwrap(addResult).id, {
-          weight: 0.9,
-          confidence: 0.95,
-          label: 'updated',
-        });
-
-        expect(updateResult.success).toBe(true);
-        expect(unwrap(updateResult).weight).toBe(0.9);
-        expect(unwrap(updateResult).confidence).toBe(0.95);
-      });
-
-      it('deletes an edge', async () => {
-        const addResult = await adapter.addEdge({
-          agentId: TEST_AGENT_ID,
-          sourceNodeId: node1Id,
-          targetNodeId: node2Id,
-          type: 'part_of',
-          weight: 1,
-          bidirectional: false,
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const deleteResult = await adapter.deleteEdge(unwrap(addResult).id);
-        expect(deleteResult.success).toBe(true);
-
-        const getResult = await adapter.getEdge(unwrap(addResult).id);
-        expect(unwrap(getResult)).toBeNull();
-      });
-
-      it('queries edges with filters', async () => {
-        await adapter.addEdge({
-          agentId: TEST_AGENT_ID,
-          sourceNodeId: node1Id,
-          targetNodeId: node2Id,
-          type: 'knows',
-          weight: 0.9,
-          bidirectional: true,
-          properties: {},
-          confidence: 0.9,
-          source: 'user',
-        });
-
-        const result = await adapter.queryEdges({
-          agentId: TEST_AGENT_ID,
-          types: ['knows'],
-          minWeight: 0.8,
-        });
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).every((e) => e.type === 'knows')).toBe(true);
-        expect(unwrap(result).every((e) => e.weight >= 0.8)).toBe(true);
-      });
-    });
-
-    describe('Traversal operations', () => {
-      let nodeA: string;
-      let nodeB: string;
-      let nodeC: string;
-
-      beforeEach(async () => {
-        const a = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'A',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-        const b = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'B',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-        const c = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'C',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        nodeA = unwrap(a).id;
-        nodeB = unwrap(b).id;
-        nodeC = unwrap(c).id;
-
-        await adapter.addEdge({
-          agentId: TEST_AGENT_ID,
-          sourceNodeId: nodeA,
-          targetNodeId: nodeB,
-          type: 'knows',
-          weight: 1,
-          bidirectional: false,
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        await adapter.addEdge({
-          agentId: TEST_AGENT_ID,
-          sourceNodeId: nodeB,
-          targetNodeId: nodeC,
-          type: 'knows',
-          weight: 1,
-          bidirectional: false,
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-      });
-
-      it('gets neighbors', async () => {
-        const result = await adapter.getNeighbors(nodeB, 'both');
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).length).toBe(2);
-      });
-
-      it('gets outgoing neighbors', async () => {
-        const result = await adapter.getNeighbors(nodeA, 'outgoing');
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).length).toBe(1);
-        expect(unwrap(result)[0].node.name).toBe('B');
-      });
-
-      it('gets incoming neighbors', async () => {
-        const result = await adapter.getNeighbors(nodeB, 'incoming');
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).length).toBe(1);
-        expect(unwrap(result)[0].node.name).toBe('A');
-      });
-
-      it('finds shortest path', async () => {
-        const result = await adapter.findShortestPath(TEST_AGENT_ID, nodeA, nodeC);
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result)).not.toBeNull();
-        expect(unwrap(result)?.nodes.length).toBe(3);
-        expect(unwrap(result)?.edges.length).toBe(2);
-      });
-
-      it('returns null for no path', async () => {
-        const isolated = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'Isolated',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const result = await adapter.findShortestPath(TEST_AGENT_ID, nodeA, unwrap(isolated).id);
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result)).toBeNull();
-      });
-
-      it('traverses graph with depth limit', async () => {
-        const result = await adapter.traverse({
-          agentId: TEST_AGENT_ID,
-          startNodeId: nodeA,
-          maxDepth: 1,
-          direction: 'outgoing',
-        });
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).visitedNodes.length).toBeLessThanOrEqual(2);
-      });
-    });
-
-    describe('Evidence', () => {
-      const a: Evidence = { entryId: 'e1', quote: 'Ann leads design' };
-      const b: Evidence = { toolCallId: 'c1', quote: 'design lead' };
-      const c: Evidence = { fileRange: { path: 'team.md', start: 1, end: 2 }, quote: 'Ann' };
-      const d: Evidence = { entryId: 'e2', quote: 'Ann leads design' };
-
-      const person = (name: string, evidence?: Evidence[]) => ({
-        agentId: TEST_AGENT_ID,
-        type: 'person' as const,
-        name,
-        aliases: [],
-        properties: {},
-        confidence: 1,
-        source: 'user' as const,
-        ...(evidence ? { evidence } : {}),
-      });
-
-      it('keeps evidence through node and edge updates', async () => {
-        const ann = unwrap(await adapter.addNode(person('Ann')));
-        const bo = unwrap(await adapter.addNode(person('Bo')));
-        const edge = unwrap(
-          await adapter.addEdge({
-            agentId: TEST_AGENT_ID,
-            sourceNodeId: ann.id,
-            targetNodeId: bo.id,
-            type: 'knows',
-            weight: 1,
-            bidirectional: false,
-            properties: {},
-            confidence: 1,
-            source: 'user',
-          })
-        );
-
-        unwrap(await adapter.updateNode(ann.id, { evidence: [a] }));
-        unwrap(await adapter.updateNode(ann.id, { name: 'Anna' }));
-        expect(unwrap(await adapter.getNode(ann.id))?.evidence).toEqual([a]);
-        unwrap(await adapter.updateEdge(edge.id, { evidence: [b] }));
-        unwrap(await adapter.updateEdge(edge.id, { weight: 0.5 }));
-        expect(unwrap(await adapter.getEdge(edge.id))?.evidence).toEqual([b]);
-      });
-
-      it('merges the evidence of merged nodes once each, the target first', async () => {
-        const target = unwrap(await adapter.addNode(person('Ann', [a, b])));
-        const first = unwrap(await adapter.addNode(person('Annie', [b, c])));
-        const plain = unwrap(await adapter.addNode(person('A.')));
-        const second = unwrap(await adapter.addNode(person('Ann K.', [{ ...c }, d, a])));
-
-        const merged = unwrap(await adapter.mergeNodes(target.id, [first.id, plain.id, second.id]));
-
-        expect(merged.evidence).toEqual([a, b, c, d]);
-        expect(unwrap(await adapter.getNode(target.id))?.evidence).toEqual([a, b, c, d]);
-      });
-
-      it('leaves evidence absent when no merged node has any', async () => {
-        const target = unwrap(await adapter.addNode(person('Ann')));
-        const source = unwrap(await adapter.addNode(person('Annie')));
-
-        const merged: GraphNode = unwrap(await adapter.mergeNodes(target.id, [source.id]));
-
-        expect(merged).not.toHaveProperty('evidence');
-      });
-
-      it('gives the target the evidence of sources when it has none', async () => {
-        const target = unwrap(await adapter.addNode(person('Ann')));
-        const source = unwrap(await adapter.addNode(person('Annie', [c, c])));
-
-        const merged = unwrap(await adapter.mergeNodes(target.id, [source.id]));
-
-        expect(merged.evidence).toEqual([c]);
-      });
-    });
-
-    describe('Graph operations', () => {
-      it('merges nodes', async () => {
-        const n1 = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'MergeTarget',
-          aliases: ['MT'],
-          properties: { key1: 'val1' },
-          confidence: 1,
-          source: 'user',
-        });
-
-        const n2 = await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'person',
-          name: 'MergeSource',
-          aliases: ['MS'],
-          properties: { key2: 'val2' },
-          confidence: 1,
-          source: 'user',
-        });
-
-        const result = await adapter.mergeNodes(unwrap(n1).id, [unwrap(n2).id]);
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).aliases).toContain('MergeSource');
-        expect(unwrap(result).properties).toHaveProperty('key2');
-
-        const sourceGone = await adapter.getNode(unwrap(n2).id);
-        expect(unwrap(sourceGone)).toBeNull();
-      });
-
-      it('clears graph for agent', async () => {
-        const clearAgentId = 'clear-test-agent';
-
-        await adapter.addNode({
-          agentId: clearAgentId,
-          type: 'person',
-          name: 'ToClear',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        await adapter.clearGraph(clearAgentId);
-
-        const result = await adapter.queryNodes({ agentId: clearAgentId });
-        expect(result.success).toBe(true);
-        expect(unwrap(result).length).toBe(0);
-      });
-
-      it('gets graph stats', async () => {
-        const statsAgentId = 'stats-test-agent';
-
-        const n1 = await adapter.addNode({
-          agentId: statsAgentId,
-          type: 'person',
-          name: 'Stats1',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const n2 = await adapter.addNode({
-          agentId: statsAgentId,
-          type: 'organization',
-          name: 'Stats2',
-          aliases: [],
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        await adapter.addEdge({
-          agentId: statsAgentId,
-          sourceNodeId: unwrap(n1).id,
-          targetNodeId: unwrap(n2).id,
-          type: 'works_at',
-          weight: 1,
-          bidirectional: false,
-          properties: {},
-          confidence: 1,
-          source: 'user',
-        });
-
-        const result = await adapter.getGraphStats(statsAgentId);
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).nodeCount).toBe(2);
-        expect(unwrap(result).edgeCount).toBe(1);
-        expect(unwrap(result).nodesByType.person).toBe(1);
-        expect(unwrap(result).nodesByType.organization).toBe(1);
-      });
-    });
-
-    describe('Semantic search', () => {
-      it('searches nodes by embedding similarity', async () => {
-        const embedding = Array.from({ length: 1536 }, () => Math.random());
-
-        await adapter.addNode({
-          agentId: TEST_AGENT_ID,
-          type: 'concept',
-          name: 'EmbeddedNode',
-          aliases: [],
-          properties: {},
-          embedding,
-          confidence: 1,
-          source: 'user',
-        });
-
-        const result = await adapter.searchNodesSemantic({
-          agentId: TEST_AGENT_ID,
-          vector: embedding,
-          threshold: 0.5,
-          limit: 10,
-        });
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).length).toBeGreaterThanOrEqual(1);
-        expect(unwrap(result)[0].score).toBeGreaterThanOrEqual(0.5);
-      });
-
-      it('returns empty for no vector', async () => {
-        const result = await adapter.searchNodesSemantic({
-          agentId: TEST_AGENT_ID,
-          limit: 10,
-        });
-
-        expect(result.success).toBe(true);
-        expect(unwrap(result).length).toBe(0);
-      });
-    });
-  });
-}
-
-runAdapterTests('MemoryGraphAdapter', () => new MemoryGraphAdapter());
-
-describe('PostgresGraphAdapter', () => {
-  it('creates adapter instance', () => {
-    const adapter = new PostgresGraphAdapter({
-      connectionString: 'postgresql://localhost:5432/test',
-    });
-    expect(adapter).toBeInstanceOf(PostgresGraphAdapter);
+import type { EdgeQuery, Evidence, NodeQuery } from '@cogitator-ai/types';
+import { MemoryGraphAdapter } from '../knowledge-graph';
+import {
+  AGENT,
+  companyGraph,
+  describeTraversal,
+  graphOf,
+  newEdge,
+  newNode,
+  unwrap,
+} from './graph-fixture';
+
+describeTraversal('MemoryGraphAdapter', async () => new MemoryGraphAdapter());
+
+describe('MemoryGraphAdapter', () => {
+  let graph: Awaited<ReturnType<typeof companyGraph>>;
+  let adapter: MemoryGraphAdapter;
+  let ids: Record<string, string>;
+
+  beforeEach(async () => {
+    adapter = new MemoryGraphAdapter();
+    graph = await companyGraph(adapter);
+    ids = graph.ids;
   });
 
-  it('returns error when not connected', async () => {
-    const adapter = new PostgresGraphAdapter({
-      connectionString: 'postgresql://localhost:5432/test',
-    });
+  const missing = (what: string) => ({ success: false, error: `${what} missing not found` });
 
-    const result = await adapter.addNode({
-      agentId: 'test',
-      type: 'person',
-      name: 'Test',
-      aliases: [],
-      properties: {},
-      confidence: 1,
-      source: 'user',
+  it('finds a node by id, name or alias and counts the reads', async () => {
+    expect(unwrap(await adapter.getNode(ids.Alice))).toMatchObject({
+      name: 'Alice',
+      accessCount: 1,
     });
-
-    expect(result.success).toBe(false);
-    expect(failureOf(result)).toBe('Not connected');
-  });
-});
-
-describe('Neo4jGraphAdapter', () => {
-  it('creates adapter instance', () => {
-    const adapter = new Neo4jGraphAdapter({
-      uri: 'bolt://localhost:7687',
-      username: 'neo4j',
-      password: 'password',
-    });
-    expect(adapter).toBeInstanceOf(Neo4jGraphAdapter);
+    for (const name of ['Alice', 'Ali']) {
+      expect(unwrap(await adapter.getNodeByName(AGENT, name))?.id).toBe(ids.Alice);
+    }
+    expect(unwrap(await adapter.getNode(ids.Alice))?.accessCount).toBe(4);
+    expect(unwrap(await adapter.getNode('missing'))).toBeNull();
+    expect(unwrap(await adapter.getNodeByName(AGENT, 'Nobody'))).toBeNull();
+    expect(unwrap(await adapter.getNodeByName('other', 'Alice'))).toBeNull();
   });
 
-  it('returns error when not connected', async () => {
-    const adapter = new Neo4jGraphAdapter({
-      uri: 'bolt://localhost:7687',
-      username: 'neo4j',
-      password: 'password',
+  it('updates only the fields it is given', async () => {
+    unwrap(await adapter.updateNode(ids.Alice, { name: 'Alicia' }));
+    expect(unwrap(await adapter.getNode(ids.Alice))).toMatchObject({
+      name: 'Alicia',
+      aliases: ['Ali'],
+    });
+    expect(await adapter.updateNode('missing', { name: 'x' })).toEqual(missing('Node'));
+
+    const edge = await graph.edge('Bob', 'Acme', { label: 'visitor', weight: 1 });
+    unwrap(await adapter.updateEdge(edge.id, { weight: 5 }));
+    expect(unwrap(await adapter.getEdge(edge.id))).toMatchObject({ weight: 5, label: 'visitor' });
+    expect(await adapter.updateEdge('missing', { weight: 1 })).toEqual(missing('Edge'));
+  });
+
+  it('refuses an edge to a node that is not there', async () => {
+    expect(await adapter.addEdge(newEdge('missing', ids.Bob))).toEqual(missing('Source node'));
+    expect(await adapter.addEdge(newEdge(ids.Bob, 'missing'))).toEqual(missing('Target node'));
+  });
+
+  it('deletes an edge, and a node together with its edges', async () => {
+    const between = async () => unwrap(await adapter.getEdgesBetween(ids.Alice, ids.Bob));
+    const [edge] = await between();
+    unwrap(await adapter.deleteEdge(edge.id));
+    expect(await between()).toEqual([]);
+    expect(unwrap(await adapter.getEdge(edge.id))).toBeNull();
+    expect(await adapter.deleteEdge('missing')).toEqual(missing('Edge'));
+
+    unwrap(await adapter.deleteNode(ids.Acme));
+    expect(unwrap(await adapter.getNode(ids.Acme))).toBeNull();
+    expect(unwrap(await adapter.queryEdges({ agentId: AGENT }))).toHaveLength(1);
+    expect(unwrap(await adapter.queryNodes({ agentId: AGENT }))).toHaveLength(4);
+    expect(await adapter.deleteNode('missing')).toEqual(missing('Node'));
+  });
+
+  it.each<[Partial<NodeQuery>, string[]]>([
+    [{}, ['Alice', 'Bob', 'Acme', 'Paris', 'France']],
+    [{ types: ['location', 'organization'] }, ['Acme', 'Paris', 'France']],
+    [{ minConfidence: 0.7 }, ['Alice', 'Bob', 'Paris', 'France']],
+    [{ minConfidence: 0.6 }, ['Alice', 'Bob', 'Acme', 'Paris', 'France']],
+    [{ namePattern: '^a' }, ['Alice', 'Acme']],
+    [{ namePattern: '^ali$' }, ['Alice']],
+    [{ namePattern: '(' }, []],
+    [{ namePattern: `Alice|${'x'.repeat(200)}` }, []],
+    [{ limit: 2 }, ['Alice', 'Bob']],
+    [{ agentId: 'other' }, []],
+  ])('finds the nodes of %j', async (query, found) => {
+    const nodes = unwrap(await adapter.queryNodes({ agentId: AGENT, ...query }));
+    expect(nodes.map(({ name }) => name)).toEqual(found);
+  });
+
+  it.each<[(ids: Record<string, string>) => Partial<EdgeQuery>, string[]]>([
+    [() => ({}), ['works_at', 'located_in', 'located_in', 'knows']],
+    [({ Alice }) => ({ sourceNodeId: Alice }), ['works_at', 'knows']],
+    [({ Paris }) => ({ targetNodeId: Paris }), ['located_in']],
+    [() => ({ types: ['knows', 'works_at'] }), ['works_at', 'knows']],
+    [() => ({ minWeight: 2 }), ['located_in', 'located_in']],
+    [() => ({ minConfidence: 0.9 }), ['works_at', 'located_in', 'knows']],
+    [() => ({ bidirectionalOnly: true }), ['knows']],
+    [() => ({ limit: 1 }), ['works_at']],
+    [() => ({ agentId: 'other' }), []],
+  ])('finds the edges of a query (%#)', async (query, found) => {
+    const edges = unwrap(await adapter.queryEdges({ agentId: AGENT, ...query(ids) }));
+    expect(edges.map(({ type }) => type)).toEqual(found);
+  });
+
+  it('ranks nodes by similarity and hands out embeddings only when asked', async () => {
+    const space = graphOf(new MemoryGraphAdapter());
+    await space.node('far', { embedding: [0, 1] });
+    await space.node('near', { embedding: [2, 0.2], type: 'concept' });
+    await space.node('same', { embedding: [3, 0] });
+    await space.node('flat', { embedding: [1] });
+    await space.node('bare');
+    await space.node('foreign', { embedding: [1, 0], agentId: 'other' });
+    const search = async (over: object) =>
+      unwrap(
+        await space.adapter.searchNodesSemantic({ agentId: AGENT, vector: [1, 0], ...over })
+      ).map(({ name }) => name);
+
+    expect(await search({})).toEqual(['same', 'near', 'far']);
+    expect(await search({ threshold: 0.5 })).toEqual(['same', 'near']);
+    expect(await search({ threshold: 1 })).toEqual(['same']);
+    expect(await search({ limit: 1 })).toEqual(['same']);
+    expect(await search({ entityTypes: ['concept'] })).toEqual(['near']);
+    expect(await search({ vector: undefined })).toEqual([]);
+
+    const embedding = async (includeEmbedding?: boolean) =>
+      unwrap(await space.adapter.queryNodes({ agentId: AGENT, includeEmbedding, limit: 1 }))[0]
+        .embedding;
+    expect(await embedding()).toBeUndefined();
+    expect(await embedding(true)).toEqual([0, 1]);
+  });
+
+  it('merges nodes: names, properties and edges move to the target', async () => {
+    await graph.node('ACME Inc', { aliases: ['Acme Corp'], properties: { size: 9 } });
+    await graph.node('Foreign', { agentId: 'other' });
+    await graph.edge('ACME Inc', 'France', { type: 'located_in', weight: 4 });
+    await graph.edge('Bob', 'ACME Inc', { type: 'works_at', weight: 5 });
+    await graph.edge('ACME Inc', 'Acme', { type: 'related_to' });
+    await graph.edge('Acme', 'ACME Inc', { type: 'related_to' });
+
+    const merged = unwrap(
+      await adapter.mergeNodes(ids.Acme, [ids.Acme, ids['ACME Inc'], ids.Foreign, 'missing'])
+    );
+
+    expect(merged).toMatchObject({
+      id: ids.Acme,
+      aliases: ['ACME Inc', 'Acme Corp'],
+      properties: { size: 9 },
+    });
+    expect(unwrap(await adapter.getNode(ids['ACME Inc']))).toBeNull();
+    expect(unwrap(await adapter.getNode(ids.Foreign))).not.toBeNull();
+    const around = unwrap(await adapter.getNeighbors(ids.Acme));
+    expect(around.map(({ node, edge }) => [node.name, edge.type, edge.weight])).toEqual([
+      ['Paris', 'located_in', 2],
+      ['France', 'located_in', 4],
+      ['Alice', 'works_at', 1],
+      ['Bob', 'works_at', 5],
+    ]);
+    expect(await adapter.mergeNodes('missing', [ids.Bob])).toEqual(missing('Target node'));
+    expect(unwrap(await adapter.getNode(ids.Bob))).not.toBeNull();
+  });
+
+  it('clears and counts the graph of one agent', async () => {
+    await graph.node('Spy', { agentId: 'other' });
+    expect(unwrap(await adapter.getGraphStats(AGENT))).toMatchObject({
+      nodeCount: 5,
+      edgeCount: 4,
+      nodesByType: { person: 2, organization: 1, location: 2, event: 0 },
+      edgesByType: { located_in: 2, works_at: 1, knows: 1, causes: 0 },
+      averageEdgesPerNode: 0.8,
+    });
+    unwrap(await adapter.clearGraph(AGENT));
+    expect(unwrap(await adapter.getGraphStats(AGENT))).toMatchObject({
+      nodeCount: 0,
+      edgeCount: 0,
+      averageEdgesPerNode: 0,
+    });
+    expect(unwrap(await adapter.getGraphStats('other')).nodeCount).toBe(1);
+    unwrap(await adapter.clearGraph('nobody'));
+  });
+
+  describe('evidence', () => {
+    const a: Evidence = { entryId: 'e1', quote: 'Ann leads design' };
+    const b: Evidence = { toolCallId: 'c1', quote: 'design lead' };
+    const c: Evidence = { fileRange: { path: 'team.md', start: 1, end: 2 }, quote: 'Ann' };
+    const near: Evidence[] = [
+      { entryId: 'e2', quote: a.quote },
+      { toolCallId: 'c2', quote: b.quote },
+      { fileRange: { path: 'team.md', start: 1, end: 3 }, quote: 'Ann' },
+      { fileRange: { path: 'team.md', start: 0, end: 2 }, quote: 'Ann' },
+      { fileRange: { path: 'staff.md', start: 1, end: 2 }, quote: 'Ann' },
+      { entryId: 'e1', quote: 'Ann' },
+    ];
+
+    const add = async (evidence?: Evidence[]) =>
+      unwrap(await adapter.addNode(newNode('Ann', evidence ? { evidence } : {}))).id;
+
+    it('survives an update that does not carry it', async () => {
+      const ann = await add([a]);
+      unwrap(await adapter.updateNode(ann, { name: 'Anna' }));
+      expect(unwrap(await adapter.getNode(ann))?.evidence).toEqual([a]);
     });
 
-    const result = await adapter.addNode({
-      agentId: 'test',
-      type: 'person',
-      name: 'Test',
-      aliases: [],
-      properties: {},
-      confidence: 1,
-      source: 'user',
+    it('is merged once each, the target first', async () => {
+      const target = await add([a, b]);
+      const sources = [await add([b, c]), await add(), await add([{ ...c }, ...near, a])];
+      const merged = unwrap(await adapter.mergeNodes(target, sources));
+      expect(merged.evidence).toEqual([a, b, c, ...near]);
+      expect(unwrap(await adapter.getNode(target))?.evidence).toEqual([a, b, c, ...near]);
     });
 
-    expect(result.success).toBe(false);
-    expect(failureOf(result)).toBe('Not connected');
+    it('stays absent when nobody has any, and comes from the sources when only they do', async () => {
+      const bare = await add();
+      expect(unwrap(await adapter.mergeNodes(bare, [await add()]))).not.toHaveProperty('evidence');
+      expect(unwrap(await adapter.mergeNodes(bare, [await add([c, c])])).evidence).toEqual([c]);
+      const own = await add([a, a]);
+      expect(unwrap(await adapter.mergeNodes(own, [await add()])).evidence).toEqual([a, a]);
+    });
   });
 });

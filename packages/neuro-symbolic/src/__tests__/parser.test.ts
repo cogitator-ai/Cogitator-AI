@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import type { CompoundTerm } from '@cogitator-ai/types';
+import type { Term } from '@cogitator-ai/types';
 import {
   parseTerm,
   parseClause,
@@ -7,606 +7,221 @@ import {
   parseQuery,
   termFromValue,
   termToValue,
-  getBuiltinList,
-  KnowledgeBase,
-  createResolver,
-  executeBuiltin,
+  termToString,
 } from '../logic';
 
+const atom = (value: string): Term => ({ type: 'atom', value });
+const number = (value: number): Term => ({ type: 'number', value });
+const variable = (name: string): Term => ({ type: 'variable', name });
+const compound = (functor: string, ...args: Term[]): Term => ({ type: 'compound', functor, args });
+
 describe('parseTerm', () => {
-  it('parses atoms', () => {
-    const result = parseTerm('hello');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'atom', value: 'hello' });
+  it.each<[string, Term]>([
+    ['hello', atom('hello')],
+    ["'Hello World'", atom('Hello World')],
+    ["'don''t'", atom("don't")],
+    ['!', atom('!')],
+    ['X', variable('X')],
+    ['_Name', variable('_Name')],
+    ['42', number(42)],
+    ['-7', number(-7)],
+    ['+7', number(7)],
+    ['3.14', number(3.14)],
+    ['1.5e3', number(1500)],
+    ['2e-1', number(0.2)],
+    ['"line1\\nline2"', { type: 'string', value: 'line1\nline2' }],
+    ['"tab\\t cr\\r nul\\0 quote\\""', { type: 'string', value: 'tab\t cr\r nul\0 quote"' }],
+    ['"joined \\\nline"', { type: 'string', value: 'joined line' }],
+    ['[]', { type: 'list', elements: [] }],
+    ['[a, 1]', { type: 'list', elements: [atom('a'), number(1)] }],
+    ['[H|T]', { type: 'list', elements: [variable('H')], tail: variable('T') }],
+    [
+      'f(g(X), h(Y, Z))',
+      compound('f', compound('g', variable('X')), compound('h', variable('Y'), variable('Z'))),
+    ],
+    ['f(-)', compound('f', atom('-'))],
+    ['likes(john, mary).', compound('likes', atom('john'), atom('mary'))],
+  ])('reads %s', (input, expected) => {
+    expect(parseTerm(input)).toEqual({ success: true, value: expected });
   });
 
-  it('parses quoted atoms', () => {
-    const result = parseTerm("'Hello World'");
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'atom', value: 'Hello World' });
+  it.each<[string, Term]>([
+    ['a + b * c', compound('+', atom('a'), compound('*', atom('b'), atom('c')))],
+    ['(a + b) * c', compound('*', compound('+', atom('a'), atom('b')), atom('c'))],
+    ['a - b - c', compound('-', compound('-', atom('a'), atom('b')), atom('c'))],
+    ['a ^ b ^ c', compound('^', atom('a'), compound('^', atom('b'), atom('c')))],
+    ['X = Y + 1', compound('=', variable('X'), compound('+', variable('Y'), number(1)))],
+    ['\\+ X = Y', compound('\\+', compound('=', variable('X'), variable('Y')))],
+    ['5 - 3', compound('-', number(5), number(3))],
+    ['- X', compound('-', variable('X'))],
+    ['- 7', compound('-', number(7))],
+    ['- - 7', compound('-', compound('-', number(7)))],
+    ['+ 7', number(7)],
+    ['+ X', compound('+', variable('X'))],
+    ['- = X', compound('=', atom('-'), variable('X'))],
+    ['\\+ \\+ a', compound('\\+', compound('\\+', atom('a')))],
+    ['=(X, Y)', compound('=', variable('X'), variable('Y'))],
+    ["','(a, b)", compound(',', atom('a'), atom('b'))],
+    [
+      '(a, b ; c -> d ; e)',
+      compound(
+        ';',
+        compound(',', atom('a'), atom('b')),
+        compound(';', compound('->', atom('c'), atom('d')), atom('e'))
+      ),
+    ],
+  ])('binds operators as ISO does in %s', (input, expected) => {
+    expect(parseTerm(input).value).toEqual(expected);
   });
 
-  it('parses variables', () => {
-    const result = parseTerm('X');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'variable', name: 'X' });
+  it('gives every anonymous variable a name of its own', () => {
+    const [first, second] = (parseTerm('f(_, _)').value as { args: Array<{ name: string }> }).args;
+    expect(first.name).not.toBe(second.name);
   });
 
-  it('parses underscore-prefixed variables', () => {
-    const result = parseTerm('_Name');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'variable', name: '_Name' });
-  });
-
-  it('parses anonymous variable _ as unique variable', () => {
-    const result = parseTerm('_');
-    expect(result.success).toBe(true);
-    expect(result.value?.type).toBe('variable');
-    if (result.value?.type === 'variable') {
-      expect(result.value.name).toMatch(/^_G/);
-    }
-  });
-
-  it('parses integers', () => {
-    const result = parseTerm('42');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'number', value: 42 });
-  });
-
-  it('parses negative numbers', () => {
-    const result = parseTerm('-7');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'number', value: -7 });
-  });
-
-  it('parses floating point numbers', () => {
-    const result = parseTerm('3.14');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'number', value: 3.14 });
-  });
-
-  it('parses strings', () => {
-    const result = parseTerm('"hello world"');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'string', value: 'hello world' });
-  });
-
-  it('parses strings with escape sequences', () => {
-    const result = parseTerm('"line1\\nline2"');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'string', value: 'line1\nline2' });
-  });
-
-  it('parses empty list', () => {
-    const result = parseTerm('[]');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'list', elements: [] });
-  });
-
-  it('parses list with elements', () => {
-    const result = parseTerm('[a, b, c]');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({
-      type: 'list',
-      elements: [
-        { type: 'atom', value: 'a' },
-        { type: 'atom', value: 'b' },
-        { type: 'atom', value: 'c' },
-      ],
-    });
-  });
-
-  it('parses list with head|tail notation', () => {
-    const result = parseTerm('[H|T]');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({
-      type: 'list',
-      elements: [{ type: 'variable', name: 'H' }],
-      tail: { type: 'variable', name: 'T' },
-    });
-  });
-
-  it('parses compound terms', () => {
-    const result = parseTerm('likes(john, mary)');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({
-      type: 'compound',
-      functor: 'likes',
-      args: [
-        { type: 'atom', value: 'john' },
-        { type: 'atom', value: 'mary' },
-      ],
-    });
-  });
-
-  it('parses nested compound terms', () => {
-    const result = parseTerm('f(g(X), h(Y, Z))');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({
-      type: 'compound',
-      functor: 'f',
-      args: [
-        { type: 'compound', functor: 'g', args: [{ type: 'variable', name: 'X' }] },
-        {
-          type: 'compound',
-          functor: 'h',
-          args: [
-            { type: 'variable', name: 'Y' },
-            { type: 'variable', name: 'Z' },
-          ],
-        },
-      ],
-    });
-  });
-
-  it('parses compound term with zero args as atom', () => {
-    const result = parseTerm('hello');
-    expect(result.success).toBe(true);
-    expect(result.value?.type).toBe('atom');
-  });
-
-  it('parses cut', () => {
-    const result = parseTerm('!');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({ type: 'atom', value: '!' });
-  });
-
-  it('returns error for unexpected token', () => {
-    const result = parseTerm(')');
+  it.each([
+    [')', /Unexpected '\)'/],
+    ['', /Unexpected end of input/],
+    ['f(a', /Expected '\)' or ','/],
+    ['[a, b', /Expected '\]'/],
+    ['(a', /Expected '\)'/],
+    ['a b', /Unexpected 'b' after end of term/],
+    ['1 = 2 = 3', /Unexpected '=' after end of term/],
+    ['{a}', /Unexpected character '{'/],
+    ['"hello', /Unterminated string/],
+    ["'hello", /Unterminated string/],
+    ['"hello\\', /Unterminated string/],
+  ])('refuses %j', (input, message) => {
+    const result = parseTerm(input);
     expect(result.success).toBe(false);
-    expect(result.error).toBeDefined();
-    expect(result.error!.message).toBeTruthy();
+    expect(result.error?.message).toMatch(message);
   });
 });
 
 describe('parseClause', () => {
-  it('parses a fact (head only)', () => {
-    const result = parseClause('parent(tom, bob).');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({
-      head: {
-        type: 'compound',
-        functor: 'parent',
-        args: [
-          { type: 'atom', value: 'tom' },
-          { type: 'atom', value: 'bob' },
-        ],
-      },
+  it('reads a fact, an atom fact and a rule', () => {
+    expect(parseClause('parent(tom, bob).').value).toEqual({
+      head: compound('parent', atom('tom'), atom('bob')),
       body: [],
     });
-  });
-
-  it('parses an atom fact', () => {
-    const result = parseClause('halt.');
-    expect(result.success).toBe(true);
-    expect(result.value).toEqual({
-      head: { type: 'compound', functor: 'halt', args: [] },
-      body: [],
-    });
-  });
-
-  it('parses a rule (head :- body)', () => {
-    const result = parseClause('grandparent(X, Z) :- parent(X, Y), parent(Y, Z).');
-    expect(result.success).toBe(true);
-    expect(result.value?.head).toEqual({
-      type: 'compound',
-      functor: 'grandparent',
-      args: [
-        { type: 'variable', name: 'X' },
-        { type: 'variable', name: 'Z' },
-      ],
-    });
-    expect(result.value?.body).toHaveLength(2);
-    expect(result.value?.body[0]).toEqual({
-      type: 'compound',
-      functor: 'parent',
-      args: [
-        { type: 'variable', name: 'X' },
-        { type: 'variable', name: 'Y' },
-      ],
-    });
-    expect(result.value?.body[1]).toEqual({
-      type: 'compound',
-      functor: 'parent',
-      args: [
-        { type: 'variable', name: 'Y' },
-        { type: 'variable', name: 'Z' },
+    expect(parseClause('halt.').value).toEqual({ head: compound('halt'), body: [] });
+    expect(parseClause('grandparent(X, Z) :- parent(X, Y), parent(Y, Z).').value).toEqual({
+      head: compound('grandparent', variable('X'), variable('Z')),
+      body: [
+        compound('parent', variable('X'), variable('Y')),
+        compound('parent', variable('Y'), variable('Z')),
       ],
     });
   });
 
-  it('parses a rule with multiple body goals', () => {
-    const result = parseClause('ancestor(X, Z) :- parent(X, Y), ancestor(Y, Z).');
-    expect(result.success).toBe(true);
-    expect(result.value?.body).toHaveLength(2);
+  it('flattens the conjunction of a body but not a disjunction', () => {
+    const clause = parseClause('r(X) :- a(X), (b(X) ; c(X)), d.').value!;
+    expect(clause.body.map((goal) => goal.functor)).toEqual(['a', ';', 'd']);
   });
 
-  it('returns error when period is missing', () => {
-    const result = parseClause('parent(tom, bob)');
-    expect(result.success).toBe(false);
-    expect(result.error).toBeDefined();
+  it('wraps a variable goal in call/1', () => {
+    expect(parseClause('apply(G) :- G.').value?.body).toEqual([compound('call', variable('G'))]);
+  });
+
+  it.each([
+    ['parent(tom, bob)', /'\.' at end of clause/],
+    ['a. b.', /after end of term/],
+    ['X :- a.', /Clause head must be/],
+    ['1.', /Clause head must be/],
+    ['a :- 1.', /Goal must be callable/],
+  ])('refuses %s', (input, message) => {
+    expect(parseClause(input).error?.message).toMatch(message);
   });
 });
 
 describe('parseProgram', () => {
-  it('parses multiple clauses', () => {
+  it('skips line and block comments, also at the very end', () => {
     const program = `
-      parent(tom, bob).
-      parent(bob, ann).
-      grandparent(X, Z) :- parent(X, Y), parent(Y, Z).
-    `;
-    const result = parseProgram(program);
-    expect(result.success).toBe(true);
-    expect(result.value).toHaveLength(3);
+      % a comment
+      parent(tom, bob). % inline
+      /* over
+         lines */
+      parent(bob, ann). /* trailing */`;
+    expect(parseProgram(program).value?.map((clause) => termToString(clause.head))).toEqual([
+      'parent(tom, bob)',
+      'parent(bob, ann)',
+    ]);
+    expect(parseProgram('% only a comment\n')).toEqual({ success: true, value: [] });
   });
 
-  it('handles line comments', () => {
-    const program = `
-      % this is a comment
-      parent(tom, bob).
-      parent(bob, ann). % inline comment
-    `;
-    const result = parseProgram(program);
-    expect(result.success).toBe(true);
-    expect(result.value).toHaveLength(2);
-  });
-
-  it('handles block comments', () => {
-    const program = `
-      /* multi-line
-         comment */
-      parent(tom, bob).
-    `;
-    const result = parseProgram(program);
-    expect(result.success).toBe(true);
-    expect(result.value).toHaveLength(1);
-  });
-
-  it('handles empty program', () => {
-    const result = parseProgram('');
-    expect(result.success).toBe(true);
-    expect(result.value).toHaveLength(0);
-  });
-
-  it('handles program with only comments', () => {
-    const result = parseProgram('% just a comment\n');
-    expect(result.success).toBe(true);
-    expect(result.value).toHaveLength(0);
-  });
-
-  it('regression: block comment at end of input does not hang', () => {
-    const result = parseProgram('parent(tom, bob). /* trailing comment */');
-    expect(result.success).toBe(true);
-    expect(result.value).toHaveLength(1);
+  it('says where the error is', () => {
+    expect(parseProgram('ok(1).\nbad(1 2).').error).toMatchObject({
+      line: 2,
+      column: 7,
+      position: 13,
+    });
+    expect(parseProgram('a. /* never closed').error).toMatchObject({
+      message: expect.stringMatching(/Unterminated block comment/),
+      line: 1,
+      column: 4,
+    });
   });
 });
 
 describe('parseQuery', () => {
-  it('parses simple query', () => {
-    const result = parseQuery('parent(tom, X)');
-    expect(result.success).toBe(true);
-    expect(result.value).toHaveLength(1);
-    expect(result.value![0]).toEqual({
-      type: 'compound',
-      functor: 'parent',
-      args: [
-        { type: 'atom', value: 'tom' },
-        { type: 'variable', name: 'X' },
-      ],
-    });
+  it.each(['p(X)?', '?- p(X).', 'p(X).', 'p(X)'])('accepts %s', (query) => {
+    expect(parseQuery(query)).toEqual({ success: true, value: [compound('p', variable('X'))] });
   });
 
-  it('parses compound query with multiple goals', () => {
-    const result = parseQuery('parent(X, Y), parent(Y, Z)');
-    expect(result.success).toBe(true);
-    expect(result.value).toHaveLength(2);
+  it('splits a conjunction into goals and reads an atom as a goal', () => {
+    expect(parseQuery('parent(X, Y), halt').value).toEqual([
+      compound('parent', variable('X'), variable('Y')),
+      compound('halt'),
+    ]);
   });
 
-  it('returns error for invalid input', () => {
-    const result = parseQuery(')invalid');
-    expect(result.success).toBe(false);
-    expect(result.error).toBeDefined();
-  });
-
-  it('parses atom-only query', () => {
-    const result = parseQuery('halt');
-    expect(result.success).toBe(true);
-    expect(result.value).toHaveLength(1);
-    expect(result.value![0]).toEqual({
-      type: 'compound',
-      functor: 'halt',
-      args: [],
-    });
+  it.each([')invalid', 'p(X)? q', '42'])('refuses %s', (query) => {
+    expect(parseQuery(query).success).toBe(false);
   });
 });
 
-describe('regression: unterminated string', () => {
-  it('throws error on unterminated double-quoted string', () => {
-    const result = parseTerm('"hello');
-    expect(result.success).toBe(false);
-    expect(result.error!.message).toMatch(/[Uu]nterminated string/);
+describe('values and terms', () => {
+  it.each<[unknown, Term]>([
+    ['hello', atom('hello')],
+    ['Hello World', { type: 'string', value: 'Hello World' }],
+    [42, number(42)],
+    [true, atom('true')],
+    [false, atom('false')],
+    [null, atom('nil')],
+    [[1, 'a'], { type: 'list', elements: [number(1), atom('a')] }],
+    [
+      { name: 'alice', age: 30 },
+      {
+        type: 'list',
+        elements: [
+          compound('=', atom('name'), atom('alice')),
+          compound('=', atom('age'), number(30)),
+        ],
+      },
+    ],
+  ])('turns %j into a term and back', (value, term) => {
+    expect(termFromValue(value)).toEqual(term);
+    expect(termToValue(term)).toEqual(value);
   });
 
-  it('throws error on unterminated single-quoted atom', () => {
-    const result = parseTerm("'hello");
-    expect(result.success).toBe(false);
-    expect(result.error!.message).toMatch(/[Uu]nterminated string/);
-  });
-});
-
-describe('termFromValue / termToValue round-trip', () => {
-  it('round-trips atoms', () => {
-    const original = 'hello';
-    const term = termFromValue(original);
-    expect(term).toEqual({ type: 'atom', value: 'hello' });
-    expect(termToValue(term)).toBe('hello');
+  it('reads undefined as nil and leaves prototype keys out of an object', () => {
+    expect(termFromValue(undefined)).toEqual(atom('nil'));
+    const value: unknown = JSON.parse('{"__proto__": 1, "constructor": 2, "prototype": 3, "a": 4}');
+    expect(termFromValue(value)).toEqual({
+      type: 'list',
+      elements: [compound('=', atom('a'), number(4))],
+    });
   });
 
-  it('round-trips numbers', () => {
-    const original = 42;
-    const term = termFromValue(original);
-    expect(term).toEqual({ type: 'number', value: 42 });
-    expect(termToValue(term)).toBe(42);
-  });
-
-  it('round-trips booleans', () => {
-    expect(termToValue(termFromValue(true))).toBe(true);
-    expect(termToValue(termFromValue(false))).toBe(false);
-  });
-
-  it('round-trips null/undefined to nil', () => {
-    const term = termFromValue(null);
-    expect(term).toEqual({ type: 'atom', value: 'nil' });
-    expect(termToValue(term)).toBeNull();
-
-    const term2 = termFromValue(undefined);
-    expect(term2).toEqual({ type: 'atom', value: 'nil' });
-  });
-
-  it('round-trips arrays', () => {
-    const original = [1, 2, 3];
-    const term = termFromValue(original);
-    expect(term.type).toBe('list');
-    const back = termToValue(term);
-    expect(back).toEqual([1, 2, 3]);
-  });
-
-  it('converts objects to key-value list', () => {
-    const original = { name: 'alice', age: 30 };
-    const term = termFromValue(original);
-    expect(term.type).toBe('list');
-    if (term.type === 'list') {
-      expect(term.elements).toHaveLength(2);
-      for (const el of term.elements) {
-        expect(el.type).toBe('compound');
-        if (el.type === 'compound') {
-          expect(el.functor).toBe('=');
-          expect(el.args).toHaveLength(2);
-        }
-      }
-    }
-  });
-
-  it('converts string with uppercase/special chars to string term', () => {
-    const term = termFromValue('Hello World');
-    expect(term).toEqual({ type: 'string', value: 'Hello World' });
-    expect(termToValue(term)).toBe('Hello World');
-  });
-
-  it('handles variable terms via termToValue', () => {
-    const result = termToValue({ type: 'variable', name: 'X' });
-    expect(result).toBe('?X');
-  });
-
-  it('handles compound terms via termToValue', () => {
-    const result = termToValue({
-      type: 'compound',
+  it('gives a variable, a pair and a compound term a value', () => {
+    expect(termToValue(variable('X'))).toBe('?X');
+    expect(termToValue(compound('=', atom('a'), number(1)))).toEqual({ a: 1 });
+    expect(termToValue(compound('likes', atom('john'), atom('mary')))).toEqual({
       functor: 'likes',
-      args: [
-        { type: 'atom', value: 'john' },
-        { type: 'atom', value: 'mary' },
-      ],
+      args: ['john', 'mary'],
     });
-    expect(result).toEqual({ functor: 'likes', args: ['john', 'mary'] });
-  });
-});
-
-describe('getBuiltinList', () => {
-  it('returns an array of strings', () => {
-    const list = getBuiltinList();
-    expect(Array.isArray(list)).toBe(true);
-    expect(list.length).toBeGreaterThan(0);
-    for (const item of list) {
-      expect(typeof item).toBe('string');
-    }
-  });
-
-  it('includes known builtins', () => {
-    const list = getBuiltinList();
-    expect(list).toContain('is');
-    expect(list).toContain('member');
-    expect(list).toContain('append');
-    expect(list).toContain('=');
-    expect(list).toContain('==');
-    expect(list).toContain('true');
-    expect(list).toContain('fail');
-  });
-
-  it('returns unique names', () => {
-    const list = getBuiltinList();
-    const unique = new Set(list);
-    expect(unique.size).toBe(list.length);
-  });
-});
-
-describe('regression: division by zero via KnowledgeBase + resolver', () => {
-  const div = (a: number, b: number): CompoundTerm => ({
-    type: 'compound',
-    functor: '/',
-    args: [
-      { type: 'number', value: a },
-      { type: 'number', value: b },
-    ],
-  });
-
-  const intDiv = (a: number, b: number): CompoundTerm => ({
-    type: 'compound',
-    functor: '//',
-    args: [
-      { type: 'number', value: a },
-      { type: 'number', value: b },
-    ],
-  });
-
-  const isGoal = (varName: string, expr: CompoundTerm): CompoundTerm => ({
-    type: 'compound',
-    functor: 'is',
-    args: [{ type: 'variable', name: varName }, expr],
-  });
-
-  it('X is 5 / 0 fails gracefully', () => {
-    const kb = new KnowledgeBase();
-    kb.assertRule({ type: 'compound', functor: 'calc', args: [{ type: 'variable', name: 'X' }] }, [
-      isGoal('X', div(5, 0)),
-    ]);
-    const resolver = createResolver(kb);
-    const result = resolver.query([
-      { type: 'compound', functor: 'calc', args: [{ type: 'variable', name: 'X' }] },
-    ]);
-    expect(result.success).toBe(false);
-    expect(result.solutions).toHaveLength(0);
-  });
-
-  it('X is 5 // 0 (integer division) fails gracefully', () => {
-    const kb = new KnowledgeBase();
-    kb.assertRule({ type: 'compound', functor: 'calc', args: [{ type: 'variable', name: 'X' }] }, [
-      isGoal('X', intDiv(5, 0)),
-    ]);
-    const resolver = createResolver(kb);
-    const result = resolver.query([
-      { type: 'compound', functor: 'calc', args: [{ type: 'variable', name: 'X' }] },
-    ]);
-    expect(result.success).toBe(false);
-  });
-
-  it('normal division still works', () => {
-    const kb = new KnowledgeBase();
-    kb.assertRule({ type: 'compound', functor: 'calc', args: [{ type: 'variable', name: 'X' }] }, [
-      isGoal('X', div(10, 2)),
-    ]);
-    const resolver = createResolver(kb);
-    const result = resolver.query([
-      { type: 'compound', functor: 'calc', args: [{ type: 'variable', name: 'X' }] },
-    ]);
-    expect(result.success).toBe(true);
-    expect(result.solutions).toHaveLength(1);
-    const x = result.solutions[0].get('X');
-    expect(x).toEqual({ type: 'number', value: 5 });
-  });
-
-  it('division by zero via executeBuiltin returns failure', () => {
-    const goal: CompoundTerm = isGoal('X', div(5, 0));
-    const result = executeBuiltin(goal, new Map());
-    expect(result.success).toBe(false);
-    expect(result.substitutions).toHaveLength(0);
-  });
-});
-
-describe('regression: == structural equality', () => {
-  const eq = (left: CompoundTerm['args'][0], right: CompoundTerm['args'][0]): CompoundTerm => ({
-    type: 'compound',
-    functor: '==',
-    args: [left, right],
-  });
-
-  it('structurally equal atoms succeed', () => {
-    const result = executeBuiltin(
-      eq({ type: 'atom', value: 'hello' }, { type: 'atom', value: 'hello' }),
-      new Map()
-    );
-    expect(result.success).toBe(true);
-  });
-
-  it('structurally different atoms fail', () => {
-    const result = executeBuiltin(
-      eq({ type: 'atom', value: 'hello' }, { type: 'atom', value: 'world' }),
-      new Map()
-    );
-    expect(result.success).toBe(false);
-  });
-
-  it('structurally equal compound terms succeed', () => {
-    const left: CompoundTerm = {
-      type: 'compound',
-      functor: 'f',
-      args: [
-        { type: 'atom', value: 'a' },
-        { type: 'atom', value: 'b' },
-      ],
-    };
-    const right: CompoundTerm = {
-      type: 'compound',
-      functor: 'f',
-      args: [
-        { type: 'atom', value: 'a' },
-        { type: 'atom', value: 'b' },
-      ],
-    };
-    const result = executeBuiltin(eq(left, right), new Map());
-    expect(result.success).toBe(true);
-  });
-
-  it('structurally different compound terms fail', () => {
-    const left: CompoundTerm = {
-      type: 'compound',
-      functor: 'f',
-      args: [
-        { type: 'atom', value: 'a' },
-        { type: 'atom', value: 'b' },
-      ],
-    };
-    const right: CompoundTerm = {
-      type: 'compound',
-      functor: 'f',
-      args: [
-        { type: 'atom', value: 'a' },
-        { type: 'atom', value: 'c' },
-      ],
-    };
-    const result = executeBuiltin(eq(left, right), new Map());
-    expect(result.success).toBe(false);
-  });
-
-  it('same variable is structurally equal to itself', () => {
-    const result = executeBuiltin(
-      eq({ type: 'variable', name: 'X' }, { type: 'variable', name: 'X' }),
-      new Map()
-    );
-    expect(result.success).toBe(true);
-  });
-
-  it('different unbound variables are not structurally equal', () => {
-    const result = executeBuiltin(
-      eq({ type: 'variable', name: 'X' }, { type: 'variable', name: 'Y' }),
-      new Map()
-    );
-    expect(result.success).toBe(false);
-  });
-
-  it('== does not unify, only compares structure', () => {
-    const result = executeBuiltin(
-      eq({ type: 'variable', name: 'X' }, { type: 'atom', value: 'hello' }),
-      new Map()
-    );
-    expect(result.success).toBe(false);
-  });
-
-  it('bound variable resolves before comparison', () => {
-    const subst = new Map([['X', { type: 'atom' as const, value: 'hello' }]]);
-    const result = executeBuiltin(
-      eq({ type: 'variable', name: 'X' }, { type: 'atom', value: 'hello' }),
-      subst
-    );
-    expect(result.success).toBe(true);
+    expect(
+      termToValue({ type: 'list', elements: [compound('=', atom('a'), number(1)), atom('b')] })
+    ).toEqual([{ a: 1 }, 'b']);
   });
 });

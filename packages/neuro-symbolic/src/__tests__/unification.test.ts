@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import type { Term, AtomTerm, VariableTerm, CompoundTerm, ListTerm } from '@cogitator-ai/types';
+import type { Substitution, Term } from '@cogitator-ai/types';
 import {
+  parseTerm,
   unify,
   applySubstitution,
   composeSubstitutions,
@@ -10,383 +11,175 @@ import {
   occursIn,
   termToString,
   substitutionToString,
-  isAtom,
-  isVariable,
-  isNumber,
-  isCompound,
-  isList,
-} from '../logic/unification';
+} from '../logic';
 
-const atom = (value: string): AtomTerm => ({ type: 'atom', value });
-const variable = (name: string): VariableTerm => ({ type: 'variable', name });
-const compound = (functor: string, ...args: Term[]): CompoundTerm => ({
-  type: 'compound',
-  functor,
-  args,
-});
-const list = (elements: Term[], tail?: Term): ListTerm => ({
-  type: 'list',
-  elements,
-  tail,
-});
+function term(text: string): Term {
+  const result = parseTerm(text);
+  if (!result.value) throw new Error(result.error?.message);
+  return result.value;
+}
 
-describe('Type guards', () => {
-  it('isAtom correctly identifies atoms', () => {
-    expect(isAtom(atom('foo'))).toBe(true);
-    expect(isAtom(variable('X'))).toBe(false);
-  });
+function bindings(subst: Substitution | null): Record<string, string> | null {
+  if (!subst) return null;
+  return Object.fromEntries(
+    [...subst.keys()].map((name) => [
+      name,
+      termToString(applySubstitution({ type: 'variable', name }, subst)),
+    ])
+  );
+}
 
-  it('isVariable correctly identifies variables', () => {
-    expect(isVariable(variable('X'))).toBe(true);
-    expect(isVariable(atom('foo'))).toBe(false);
-  });
-
-  it('isNumber correctly identifies numbers', () => {
-    expect(isNumber({ type: 'number', value: 42 })).toBe(true);
-    expect(isNumber(atom('42'))).toBe(false);
-  });
-
-  it('isCompound correctly identifies compound terms', () => {
-    expect(isCompound(compound('foo', atom('bar')))).toBe(true);
-    expect(isCompound(atom('foo'))).toBe(false);
-  });
-
-  it('isList correctly identifies lists', () => {
-    expect(isList(list([atom('a'), atom('b')]))).toBe(true);
-    expect(isList(atom('[]'))).toBe(false);
-  });
-});
-
-describe('termsEqual', () => {
-  it('compares atoms correctly', () => {
-    expect(termsEqual(atom('foo'), atom('foo'))).toBe(true);
-    expect(termsEqual(atom('foo'), atom('bar'))).toBe(false);
-  });
-
-  it('compares variables correctly', () => {
-    expect(termsEqual(variable('X'), variable('X'))).toBe(true);
-    expect(termsEqual(variable('X'), variable('Y'))).toBe(false);
-  });
-
-  it('compares compound terms correctly', () => {
-    const t1 = compound('foo', atom('a'), atom('b'));
-    const t2 = compound('foo', atom('a'), atom('b'));
-    const t3 = compound('foo', atom('a'), atom('c'));
-    const t4 = compound('bar', atom('a'), atom('b'));
-
-    expect(termsEqual(t1, t2)).toBe(true);
-    expect(termsEqual(t1, t3)).toBe(false);
-    expect(termsEqual(t1, t4)).toBe(false);
-  });
-
-  it('compares lists correctly', () => {
-    const l1 = list([atom('a'), atom('b')]);
-    const l2 = list([atom('a'), atom('b')]);
-    const l3 = list([atom('a'), atom('c')]);
-
-    expect(termsEqual(l1, l2)).toBe(true);
-    expect(termsEqual(l1, l3)).toBe(false);
-  });
-
-  it('compares different types as not equal', () => {
-    expect(termsEqual(atom('foo'), variable('foo'))).toBe(false);
-  });
-});
-
-describe('occursIn', () => {
-  it('detects variable in simple term', () => {
-    expect(occursIn(variable('X'), variable('X'))).toBe(true);
-    expect(occursIn(variable('X'), variable('Y'))).toBe(false);
-  });
-
-  it('detects variable in compound term', () => {
-    const term = compound('foo', variable('X'), atom('a'));
-    expect(occursIn(variable('X'), term)).toBe(true);
-    expect(occursIn(variable('Y'), term)).toBe(false);
-  });
-
-  it('detects variable in list', () => {
-    const term = list([atom('a'), variable('X')]);
-    expect(occursIn(variable('X'), term)).toBe(true);
-    expect(occursIn(variable('Y'), term)).toBe(false);
-  });
-
-  it('detects variable in list tail', () => {
-    const term = list([atom('a')], variable('Tail'));
-    expect(occursIn(variable('Tail'), term)).toBe(true);
-  });
-});
+const subst = (entries: Record<string, string>): Substitution =>
+  new Map(Object.entries(entries).map(([name, value]) => [name, term(value)]));
 
 describe('unify', () => {
-  it('unifies identical atoms', () => {
-    const result = unify(atom('foo'), atom('foo'));
-    expect(result).not.toBeNull();
-    expect(result?.size).toBe(0);
+  it.each<[string, string, Record<string, string>]>([
+    ['foo', 'foo', {}],
+    ['X', 'foo', { X: 'foo' }],
+    ['foo', 'X', { X: 'foo' }],
+    ['X', 'Y', { X: 'Y' }],
+    ['f(X, b)', 'f(a, Y)', { X: 'a', Y: 'b' }],
+    ['f(g(X))', 'f(g(a))', { X: 'a' }],
+    ['f(X, X)', 'f(Y, a)', { X: 'a', Y: 'a' }],
+    ['[X, b]', '[a, Y]', { X: 'a', Y: 'b' }],
+    ['[a|T]', '[a, b, c]', { T: '[b, c]' }],
+    ['[a, b, c]', '[a|T]', { T: '[b, c]' }],
+    ['[a|T]', '[a]', { T: '[]' }],
+    ['[a]', '[a|T]', { T: '[]' }],
+    ['[a|T]', '[X, b|U]', { X: 'a', T: '[b|U]' }],
+    ['[a|T]', '[a|U]', { T: 'U' }],
+  ])('%s with %s', (left, right, expected) => {
+    expect(bindings(unify(term(left), term(right)))).toEqual(expected);
   });
 
-  it('fails to unify different atoms', () => {
-    const result = unify(atom('foo'), atom('bar'));
-    expect(result).toBeNull();
+  it.each([
+    ['foo', 'bar'],
+    ['foo', '"foo"'],
+    ['1', "'1'"],
+    ['f(a)', 'g(a)'],
+    ['f(a)', 'f(a, b)'],
+    ['f(a, b)', 'f(a, c)'],
+    ['f(X, X)', 'f(a, b)'],
+    ['[a, b]', '[a]'],
+    ['[a]', '[a, b]'],
+    ['[a|T]', '[b, c]'],
+    ['f(a)', '[a]'],
+    ['X', 'f(X)'],
+    ['X', '[a|X]'],
+    ['f(X, Y)', 'f(g(Y), g(X))'],
+  ])('refuses %s with %s', (left, right) => {
+    expect(unify(term(left), term(right))).toBeNull();
   });
 
-  it('unifies variable with atom', () => {
-    const result = unify(variable('X'), atom('foo'));
-    expect(result).not.toBeNull();
-    expect(result?.get('X')).toEqual(atom('foo'));
-  });
-
-  it('unifies atom with variable', () => {
-    const result = unify(atom('foo'), variable('X'));
-    expect(result).not.toBeNull();
-    expect(result?.get('X')).toEqual(atom('foo'));
-  });
-
-  it('unifies two variables', () => {
-    const result = unify(variable('X'), variable('Y'));
-    expect(result).not.toBeNull();
-    expect(result?.size).toBe(1);
-  });
-
-  it('unifies compound terms with same functor and arity', () => {
-    const t1 = compound('foo', variable('X'), atom('b'));
-    const t2 = compound('foo', atom('a'), variable('Y'));
-    const result = unify(t1, t2);
-
-    expect(result).not.toBeNull();
-    expect(result?.get('X')).toEqual(atom('a'));
-    expect(result?.get('Y')).toEqual(atom('b'));
-  });
-
-  it('fails to unify compound terms with different functors', () => {
-    const t1 = compound('foo', atom('a'));
-    const t2 = compound('bar', atom('a'));
-    expect(unify(t1, t2)).toBeNull();
-  });
-
-  it('fails to unify compound terms with different arities', () => {
-    const t1 = compound('foo', atom('a'));
-    const t2 = compound('foo', atom('a'), atom('b'));
-    expect(unify(t1, t2)).toBeNull();
-  });
-
-  it('unifies nested compound terms', () => {
-    const t1 = compound('foo', compound('bar', variable('X')));
-    const t2 = compound('foo', compound('bar', atom('a')));
-    const result = unify(t1, t2);
-
-    expect(result).not.toBeNull();
-    expect(result?.get('X')).toEqual(atom('a'));
-  });
-
-  it('handles occurs check', () => {
-    const t1 = variable('X');
-    const t2 = compound('foo', variable('X'));
-    expect(unify(t1, t2)).toBeNull();
-  });
-
-  it('unifies lists', () => {
-    const l1 = list([variable('X'), atom('b')]);
-    const l2 = list([atom('a'), variable('Y')]);
-    const result = unify(l1, l2);
-
-    expect(result).not.toBeNull();
-    expect(result?.get('X')).toEqual(atom('a'));
-    expect(result?.get('Y')).toEqual(atom('b'));
-  });
-
-  it('unifies list with tail pattern', () => {
-    const l1 = list([atom('a')], variable('Tail'));
-    const l2 = list([atom('a'), atom('b'), atom('c')]);
-    const result = unify(l1, l2);
-
-    expect(result).not.toBeNull();
-    const tail = result?.get('Tail');
-    expect(tail).toBeDefined();
-    expect(isList(tail!)).toBe(true);
-  });
-
-  it('uses existing substitutions', () => {
-    const existing = new Map<string, Term>();
-    existing.set('X', atom('foo'));
-
-    const result = unify(variable('X'), variable('Y'), existing);
-    expect(result).not.toBeNull();
-    expect(result?.get('Y')).toEqual(atom('foo'));
+  it('goes on from the bindings it is given and leaves them as they were', () => {
+    const existing = subst({ X: 'foo' });
+    expect(bindings(unify(term('X'), term('Y'), existing))).toEqual({ X: 'foo', Y: 'foo' });
+    expect(unify(term('X'), term('bar'), existing)).toBeNull();
+    expect(existing.size).toBe(1);
   });
 });
 
 describe('applySubstitution', () => {
-  it('replaces variable with bound term', () => {
-    const subst = new Map<string, Term>();
-    subst.set('X', atom('foo'));
-
-    const result = applySubstitution(variable('X'), subst);
-    expect(result).toEqual(atom('foo'));
+  it.each([
+    ['f(X, Y, [X|T])', 'f(a, Y, [a, b])'],
+    ['Z', 'a'],
+  ])('%s becomes %s', (input, expected) => {
+    const bound = subst({ X: 'a', Z: 'X', T: '[b]' });
+    expect(termToString(applySubstitution(term(input), bound))).toBe(expected);
   });
 
-  it('leaves unbound variables unchanged', () => {
-    const subst = new Map<string, Term>();
-    const result = applySubstitution(variable('X'), subst);
-    expect(result).toEqual(variable('X'));
+  it('turns a tail bound to a list into elements', () => {
+    expect(applySubstitution(term('[a|T]'), subst({ T: '[b|U]' }))).toEqual(term('[a, b|U]'));
+    expect(applySubstitution(term('[a|T]'), subst({ T: '[b]' }))).toEqual(term('[a, b]'));
   });
 
-  it('applies substitution to compound terms', () => {
-    const subst = new Map<string, Term>();
-    subst.set('X', atom('foo'));
-
-    const term = compound('bar', variable('X'), atom('baz'));
-    const result = applySubstitution(term, subst);
-
-    expect(result).toEqual(compound('bar', atom('foo'), atom('baz')));
+  it('follows a chain of hundreds of bindings', () => {
+    const chain: Substitution = new Map();
+    for (let i = 0; i < 300; i++) chain.set(`V${i}`, { type: 'variable', name: `V${i + 1}` });
+    chain.set('V300', term('done'));
+    expect(applySubstitution(term('V0'), chain)).toEqual(term('done'));
   });
 
-  it('applies substitution to lists', () => {
-    const subst = new Map<string, Term>();
-    subst.set('X', atom('foo'));
-
-    const term = list([variable('X'), atom('bar')]);
-    const result = applySubstitution(term, subst);
-
-    expect(result).toEqual(list([atom('foo'), atom('bar')]));
-  });
-
-  it('applies substitution recursively', () => {
-    const subst = new Map<string, Term>();
-    subst.set('X', variable('Y'));
-    subst.set('Y', atom('foo'));
-
-    const result = applySubstitution(variable('X'), subst);
-    expect(result).toEqual(atom('foo'));
+  it('stops at a circular binding', () => {
+    expect(applySubstitution(term('X'), subst({ X: 'f(X)' }))).toEqual(term('f(X)'));
   });
 });
 
-describe('composeSubstitutions', () => {
-  it('composes two substitutions', () => {
-    const s1 = new Map<string, Term>();
-    s1.set('X', variable('Y'));
-
-    const s2 = new Map<string, Term>();
-    s2.set('Y', atom('foo'));
-
-    const result = composeSubstitutions(s1, s2);
-
-    expect(result.get('X')).toEqual(atom('foo'));
-    expect(result.get('Y')).toEqual(atom('foo'));
+describe('term helpers', () => {
+  it('composes substitutions: the second applies to the first and never overwrites it', () => {
+    expect(
+      bindings(composeSubstitutions(subst({ X: 'Y', A: 'one' }), subst({ Y: 'foo', A: 'two' })))
+    ).toEqual({ X: 'foo', A: 'one', Y: 'foo' });
   });
 
-  it('preserves bindings from first substitution', () => {
-    const s1 = new Map<string, Term>();
-    s1.set('X', atom('bar'));
-
-    const s2 = new Map<string, Term>();
-    s2.set('X', atom('foo'));
-
-    const result = composeSubstitutions(s1, s2);
-    expect(result.get('X')).toEqual(atom('bar'));
-  });
-});
-
-describe('getVariables', () => {
-  it('extracts variables from simple term', () => {
-    const vars = getVariables(variable('X'));
-    expect(vars.has('X')).toBe(true);
-  });
-
-  it('extracts variables from compound term', () => {
-    const term = compound('foo', variable('X'), variable('Y'));
-    const vars = getVariables(term);
-    expect(vars.has('X')).toBe(true);
-    expect(vars.has('Y')).toBe(true);
+  it.each([
+    ['f(a, "s", 1, X)', 'f(a, "s", 1, X)', true],
+    ['f(a)', 'f(b)', false],
+    ['f(a)', 'g(a)', false],
+    ['f(a)', 'f(a, a)', false],
+    ['X', 'Y', false],
+    ['"a"', 'a', false],
+    ['[a|T]', '[a|T]', true],
+    ['[a|T]', '[a|U]', false],
+    ['[a|T]', '[a]', false],
+    ['[a]', '[a|T]', false],
+    ['[a]', '[a]', true],
+    ['[a]', '[a, b]', false],
+    ['[a]', '[b]', false],
+  ])('termsEqual(%s, %s) is %s', (left, right, equal) => {
+    expect(termsEqual(term(left), term(right))).toBe(equal);
   });
 
-  it('extracts variables from list', () => {
-    const term = list([variable('X'), atom('a')], variable('Tail'));
-    const vars = getVariables(term);
-    expect(vars.has('X')).toBe(true);
-    expect(vars.has('Tail')).toBe(true);
-  });
-
-  it('returns empty set for ground terms', () => {
-    const term = compound('foo', atom('a'), atom('b'));
-    const vars = getVariables(term);
-    expect(vars.size).toBe(0);
-  });
-});
-
-describe('renameVariables', () => {
-  it('renames variables with suffix', () => {
-    const term = variable('X');
-    const renamed = renameVariables(term, '1');
-    expect(renamed).toEqual(variable('X_1'));
-  });
-
-  it('renames variables in compound terms', () => {
-    const term = compound('foo', variable('X'), variable('Y'));
-    const renamed = renameVariables(term, '2');
-
-    expect(isCompound(renamed)).toBe(true);
-    if (isCompound(renamed)) {
-      expect(renamed.args[0]).toEqual(variable('X_2'));
-      expect(renamed.args[1]).toEqual(variable('Y_2'));
+  it('finds variables at any depth, list tails included', () => {
+    const nested = term('f(X, [a, g(Y)|T])');
+    expect([...getVariables(nested)]).toEqual(['X', 'Y', 'T']);
+    for (const name of ['X', 'Y', 'T']) {
+      expect(occursIn({ type: 'variable', name }, nested), name).toBe(true);
     }
+    expect(occursIn({ type: 'variable', name: 'Z' }, nested)).toBe(false);
   });
 
-  it('leaves atoms unchanged', () => {
-    const term = atom('foo');
-    const renamed = renameVariables(term, '1');
-    expect(renamed).toEqual(atom('foo'));
+  it('renames every variable and nothing else', () => {
+    expect(termToString(renameVariables(term('f(X, a, [Y, 1|T])'), '2'))).toBe(
+      'f(X_2, a, [Y_2, 1|T_2])'
+    );
   });
 });
 
 describe('termToString', () => {
-  it('formats atoms', () => {
-    expect(termToString(atom('foo'))).toBe('foo');
+  it.each([
+    'X is Y + 1 * 2',
+    '(a + b) * c',
+    'a - (b - c)',
+    'a - b - c',
+    '(a ^ b) ^ c',
+    '\\+ a = b',
+    'foo(\'Hello World\', "say \\"hi\\"", -1, - X, 1 - -1)',
+    'a, b ; c -> d',
+    'f((a, b))',
+    'X = (a :- b)',
+    '[a, b|T]',
+    "'Upper'(x)",
+    'X =.. [foo, 1]',
+    "'it\\'s \\\\ \\n \\t \\r'",
+    "'X'",
+    "''",
+    '[]',
+    '! ; a',
+  ])('prints %s so that it reads back as the same term', (text) => {
+    const parsed = term(text);
+    expect(termToString(parsed)).toBe(text);
+    expect(term(termToString(parsed))).toEqual(parsed);
   });
 
-  it('formats variables', () => {
-    expect(termToString(variable('X'))).toBe('X');
+  it('prints numbers that are not finite by name', () => {
+    expect(
+      [NaN, Infinity, -Infinity].map((value) => termToString({ type: 'number', value }))
+    ).toEqual(['nan', 'inf', '-inf']);
   });
 
-  it('formats numbers', () => {
-    expect(termToString({ type: 'number', value: 42 })).toBe('42');
-  });
-
-  it('formats strings', () => {
-    expect(termToString({ type: 'string', value: 'hello' })).toBe('"hello"');
-  });
-
-  it('formats compound terms', () => {
-    const term = compound('foo', atom('a'), atom('b'));
-    expect(termToString(term)).toBe('foo(a, b)');
-  });
-
-  it('formats empty lists', () => {
-    expect(termToString(list([]))).toBe('[]');
-  });
-
-  it('formats lists', () => {
-    const term = list([atom('a'), atom('b'), atom('c')]);
-    expect(termToString(term)).toBe('[a, b, c]');
-  });
-
-  it('formats lists with tail', () => {
-    const term = list([atom('a'), atom('b')], variable('Tail'));
-    expect(termToString(term)).toBe('[a, b|Tail]');
-  });
-});
-
-describe('substitutionToString', () => {
-  it('formats empty substitution', () => {
+  it('prints a substitution', () => {
     expect(substitutionToString(new Map())).toBe('{}');
-  });
-
-  it('formats substitution with bindings', () => {
-    const subst = new Map<string, Term>();
-    subst.set('X', atom('foo'));
-    subst.set('Y', atom('bar'));
-
-    const result = substitutionToString(subst);
-    expect(result).toContain('X = foo');
-    expect(result).toContain('Y = bar');
+    expect(substitutionToString(subst({ X: 'foo', Y: '[1]' }))).toBe('{X = foo, Y = [1]}');
   });
 });

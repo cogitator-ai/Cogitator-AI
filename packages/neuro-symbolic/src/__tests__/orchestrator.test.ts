@@ -1,456 +1,296 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import type { ActionSchema, ConstraintModel, Plan, SolverResult } from '@cogitator-ai/types';
-import { NeuroSymbolic, createNeuroSymbolic } from '../orchestrator';
-import { ConstraintBuilder } from '../constraints';
+import { describe, it, expect } from 'vitest';
+import type { ActionSchema, Plan } from '@cogitator-ai/types';
+import { createNeuroSymbolic } from '../orchestrator';
+import { GraphQueryBuilder, MemoryGraphAdapter, variable } from '../knowledge-graph';
+import { createAction } from '../planning';
 
-function satModel(result: SolverResult | undefined): ConstraintModel {
-  if (result?.status !== 'sat') throw new Error(`Expected sat result, got ${result?.status}`);
-  return result.model;
+const FAMILY = `
+  parent(tom, bob).
+  parent(bob, ann).
+  grandparent(X, Z) :- parent(X, Y), parent(Y, Z).
+`;
+
+const switchOn: ActionSchema = {
+  name: 'switch_on',
+  parameters: [],
+  preconditions: [],
+  effects: [
+    { type: 'assign', variable: 'light', value: true },
+    { type: 'increment', variable: 'power', amount: 10 },
+  ],
+};
+
+function lightPlan(actions = 0): Plan {
+  return {
+    id: 'p',
+    initialState: { id: 's', variables: { power: 0 } },
+    actions: Array.from({ length: actions }, () => createAction('switch_on', {})),
+    goalConditions: [{ type: 'simple', variable: 'light', value: true }],
+  };
 }
 
-describe('NeuroSymbolic', () => {
-  let ns: NeuroSymbolic;
+async function peopleGraph(agentId = 'default') {
+  const adapter = new MemoryGraphAdapter();
+  const ids: string[] = [];
+  for (const name of ['Alice', 'Bob', 'Carol']) {
+    const node = await adapter.addNode({
+      agentId,
+      name,
+      type: 'person',
+      aliases: [],
+      properties: {},
+      confidence: 1,
+      source: 'user',
+    });
+    if (!node.success) throw new Error(node.error);
+    ids.push(node.data.id);
+  }
+  await adapter.addEdge({
+    agentId,
+    sourceNodeId: ids[0],
+    targetNodeId: ids[1],
+    type: 'knows',
+    weight: 1,
+    bidirectional: false,
+    properties: {},
+    confidence: 1,
+    source: 'user',
+  });
+  return { adapter, ids };
+}
 
-  beforeEach(() => {
-    ns = new NeuroSymbolic();
+const people = GraphQueryBuilder.select().where(variable('x'), 'a', 'person').build();
+
+describe('logic', () => {
+  it('answers a query over the loaded program, question mark or not', () => {
+    const ns = createNeuroSymbolic();
+    expect(ns.loadLogicProgram(FAMILY)).toEqual({ success: true, errors: [] });
+    expect(ns.getLogicSolutions('grandparent(tom, X)?')).toBe('X = ann.');
+    expect(ns.queryLogic('parent(X, Y)', { maxSolutions: 1 }).data?.solutions).toHaveLength(1);
+    expect(ns.proveLogic('grandparent(tom, ann)')).toMatchObject({ success: true, data: true });
+    expect(ns.proveLogic('grandparent(ann, tom)')).toMatchObject({ success: false, data: false });
   });
 
-  describe('constructor', () => {
-    it('creates with default config', () => {
-      const config = ns.getConfig();
-      expect(config.logic.maxDepth).toBe(50);
-      expect(config.logic.maxSolutions).toBe(10);
-      expect(config.logic.timeout).toBe(5000);
-      expect(config.logic.enableCut).toBe(true);
-      expect(config.logic.enableNegation).toBe(true);
-      expect(config.logic.traceExecution).toBe(false);
-      expect(config.constraints.timeout).toBe(10000);
-      expect(config.constraints.solver).toBe('z3');
-      expect(config.constraints.enableOptimization).toBe(true);
-      expect(config.constraints.randomSeed).toBe(42);
-      expect(config.planning.maxPlanLength).toBe(100);
-      expect(config.planning.enableRepair).toBe(true);
-      expect(config.planning.verifyInvariants).toBe(true);
-      expect(config.knowledgeGraph.enableNaturalLanguage).toBe(true);
-      expect(config.knowledgeGraph.defaultQueryLimit).toBe(100);
-    });
-
-    it('creates with partial config', () => {
-      const custom = new NeuroSymbolic({
-        config: {
-          logic: { maxDepth: 100 },
-        },
-      });
-      const config = custom.getConfig();
-      expect(config.logic.maxDepth).toBe(100);
-      expect(config.logic.maxSolutions).toBe(10);
-    });
-
-    it('merges nested config sections independently', () => {
-      const custom = new NeuroSymbolic({
-        config: {
-          constraints: { timeout: 5000 },
-          planning: { enableRepair: false },
-        },
-      });
-      const config = custom.getConfig();
-      expect(config.constraints.timeout).toBe(5000);
-      expect(config.constraints.solver).toBe('z3');
-      expect(config.planning.enableRepair).toBe(false);
-      expect(config.planning.maxPlanLength).toBe(100);
-    });
-
-    it('accepts agentId', () => {
-      const custom = new NeuroSymbolic({ agentId: 'agent-42' });
-      expect(custom).toBeInstanceOf(NeuroSymbolic);
-    });
+  it('asserts values as terms: every string is an atom, a number must be finite', () => {
+    const ns = createNeuroSymbolic();
+    ns.assertFact('config', 'Big Name', [1, 2], true);
+    expect(ns.getLogicSolutions('config(N, L, F)')).toBe("N = 'Big Name', L = [1, 2], F = true.");
+    expect(() => ns.assertFact('bad', Infinity)).toThrow(/non-finite/);
   });
 
-  describe('createNeuroSymbolic', () => {
-    it('creates instance via factory function', () => {
-      const instance = createNeuroSymbolic();
-      expect(instance).toBeInstanceOf(NeuroSymbolic);
-    });
-
-    it('passes options to constructor', () => {
-      const instance = createNeuroSymbolic({
-        config: { logic: { maxDepth: 200 } },
-      });
-      expect(instance.getConfig().logic.maxDepth).toBe(200);
+  it('gives the reason when a program or a query cannot be used', () => {
+    const ns = createNeuroSymbolic({ config: { logic: { maxDepth: 10 } } });
+    expect(ns.loadLogicProgram('not a program ###').errors[0]).toMatch(/line 1/);
+    expect(ns.getLogicSolutions('p(')).toMatch(/^Error: Unexpected end of input/);
+    ns.loadLogicProgram('loop :- loop.');
+    expect(ns.queryLogic('loop')).toMatchObject({
+      success: false,
+      error: 'Search depth limit (10) reached',
     });
   });
+});
 
-  describe('loadLogicProgram', () => {
-    it('loads a valid program', () => {
-      const result = ns.loadLogicProgram('parent(tom, bob).');
-      expect(result.success).toBe(true);
-      expect(result.errors).toHaveLength(0);
+describe('constraints', () => {
+  it('tells a proof of unsatisfiability from an error', async () => {
+    const ns = createNeuroSymbolic({ config: { constraints: { solver: 'simple-sat' } } });
+    const problem = ns.createConstraintProblem('flags');
+    const flag = problem.bool('flag');
+    problem.assert(flag);
+    expect(await ns.solve(problem.build())).toMatchObject({
+      success: true,
+      data: { status: 'sat', model: { assignments: { flag: true } } },
     });
 
-    it('loads program with rules', () => {
-      const result = ns.loadLogicProgram(`
-        parent(tom, bob).
-        parent(bob, ann).
-        grandparent(X, Z) :- parent(X, Y), parent(Y, Z).
-      `);
-      expect(result.success).toBe(true);
-      expect(result.errors).toHaveLength(0);
+    problem.assert(flag.not());
+    expect(await ns.solve(problem.build())).toMatchObject({
+      success: true,
+      data: { status: 'unsat' },
     });
 
-    it('returns errors for invalid program', () => {
-      const result = ns.loadLogicProgram('this is not valid prolog ###');
-      expect(result.errors.length).toBeGreaterThan(0);
-    });
-  });
-
-  describe('assertFact / queryLogic / proveLogic / getLogicSolutions', () => {
-    beforeEach(() => {
-      ns.assertFact('color', 'sky', 'blue');
-      ns.assertFact('color', 'grass', 'green');
-      ns.assertFact('color', 'sun', 'yellow');
-    });
-
-    it('queries asserted facts successfully', () => {
-      const result = ns.queryLogic('color(sky, blue)');
-      expect(result.success).toBe(true);
-      expect(result.data).toBeDefined();
-      expect(result.data!.success).toBe(true);
-    });
-
-    it('returns failure for non-existent facts', () => {
-      const result = ns.queryLogic('color(sky, red)');
-      expect(result.data!.success).toBe(false);
-    });
-
-    it('proves a known fact', () => {
-      const result = ns.proveLogic('color(grass, green)');
-      expect(result.success).toBe(true);
-      expect(result.data).toBe(true);
-    });
-
-    it('disproves an unknown fact', () => {
-      const result = ns.proveLogic('color(grass, purple)');
-      expect(result.success).toBe(false);
-    });
-
-    it('returns formatted solutions', () => {
-      const output = ns.getLogicSolutions('color(sky, X)');
-      expect(typeof output).toBe('string');
-      expect(output).not.toContain('Error');
-    });
-
-    it('returns error string for invalid query', () => {
-      const output = ns.getLogicSolutions('###invalid');
-      expect(output).toContain('Error');
-    });
-
-    it('has duration in query results', () => {
-      const result = ns.queryLogic('color(sky, blue)');
-      expect(result.duration).toBeTypeOf('number');
-      expect(result.duration).toBeGreaterThanOrEqual(0);
-    });
-  });
-
-  describe('logic programs with rules', () => {
-    it('resolves transitive rules', () => {
-      ns.loadLogicProgram(`
-        parent(tom, bob).
-        parent(bob, ann).
-        ancestor(X, Y) :- parent(X, Y).
-        ancestor(X, Y) :- parent(X, Z), ancestor(Z, Y).
-      `);
-
-      const direct = ns.proveLogic('ancestor(tom, bob)');
-      expect(direct.data).toBe(true);
-
-      const transitive = ns.proveLogic('ancestor(tom, ann)');
-      expect(transitive.data).toBe(true);
-
-      const wrong = ns.proveLogic('ancestor(ann, tom)');
-      expect(wrong.data).toBe(false);
-    });
-  });
-
-  describe('solve()', () => {
-    let solver: NeuroSymbolic;
-
-    beforeEach(() => {
-      solver = new NeuroSymbolic({
-        config: { constraints: { solver: 'simple-sat' } },
-      });
-    });
-
-    it('returns success: true for satisfiable problem', async () => {
-      const builder = ConstraintBuilder.create('sat-test');
-      const x = builder.bool('x');
-      builder.assert(x.eq(true));
-      const problem = builder.build();
-
-      const result = await solver.solve(problem);
-
-      expect(result.success).toBe(true);
-      expect(result.data).toBeDefined();
-      expect(result.data!.status).toBe('sat');
-      expect(satModel(result.data)).toBeDefined();
-      expect(satModel(result.data).assignments.x).toBe(true);
-    });
-
-    it('returns success: true for unsatisfiable problem (regression)', async () => {
-      const builder = ConstraintBuilder.create('unsat-test');
-      const x = builder.bool('x');
-      builder.assert(x.eq(true));
-      builder.assert(x.eq(false));
-      const problem = builder.build();
-
-      const result = await solver.solve(problem);
-
-      expect(result.success).toBe(true);
-      expect(result.data).toBeDefined();
-      expect(result.data!.status).toBe('unsat');
-    });
-
-    it('returns duration', async () => {
-      const builder = ConstraintBuilder.create('timing');
-      builder.bool('a');
-      const problem = builder.build();
-
-      const result = await solver.solve(problem);
-      expect(result.duration).toBeTypeOf('number');
-      expect(result.duration).toBeGreaterThanOrEqual(0);
-    });
-
-    it('solves multi-variable boolean problem', async () => {
-      const builder = ConstraintBuilder.create('multi');
-      const a = builder.bool('a');
-      const b = builder.bool('b');
-      builder.assert(a.or(b));
-      builder.assert(a.and(b).not());
-      const problem = builder.build();
-
-      const result = await solver.solve(problem);
-      expect(result.success).toBe(true);
-      expect(result.data!.status).toBe('sat');
-
-      const assignments = satModel(result.data).assignments;
-      expect(assignments.a !== assignments.b).toBe(true);
-    });
-  });
-
-  describe('createConstraintProblem', () => {
-    it('returns a ConstraintBuilder', () => {
-      const builder = ns.createConstraintProblem('test');
-      expect(builder).toBeInstanceOf(ConstraintBuilder);
-    });
-  });
-
-  describe('getConfig()', () => {
-    it('returns a deep copy — mutations do not affect internal state (regression)', () => {
-      const config1 = ns.getConfig();
-      config1.logic.maxDepth = 9999;
-      config1.constraints.timeout = 1;
-
-      const config2 = ns.getConfig();
-      expect(config2.logic?.maxDepth).toBe(50);
-      expect(config2.constraints?.timeout).toBe(10000);
-    });
-  });
-
-  describe('updateConfig()', () => {
-    it('updates a single section', () => {
-      ns.updateConfig({ logic: { maxDepth: 200 } });
-      expect(ns.getConfig().logic.maxDepth).toBe(200);
-      expect(ns.getConfig().logic.maxSolutions).toBe(10);
-    });
-
-    it('updates multiple sections at once', () => {
-      ns.updateConfig({
-        constraints: { timeout: 3000 },
-        planning: { enableRepair: false },
-      });
-      expect(ns.getConfig().constraints.timeout).toBe(3000);
-      expect(ns.getConfig().planning.enableRepair).toBe(false);
-    });
-
-    it('does not affect untouched sections', () => {
-      ns.updateConfig({ logic: { maxDepth: 300 } });
-      expect(ns.getConfig().constraints.timeout).toBe(10000);
-      expect(ns.getConfig().planning.maxPlanLength).toBe(100);
-      expect(ns.getConfig().knowledgeGraph.defaultQueryLimit).toBe(100);
-    });
-
-    it('recreates resolver when logic config changes', () => {
-      ns.loadLogicProgram('fact(a).');
-      ns.updateConfig({ logic: { maxDepth: 5 } });
-      const result = ns.queryLogic('fact(a)');
-      expect(result.success).toBe(true);
-    });
-  });
-
-  describe('validatePlan / repairPlan', () => {
-    const moveSchema: ActionSchema = {
-      name: 'move',
-      parameters: [
-        { name: 'from', type: 'string', required: true },
-        { name: 'to', type: 'string', required: true },
-      ],
-      preconditions: [{ type: 'simple', variable: 'robot_at', value: '?from' }],
-      effects: [{ type: 'assign', variable: 'robot_at', value: '?to' }],
+    const twice = {
+      ...problem.build(),
+      variables: [...problem.build().variables, ...problem.build().variables],
     };
+    expect(await ns.solve(twice)).toMatchObject({
+      success: false,
+      error: expect.stringMatching(/Duplicate/),
+    });
+  });
+});
 
-    const validPlan: Plan = {
-      id: 'plan-1',
-      actions: [{ id: 'a1', schemaName: 'move', parameters: { from: 'A', to: 'B' } }],
-      initialState: { id: 'state-0', variables: { robot_at: 'A' } },
-      goalConditions: [{ type: 'simple', variable: 'robot_at', value: 'B' }],
+describe('knowledge graph', () => {
+  it('queries, asks and finds paths for its own agent only', async () => {
+    const { adapter, ids } = await peopleGraph('mine');
+    const mine = createNeuroSymbolic({ config: { knowledgeGraph: { adapter } }, agentId: 'mine' });
+    expect(await mine.queryGraph(people)).toMatchObject({ success: true, data: { count: 3 } });
+    const byBuilder = mine.createGraphQuery().where(variable('x'), 'a', 'person').build();
+    expect((await mine.queryGraph(byBuilder)).data?.count).toBe(3);
+    expect(await mine.askGraph('Who knows Bob?')).toMatchObject({ success: true });
+    expect(await mine.findPath(ids[0], ids[1])).toMatchObject({ success: true });
+    expect(await mine.findPath(ids[1], ids[2])).toMatchObject({ success: false });
+
+    const other = createNeuroSymbolic({ graphAdapter: adapter, agentId: 'other' });
+    expect((await other.queryGraph(people)).data?.count).toBe(0);
+  });
+
+  it('caps a query without a limit of its own', async () => {
+    const { adapter } = await peopleGraph();
+    const ns = createNeuroSymbolic({
+      graphAdapter: adapter,
+      config: { knowledgeGraph: { defaultQueryLimit: 1 } },
+    });
+    expect((await ns.queryGraph(people)).data?.count).toBe(1);
+    expect((await ns.queryGraph({ ...people, limit: 2 })).data?.count).toBe(2);
+  });
+
+  it('answers with an error, never a throw, when it cannot work', async () => {
+    const bare = createNeuroSymbolic();
+    const missing = { success: false, error: 'Graph adapter not configured' };
+    expect(await bare.queryGraph(people)).toMatchObject(missing);
+    expect(await bare.askGraph('Who?')).toMatchObject(missing);
+    expect(await bare.findPath('a', 'b')).toMatchObject({
+      success: false,
+      error: 'Reasoning engine not configured',
+    });
+
+    const { adapter, ids } = await peopleGraph();
+    const broken = async () => {
+      throw new Error('connection reset');
     };
-
-    beforeEach(() => {
-      ns.registerAction(moveSchema);
+    Object.assign(adapter, {
+      queryNodes: broken,
+      queryEdges: broken,
+      getNodeByName: broken,
+      findShortestPath: broken,
+      getNode: broken,
+      getNeighbors: broken,
     });
+    const ns = createNeuroSymbolic({ graphAdapter: adapter });
+    const failed = { success: false, error: 'connection reset' };
+    expect(await ns.queryGraph(people)).toMatchObject(failed);
+    expect(await ns.askGraph('Who knows Bob?')).toMatchObject(failed);
+    expect(await ns.findPath(ids[0], ids[1])).toMatchObject(failed);
+  });
 
-    it('validates a correct plan', () => {
-      const result = ns.validatePlan(validPlan);
-      expect(result.success).toBe(true);
-      expect(result.data).toBeDefined();
-      expect(result.data!.valid).toBe(true);
+  it('does not take questions when natural language is off', async () => {
+    const { adapter } = await peopleGraph();
+    const ns = createNeuroSymbolic({ graphAdapter: adapter });
+    ns.updateConfig({ knowledgeGraph: { enableNaturalLanguage: false } });
+    expect(await ns.askGraph('Who knows Bob?')).toMatchObject({
+      success: false,
+      error: 'Natural language graph queries are disabled',
     });
+  });
+});
 
-    it('invalidates a plan with unknown action', () => {
-      const badPlan: Plan = {
-        id: 'plan-bad',
-        actions: [{ id: 'a1', schemaName: 'fly', parameters: { dest: 'moon' } }],
-        initialState: { id: 'state-0', variables: {} },
-        goalConditions: [],
-      };
-      const result = ns.validatePlan(badPlan);
-      expect(result.success).toBe(true);
-      expect(result.data?.valid).toBe(false);
+describe('planning', () => {
+  it('refuses a plan longer than maxPlanLength', () => {
+    const ns = createNeuroSymbolic({ config: { planning: { maxPlanLength: 1 } } });
+    ns.registerActions([switchOn]);
+    expect(ns.validatePlan(lightPlan(1)).data?.valid).toBe(true);
+    expect(ns.validatePlan(lightPlan(2)).data?.valid).toBe(false);
+  });
+
+  it('repairs a plan, or says why not and keeps the suggestions', () => {
+    const ns = createNeuroSymbolic();
+    expect(ns.repairPlan(lightPlan())).toMatchObject({
+      success: false,
+      data: { success: false, suggestions: expect.any(Array) },
+      error: expect.stringMatching(/Could not fully repair/),
     });
+    ns.registerAction(switchOn);
+    const repaired = ns.repairPlan(lightPlan());
+    expect(repaired.success).toBe(true);
+    expect(repaired.data?.repairedPlan?.actions.map((a) => a.schemaName)).toEqual(['switch_on']);
+  });
 
-    it('repairs an invalid plan', () => {
-      const brokenPlan: Plan = {
-        id: 'plan-broken',
-        actions: [{ id: 'a1', schemaName: 'move', parameters: { from: 'X', to: 'Y' } }],
-        initialState: { id: 'state-0', variables: { robot_at: 'Z' } },
-        goalConditions: [{ type: 'simple', variable: 'robot_at', value: 'Y' }],
-      };
-      const result = ns.repairPlan(brokenPlan);
-      expect(result.success).toBeDefined();
-      expect(result.data).toBeDefined();
-      expect(result.duration).toBeTypeOf('number');
+  it('leaves a plan alone when repair is off', async () => {
+    const ns = createNeuroSymbolic({ config: { planning: { enableRepair: false } } });
+    ns.registerAction(switchOn);
+    expect(ns.repairPlan(lightPlan())).toMatchObject({
+      success: false,
+      error: 'Plan repair is disabled',
     });
+    const result = await ns.validateAndRepair(lightPlan());
+    expect(result.success).toBe(false);
+    expect(result.data).toMatchObject({ repair: undefined, finalPlan: { actions: [] } });
+  });
 
-    it('rejects repair when disabled', () => {
-      ns.updateConfig({ planning: { enableRepair: false } });
-      const result = ns.repairPlan(validPlan);
-      expect(result.success).toBe(false);
-      expect(result.error).toBe('Plan repair is disabled');
+  it('holds the repaired plan to the safety properties', async () => {
+    const ns = createNeuroSymbolic();
+    ns.registerAction(switchOn);
+    ns.addSafetyProperty({
+      id: 'power-cap',
+      name: 'power stays below 5',
+      type: 'invariant',
+      condition: { type: 'comparison', variable: 'power', operator: 'lt', value: 5 },
+    });
+    ns.addSafetyProperty({
+      id: 'power-floor',
+      name: 'power is never negative',
+      type: 'invariant',
+      condition: { type: 'comparison', variable: 'power', operator: 'gte', value: 0 },
+    });
+    expect(ns.checkInvariants(lightPlan(0)).success).toBe(true);
+    expect(ns.checkInvariants(lightPlan(1)).success).toBe(false);
+
+    const unsafe = await ns.validateAndRepair(lightPlan());
+    expect(unsafe.data?.finalPlan.actions).toHaveLength(1);
+    expect(unsafe.data?.invariants?.[0].satisfied).toBe(false);
+    expect(unsafe.success).toBe(false);
+
+    ns.updateConfig({ planning: { verifyInvariants: false } });
+    expect(await ns.validateAndRepair(lightPlan())).toMatchObject({
+      success: true,
+      data: { invariants: undefined },
+    });
+  });
+});
+
+describe('configuration', () => {
+  it('fills in the documented defaults around what it is given', () => {
+    expect(createNeuroSymbolic({ config: { logic: { maxDepth: 7 } } }).getConfig()).toEqual({
+      logic: {
+        maxDepth: 7,
+        maxSolutions: 10,
+        timeout: 5000,
+        enableCut: true,
+        enableNegation: true,
+        traceExecution: false,
+      },
+      constraints: { timeout: 10000, solver: 'z3', enableOptimization: true, randomSeed: 42 },
+      planning: { maxPlanLength: 100, enableRepair: true, verifyInvariants: true },
+      knowledgeGraph: { enableNaturalLanguage: true, defaultQueryLimit: 100 },
     });
   });
 
-  describe('registerActions / getRegisteredActions', () => {
-    it('registers multiple actions at once', () => {
-      ns.registerActions([
-        {
-          name: 'push',
-          parameters: [],
-          preconditions: [],
-          effects: [],
-        },
-        {
-          name: 'pull',
-          parameters: [],
-          preconditions: [],
-          effects: [],
-        },
-      ]);
-      const all = ns.getRegisteredActions();
-      expect(all).toHaveLength(2);
-      expect(all.map((a) => a.name)).toContain('push');
-      expect(all.map((a) => a.name)).toContain('pull');
+  it('hands out a copy and applies an update to the next query', () => {
+    const ns = createNeuroSymbolic();
+    ns.loadLogicProgram('n(1). n(2).');
+    ns.getConfig().logic.maxSolutions = 1;
+    expect(ns.queryLogic('n(X)').data?.solutions).toHaveLength(2);
+    ns.updateConfig({ logic: { maxSolutions: 1 }, constraints: { solver: 'simple-sat' } });
+    expect(ns.queryLogic('n(X)').data?.solutions).toHaveLength(1);
+    expect(ns.getConfig()).toMatchObject({
+      logic: { maxSolutions: 1, maxDepth: 50 },
+      constraints: { solver: 'simple-sat', timeout: 10000 },
     });
   });
 
-  describe('reset()', () => {
-    it('clears loaded logic program', () => {
-      ns.loadLogicProgram('fact(hello).');
-      const before = ns.proveLogic('fact(hello)');
-      expect(before.data).toBe(true);
+  it('forgets facts and actions on reset, not the configuration', () => {
+    const ns = createNeuroSymbolic({ config: { logic: { maxDepth: 7 } } });
+    ns.loadLogicProgram(FAMILY);
+    ns.registerAction(switchOn);
+    ns.reset();
+    expect(ns.proveLogic('parent(tom, bob)').data).toBe(false);
+    expect(ns.getRegisteredActions()).toEqual([]);
+    expect(ns.validatePlan(lightPlan(1)).data?.valid).toBe(false);
+    expect(ns.getConfig().logic.maxDepth).toBe(7);
 
-      ns.reset();
-
-      const after = ns.proveLogic('fact(hello)');
-      expect(after.data).toBe(false);
-    });
-
-    it('clears asserted facts', () => {
-      ns.assertFact('color', 'sky', 'blue');
-      ns.reset();
-      const result = ns.proveLogic('color(sky, blue)');
-      expect(result.data).toBe(false);
-    });
-
-    it('clears registered actions', () => {
-      ns.registerAction({
-        name: 'test',
-        parameters: [],
-        preconditions: [],
-        effects: [],
-      });
-      expect(ns.getRegisteredActions()).toHaveLength(1);
-
-      ns.reset();
-      expect(ns.getRegisteredActions()).toHaveLength(0);
-    });
-
-    it('preserves config after reset', () => {
-      ns.updateConfig({ logic: { maxDepth: 999 } });
-      ns.reset();
-      expect(ns.getConfig().logic.maxDepth).toBe(999);
-    });
-  });
-
-  describe('graph operations without adapter', () => {
-    it('queryGraph returns error without adapter', async () => {
-      const result = await ns.queryGraph({
-        type: 'select',
-        patterns: [],
-      });
-      expect(result.success).toBe(false);
-      expect(result.error).toBe('Graph adapter not configured');
-    });
-
-    it('askGraph returns error without adapter', async () => {
-      const result = await ns.askGraph('what is the meaning of life?');
-      expect(result.success).toBe(false);
-      expect(result.error).toBe('Graph adapter not configured');
-    });
-
-    it('findPath returns error without reasoning engine', async () => {
-      const result = await ns.findPath('node-1', 'node-2');
-      expect(result.success).toBe(false);
-      expect(result.error).toBe('Reasoning engine not configured');
-    });
-  });
-
-  describe('createGraphQuery', () => {
-    it('returns a GraphQueryBuilder', () => {
-      const builder = ns.createGraphQuery();
-      expect(builder).toBeDefined();
-    });
-  });
-
-  describe('getKnowledgeBase / getActionRegistry', () => {
-    it('exposes knowledge base', () => {
-      const kb = ns.getKnowledgeBase();
-      expect(kb).toBeDefined();
-      expect(typeof kb.consult).toBe('function');
-    });
-
-    it('exposes action registry', () => {
-      const registry = ns.getActionRegistry();
-      expect(registry).toBeDefined();
-      expect(typeof registry.register).toBe('function');
-    });
+    ns.loadLogicProgram(FAMILY);
+    ns.registerAction(switchOn);
+    ns.clearKnowledgeBase();
+    expect(ns.proveLogic('parent(tom, bob)').data).toBe(false);
+    expect(ns.getRegisteredActions()).toHaveLength(1);
   });
 });

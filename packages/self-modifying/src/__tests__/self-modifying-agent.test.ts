@@ -1,698 +1,789 @@
-import { describe, it, expect, expectTypeOf, vi } from 'vitest';
-import { SelfModifyingAgent, type SelfModifyingAgentConfig } from '../self-modifying-agent';
-import type { ModeProfileOverrides } from '../meta-reasoning';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { z } from 'zod';
 import type {
   Agent,
-  LLMBackend,
-  Tool,
+  AgentConfig,
   ChatRequest,
   ChatResponse,
+  Tool,
   ToolCall,
 } from '@cogitator-ai/types';
-import { z } from 'zod';
+import {
+  SelfModifyingAgent,
+  type SelfModifyingAgentConfig,
+  type SelfModifyingAgentOptions,
+} from '../self-modifying-agent';
+import { backend, chatResponse, promptOf } from './fixtures';
 
-function createMockAgent(tools: Tool[] = []): Agent {
-  return {
-    name: 'test-agent',
-    model: 'test-model',
-    instructions: 'You are a test assistant.',
-    tools,
-    config: { temperature: 0.5 },
-  } as Agent;
-}
+const INSTRUCTIONS = 'You are a test assistant.';
 
-function createMockTool(name: string, result: unknown): Tool {
+const agentOf = (
+  tools: Tool[] = [],
+  config: Partial<AgentConfig> = { temperature: 0.5 },
+  model = 'test-model'
+) => ({ name: 'test-agent', model, instructions: INSTRUCTIONS, tools, config }) as unknown as Agent;
+
+function toolOf(name: string, execute: (args: { input: string }) => unknown): Tool {
   return {
     name,
-    description: `Mock tool: ${name}`,
+    description: name,
     parameters: z.object({ input: z.string() }),
-    execute: vi.fn().mockResolvedValue(result),
+    execute: vi.fn(async (args: unknown) => execute(args as { input: string })),
     toJSON: () => ({
       name,
-      description: `Mock tool: ${name}`,
-      parameters: { type: 'object' as const, properties: { input: { type: 'string' } } },
+      description: name,
+      parameters: { type: 'object', properties: { input: { type: 'string' } } },
     }),
   };
 }
 
-function chatResponse(content: string, toolCalls?: ToolCall[]): ChatResponse {
+const call = (
+  name: string,
+  args: Record<string, unknown> = { input: 'x' },
+  id = 'c1'
+): ToolCall => ({
+  id,
+  name,
+  arguments: args,
+});
+
+interface Replies {
+  gaps?: unknown[];
+  tool?: (request: ChatRequest) => string;
+  candidates?: unknown[];
+  meta?: unknown;
+  agent?: (request: ChatRequest) => string | ChatResponse;
+}
+
+/** A model that plays every part of a self-modifying run, told apart by the system message. */
+function modelOf({ gaps = [], tool, candidates = [], meta = {}, agent = () => 'done' }: Replies) {
+  const llm = backend((request) => {
+    const system = String(request.messages[0]?.content);
+    if (system.includes('capability analyzer')) return JSON.stringify({ gaps, canProceed: false });
+    if (system.includes('You generate JavaScript tools')) return tool?.(request) ?? '';
+    if (system.includes('task analysis expert')) return '{}';
+    if (system.includes('architecture optimizer')) return JSON.stringify(candidates);
+    if (system.includes('meta-reasoning system')) return JSON.stringify(meta);
+    return agent(request);
+  });
+  const requests = () => llm.chat.mock.calls.map(([request]) => request);
   return {
-    id: 'resp',
-    content,
-    toolCalls,
-    finishReason: toolCalls?.length ? 'tool_calls' : 'stop',
-    usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+    llm,
+    requests,
+    agentRequests: () => requests().filter(({ messages }) => messages[0].content === INSTRUCTIONS),
   };
 }
 
-describe('SelfModifyingAgent tool execution', () => {
-  it('passes tools to LLM and returns response', async () => {
-    const calculator = createMockTool('calculator', { result: 42 });
-
-    const mockLLM: Partial<LLMBackend> = {
-      chat: vi
-        .fn()
-        .mockResolvedValueOnce(
-          chatResponse('', [{ id: 'call_1', name: 'calculator', arguments: { input: '6*7' } }])
-        )
-        .mockResolvedValueOnce(
-          chatResponse(
-            'The answer to your calculation is 42. I used the calculator tool to compute 6 times 7.'
-          )
-        ),
-    };
-
-    const agent = createMockAgent([calculator]);
-    const selfMod = new SelfModifyingAgent({
-      agent,
-      llm: mockLLM as LLMBackend,
-      config: {
-        toolGeneration: { enabled: false },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { enabled: false },
-        constraints: { enabled: false },
-      },
-    });
-
-    const result = await selfMod.run('What is 6 times 7?');
-
-    expect(result.output).toBe(
-      'The answer to your calculation is 42. I used the calculator tool to compute 6 times 7.'
-    );
-    expect(calculator.execute).toHaveBeenCalledOnce();
-    expect(calculator.execute).toHaveBeenCalledWith(
-      { input: '6*7' },
-      expect.objectContaining({ agentId: 'test-agent' })
-    );
-
-    const chatCalls = vi.mocked(mockLLM.chat!).mock.calls;
-    expect(chatCalls[0][0].tools).toBeDefined();
-    expect(chatCalls[0][0].tools).toHaveLength(1);
-    expect(chatCalls[0][0].tools![0].name).toBe('calculator');
-  });
-
-  it('handles multiple sequential tool calls', async () => {
-    const search = createMockTool('search', { results: ['found it'] });
-    const format = createMockTool('format', { text: 'formatted result' });
-
-    const mockLLM: Partial<LLMBackend> = {
-      chat: vi
-        .fn()
-        .mockResolvedValueOnce(
-          chatResponse('', [{ id: 'call_1', name: 'search', arguments: { input: 'test' } }])
-        )
-        .mockResolvedValueOnce(
-          chatResponse('', [{ id: 'call_2', name: 'format', arguments: { input: 'found it' } }])
-        )
-        .mockResolvedValueOnce(
-          chatResponse(
-            'Here is your formatted result. I searched for the information and then formatted it for you.'
-          )
-        ),
-    };
-
-    const agent = createMockAgent([search, format]);
-    const selfMod = new SelfModifyingAgent({
-      agent,
-      llm: mockLLM as LLMBackend,
-      config: {
-        toolGeneration: { enabled: false },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { enabled: false },
-        constraints: { enabled: false },
-      },
-    });
-
-    const result = await selfMod.run('Search and format');
-
-    expect(result.output).toBe(
-      'Here is your formatted result. I searched for the information and then formatted it for you.'
-    );
-    expect(search.execute).toHaveBeenCalledOnce();
-    expect(format.execute).toHaveBeenCalledOnce();
-    expect(vi.mocked(mockLLM.chat!)).toHaveBeenCalledTimes(3);
-  });
-
-  it('handles tool execution errors gracefully', async () => {
-    const failTool = createMockTool('broken', null);
-    (failTool.execute as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('tool crashed'));
-
-    const mockLLM: Partial<LLMBackend> = {
-      chat: vi
-        .fn()
-        .mockResolvedValueOnce(
-          chatResponse('', [{ id: 'call_1', name: 'broken', arguments: { input: 'test' } }])
-        )
-        .mockResolvedValueOnce(
-          chatResponse(
-            'The tool failed but I can still help you with your request. Let me try a different approach.'
-          )
-        ),
-    };
-
-    const agent = createMockAgent([failTool]);
-    const selfMod = new SelfModifyingAgent({
-      agent,
-      llm: mockLLM as LLMBackend,
-      config: {
-        toolGeneration: { enabled: false },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { enabled: false },
-        constraints: { enabled: false },
-      },
-    });
-
-    const result = await selfMod.run('Use the broken tool');
-
-    expect(result.output).toBe(
-      'The tool failed but I can still help you with your request. Let me try a different approach.'
-    );
-    const secondCall = vi.mocked(mockLLM.chat!).mock.calls[1][0];
-    const toolMsg = secondCall.messages.find((m: { role: string }) => m.role === 'tool');
-    expect(toolMsg?.content).toContain('tool crashed');
-  });
-
-  it('handles unknown tool calls', async () => {
-    const mockLLM: Partial<LLMBackend> = {
-      chat: vi
-        .fn()
-        .mockResolvedValueOnce(
-          chatResponse('', [{ id: 'call_1', name: 'nonexistent', arguments: { input: 'x' } }])
-        )
-        .mockResolvedValueOnce(
-          chatResponse(
-            'I could not find that tool in my available tools. Let me try to help you without it.'
-          )
-        ),
-    };
-
-    const agent = createMockAgent([]);
-    const selfMod = new SelfModifyingAgent({
-      agent,
-      llm: mockLLM as LLMBackend,
-      config: {
-        toolGeneration: { enabled: false },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { enabled: false },
-        constraints: { enabled: false },
-      },
-    });
-
-    const result = await selfMod.run('Call a tool');
-
-    expect(result.output).toBe(
-      'I could not find that tool in my available tools. Let me try to help you without it.'
-    );
-    const secondCall = vi.mocked(mockLLM.chat!).mock.calls[1][0];
-    const toolMsg = secondCall.messages.find((m: { role: string }) => m.role === 'tool');
-    expect(toolMsg?.content).toContain('not found');
-  });
-
-  it('works without any tools (no tools passed to LLM)', async () => {
-    const mockLLM: Partial<LLMBackend> = {
-      chat: vi
-        .fn()
-        .mockResolvedValueOnce(
-          chatResponse(
-            'Hello world! I am a test assistant and I am here to help you with your questions.'
-          )
-        ),
-    };
-
-    const agent = createMockAgent([]);
-    const selfMod = new SelfModifyingAgent({
-      agent,
-      llm: mockLLM as LLMBackend,
-      config: {
-        toolGeneration: { enabled: false },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { enabled: false },
-        constraints: { enabled: false },
-      },
-    });
-
-    const result = await selfMod.run('Just say hi');
-
-    expect(result.output).toBe(
-      'Hello world! I am a test assistant and I am here to help you with your questions.'
-    );
-    const chatCall = vi.mocked(mockLLM.chat!).mock.calls[0][0];
-    expect(chatCall.tools).toBeUndefined();
-  });
-});
-
-const ADD_TOOL_JSON = JSON.stringify({
-  name: 'add_numbers',
-  description: 'Add two numbers',
-  implementation:
-    "async function execute(params) { if (typeof params.a !== 'number' || typeof params.b !== 'number') { throw new Error('a and b must be numbers'); } return params.a + params.b; }",
-  parameters: {
-    type: 'object',
-    properties: { a: { type: 'number' }, b: { type: 'number' } },
-    required: ['a', 'b'],
-  },
-});
-
-const ADD_GAP_JSON = JSON.stringify({
-  hasGap: true,
-  gaps: [
-    {
-      id: 'gap_add',
-      description: 'Add two numbers',
-      requiredCapability: 'a + b',
-      suggestedToolName: 'add_numbers',
-      complexity: 'simple',
-      confidence: 0.95,
-    },
-  ],
-  canProceed: false,
-});
-
-interface RouterReplies {
-  gap?: string;
-  tool?: string;
-  profile?: string;
-  candidates?: string;
-  meta?: string;
-  agent: (request: ChatRequest) => ChatResponse;
-}
-
-function routedLLM(replies: RouterReplies): LLMBackend & { chat: ReturnType<typeof vi.fn> } {
-  const chat = vi.fn(async (request: ChatRequest): Promise<ChatResponse> => {
-    const system = String(request.messages[0]?.content ?? '');
-    if (system.includes('capability analyzer')) return chatResponse(replies.gap ?? '{"gaps":[]}');
-    if (system.includes('You generate JavaScript tools')) return chatResponse(replies.tool ?? '');
-    if (system.includes('task analysis expert')) return chatResponse(replies.profile ?? '{}');
-    if (system.includes('architecture optimizer')) return chatResponse(replies.candidates ?? '[]');
-    if (system.includes('meta-reasoning system')) return chatResponse(replies.meta ?? '{}');
-    return replies.agent(request);
-  });
-  return {
-    provider: 'ollama',
-    chat,
-    chatStream: async function* () {
-      yield { id: 'x', delta: {} };
-    },
-  };
-}
-
-function agentCalls(llm: { chat: ReturnType<typeof vi.fn> }): ChatRequest[] {
-  return llm.chat.mock.calls
-    .map((call) => call[0] as ChatRequest)
-    .filter((req) => String(req.messages[0]?.content) === 'You are a test assistant.');
-}
-
-const quietConfig = {
-  toolGeneration: { enabled: false },
-  metaReasoning: { enabled: false },
-  architectureEvolution: { enabled: false },
-  constraints: { enabled: false },
+const off = { enabled: false };
+const quiet: SelfModifyingAgentConfig = {
+  toolGeneration: off,
+  metaReasoning: off,
+  architectureEvolution: off,
+  constraints: off,
+};
+const generating: SelfModifyingAgentConfig = {
+  toolGeneration: { requireLLMValidation: false },
+  metaReasoning: off,
+  architectureEvolution: off,
 };
 
-describe('SelfModifyingAgent run semantics', () => {
-  it('completes a short answer with a single LLM call even with meta-reasoning enabled', async () => {
-    const llm = routedLLM({ agent: () => chatResponse('4') });
-    const selfMod = new SelfModifyingAgent({
-      agent: createMockAgent(),
-      llm,
-      config: {
-        toolGeneration: { enabled: false },
-        architectureEvolution: { enabled: false },
-      },
-    });
+const agents: SelfModifyingAgent[] = [];
 
-    const result = await selfMod.run('What is 2 + 2?');
+function selfModifying(
+  model: ReturnType<typeof modelOf>,
+  config: SelfModifyingAgentConfig,
+  options: Partial<SelfModifyingAgentOptions> = {}
+) {
+  const agent = new SelfModifyingAgent({ agent: agentOf(), llm: model.llm, config, ...options });
+  agents.push(agent);
+  return agent;
+}
 
-    expect(result.output).toBe('4');
-    expect(llm.chat).toHaveBeenCalledTimes(1);
-  });
-
-  it('skips every self-modification step when disabled globally', async () => {
-    const llm = routedLLM({
-      gap: ADD_GAP_JSON,
-      tool: ADD_TOOL_JSON,
-      agent: () => chatResponse('ok'),
-    });
-    const selfMod = new SelfModifyingAgent({
-      agent: createMockAgent(),
-      llm,
-      config: { enabled: false },
-    });
-
-    const result = await selfMod.run('add 1 and 2');
-
-    expect(result.output).toBe('ok');
-    expect(result.toolsGenerated).toEqual([]);
-    expect(llm.chat).toHaveBeenCalledTimes(1);
-  });
-
-  it('uses the agent temperature and max tokens as the baseline config', async () => {
-    const llm = routedLLM({ agent: () => chatResponse('done') });
-    const agent = { ...createMockAgent(), config: { temperature: 0.15, maxTokens: 321 } } as Agent;
-    const selfMod = new SelfModifyingAgent({ agent, llm, config: quietConfig });
-
-    const result = await selfMod.run('hi');
-
-    expect(llm.chat.mock.calls[0][0]).toMatchObject({ temperature: 0.15, maxTokens: 321 });
-    expect(result.finalConfig).toMatchObject({ temperature: 0.15, maxTokens: 321 });
-  });
-
-  it('validates tool arguments against the tool schema before executing', async () => {
-    const calculator = createMockTool('calculator', 42);
-    const llm = routedLLM({
-      agent: vi
-        .fn()
-        .mockReturnValueOnce(
-          chatResponse('', [{ id: 'c1', name: 'calculator', arguments: { input: 7 } }])
-        )
-        .mockReturnValueOnce(chatResponse('could not compute')),
-    });
-    const selfMod = new SelfModifyingAgent({
-      agent: createMockAgent([calculator]),
-      llm,
-      config: quietConfig,
-    });
-
-    await selfMod.run('compute');
-
-    expect(calculator.execute).not.toHaveBeenCalled();
-    const toolMessage = llm.chat.mock.calls[1][0].messages.find(
-      (m: { role: string }) => m.role === 'tool'
-    );
-    expect(toolMessage.content).toContain('Invalid arguments');
-  });
-
-  it('serializes concurrent runs so contexts never mix', async () => {
-    let resolveFirst: ((value: ChatResponse) => void) | undefined;
-    const llm = routedLLM({
-      agent: (request) => {
-        const input = String(request.messages[request.messages.length - 1].content);
-        if (input === 'first') {
-          return new Promise<ChatResponse>((resolve) => {
-            resolveFirst = resolve;
-          }) as unknown as ChatResponse;
-        }
-        return chatResponse(`answer:${input}`);
-      },
-    });
-    const selfMod = new SelfModifyingAgent({ agent: createMockAgent(), llm, config: quietConfig });
-
-    const first = selfMod.run('first');
-    const second = selfMod.run('second');
-    await vi.waitFor(() => expect(resolveFirst).toBeDefined());
-    expect(llm.chat).toHaveBeenCalledTimes(1);
-
-    resolveFirst!(chatResponse('answer:first'));
-
-    await expect(first).resolves.toMatchObject({ output: 'answer:first' });
-    await expect(second).resolves.toMatchObject({ output: 'answer:second' });
-  });
-
-  it('provides typed events and an unsubscribe function', async () => {
-    const llm = routedLLM({ agent: () => chatResponse('done') });
-    const selfMod = new SelfModifyingAgent({ agent: createMockAgent(), llm, config: quietConfig });
-    const inputs: string[] = [];
-
-    const unsubscribe = selfMod.on('run_started', (event) => {
-      inputs.push(event.data.input);
-    });
-    await selfMod.run('one');
-    unsubscribe();
-    await selfMod.run('two');
-
-    expect(inputs).toEqual(['one']);
-  });
+afterEach(async () => {
+  vi.useRealTimers();
+  await Promise.all(agents.splice(0).map((agent) => agent.close()));
 });
 
-describe('SelfModifyingAgent tool generation', () => {
-  it('activates accepted tools, exposes them to the LLM and keeps them for later runs', async () => {
-    const llm = routedLLM({
-      gap: ADD_GAP_JSON,
-      tool: ADD_TOOL_JSON,
-      agent: (request) => {
-        const hasToolResult = request.messages.some((m) => m.role === 'tool');
-        if (!hasToolResult && request.tools?.some((t) => t.name === 'add_numbers')) {
-          return chatResponse('', [{ id: 'c1', name: 'add_numbers', arguments: { a: 2, b: 3 } }]);
-        }
-        return chatResponse('The sum is 5');
-      },
-    });
-    const selfMod = new SelfModifyingAgent({
-      agent: createMockAgent(),
-      llm,
-      config: {
-        toolGeneration: { requireLLMValidation: false },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { enabled: false },
-      },
-    });
+const gap = (name: string, over: Record<string, unknown> = {}) => ({
+  id: name,
+  description: `No tool can ${name}`,
+  requiredCapability: `Does ${name}`,
+  suggestedToolName: name,
+  complexity: 'simple',
+  confidence: 0.95,
+  ...over,
+});
 
-    const first = await selfMod.run('Add 2 and 3');
-
-    expect(first.output).toBe('The sum is 5');
-    expect(first.toolsGenerated.map((t) => t.name)).toEqual(['add_numbers']);
-    const active = await selfMod.getGeneratedTools();
-    expect(active.map((t) => t.status)).toEqual(['active']);
-
-    const toolMessage = agentCalls(llm)
-      .flatMap((r) => r.messages)
-      .find((m) => m.role === 'tool');
-    expect(toolMessage?.content).toBe('5');
-
-    const firstSchema = agentCalls(llm)[0].tools?.find((t) => t.name === 'add_numbers');
-    expect(firstSchema?.parameters).toEqual({
-      type: 'object',
-      properties: { a: { type: 'number' }, b: { type: 'number' } },
-      required: ['a', 'b'],
-    });
-
-    llm.chat.mockClear();
-    await selfMod.run('Add 2 and 3 again');
-    expect(agentCalls(llm)[0].tools?.map((t) => t.name)).toContain('add_numbers');
+const toolAnswer = (name: string, over: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    name,
+    description: `Does ${name}`,
+    implementation: `async function execute(params) { if (typeof params.a !== 'number') throw new Error('a must be a number'); return params.a + 1; }`,
+    parameters: { type: 'object', properties: { a: { type: 'number' } }, required: ['a'] },
+    ...over,
   });
 
-  it('does not store tools rejected by modification constraints', async () => {
-    const llm = routedLLM({
-      gap: ADD_GAP_JSON,
-      tool: ADD_TOOL_JSON,
-      agent: () => chatResponse('ok'),
-    });
-    const selfMod = new SelfModifyingAgent({
-      agent: createMockAgent(),
-      llm,
-      config: {
-        toolGeneration: { requireLLMValidation: false, sandboxConfig: { enabled: false } },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { enabled: false },
-      },
-    });
-    const completed: Array<{ success: boolean; error?: string }> = [];
-    selfMod.on('tool_generation_completed', (e) => completed.push(e.data));
+/** Answers a tool request with a tool of the name that was asked for. */
+const asAsked = (request: ChatRequest) =>
+  toolAnswer(/tool named "(\w+)"/.exec(promptOf(request))?.[1] ?? 'unnamed');
 
-    const result = await selfMod.run('Add 2 and 3');
+const toolMessages = (request: ChatRequest) =>
+  request.messages.filter(({ role }) => role === 'tool').map(({ content }) => content);
 
-    expect(result.toolsGenerated).toEqual([]);
-    expect(await selfMod.getGeneratedTools()).toEqual([]);
-    expect(completed).toEqual([
-      expect.objectContaining({ success: false, error: 'Rejected by modification constraints' }),
+/** Lets the model call these tools first, then answer. */
+const calling = (...rounds: ToolCall[][]) => {
+  const queue = [...rounds];
+  return () => {
+    const calls = queue.shift();
+    return calls ? chatResponse('', calls) : 'done';
+  };
+};
+
+describe('a run', () => {
+  it('works through rounds of tool calls and tells the model what came of them', async () => {
+    const search = toolOf('search', ({ input }) => ({ found: input }));
+    const broken = toolOf('broken', () => {
+      throw new Error('tool crashed');
+    });
+    const model = modelOf({
+      agent: calling(
+        [call('search', { input: 'cats' }, 'c1'), call('broken', { input: 'x' }, 'c2')],
+        [call('missing'), call('search', { input: 7 })]
+      ),
+    });
+    const { output, finalConfig } = await selfModifying(model, quiet, {
+      agent: agentOf([search, broken], { temperature: 0.15, maxTokens: 321 }),
+    }).run('Find cats');
+
+    expect(output).toBe('done');
+    expect(search.execute).toHaveBeenCalledTimes(1);
+    expect(search.execute).toHaveBeenCalledWith(
+      { input: 'cats' },
+      expect.objectContaining({ agentId: 'test-agent' })
+    );
+    const [first, second, third] = model.requests();
+    expect(first).toMatchObject({ model: 'test-model', temperature: 0.15, maxTokens: 321 });
+    expect(first.tools?.map(({ name }) => name)).toEqual(['search', 'broken']);
+    expect(second.messages.slice(1, 5)).toMatchObject([
+      { role: 'user', content: 'Find cats' },
+      { role: 'assistant', toolCalls: [{ id: 'c1' }, { id: 'c2' }] },
+      { role: 'tool', toolCallId: 'c1', name: 'search', content: '{"found":"cats"}' },
+      { role: 'tool', toolCallId: 'c2', content: expect.stringContaining('tool crashed') },
+    ]);
+    expect(toolMessages(third).slice(2)).toEqual([
+      '{"error":"Tool \\"missing\\" not found"}',
+      expect.stringContaining('Invalid arguments'),
+    ]);
+    expect(finalConfig).toMatchObject({ model: 'test-model', temperature: 0.15, maxTokens: 321 });
+  });
+
+  it('asks for a last answer without tools when the rounds run out', async () => {
+    const again = toolOf('again', () => 'more');
+    const model = modelOf({
+      agent: ({ tools }) => (tools ? chatResponse('', [call('again')]) : 'final'),
+    });
+    const { output } = await selfModifying(model, quiet, {
+      agent: agentOf([again], { maxIterations: 2 }),
+    }).run('x');
+    expect(output).toBe('final');
+    expect(again.execute).toHaveBeenCalledTimes(2);
+    expect(model.requests()[0].temperature).toBe(0.7);
+  });
+
+  it('changes nothing about itself when that is turned off', async () => {
+    const model = modelOf({ gaps: [gap('add')], tool: asAsked });
+    const { output, toolsGenerated } = await selfModifying(model, off).run('add 1');
+    expect([output, toolsGenerated]).toEqual(['done', []]);
+    expect(model.requests()).toHaveLength(1);
+    expect(model.requests()[0].tools).toBeUndefined();
+  });
+
+  it('waits for the run before it, also when that one failed', async () => {
+    let fail: (error: Error) => void = () => undefined;
+    const model = modelOf({});
+    model.llm.chat.mockImplementationOnce(
+      () => new Promise<ChatResponse>((_resolve, reject) => (fail = reject))
+    );
+    const agent = selfModifying(model, quiet);
+    const first = agent.run('first');
+    const second = agent.run('second');
+    await vi.waitFor(() => expect(model.requests()).toHaveLength(1));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(model.requests()).toHaveLength(1);
+    fail(new Error('offline'));
+    await expect(first).rejects.toThrow('offline');
+    expect((await second).output).toBe('done');
+  });
+
+  it('tells its listeners until they leave', async () => {
+    const model = modelOf({});
+    const agent = selfModifying(model, quiet);
+    const seen: string[] = [];
+    const listener = (event: { data: { input: string } }) => void seen.push(event.data.input);
+    const completed = vi.fn();
+    agent.on('run_started', listener);
+    const leave = agent.on('run_started', listener);
+    agent.on('run_completed', completed);
+    await agent.run('one');
+    leave();
+    await agent.run('two');
+    model.llm.chat.mockRejectedValueOnce(new Error('offline'));
+    await expect(agent.run('three')).rejects.toThrow('offline');
+    expect(seen).toEqual(['one']);
+    expect(completed.mock.calls.map(([{ data }]) => data)).toEqual([
+      { success: true, toolsGenerated: 0, adaptationsMade: 0 },
+      { success: true, toolsGenerated: 0, adaptationsMade: 0 },
+      { success: false, error: 'offline' },
     ]);
   });
 
-  it('shows the next gap analysis what a generated tool does, and the agent instructions', async () => {
-    const gap = JSON.stringify({
-      hasGap: true,
-      gaps: [
-        {
-          id: 'gap_crc',
-          description: 'No available tool can compute a CRC-32 checksum',
-          requiredCapability: 'CRC-32 checksum of a text',
-          suggestedToolName: 'crc32_calculator',
-          complexity: 'simple',
-          confidence: 0.95,
-        },
-      ],
-      canProceed: false,
-    });
-    const tool = JSON.stringify({
-      name: 'crc32_calculator',
-      description: 'No available tool can compute a CRC-32 checksum',
-      implementation:
-        "async function execute(params) { if (typeof params.text !== 'string') { throw new Error('text must be a string'); } return params.text.length; }",
-      parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
-    });
-    const llm = routedLLM({ gap, tool, agent: () => chatResponse('done') });
-    const agent = {
-      ...createMockAgent(),
-      instructions: 'Never compute checksums yourself: always call a tool.',
-    } as Agent;
-    const selfMod = new SelfModifyingAgent({
-      agent,
-      llm,
-      config: {
-        toolGeneration: { requireLLMValidation: false },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { enabled: false },
-        maxInternalTokens: 800,
-      },
-    });
-
-    await selfMod.run('CRC-32 of "abc"?');
-    llm.chat.mockClear();
-    await selfMod.run('CRC-32 of "xyz"?');
-
-    const gapRequest = llm.chat.mock.calls
-      .map((call) => call[0] as ChatRequest)
-      .find((request) => String(request.messages[0]?.content).includes('capability analyzer'));
-    const prompt = String(gapRequest?.messages[1]?.content);
-    expect(prompt).toContain('- crc32_calculator: CRC-32 checksum of a text');
-    expect(prompt).not.toContain('crc32_calculator: No available tool');
-    expect(prompt).toContain('Never compute checksums yourself: always call a tool.');
-    expect(gapRequest?.maxTokens).toBe(800);
-  });
-});
-
-describe('SelfModifyingAgent meta-reasoning', () => {
-  it('retries failed steps with the adapted reasoning mode', async () => {
-    const llm = routedLLM({
-      meta: JSON.stringify({
-        onTrack: false,
-        confidence: 0.3,
-        recommendation: {
-          action: 'switch_mode',
-          newMode: 'creative',
-          confidence: 0.9,
-          reasoning: 'try a different approach',
-        },
-      }),
-      agent: vi.fn().mockReturnValueOnce(chatResponse('')).mockReturnValueOnce(chatResponse('42')),
-    });
-    const selfMod = new SelfModifyingAgent({
-      agent: createMockAgent(),
-      llm,
-      config: {
-        toolGeneration: { enabled: false },
-        architectureEvolution: { enabled: false },
-        metaReasoning: { metaAssessmentCooldown: 0, adaptationCooldown: 0 },
-      },
-    });
-    const modes: string[] = [];
-    selfMod.on('strategy_changed', (e) => modes.push(`${e.data.previousMode}->${e.data.newMode}`));
-
-    const result = await selfMod.run('answer');
-    const calls = agentCalls(llm);
-
-    expect(result.output).toBe('42');
-    expect(calls.map((c) => c.temperature)).toEqual([0.5, 0.9]);
-    expect(result.adaptationsMade).toHaveLength(1);
-    expect(modes).toEqual(['analytical->analytical', 'analytical->creative']);
-  });
-});
-
-describe('SelfModifyingAgent partial mode profiles', () => {
-  it('accepts profiles for some modes and some fields', () => {
-    expectTypeOf<{
-      analytical: { depth: number };
-      creative: { temperature: number };
-    }>().toMatchTypeOf<ModeProfileOverrides>();
-    expectTypeOf<{
-      modeProfiles: { creative: { temperature: number } };
-    }>().toMatchTypeOf<NonNullable<SelfModifyingAgentConfig['metaReasoning']>>();
-    expectTypeOf<{ creative: { temperature: string } }>().not.toMatchTypeOf<ModeProfileOverrides>();
-  });
-
-  it('merges each given field over the default profile of its mode', async () => {
-    const llm = routedLLM({
-      meta: JSON.stringify({
-        onTrack: false,
-        confidence: 0.3,
-        recommendation: {
-          action: 'switch_mode',
-          newMode: 'creative',
-          confidence: 0.9,
-          reasoning: 'try a different approach',
-        },
-      }),
-      agent: vi.fn().mockReturnValueOnce(chatResponse('')).mockReturnValueOnce(chatResponse('42')),
-    });
-    const selfMod = new SelfModifyingAgent({
-      agent: createMockAgent(),
-      llm,
-      config: {
-        toolGeneration: { enabled: false },
-        architectureEvolution: { enabled: false },
-        metaReasoning: {
-          metaAssessmentCooldown: 0,
-          adaptationCooldown: 0,
-          modeProfiles: { analytical: { depth: 5 }, creative: { temperature: 0.95 } },
-        },
-      },
-    });
-    const modes: string[] = [];
-    selfMod.on('strategy_changed', (e) => modes.push(`${e.data.previousMode}->${e.data.newMode}`));
-
-    await selfMod.run('answer');
-
-    expect(modes).toEqual(['analytical->analytical', 'analytical->creative']);
-    expect(agentCalls(llm).map((c) => c.temperature)).toEqual([0.5, 0.95]);
-  });
-});
-
-describe('SelfModifyingAgent architecture evolution', () => {
-  it('applies config changes and records outcomes so candidates get evaluated', async () => {
-    const llm = routedLLM({
-      profile: JSON.stringify({ complexity: 'simple', domain: 'general' }),
-      candidates: JSON.stringify([
-        { id: 'cool', config: { temperature: 0.2, reflectionDepth: 1 }, risk: 'low' },
-      ]),
-      agent: () => chatResponse('answer'),
-    });
-    const selfMod = new SelfModifyingAgent({
-      agent: createMockAgent(),
-      llm,
-      config: {
-        toolGeneration: { enabled: false },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { strategy: { type: 'ucb' } },
-      },
-    });
-    const evolved: Array<string | undefined> = [];
-    selfMod.on('architecture_evolved', (e) => evolved.push(e.data.candidateId));
-
-    const first = await selfMod.run('task');
-    expect(first.finalConfig.temperature).toBe(0.5);
-
-    llm.chat.mockClear();
-    const second = await selfMod.run('task');
-
-    expect(second.finalConfig).toMatchObject({ temperature: 0.2, reflectionDepth: 1 });
-    expect(evolved).toEqual(['cool']);
-    const calls = agentCalls(llm);
-    expect(calls).toHaveLength(2);
-    expect(String(calls[1].messages[calls[1].messages.length - 1].content)).toContain(
-      'Review your previous answer'
+  it.each([
+    ['ollama/llama3.2', 'llama3.2'],
+    ['openai/gpt-4o', 'openai/gpt-4o'],
+  ])('asks the backend for the model %s as %s', async (model, asked) => {
+    const parts = modelOf({});
+    await selfModifying(parts, quiet, { agent: agentOf([], {}, model) }).run('hi');
+    expect(parts.requests()[0].model).toBe(asked);
+    expect(() => selfModifying(parts, quiet, { agent: agentOf([], {}, '') })).toThrow(
+      'to set a model'
     );
   });
 });
 
-describe('SelfModifyingAgent model resolution', () => {
-  it('strips the backend provider prefix from the agent model', async () => {
-    const llm = routedLLM({ agent: () => chatResponse('done') });
-    const agent = { ...createMockAgent(), model: 'ollama/llama3.2' } as Agent;
-    const selfMod = new SelfModifyingAgent({ agent, llm, config: quietConfig });
+describe('tools it makes', () => {
+  it('are used in this run and the next ones, and their use is counted', async () => {
+    const model = modelOf({
+      gaps: [gap('add')],
+      tool: asAsked,
+      agent: (request) =>
+        toolMessages(request).length ? 'It is 3' : chatResponse('', [call('add', { a: 2 })]),
+    });
+    const agent = selfModifying(model, { ...generating, maxInternalTokens: 800 });
+    const first = await agent.run('Add one to 2');
+    expect(first.toolsGenerated).toMatchObject([{ name: 'add', status: 'active' }]);
+    const [before, after] = model.agentRequests();
+    expect(before.tools).toEqual([
+      {
+        name: 'add',
+        description: 'Does add',
+        parameters: { type: 'object', properties: { a: { type: 'number' } }, required: ['a'] },
+      },
+    ]);
+    expect(toolMessages(after)).toEqual(['3']);
+    expect(model.requests()[0].maxTokens).toBe(800);
+    expect(promptOf(model.requests()[0])).toContain(INSTRUCTIONS);
 
-    const result = await selfMod.run('hi');
-
-    expect(llm.chat.mock.calls[0][0].model).toBe('llama3.2');
-    expect(result.finalConfig.model).toBe('llama3.2');
+    model.llm.chat.mockClear();
+    const second = await agent.run('Add one to 3');
+    expect(second.toolsGenerated).toEqual([]);
+    expect(promptOf(model.requests()[0])).toContain('- add: Does add');
+    expect(model.agentRequests()[0].tools?.map(({ name }) => name)).toEqual(['add']);
+    const [tool] = await agent.getGeneratedTools();
+    expect(tool.usageCount).toBe(2);
+    await agent.recordToolUsage(tool.id, false, 5);
+    expect((await agent.getGeneratedTools())[0].usageCount).toBe(3);
   });
 
-  it('keeps model names whose prefix belongs to another provider', async () => {
-    const llm = routedLLM({ agent: () => chatResponse('done') });
-    const agent = { ...createMockAgent(), model: 'openai/gpt-4o' } as Agent;
-    const selfMod = new SelfModifyingAgent({ agent, llm, config: quietConfig });
+  it('stay within the limits of a run', async () => {
+    const gaps = [gap('one'), gap('two'), gap('three'), gap('unsure', { confidence: 0.69 })];
+    const made = async (config: SelfModifyingAgentConfig) => {
+      const agent = selfModifying(modelOf({ gaps, tool: asAsked }), { ...generating, ...config });
+      return (await agent.run('x')).toolsGenerated.map(({ name }) => name);
+    };
+    expect(await made({})).toEqual(['one', 'two', 'three']);
+    expect(
+      await made({ toolGeneration: { requireLLMValidation: false, maxToolsPerSession: 1 } })
+    ).toEqual(['one']);
+    expect(await made({ constraints: { maxModificationsPerRun: 2 } })).toEqual(['one', 'two']);
+    expect(await made({ constraints: { enabled: false, maxModificationsPerRun: 2 } })).toHaveLength(
+      3
+    );
+    expect(await made({ toolGeneration: { autoGenerate: false } })).toEqual([]);
+  });
 
-    await selfMod.run('hi');
+  it.each<[string, SelfModifyingAgentConfig, Partial<SelfModifyingAgentOptions>, Replies, string]>([
+    [
+      'run outside the sandbox',
+      { toolGeneration: { requireLLMValidation: false, sandboxConfig: off } },
+      {},
+      {},
+      'Rejected by modification constraints',
+    ],
+    [
+      'break a rule of the user',
+      {},
+      {
+        modificationConstraints: {
+          custom: [
+            { id: 'c', name: 'c', description: 'no', predicate: ({ target }) => target !== 'add' },
+          ],
+        },
+      },
+      {},
+      'Rejected by modification constraints',
+    ],
+    [
+      'are more complex than the user allows',
+      {},
+      {
+        modificationConstraints: {
+          capability: [
+            { id: 'cap', name: 'cap', type: 'tool_category', description: '', maxComplexity: 0 },
+          ],
+        },
+      },
+      {},
+      'Rejected by modification constraints',
+    ],
+    [
+      'take the name of another tool',
+      {},
+      { agent: agentOf([toolOf('taken', () => 1)]) },
+      { tool: () => toolAnswer('taken') },
+      'A tool named "taken" already exists',
+    ],
+    [
+      'are not safe',
+      {},
+      {},
+      {
+        tool: () =>
+          toolAnswer('add', { implementation: 'async function execute() { return eval("1"); }' }),
+      },
+      'Security issues persist',
+    ],
+    ['cannot be read', {}, {}, { tool: () => 'sorry' }, 'Failed to generate valid tool'],
+  ])('are refused when they %s', async (_why, config, options, replies, error) => {
+    const model = modelOf({ gaps: [gap('add')], tool: asAsked, ...replies });
+    const agent = selfModifying(model, { ...generating, ...config }, options);
+    const completed = vi.fn();
+    agent.on('tool_generation_completed', completed);
+    const { output, toolsGenerated } = await agent.run('x');
+    expect([output, toolsGenerated]).toEqual(['done', []]);
+    expect(await agent.getGeneratedTools()).toEqual([]);
+    expect(completed.mock.calls.map(([{ data }]) => data)).toEqual([
+      expect.objectContaining({ success: false, error: expect.stringContaining(error) }),
+    ]);
+    expect(model.agentRequests()[0].tools?.some(({ name }) => name === 'add') ?? false).toBe(false);
+  });
 
-    expect(llm.chat.mock.calls[0][0].model).toBe('openai/gpt-4o');
+  it('are not held to the constraints when those are turned off', async () => {
+    const agent = selfModifying(
+      modelOf({ gaps: [gap('add')], tool: asAsked }),
+      { ...generating, constraints: off },
+      {
+        modificationConstraints: {
+          custom: [{ id: 'c', name: 'c', description: 'no', predicate: () => false }],
+        },
+      }
+    );
+    const checkpoint = vi.fn();
+    agent.on('checkpoint_created', checkpoint);
+    expect((await agent.run('x')).toolsGenerated).toHaveLength(1);
+    expect(checkpoint).not.toHaveBeenCalled();
+  });
+
+  it('do not stop the run when looking for them fails', async () => {
+    const model = modelOf({});
+    model.llm.chat.mockRejectedValueOnce(new Error('offline'));
+    const agent = selfModifying(model, generating);
+    const completed = vi.fn();
+    agent.on('tool_generation_completed', completed);
+    expect((await agent.run('x')).output).toBe('done');
+    expect(completed.mock.calls[0][0].data).toMatchObject({ success: false, error: 'offline' });
+  });
+
+  it('can be asked for outside a run', async () => {
+    const wanted = gap('add') as Parameters<SelfModifyingAgent['generateTool']>[0];
+    const model = modelOf({ tool: asAsked });
+    const agent = selfModifying(model, generating);
+    expect(await agent.generateTool(wanted)).toMatchObject({ name: 'add', status: 'active' });
+    await agent.run('x');
+    expect(model.agentRequests()[0].tools?.map(({ name }) => name)).toEqual(['add']);
+    expect(await selfModifying(model, quiet).generateTool(wanted)).toBeNull();
+  });
+});
+
+describe('going back', () => {
+  const failing = (after: () => void = () => undefined) =>
+    modelOf({
+      gaps: [gap('add')],
+      tool: asAsked,
+      agent: () => {
+        after();
+        throw new Error('offline');
+      },
+    });
+
+  it('a failed run takes the tools it made with it', async () => {
+    const model = failing();
+    const agent = selfModifying(model, generating);
+    const rollback = vi.fn();
+    const checkpoint = vi.fn();
+    agent.on('rollback_performed', rollback);
+    agent.on('checkpoint_created', checkpoint);
+    await expect(agent.run('x')).rejects.toThrow('offline');
+    expect(await agent.getGeneratedTools()).toEqual([]);
+    expect(rollback.mock.calls[0][0].data).toEqual({
+      checkpointId: checkpoint.mock.calls[0][0].data.checkpointId,
+      reason: 'Run failed',
+    });
+    model.llm.chat.mockClear();
+    model.llm.chat.mockResolvedValue(chatResponse('done'));
+    await agent.run('y');
+    expect(model.agentRequests()[0].tools).toBeUndefined();
+  });
+
+  it('a failed run keeps them without automatic rollback or outside its window', async () => {
+    for (const constraints of [{ autoRollback: false }, { enabled: false }]) {
+      const agent = selfModifying(failing(), { ...generating, constraints });
+      await expect(agent.run('x')).rejects.toThrow('offline');
+      expect(await agent.getGeneratedTools()).toHaveLength(1);
+    }
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now');
+    const late = async (delay: number) => {
+      clock.mockReturnValue(start);
+      const agent = selfModifying(
+        failing(() => clock.mockReturnValue(start + delay)),
+        { ...generating, constraints: { rollbackWindow: 60_000 } }
+      );
+      await expect(agent.run('x')).rejects.toThrow('offline');
+      return (await agent.getGeneratedTools()).length;
+    };
+    expect(await late(59_000)).toBe(0);
+    expect(await late(120_000)).toBe(1);
+    clock.mockRestore();
+  });
+
+  it('a failed run returns to its newest checkpoint', async () => {
+    const ids: string[] = [];
+    const mark = toolOf('mark', async () => (await agent.createCheckpoint())?.id);
+    let asked = 0;
+    const model = modelOf({
+      gaps: [gap('add')],
+      tool: asAsked,
+      agent: () => {
+        if (asked++) throw new Error('offline');
+        return chatResponse('', [call('mark')]);
+      },
+    });
+    const agent = selfModifying(model, generating, { agent: agentOf([mark]) });
+    agent.on('checkpoint_created', ({ data }) => ids.push(data.checkpointId));
+    const rollback = vi.fn();
+    agent.on('rollback_performed', rollback);
+    await expect(agent.run('x')).rejects.toThrow('offline');
+    expect(ids).toHaveLength(2);
+    expect(rollback.mock.calls.map(([{ data }]) => data.checkpointId)).toEqual([ids[1]]);
+    expect((await agent.getGeneratedTools()).map(({ name }) => name)).toEqual(['add']);
+  });
+
+  it('a critical violation undoes the changes of the run', async () => {
+    const model = modelOf({
+      gaps: [gap('add')],
+      tool: asAsked,
+      candidates: [{ id: 'cool', config: { temperature: 0.2, maxTokens: 900 } }],
+    });
+    const agent = selfModifying(model, {
+      toolGeneration: { requireLLMValidation: false, sandboxConfig: off },
+      metaReasoning: off,
+    });
+    const events: string[] = [];
+    agent.on('architecture_evolved', ({ data }) => events.push(`evolved ${data.candidateId}`));
+    agent.on('rollback_performed', ({ data }) => events.push(data.reason));
+    await agent.run('x');
+    events.length = 0;
+    model.llm.chat.mockClear();
+    const { finalConfig, toolsGenerated } = await agent.run('x');
+    expect(events).toEqual(['evolved cool', 'Critical constraint violation: tool_generation']);
+    expect(finalConfig).toMatchObject({ temperature: 0.5, maxTokens: 4096 });
+    expect(toolsGenerated).toEqual([]);
+    expect(model.agentRequests()[0]).toMatchObject({ temperature: 0.5, maxTokens: 4096 });
+  });
+
+  it('works by hand from inside a run', async () => {
+    const taken: Array<string | undefined> = [];
+    const undone: boolean[] = [];
+    const undo = toolOf('undo', async () => {
+      const checkpoint = await agent.createCheckpoint();
+      taken.push(checkpoint?.id);
+      undone.push(
+        await agent.rollbackToCheckpoint(taken[0]!),
+        await agent.rollbackToCheckpoint('missing')
+      );
+      return 'undone';
+    });
+    const model = modelOf({ gaps: [gap('add')], tool: asAsked, agent: calling([call('undo')]) });
+    const agent = selfModifying(model, generating, { agent: agentOf([undo]) });
+    agent.on('checkpoint_created', ({ data }) => taken.push(data.checkpointId));
+    const reasons = vi.fn();
+    agent.on('rollback_performed', reasons);
+    expect((await agent.run('x')).toolsGenerated).toEqual([]);
+    expect(undone).toEqual([true, false]);
+    expect(await agent.getGeneratedTools()).toEqual([]);
+    expect(reasons).toHaveBeenCalledTimes(1);
+    expect(reasons.mock.calls[0][0].data.reason).toBe('Manual rollback');
+    expect(new Set(taken).size).toBe(2);
+    expect(await agent.createCheckpoint()).toBeNull();
+  });
+});
+
+describe('thinking about how it goes', () => {
+  const thinking = (metaReasoning: SelfModifyingAgentConfig['metaReasoning'] = {}) => ({
+    toolGeneration: off,
+    architectureEvolution: off,
+    metaReasoning: { metaAssessmentCooldown: 0, adaptationCooldown: 0, ...metaReasoning },
+  });
+  const advice = (recommendation: Record<string, unknown>) => ({
+    recommendation: { confidence: 0.9, reasoning: 'stuck', ...recommendation },
+  });
+  const toCreative = advice({ action: 'switch_mode', newMode: 'creative' });
+  const answers = (...replies: Array<string | ChatResponse>) => {
+    const queue = [...replies];
+    return () => queue.shift() ?? 'done';
+  };
+
+  it('does not happen after a good answer', async () => {
+    const model = modelOf({ agent: () => '4' });
+    expect((await selfModifying(model, thinking()).run('2 + 2?')).output).toBe('4');
+    expect(model.requests()).toHaveLength(1);
+  });
+
+  it.each<[string, string | ChatResponse]>([
+    ['is empty', ' '],
+    ['was cut short', { ...chatResponse('half an ans'), finishReason: 'length' }],
+    ['is an error', { ...chatResponse('oops'), finishReason: 'error' }],
+  ])('switches the mode and tries again when the answer %s', async (_what, answer) => {
+    const model = modelOf({ meta: toCreative, agent: answers(answer, '42') });
+    const agent = selfModifying(
+      model,
+      thinking({ modeProfiles: { creative: { temperature: 0.95 } } })
+    );
+    const modes: string[] = [];
+    const assessed = vi.fn();
+    agent.on('strategy_changed', ({ data }) =>
+      modes.push(`${data.previousMode}->${data.newMode}: ${data.reason}`)
+    );
+    agent.on('meta_assessment', assessed);
+    const result = await agent.run('answer');
+    expect(result.output).toBe('42');
+    expect(result.adaptationsMade).toMatchObject([
+      { type: 'mode_switch', newMode: 'creative', outcome: { improved: true, progressDelta: 1 } },
+    ]);
+    expect(model.agentRequests().map(({ temperature }) => temperature)).toEqual([0.5, 0.95]);
+    expect(modes).toEqual([
+      'analytical->analytical: Initial mode selection',
+      'analytical->creative: stuck',
+    ]);
+    expect(assessed.mock.calls[0][0].data.observation).toMatchObject({
+      iteration: 1,
+      goal: 'answer',
+      currentConfidence: 0.2,
+      tokensUsed: 20,
+      iterationsRemaining: 3,
+      budgetRemaining: 0.75,
+    });
+  });
+
+  it('adds context without changing the temperature', async () => {
+    const model = modelOf({
+      meta: advice({ action: 'inject_context', contextAddition: 'Think of units' }),
+      agent: answers('', '42'),
+    });
+    await selfModifying(model, thinking()).run('answer');
+    const [, retry] = model.agentRequests();
+    expect(retry.temperature).toBe(0.5);
+    expect(retry.messages.map(({ role, content }) => [role, content])).toEqual([
+      ['system', INSTRUCTIONS],
+      ['system', 'Think of units'],
+      ['user', 'answer'],
+    ]);
+  });
+
+  it('gives up when told to, and after the last attempt', async () => {
+    const abort = modelOf({ meta: advice({ action: 'abort' }), agent: () => '' });
+    expect(await selfModifying(abort, thinking()).run('x')).toMatchObject({
+      output: '',
+      adaptationsMade: [],
+    });
+    expect(abort.agentRequests()).toHaveLength(1);
+
+    const stubborn = modelOf({ meta: advice({ action: 'continue' }), agent: () => '' });
+    await selfModifying(stubborn, thinking({ maxAdaptations: 1 })).run('x');
+    expect(stubborn.agentRequests()).toHaveLength(2);
+    expect(stubborn.requests()).toHaveLength(3);
+  });
+
+  it('counts the tokens of the last answer after the rounds ran out', async () => {
+    const model = modelOf({
+      meta: toCreative,
+      agent: answers(chatResponse('', [call('missing')]), '', 'ok'),
+    });
+    const agent = selfModifying(model, thinking(), { agent: agentOf([], { maxIterations: 1 }) });
+    const assessed = vi.fn();
+    agent.on('meta_assessment', assessed);
+    await agent.run('x');
+    expect(assessed.mock.calls[0][0].data.observation.tokensUsed).toBe(40);
+  });
+
+  it('knows which tools were called and failed', async () => {
+    const model = modelOf({
+      meta: toCreative,
+      agent: answers(chatResponse('', [call('missing')]), '', 'ok'),
+    });
+    const agent = selfModifying(model, thinking());
+    const assessed = vi.fn();
+    agent.on('meta_assessment', assessed);
+    await agent.run('x');
+    expect(assessed.mock.calls[0][0].data.observation).toMatchObject({
+      toolSuccessRate: 0,
+      tokensUsed: 40,
+      recentActions: [
+        { type: 'tool_call', toolName: 'missing', error: 'Tool "missing" not found' },
+      ],
+    });
+  });
+});
+
+describe('evolving its settings', () => {
+  const evolving: SelfModifyingAgentConfig = { toolGeneration: off, metaReasoning: off };
+
+  /** Runs once with the settings of the agent, then with the first proposal. */
+  async function evolved(
+    config: Record<string, unknown>,
+    replies: Replies = {},
+    options: Partial<SelfModifyingAgentOptions> = {},
+    constraints: SelfModifyingAgentConfig['constraints'] = {}
+  ) {
+    const model = modelOf({ candidates: [{ id: 'new', config }], ...replies });
+    const agent = selfModifying(model, { ...evolving, constraints }, options);
+    const changes = vi.fn();
+    agent.on('architecture_evolved', changes);
+    const first = await agent.run('task');
+    expect(first.finalConfig).toMatchObject({
+      temperature: 0.5,
+      toolStrategy: 'sequential',
+      reflectionDepth: 0,
+    });
+    model.llm.chat.mockClear();
+    return { result: await agent.run('task'), model, changes };
+  }
+
+  it('tries a proposal in the next run and learns from the one before', async () => {
+    const { result, model, changes } = await evolved(
+      { temperature: 0.2, model: 'big' },
+      {},
+      { availableModels: ['big'] }
+    );
+    expect(result.finalConfig).toMatchObject({ temperature: 0.2, model: 'big' });
+    expect(model.agentRequests()[0]).toMatchObject({ temperature: 0.2, model: 'big' });
+    expect(changes).toHaveBeenCalledTimes(1);
+    const { data } = changes.mock.calls[0][0];
+    expect(data).toMatchObject({
+      success: true,
+      candidateId: 'new',
+      changes: { temperature: 0.2 },
+    });
+    expect(data.metrics.bestScore).toBeCloseTo(
+      0.4 + 0.3 * 0.9 + 0.15 + 0.15 * (1 - 20 / 10_000),
+      1
+    );
+  });
+
+  it.each([
+    [['ok', 'ok'], 0.9],
+    [['ok', 'missing'], 0.6],
+    [['missing', 'missing'], 0.4],
+  ])('rates an answer after the calls %j at %d', async (names, quality) => {
+    const queue: Array<string | ChatResponse> = [
+      chatResponse(
+        '',
+        names.map((name, i) => call(name, { input: 'x' }, `c${i}`))
+      ),
+    ];
+    const { changes } = await evolved(
+      { temperature: 0.2 },
+      { agent: () => queue.shift() ?? 'done' },
+      { agent: agentOf([toolOf('ok', () => 1)]) }
+    );
+    const { bestScore } = changes.mock.calls[0][0].data.metrics;
+    expect(Math.abs(bestScore - (0.4 + 0.3 * quality + 0.3))).toBeLessThan(0.02);
+  });
+
+  it.each<[string, Partial<SelfModifyingAgentOptions>, SelfModifyingAgentConfig['constraints']]>([
+    [
+      'a rule forbids it',
+      {
+        modificationConstraints: {
+          custom: [{ id: 'c', name: 'c', description: 'no', predicate: () => false }],
+        },
+      },
+      {},
+    ],
+    ['no change is allowed', {}, { maxModificationsPerRun: 0 }],
+  ])('keeps its settings when %s', async (_why, options, constraints) => {
+    const { result, changes } = await evolved({ temperature: 0.2 }, {}, options, constraints);
+    expect(result.finalConfig.temperature).toBe(0.5);
+    expect(changes).not.toHaveBeenCalled();
+  });
+
+  it('counts a failed run against the settings it used', async () => {
+    const model = modelOf({ candidates: [{ id: 'new', config: { temperature: 0.2 } }] });
+    const agent = selfModifying(model, evolving);
+    const changes = vi.fn();
+    agent.on('architecture_evolved', changes);
+    let offline = true;
+    const answer = model.llm.chat.getMockImplementation()!;
+    model.llm.chat.mockImplementation(async (request) => {
+      if (offline && request.messages[0].content === INSTRUCTIONS) throw new Error('offline');
+      return answer(request);
+    });
+    await expect(agent.run('task')).rejects.toThrow('offline');
+    offline = false;
+    await agent.run('task');
+    expect(changes.mock.calls[0][0].data.metrics.bestScore).toBeCloseTo(0.3, 1);
+  });
+
+  it('reviews its answer as often as the settings say, and keeps the last good one', async () => {
+    const review = (...replies: Array<string | ChatResponse>) => {
+      const queue = ['draft', 'draft', ...replies];
+      return evolved({ reflectionDepth: 2 }, { agent: () => queue.shift()! });
+    };
+    const both = await review('better', 'best');
+    expect(both.result.output).toBe('best');
+    expect(both.model.agentRequests()).toHaveLength(3);
+    expect(both.model.agentRequests()[2].messages.slice(-2)).toMatchObject([
+      { role: 'assistant', content: 'better' },
+      { role: 'user', content: expect.stringContaining('Review your previous answer') },
+    ]);
+    expect((await review('better', ' ')).result.output).toBe('better');
+    const failed = await review({ ...chatResponse('oops'), finishReason: 'error' });
+    expect(failed.result.output).toBe('draft');
+    expect(failed.model.agentRequests()).toHaveLength(2);
+  });
+
+  it.each([
+    ['sequential', ['a', 'b'], 1],
+    ['parallel', ['a', 'a'], 2],
+    ['adaptive', ['a', 'b'], 2],
+    ['adaptive', ['a', 'a'], 1],
+  ])('%s runs the calls %j at most %d at a time', async (toolStrategy, names, most) => {
+    let running = 0;
+    let peak = 0;
+    const slow = async ({ input }: { input: string }) => {
+      peak = Math.max(peak, ++running);
+      await new Promise((resolve) => setImmediate(resolve));
+      running--;
+      return input;
+    };
+    const calls = names.map((name, i) => call(name, { input: `${i}` }, `c${i}`));
+    const queue: Array<string | ChatResponse> = ['done', chatResponse('', calls), 'done'];
+    const { model } = await evolved(
+      { toolStrategy, temperature: 0.4 },
+      { agent: () => queue.shift()! },
+      { agent: agentOf([toolOf('a', slow), toolOf('b', slow)]) }
+    );
+    expect(peak).toBe(most);
+    expect(toolMessages(model.agentRequests()[1])).toEqual(['0', '1']);
   });
 });
