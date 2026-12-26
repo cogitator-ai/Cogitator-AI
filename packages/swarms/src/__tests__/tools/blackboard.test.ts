@@ -101,6 +101,9 @@ describe('blackboard tools', () => {
       count: 2,
       totalHistory: 3,
     });
+    expect(
+      await tools.getBlackboardHistory.execute({ section: 'plan', limit: 0 }, ctx)
+    ).toMatchObject({ history: [], count: 0, totalHistory: 3 });
     expect(await tools.getBlackboardHistory.execute({ section: 'nope' }, ctx)).toEqual({
       section: 'nope',
       history: [],

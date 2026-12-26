@@ -90,6 +90,8 @@ describe('AuctionStrategy', () => {
     ['a plain score', 'SCORE: 0.75\nCAPABILITIES: x', 0.75],
     ['a lower-case label', 'score: 0.2', 0.2],
     ['a score above 1', 'SCORE: 1.5', 1],
+    ['a score below 0', 'SCORE: -0.5', 0],
+    ['a bold label', '**SCORE:** 0.9', 0.9],
     ['a score that is not a number', 'SCORE: very high', 0.5],
     ['dots in place of a number', 'SCORE: ...', 0.5],
     ['no score at all', 'I can do this task well', 0.5],

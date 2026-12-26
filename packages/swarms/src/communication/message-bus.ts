@@ -211,10 +211,8 @@ export class InMemoryMessageBus implements ReadTrackingMessageBus {
       (m) => m.to === agentName || m.to === 'broadcast' || m.from === agentName
     );
 
-    if (limit) {
-      return relevant.slice(-limit);
-    }
-    return relevant;
+    if (limit === undefined) return relevant;
+    return limit > 0 ? relevant.slice(-limit) : [];
   }
 
   getConversation(agent1: string, agent2: string): SwarmMessage[] {

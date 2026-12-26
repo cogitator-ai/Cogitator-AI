@@ -68,7 +68,7 @@ export class NegotiationStrategy extends BaseStrategy {
     this.lastMediationRound = undefined;
 
     this.initializeState(negotiationId);
-    this.initializeHelpers(this.agentNames, negotiationId);
+    this.initializeHelpers(negotiatingAgents, negotiationId);
 
     this.coordinator.events.emit(
       'negotiation:start',
@@ -207,11 +207,16 @@ export class NegotiationStrategy extends BaseStrategy {
     this.updateBlackboard();
   }
 
-  private initializeHelpers(agentNames: string[], negotiationId: string): void {
+  private initializeHelpers(agents: SwarmAgent[], negotiationId: string): void {
     this.turnManager = new TurnManager({
-      agents: agentNames,
+      agents: this.agentNames,
       turnOrder: this.config.turnOrder ?? 'round-robin',
-      weights: this.config.weights,
+      weights: Object.fromEntries(
+        agents.map(({ agent, metadata }) => [
+          agent.name,
+          this.config.weights?.[agent.name] ?? metadata.weight ?? 1,
+        ])
+      ),
       turnTimeout: this.config.turnTimeout,
     });
 
@@ -224,6 +229,12 @@ export class NegotiationStrategy extends BaseStrategy {
       this.config.approvalGates && this.config.approvalGates.length > 0
         ? new ApprovalIntegration({ gates: this.config.approvalGates, negotiationId })
         : undefined;
+  }
+
+  private inTurnOrder(agents: SwarmAgent[]): SwarmAgent[] {
+    this.turnManager.reorderDynamic(this.state.offers.filter((o) => o.status === 'pending'));
+    const order = this.turnManager.getOrder();
+    return [...agents].sort((a, b) => order.indexOf(a.agent.name) - order.indexOf(b.agent.name));
   }
 
   /**
@@ -293,7 +304,7 @@ export class NegotiationStrategy extends BaseStrategy {
 
     const initPrompt = this.buildInitializationPrompt(options.input);
 
-    for (const agent of agents) {
+    for (const agent of this.inTurnOrder(agents)) {
       await this.runTurn(agent, initPrompt, options, 'init', results, `${agent.agent.name}_init`);
       this.state.turnHistory = [
         ...this.state.turnHistory,
@@ -322,7 +333,7 @@ export class NegotiationStrategy extends BaseStrategy {
 
     const proposalPrompt = this.buildProposalPrompt(options.input);
 
-    for (const agent of agents) {
+    for (const agent of this.inTurnOrder(agents)) {
       this.coordinator.events.emit(
         'negotiation:turn',
         { agent: agent.agent.name, round: this.state.round, phase: 'proposal' },
@@ -363,13 +374,9 @@ export class NegotiationStrategy extends BaseStrategy {
     const pendingOffers = this.state.offers.filter((o) => o.status === 'pending');
     if (pendingOffers.length === 0) return;
 
-    if (this.config.turnOrder === 'dynamic') {
-      this.turnManager.reorderDynamic(pendingOffers);
-    }
-
     const counterPrompt = this.buildCounterPrompt(options.input);
 
-    for (const agent of agents) {
+    for (const agent of this.inTurnOrder(agents)) {
       const offersToAgent = this.state.offers.filter(
         (o) => o.status === 'pending' && this.isRecipient(o, agent.agent.name)
       );
@@ -441,7 +448,7 @@ export class NegotiationStrategy extends BaseStrategy {
       mediationOffer.id
     );
 
-    for (const agent of agents) {
+    for (const agent of this.inTurnOrder(agents)) {
       await this.runTurn(
         agent,
         refinementPrompt,
@@ -780,6 +787,8 @@ export class NegotiationStrategy extends BaseStrategy {
         majorityTerms.push({ ...sampleTerm, value: winningValue });
       }
     }
+
+    if (majorityTerms.length === 0) return this.finalizeResult(results, 'deadlock');
 
     const agreement: NegotiationAgreement = {
       id: `agreement_${nanoid(12)}`,

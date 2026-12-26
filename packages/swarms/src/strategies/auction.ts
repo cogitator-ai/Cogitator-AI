@@ -223,7 +223,7 @@ Be honest in your assessment. Only bid high if you're truly well-suited for the 
   }
 
   private parseBidResponse(agentName: string, output: string, agent: SwarmAgent): Bid {
-    const scoreMatch = /SCORE:\s*([\d.]+)/i.exec(output);
+    const scoreMatch = /SCORE:[\s*_`]*(-?[\d.]+)/i.exec(output);
     let score = 0.5;
 
     if (scoreMatch) {

@@ -173,7 +173,7 @@ export class SwarmAssessor implements Assessor {
       });
     }
 
-    if (this.config.maxCostPerRun) {
+    if (this.config.maxCostPerRun !== undefined) {
       this.optimizeForBudget(
         assignments,
         discoveredModels,

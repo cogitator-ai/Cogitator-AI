@@ -5,7 +5,7 @@
 import { z } from 'zod';
 import { tool } from '@cogitator-ai/core';
 import type { Blackboard, SwarmEventEmitter } from '@cogitator-ai/types';
-import { normalizeDecision } from '../shared/voting.js';
+import { hasWinner, normalizeDecision } from '../shared/voting.js';
 
 interface Vote {
   agentName: string;
@@ -245,6 +245,8 @@ export function createVotingTools(
         votes: Vote[];
         threshold: number;
         resolution: string;
+        voters?: number;
+        totalWeight?: number;
       }>(blackboard);
 
       if (!consensusState) {
@@ -283,9 +285,14 @@ export function createVotingTools(
         }
       }
 
-      const denominator = isWeighted ? totalWeight : totalVotes;
-      const consensusRatio = denominator > 0 ? leadingScore / denominator : 0;
-      const wouldReachConsensus = consensusRatio >= consensusState.threshold;
+      const voters = consensusState.voters ?? totalVotes;
+      const eligible = isWeighted ? (consensusState.totalWeight ?? totalWeight) : voters;
+      const consensusRatio = eligible > 0 ? leadingScore / eligible : 0;
+      const scores = [...voteCounts.values()].map((v) => (isWeighted ? v.weighted : v.count));
+      const wouldReachConsensus =
+        consensusState.resolution === 'unanimous'
+          ? scores.length === 1 && scores[0] === voters
+          : hasWinner(scores, eligible, consensusState.threshold);
 
       return {
         active: true,

@@ -54,6 +54,12 @@ export function a2aFastify(server: A2AServer): FastifyPluginAsync {
               )
             );
         }
+        if (error.statusCode === 413) {
+          return reply
+            .code(413)
+            .header('Content-Type', A2A_CONTENT_TYPE)
+            .send(restErrorBody(413, 'INVALID_ARGUMENT', error.message));
+        }
         const failure =
           error instanceof SyntaxError || error.statusCode === 400
             ? new errors.A2AError(errors.parseError('Invalid JSON body'))
@@ -79,7 +85,9 @@ export function a2aFastify(server: A2AServer): FastifyPluginAsync {
         error.statusCode > 400 &&
         error.statusCode < 500
       ) {
-        return reply.send(createErrorResponse(null, errors.invalidRequest(error.message)));
+        return reply
+          .code(error.statusCode === 413 ? 413 : 200)
+          .send(createErrorResponse(null, errors.invalidRequest(error.message)));
       }
       return reply.send(
         createErrorResponse(null, errors.clientJsonRpcError(error, 'A2A request failed'))

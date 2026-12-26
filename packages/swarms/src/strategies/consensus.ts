@@ -12,7 +12,7 @@ import type {
   SwarmCoordinatorInterface,
 } from '@cogitator-ai/types';
 import { BaseStrategy } from './base.js';
-import { normalizeDecision } from '../shared/voting.js';
+import { hasWinner, normalizeDecision } from '../shared/voting.js';
 
 interface Vote {
   agentName: string;
@@ -30,6 +30,9 @@ interface ConsensusBoardState {
   votes: Vote[];
   resolution: ConsensusConfig['resolution'];
   threshold: number;
+  /** How many agents may vote, and the weight of all of them: abstentions count against a decision */
+  voters: number;
+  totalWeight: number;
 }
 
 interface VoteCount {
@@ -91,6 +94,8 @@ export class ConsensusStrategy extends BaseStrategy {
       votes: [],
       resolution: this.config.resolution,
       threshold: this.config.threshold,
+      voters: voters.length,
+      totalWeight: this.totalWeight(voters),
     });
 
     let consensusReached = false;
@@ -295,6 +300,10 @@ export class ConsensusStrategy extends BaseStrategy {
     return 1;
   }
 
+  private totalWeight(voters: SwarmAgent[]): number {
+    return voters.reduce((sum, voter) => sum + this.getAgentWeight(voter), 0);
+  }
+
   private checkConsensus(
     votes: Vote[],
     voters: SwarmAgent[]
@@ -345,8 +354,7 @@ export class ConsensusStrategy extends BaseStrategy {
       }
 
       case 'weighted': {
-        const totalWeight = voters.reduce((sum, a) => sum + this.getAgentWeight(a), 0);
-        return this.resolveByScore(countsArray, (c) => c.weightedCount, totalWeight);
+        return this.resolveByScore(countsArray, (c) => c.weightedCount, this.totalWeight(voters));
       }
 
       case 'majority':
@@ -364,18 +372,11 @@ export class ConsensusStrategy extends BaseStrategy {
     score: (count: VoteCount) => number,
     total: number
   ): { reached: boolean; decision: string | null; voteCounts: VoteCount[] } {
-    const sorted = [...counts].sort((a, b) => score(b) - score(a));
-    const [top, runnerUp] = sorted;
-
-    if (!top || total <= 0) {
+    if (!hasWinner(counts.map(score), total, this.config.threshold)) {
       return { reached: false, decision: null, voteCounts: counts };
     }
-
-    const tied = runnerUp !== undefined && score(runnerUp) === score(top);
-    if (!tied && score(top) / total >= this.config.threshold) {
-      return { reached: true, decision: top.decision, voteCounts: counts };
-    }
-    return { reached: false, decision: null, voteCounts: counts };
+    const top = counts.reduce((best, count) => (score(count) > score(best) ? count : best));
+    return { reached: true, decision: top.decision, voteCounts: counts };
   }
 
   private summarizeVotes(votes: Vote[]): string {

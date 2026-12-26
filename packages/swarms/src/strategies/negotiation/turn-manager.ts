@@ -33,6 +33,11 @@ export class TurnManager {
     return this.agents[this.currentIndex];
   }
 
+  /** The agents in the order they take their turns */
+  getOrder(): string[] {
+    return [...this.agents];
+  }
+
   getCurrentRound(): number {
     return this.round;
   }
