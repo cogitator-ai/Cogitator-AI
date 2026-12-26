@@ -10,6 +10,7 @@ import {
   parseQueryString,
   createNLToFactsPrompt,
   parseLLMFactsResponse,
+  type ReasoningResult,
 } from '@cogitator-ai/neuro-symbolic';
 import type { ActionSchema, Plan, GraphNode, RelationType } from '@cogitator-ai/types';
 
@@ -159,9 +160,20 @@ describe('Neuro-Symbolic: knowledge graph queries', () => {
     return result.data.id;
   }
 
-  it('finds paths across bidirectional edges', async () => {
-    const result = await ns.findPath(await nodeIdByName('Bob'), await nodeIdByName('Berlin'));
-    expect(result.success).toBe(true);
+  it('finds paths along the edges, both ways across bidirectional ones', async () => {
+    const steps = async (from: string, to: string) => {
+      const result = await ns.findPath(await nodeIdByName(from), await nodeIdByName(to));
+      if (!result.success) return null;
+      return (result.data as ReasoningResult).steps.map(({ description }) => description);
+    };
+
+    expect(await steps('Bob', 'Berlin')).toEqual([
+      'Bob --[works_at]--> Acme',
+      'Acme --[located_in]--> Berlin',
+    ]);
+    expect(await steps('Alice', 'Bob')).toEqual(['Alice --[knows]--> Bob']);
+    expect(await steps('Bob', 'Alice')).toEqual(['Bob --[knows]--> Alice']);
+    expect(await steps('Acme', 'Alice')).toBeNull();
   });
 });
 

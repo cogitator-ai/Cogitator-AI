@@ -315,6 +315,19 @@ describe('MemoryGraphAdapter hardening', () => {
     expect(own.success && own.data?.length).toBe(2);
   });
 
+  it('follows an edge against its direction only when it goes both ways', async () => {
+    const { adapter, nodes } = await buildFixture();
+    const path = async (from: string, to: string) => {
+      const found = await adapter.findShortestPath(AGENT, nodes[from].id, nodes[to].id);
+      if (!found.success) throw new Error(found.error);
+      return found.data?.nodes.map(({ name }) => name) ?? null;
+    };
+
+    expect(await path('Acme', 'Alice')).toBeNull();
+    expect(await path('Bob', 'Paris')).toEqual(['Bob', 'Alice', 'Acme', 'Paris']);
+    expect(await path('Paris', 'Bob')).toBeNull();
+  });
+
   it('honours traversal limits', async () => {
     const { adapter, nodes } = await buildFixture();
     const result = await adapter.traverse({

@@ -19,7 +19,8 @@ export function createGraphTools(graphAdapter: GraphAdapter, options: GraphTools
   const findPath = tool({
     name: 'find_graph_path',
     description:
-      'Find the shortest path between two nodes in the knowledge graph. ' +
+      'Find the shortest path from one node to another in the knowledge graph. ' +
+      'Edges are followed in their direction, so when nothing is found try the nodes the other way round. ' +
       'Returns the path with intermediate nodes and edges.',
     category: 'database',
     tags: ['graph', 'pathfinding', 'knowledge-graph', 'neuro-symbolic'],
@@ -59,7 +60,7 @@ export function createGraphTools(graphAdapter: GraphAdapter, options: GraphTools
       if (!pathResult.data) {
         return {
           found: false,
-          message: `No path found between "${startNode}" and "${endNode}" within ${maxHops ?? 5} hops`,
+          message: `No path found from "${startNode}" to "${endNode}" within ${maxHops ?? 5} hops`,
         };
       }
 

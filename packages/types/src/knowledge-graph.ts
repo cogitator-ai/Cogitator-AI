@@ -248,6 +248,10 @@ export interface GraphAdapter {
   queryEdges(query: EdgeQuery): Promise<MemoryResult<GraphEdge[]>>;
 
   traverse(options: TraversalOptions): Promise<MemoryResult<TraversalResult>>;
+  /**
+   * The path with the fewest edges from one node to another, or null. An edge is followed from its
+   * source to its target, and the other way only when it is `bidirectional`.
+   */
   findShortestPath(
     agentId: string,
     startNodeId: string,

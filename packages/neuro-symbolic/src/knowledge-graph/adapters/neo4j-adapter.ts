@@ -817,6 +817,7 @@ export class Neo4jGraphAdapter implements GraphAdapter {
     };
   }
 
+  /** Searches level by level, one query each, so a long way costs no more than its depth in queries */
   async findShortestPath(
     agentId: string,
     startNodeId: string,
@@ -825,144 +826,61 @@ export class Neo4jGraphAdapter implements GraphAdapter {
   ): Promise<MemoryResult<GraphPath | null>> {
     if (!this.driver) return { success: false, error: 'Not connected' };
 
-    if (startNodeId === endNodeId) {
-      const node = await this.getNode(startNodeId);
-      if (!node.success || node.data?.agentId !== agentId) {
-        return { success: false, error: 'Start node not found' };
-      }
-      return { success: true, data: { nodes: [node.data], edges: [], totalWeight: 0, length: 0 } };
+    const start = await this.getNode(startNodeId);
+    if (!start.success || start.data?.agentId !== agentId) {
+      return { success: false, error: 'Start node not found' };
     }
 
+    const startPath: GraphPath = { nodes: [start.data], edges: [], totalWeight: 0, length: 0 };
+    if (startNodeId === endNodeId) return { success: true, data: startPath };
+
     const safeDepth = Math.max(1, Math.min(20, Math.floor(Number(maxDepth) || 3)));
+    const visited = new Set([startNodeId]);
+    let level = new Map([[startNodeId, startPath]]);
 
     const session = this.driver.session({ database: this.database });
     try {
-      const result = await session.run(
-        `MATCH (start:GraphNode {id: $startNodeId, agentId: $agentId}),
-               (end:GraphNode {id: $endNodeId, agentId: $agentId}),
-               path = shortestPath((start)-[:RELATION*..${safeDepth}]-(end))
-         WHERE all(n IN nodes(path) WHERE n.agentId = $agentId)
-           AND all(r IN relationships(path) WHERE r.agentId = $agentId)
-         RETURN path`,
-        { startNodeId, endNodeId, agentId }
-      );
-
-      if (result.records.length === 0) {
-        return { success: true, data: null };
-      }
-
-      const pathRecord = result.records[0].get('path') as {
-        segments: Array<{
-          start: Neo4jNode;
-          relationship: Neo4jRelationship;
-          end: Neo4jNode;
-        }>;
-      };
-
-      const nodes: GraphNode[] = [];
-      const edges: GraphEdge[] = [];
-      let totalWeight = 0;
-
-      if (pathRecord.segments.length > 0) {
-        nodes.push(this.recordToNode(pathRecord.segments[0].start));
-      }
-
-      for (const segment of pathRecord.segments) {
-        const node = this.recordToNode(segment.end);
-        const edge = this.recordToEdge(
-          segment.relationship,
-          segment.start.properties.id as string,
-          segment.end.properties.id as string
+      for (let depth = 0; depth < safeDepth && level.size > 0; depth++) {
+        const result = await session.run(
+          `MATCH (s:GraphNode)-[r:RELATION]-(t:GraphNode)
+           WHERE s.id IN $frontier
+             AND NOT t.id IN $visited
+             AND t.agentId = $agentId
+             AND r.agentId = $agentId
+             AND (startNode(r) = s OR r.bidirectional = true)
+           RETURN r, t, s.id as fromId, startNode(r).id as sourceId, endNode(r).id as targetId`,
+          { frontier: [...level.keys()], visited: [...visited], agentId }
         );
-        nodes.push(node);
-        edges.push(edge);
-        totalWeight += edge.weight;
+
+        const next = new Map<string, GraphPath>();
+        for (const record of result.records) {
+          const node = this.recordToNode(record.get('t') as Neo4jNode);
+          const path = level.get(record.get('fromId') as string);
+          if (!path || visited.has(node.id)) continue;
+
+          const edge = this.recordToEdge(
+            record.get('r') as Neo4jRelationship,
+            record.get('sourceId') as string,
+            record.get('targetId') as string
+          );
+          const extended: GraphPath = {
+            nodes: [...path.nodes, node],
+            edges: [...path.edges, edge],
+            totalWeight: path.totalWeight + edge.weight,
+            length: path.length + 1,
+          };
+          if (node.id === endNodeId) return { success: true, data: extended };
+
+          visited.add(node.id);
+          next.set(node.id, extended);
+        }
+        level = next;
       }
 
-      return {
-        success: true,
-        data: {
-          nodes,
-          edges,
-          totalWeight,
-          length: edges.length,
-        },
-      };
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        (error.message.includes('gds') ||
-          error.message.includes('apoc') ||
-          error.message.includes('Unknown function') ||
-          error.message.includes('shortestPath'))
-      ) {
-        return this.findShortestPathBFS(agentId, startNodeId, endNodeId, safeDepth);
-      }
-      throw error;
+      return { success: true, data: null };
     } finally {
       await session.close();
     }
-  }
-
-  private async findShortestPathBFS(
-    agentId: string,
-    startNodeId: string,
-    endNodeId: string,
-    maxDepth: number
-  ): Promise<MemoryResult<GraphPath | null>> {
-    const visited = new Set<string>();
-    const queue: { nodeId: string; path: GraphPath }[] = [];
-
-    const startNodeResult = await this.getNode(startNodeId);
-    if (!startNodeResult.success || !startNodeResult.data) {
-      return { success: false, error: 'Start node not found' };
-    }
-    if (startNodeResult.data.agentId !== agentId) {
-      return { success: false, error: 'Start node not found' };
-    }
-
-    queue.push({
-      nodeId: startNodeId,
-      path: {
-        nodes: [startNodeResult.data],
-        edges: [],
-        totalWeight: 0,
-        length: 0,
-      },
-    });
-
-    visited.add(startNodeId);
-
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-
-      if (current.nodeId === endNodeId) {
-        return { success: true, data: current.path };
-      }
-
-      if (current.path.length >= maxDepth) continue;
-
-      const neighbors = await this.getNeighbors(current.nodeId, 'both');
-      if (!neighbors.success) continue;
-
-      for (const { node, edge } of neighbors.data) {
-        if (visited.has(node.id)) continue;
-        if (node.agentId !== agentId || edge.agentId !== agentId) continue;
-
-        visited.add(node.id);
-        queue.push({
-          nodeId: node.id,
-          path: {
-            nodes: [...current.path.nodes, node],
-            edges: [...current.path.edges, edge],
-            totalWeight: current.path.totalWeight + edge.weight,
-            length: current.path.length + 1,
-          },
-        });
-      }
-    }
-
-    return { success: true, data: null };
   }
 
   async getNeighbors(

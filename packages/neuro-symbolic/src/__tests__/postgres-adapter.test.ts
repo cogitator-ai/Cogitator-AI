@@ -116,6 +116,23 @@ describe('PostgresGraphAdapter against pgvector', () => {
     expect(poolStatements().some((text) => /DROP INDEX|USING hnsw/.test(text))).toBe(false);
   });
 
+  it('looks for a path against an edge only when the edge goes both ways', async () => {
+    await adapter.connect();
+    poolQuery.mockImplementation(async (text) =>
+      text.includes('SET last_accessed_at = NOW()') ? { rows: [nodeRow('a', 1)] } : answer(text)
+    );
+    poolQuery.mockClear();
+
+    expect(await adapter.findShortestPath('agent', 'a', 'b')).toEqual({
+      success: true,
+      data: null,
+    });
+
+    const [forward, backward] = poolStatements().filter((text) => text.includes('graph_edges e'));
+    expect(forward).toMatch(/WHERE e\.source_node_id = \$1$/);
+    expect(backward).toMatch(/WHERE e\.target_node_id = \$1 .*AND e\.bidirectional = true$/);
+  });
+
   it('sizes the HNSW candidate list to the limit inside one transaction', async () => {
     await adapter.connect();
     database.searchRows = [nodeRow('b', 0.9), nodeRow('a', 0.9), nodeRow('c', 0.5)];
