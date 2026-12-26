@@ -13,6 +13,7 @@ import {
 import { allowsSender, decodeMimeWords, parseMailbox } from '../channels/email/address';
 import { headerAuthentication, parseAuthenticationResults } from '../channels/email/auth';
 import { EMAIL_RECONNECT_MIN_DELAY } from '../channels/email/imap';
+import { mailgunAuthentication } from '../channels/email/providers';
 import { stripQuotedReply } from '../channels/email/reply';
 import { htmlToText, markdownToHtml } from '../formatters/html';
 import { defaultThreadKey } from '../thread-key';
@@ -379,6 +380,25 @@ describe('Mailgun webhooks', () => {
     expect(received[0].attachments).toMatchObject([
       { type: 'file', mimeType: 'application/pdf', filename: 'report.pdf' },
     ]);
+  });
+
+  it('takes a mail without its attachment over maxAttachmentBytes', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const made = created({ maxAttachmentBytes: 3 });
+    const form = new FormData();
+    for (const [key, value] of Object.entries(mailgunFields())) form.set(key, value);
+    form.set('attachment-count', '2');
+    form.set('attachment-1', new Blob(['%PDF'], { type: 'application/pdf' }), 'big.pdf');
+    form.set('attachment-2', new Blob(['abc'], { type: 'audio/ogg' }), 'voice.ogg');
+    const { rawBody, contentType } = await multipart(form);
+    await made.channel.handleWebhook({
+      method: 'POST',
+      headers: { 'content-type': contentType },
+      rawBody,
+    });
+    await vi.waitFor(() => expect(made.received).toHaveLength(1));
+    expect(made.received[0].attachments).toMatchObject([{ type: 'audio', filename: 'voice.ogg' }]);
+    expect(warn).toHaveBeenCalled();
   });
 
   it('drops mail whose SPF or DKIM fails for the From domain, unless told not to check', async () => {
@@ -1137,6 +1157,52 @@ describe('sender authentication', () => {
         ['mx.inbound.postmarkapp.com']
       )
     ).toBe('fail');
+  });
+
+  const spf = (result: string): [string, string] => ['x-mailgun-spf', result];
+  const dkim = (result: string): [string, string] => ['x-mailgun-dkim-check-result', result];
+  const signedBy = (domain: string): [string, string] => [
+    'dkim-signature',
+    `v=1; a=rsa-sha256; d=${domain}; s=mail; b=abc`,
+  ];
+
+  it.each<['pass' | 'fail' | 'none', string, [string, string][], string | undefined]>([
+    ['none', 'no results', [], 'ann@example.com'],
+    ['pass', 'SPF for the author domain', [spf('Pass')], 'bounce@mail.example.com'],
+    ['fail', 'SPF for the domain of someone else', [spf('Pass')], 'evil@attacker.test'],
+    ['fail', 'SPF for an unknown sender', [spf('Pass')], undefined],
+    ['fail', 'a failed SPF', [spf('SoftFail')], 'ann@example.com'],
+    ['none', 'a neutral SPF', [spf('Neutral')], 'ann@example.com'],
+    ['pass', 'DKIM of the author domain', [dkim('Pass'), signedBy('example.com')], undefined],
+    ['fail', 'DKIM of another domain', [dkim('Pass'), signedBy('attacker.test')], undefined],
+    ['fail', 'DKIM without a signature', [dkim('Pass')], undefined],
+    ['fail', 'a failed DKIM', [dkim('Fail'), signedBy('example.com')], undefined],
+    [
+      'fail',
+      'DKIM with a second signature, since which one passed is not told',
+      [dkim('Pass'), signedBy('attacker.test'), signedBy('example.com')],
+      undefined,
+    ],
+    [
+      'pass',
+      'DKIM of forwarded mail, whose SPF fails',
+      [spf('Fail'), dkim('Pass'), signedBy('example.com')],
+      'list@forwarder.test',
+    ],
+    [
+      'fail',
+      'a doubled SPF next to a passing DKIM',
+      [spf('Pass'), spf('Pass'), dkim('Pass'), signedBy('example.com')],
+      'ann@example.com',
+    ],
+    [
+      'fail',
+      'a doubled DKIM next to a passing SPF',
+      [spf('Pass'), dkim('Pass'), dkim('Pass'), signedBy('example.com')],
+      'ann@example.com',
+    ],
+  ])('reads Mailgun results as %s: %s', (verdict, _name, headers, sender) => {
+    expect(mailgunAuthentication(headers, 'example.com', sender)).toBe(verdict);
   });
 
   it('fails Mailgun results the message carries twice', async () => {

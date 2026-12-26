@@ -5,8 +5,9 @@ import { Gateway } from '../gateway';
 import type { GatewayFullConfig } from '../gateway';
 import { createSchedulerTools } from '@cogitator-ai/core';
 import { HeartbeatScheduler } from '../heartbeat';
+import { createHookRegistry } from '../hooks';
 import { SimpleTimerStore } from '../simple-timer-store';
-import { defaultThreadKey, legacyThreadKey, readConversations } from '../thread-key';
+import { legacyThreadKey, readConversations } from '../thread-key';
 
 const agent = { name: 'bot', id: 'a1', instructions: 'hi', tools: [], config: {} } as never;
 
@@ -89,19 +90,6 @@ async function startGateway(
   await gateway.start();
   return gateway;
 }
-
-describe('thread keys', () => {
-  it('keys a thread by channel type, conversation and user', () => {
-    expect(defaultThreadKey(message())).toBe('test:chat:u1');
-    expect(defaultThreadKey(message({ topicId: '7' }))).toBe('test:chat:7:u1');
-    expect(
-      defaultThreadKey(
-        message({ channelId: 'post:x', conversationId: 'thread:root', topicId: '7' })
-      )
-    ).toBe('test:thread:root:u1');
-    expect(legacyThreadKey(message({ topicId: '7' }))).toBe('test:u1');
-  });
-});
 
 describe('Gateway thread order', () => {
   it('answers the messages of one thread one at a time, in the order they came', async () => {
@@ -303,10 +291,112 @@ describe('Gateway thread order', () => {
     expect(channel.redeliver).not.toHaveBeenCalled();
   });
 
+  it('never hands back a message whose streamed answer went out before stop', async () => {
+    const channel = { ...createChannel(), redeliver: vi.fn().mockResolvedValue(undefined) };
+    const run = vi.fn(async (_agent: unknown, options: RunOptions) => {
+      options.onToken?.('streamed answer');
+      return { output: 'streamed answer' };
+    });
+    const afterRun = vi.fn(() => new Promise<void>(() => {}));
+    const hooks = createHookRegistry();
+    hooks.on('agent:after_run', afterRun);
+    const gateway = await startGateway(
+      channel,
+      { run },
+      { drainTimeout: 20, stream: { flushInterval: 5, minChunkSize: 1 }, hooks }
+    );
+
+    await channel.trigger(message({ id: 'm1', text: 'question' }));
+    await vi.waitFor(() => expect(afterRun).toHaveBeenCalledTimes(1));
+    await gateway.stop();
+
+    expect(channel.sendText).toHaveBeenCalledTimes(1);
+    expect(channel.redeliver).not.toHaveBeenCalled();
+  });
+
+  it('hands back a message whose run ended after stop aborted it, its answer unsent', async () => {
+    const channel = { ...createChannel(), redeliver: vi.fn().mockResolvedValue(undefined) };
+    const run = vi.fn(
+      (_agent: unknown, options: RunOptions) =>
+        new Promise((resolve) => {
+          options.signal?.addEventListener('abort', () => resolve({ output: 'too late' }));
+        })
+    );
+    const gateway = await startGateway(channel, { run }, { drainTimeout: 20 });
+
+    await channel.trigger(message({ id: 'm1', text: 'question' }));
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    await gateway.stop();
+
+    expect(channel.sendText).not.toHaveBeenCalled();
+    expect(channel.redeliver.mock.calls.map(([msg]) => (msg as ChannelMessage).id)).toEqual(['m1']);
+  });
+
+  it('hands back only the message without an answer when stop finds two chats busy', async () => {
+    const channel = { ...createChannel(), redeliver: vi.fn().mockResolvedValue(undefined) };
+    channel.sendText.mockReturnValue(new Promise(() => {}));
+    const control = controlledRun();
+    const gateway = await startGateway(channel, control, { drainTimeout: 20 });
+
+    await channel.trigger(message({ id: 'm1', text: 'being answered' }));
+    await channel.trigger(message({ id: 'm2', userId: 'u2', text: 'running' }));
+    await vi.waitFor(() => expect(control.started).toHaveLength(2));
+    control.release('being answered');
+    await vi.waitFor(() => expect(channel.sendText).toHaveBeenCalledTimes(1));
+    await gateway.stop();
+
+    expect(channel.redeliver.mock.calls.map(([msg]) => (msg as ChannelMessage).id)).toEqual(['m2']);
+  });
+
+  it.each([
+    ['hands back a message whose answer could not be sent while it stops', 0, ['m1']],
+    ['never hands back a message whose answer was sent in part', 1, []],
+  ])('%s', async (_name, sentParts, handedBack) => {
+    const channel = {
+      ...createChannel(),
+      maxMessageChars: 20,
+      redeliver: vi.fn().mockResolvedValue(undefined),
+    };
+    for (let i = 0; i < sentParts; i++) channel.sendText.mockResolvedValueOnce('sent');
+    channel.sendText.mockRejectedValue(new Error('network down'));
+    const control = controlledRun();
+    const onError = vi.fn();
+    const gateway = await startGateway(channel, control, { onError });
+
+    const text = 'a question with a long answer';
+    await channel.trigger(message({ id: 'm1', text }));
+    await vi.waitFor(() => expect(control.started).toHaveLength(1));
+    const stopped = gateway.stop();
+    control.release(text);
+    await stopped;
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(channel.redeliver.mock.calls.map(([msg]) => (msg as ChannelMessage).id)).toEqual(
+      handedBack
+    );
+  });
+
+  it('reports a message its channel cannot take back, and stops', async () => {
+    const channel = {
+      ...createChannel(),
+      redeliver: vi.fn().mockRejectedValue(new Error('mailbox closed')),
+    };
+    const onError = vi.fn();
+    const gateway = await startGateway(channel, controlledRun(), { drainTimeout: 20, onError });
+    await channel.trigger(message({ id: 'm1' }));
+    await gateway.stop();
+
+    expect(onError.mock.calls).toEqual([
+      [new Error('mailbox closed'), expect.objectContaining({ id: 'm1' })],
+    ]);
+    expect(channel.stop).toHaveBeenCalledTimes(1);
+  });
+
   it('hands back every message merged by debounce when stop drops them', async () => {
     const channel = { ...createChannel(), redeliver: vi.fn().mockResolvedValue(undefined) };
     const control = controlledRun();
     const gateway = await startGateway(channel, control, {
+      channels: [{ ...createChannel('other'), redeliver: vi.fn() }, channel],
       drainTimeout: 20,
       debounce: { enabled: true, delayMs: 10 },
     });

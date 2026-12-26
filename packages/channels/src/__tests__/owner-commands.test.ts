@@ -1,216 +1,106 @@
 import { describe, it, expect, vi } from 'vitest';
 import { OwnerCommandsMiddleware } from '../middleware/owner-commands';
-import type { ChannelMessage, MiddlewareContext, Channel } from '@cogitator-ai/types';
+import type { OwnerCommandsConfig } from '../middleware/owner-commands';
+import { pass } from './access-helpers';
 
-function createMsg(overrides: Partial<ChannelMessage> = {}): ChannelMessage {
-  return {
-    id: 'msg_1',
-    channelType: 'telegram',
-    channelId: 'ch_1',
-    userId: 'owner_1',
-    text: '/status',
-    raw: {},
-    ...overrides,
-  };
+const COMMANDS = ['/status', '/sessions', '/help', '/users', '/compact', '/model x', '/restart'];
+
+function commands(config: Partial<OwnerCommandsConfig> = {}) {
+  return new OwnerCommandsMiddleware({
+    ownerIds: { telegram: 'owner' },
+    onStatus: () => 'status',
+    onSessions: () => 'sessions',
+    onUsers: () => 'users',
+    onCompact: async () => 'compacted',
+    onModel: () => 'switched',
+    onRestart: async () => {},
+    ...config,
+  });
 }
 
-function createCtx(): MiddlewareContext {
-  const store = new Map<string, unknown>();
-  return {
-    threadId: 'thread_1',
-    user: { id: 'owner_1', channelType: 'telegram' },
-    channel: {
-      type: 'telegram',
-      start: vi.fn(),
-      stop: vi.fn(),
-      onMessage: vi.fn(),
-      sendText: vi.fn().mockResolvedValue('sent_1'),
-      editText: vi.fn(),
-      sendFile: vi.fn(),
-      sendTyping: vi.fn(),
-    } as Channel,
-    set: (k: string, v: unknown) => store.set(k, v),
-    get: <T>(k: string) => store.get(k) as T | undefined,
-  };
+async function answered(mw: OwnerCommandsMiddleware, userId: string, channelType = 'telegram') {
+  const done: string[] = [];
+  for (const text of COMMANDS) {
+    const { passed, replies } = await pass(mw, { userId, channelType, text });
+    expect(replies).toHaveLength(passed ? 0 : 1);
+    if (!passed) done.push(text);
+  }
+  return done;
 }
 
 describe('OwnerCommandsMiddleware', () => {
-  it('handles /status for owner', async () => {
-    const mw = new OwnerCommandsMiddleware({
-      ownerIds: { telegram: 'owner_1' },
-      onStatus: () => 'Up 2h, 5 sessions',
-    });
-
-    const ctx = createCtx();
-    const next = vi.fn();
-    await mw.handle(createMsg({ text: '/status' }), ctx, next);
-
-    expect(next).not.toHaveBeenCalled();
-    expect(ctx.channel.sendText).toHaveBeenCalledWith('ch_1', 'Up 2h, 5 sessions');
+  it('runs every command for the owner, on their channel type only', async () => {
+    expect(await answered(commands(), 'owner')).toEqual(COMMANDS);
+    expect(await answered(commands(), 'owner', 'discord')).toEqual([]);
   });
 
-  it('passes non-command messages to next', async () => {
-    const mw = new OwnerCommandsMiddleware({
-      ownerIds: { telegram: 'owner_1' },
-    });
+  it.each(['helper', 'telegram:helper'])(
+    'runs only the harmless commands for the authorized user %s',
+    async (entry) => {
+      const mw = commands({ authorizedUserIds: [entry] });
+      expect(await answered(mw, 'helper')).toEqual(['/status', '/sessions', '/help']);
+    }
+  );
 
-    const next = vi.fn();
-    await mw.handle(createMsg({ text: 'Hello there' }), createCtx(), next);
-
-    expect(next).toHaveBeenCalled();
+  it('sends the commands of everyone else to the agent and runs none', async () => {
+    const onRestart = vi.fn(async () => {});
+    const mw = commands({ onRestart });
+    expect(await answered(mw, 'stranger')).toEqual([]);
+    expect(onRestart).not.toHaveBeenCalled();
   });
 
-  it('passes unknown commands to next', async () => {
-    const mw = new OwnerCommandsMiddleware({
-      ownerIds: { telegram: 'owner_1' },
-    });
+  it.each(['help', '/help'])(
+    'opens the public command %s to everyone, and no other',
+    async (cmd) => {
+      expect(await answered(commands({ publicCommands: [cmd] }), 'stranger')).toEqual(['/help']);
+    }
+  );
 
-    const next = vi.fn();
-    await mw.handle(createMsg({ text: '/unknown_cmd' }), createCtx(), next);
-
-    expect(next).toHaveBeenCalled();
+  it('leaves plain text and unknown commands to the agent', async () => {
+    for (const text of ['Hello there', '/unknown_cmd', '/constructor', 'say /status']) {
+      expect(await pass(commands(), { userId: 'owner', text })).toEqual({
+        passed: true,
+        replies: [],
+      });
+    }
   });
 
-  it('ignores commands from non-owners', async () => {
-    const mw = new OwnerCommandsMiddleware({
-      ownerIds: { telegram: 'owner_1' },
-    });
-
-    const next = vi.fn();
-    await mw.handle(createMsg({ userId: 'stranger', text: '/status' }), createCtx(), next);
-
-    expect(next).toHaveBeenCalled();
+  it('takes a command in any case, addressed to the bot by name', async () => {
+    const { replies } = await pass(commands(), { userId: 'owner', text: '/Status@my_bot' });
+    expect(replies).toEqual(['status']);
   });
 
-  it('/help returns command list', async () => {
-    const mw = new OwnerCommandsMiddleware({
-      ownerIds: { telegram: 'owner_1' },
-    });
+  it('hands the model and the user of /model on, and asks for a model when there is none', async () => {
+    const onModel = vi.fn(() => 'switched');
+    const mw = commands({ onModel });
 
-    const ctx = createCtx();
-    await mw.handle(createMsg({ text: '/help' }), ctx, vi.fn());
+    await pass(mw, { userId: 'owner', text: '/model\nopenai/gpt-4o  @alice' });
+    const bare = await pass(mw, { userId: 'owner', text: '/model' });
 
-    const sendCall = (ctx.channel.sendText as ReturnType<typeof vi.fn>).mock.calls[0];
-    const response = sendCall[1] as string;
-    expect(response).toContain('/status');
-    expect(response).toContain('/sessions');
-    expect(response).toContain('/model');
+    expect(onModel.mock.calls).toEqual([['openai/gpt-4o', '@alice']]);
+    expect(bare.replies).toEqual(['Usage: /model <name> [@user]']);
   });
 
-  it('/model parses args', async () => {
-    const onModel = vi.fn().mockReturnValue('Model switched');
-    const mw = new OwnerCommandsMiddleware({
-      ownerIds: { telegram: 'owner_1' },
-      onModel,
-    });
+  it('restarts, and names the model it switched to', async () => {
+    const onRestart = vi.fn(async () => {});
+    const mw = commands({ onRestart, onModel: undefined });
+    const say = async (text: string) => (await pass(mw, { userId: 'owner', text })).replies;
 
-    const ctx = createCtx();
-    await mw.handle(createMsg({ text: '/model claude-opus @user' }), ctx, vi.fn());
-
-    expect(onModel).toHaveBeenCalledWith('claude-opus', '@user');
-    expect(ctx.channel.sendText).toHaveBeenCalledWith('ch_1', 'Model switched');
+    expect(await say('/restart')).toEqual(['Restarting...']);
+    expect(onRestart).toHaveBeenCalledTimes(1);
+    expect(await say('/model openai/gpt-4o')).toEqual(['Model set to: openai/gpt-4o']);
   });
 
-  it('/compact calls handler', async () => {
-    const onCompact = vi.fn().mockResolvedValue('Compacted 50 messages');
-    const mw = new OwnerCommandsMiddleware({
-      ownerIds: { telegram: 'owner_1' },
-      onCompact,
-    });
+  it('compacts the thread the command came from, or what it names', async () => {
+    const onCompact = vi.fn(async () => 'done');
+    const mw = commands({ onCompact });
 
-    const ctx = createCtx();
-    await mw.handle(createMsg({ text: '/compact all' }), ctx, vi.fn());
+    await pass(mw, { userId: 'owner', text: '/compact' });
+    await pass(mw, { userId: 'owner', text: '/compact all' });
 
-    expect(onCompact).toHaveBeenCalledWith('all', 'thread_1');
-    expect(ctx.channel.sendText).toHaveBeenCalledWith('ch_1', 'Compacted 50 messages');
-  });
-
-  describe('authorization levels', () => {
-    it('authorized user can run authorized-level commands', async () => {
-      const mw = new OwnerCommandsMiddleware({
-        ownerIds: { telegram: 'owner_1' },
-        authorizedUserIds: ['user_2'],
-        onStatus: () => 'status ok',
-      });
-
-      const ctx = createCtx();
-      await mw.handle(createMsg({ userId: 'user_2', text: '/status' }), ctx, vi.fn());
-
-      expect(ctx.channel.sendText).toHaveBeenCalledWith('ch_1', 'status ok');
-    });
-
-    it('authorized user cannot run owner-level commands', async () => {
-      const mw = new OwnerCommandsMiddleware({
-        ownerIds: { telegram: 'owner_1' },
-        authorizedUserIds: ['user_2'],
-      });
-
-      const next = vi.fn();
-      await mw.handle(createMsg({ userId: 'user_2', text: '/restart' }), createCtx(), next);
-
-      expect(next).toHaveBeenCalled();
-    });
-
-    it('public user cannot run authorized-level commands by default', async () => {
-      const mw = new OwnerCommandsMiddleware({
-        ownerIds: { telegram: 'owner_1' },
-      });
-
-      const next = vi.fn();
-      await mw.handle(createMsg({ userId: 'stranger', text: '/status' }), createCtx(), next);
-
-      expect(next).toHaveBeenCalled();
-    });
-
-    it('publicCommands makes a command available to everyone', async () => {
-      const mw = new OwnerCommandsMiddleware({
-        ownerIds: { telegram: 'owner_1' },
-        publicCommands: ['help'],
-      });
-
-      const ctx = createCtx();
-      await mw.handle(createMsg({ userId: 'stranger', text: '/help' }), ctx, vi.fn());
-
-      const response = (ctx.channel.sendText as ReturnType<typeof vi.fn>).mock
-        .calls[0][1] as string;
-      expect(response).toContain('/status');
-    });
-
-    it('owner can run all commands regardless of level', async () => {
-      const mw = new OwnerCommandsMiddleware({
-        ownerIds: { telegram: 'owner_1' },
-        onStatus: () => 'owner status',
-      });
-
-      const ctx = createCtx();
-      await mw.handle(createMsg({ text: '/status' }), ctx, vi.fn());
-
-      expect(ctx.channel.sendText).toHaveBeenCalledWith('ch_1', 'owner status');
-    });
-
-    it('authorizedUserIds supports channelType:userId format', async () => {
-      const mw = new OwnerCommandsMiddleware({
-        ownerIds: { telegram: 'owner_1' },
-        authorizedUserIds: ['telegram:user_3'],
-        onStatus: () => 'status for user3',
-      });
-
-      const ctx = createCtx();
-      await mw.handle(createMsg({ userId: 'user_3', text: '/status' }), ctx, vi.fn());
-
-      expect(ctx.channel.sendText).toHaveBeenCalledWith('ch_1', 'status for user3');
-    });
-
-    it('publicCommands accepts /prefixed format', async () => {
-      const mw = new OwnerCommandsMiddleware({
-        ownerIds: { telegram: 'owner_1' },
-        publicCommands: ['/help'],
-      });
-
-      const ctx = createCtx();
-      await mw.handle(createMsg({ userId: 'anyone', text: '/help' }), ctx, vi.fn());
-
-      expect(ctx.channel.sendText).toHaveBeenCalled();
-    });
+    expect(onCompact.mock.calls).toEqual([
+      ['current', 'thread_1'],
+      ['all', 'thread_1'],
+    ]);
   });
 });

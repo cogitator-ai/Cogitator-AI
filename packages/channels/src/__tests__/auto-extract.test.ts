@@ -1,277 +1,158 @@
-import { describe, it, expect, vi } from 'vitest';
-import { AutoExtractMiddleware, autoExtract } from '../middleware/auto-extract';
-import type { ChannelMessage, MiddlewareContext } from '@cogitator-ai/types';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SQLiteGraphAdapter } from '@cogitator-ai/memory';
+import { autoExtract } from '../middleware/auto-extract';
+import type { AutoExtractConfig, ExtractedEntities } from '../middleware/auto-extract';
+import { pass } from './access-helpers';
+
+type Entity = ExtractedEntities['entities'][number];
+type Relation = ExtractedEntities['relations'][number];
+
+const ada: Entity = { name: 'Ada', type: 'Person', confidence: 0.9 };
+const engine: Entity = { name: 'Engine', type: 'gadget', confidence: 0.8 };
+const built: Relation = { from: 'ada', to: 'ENGINE', type: 'invented', confidence: 0.6 };
 
 describe('AutoExtractMiddleware', () => {
-  const createMocks = () => ({
-    extractor: {
-      extract: vi.fn().mockResolvedValue({ entities: [], relations: [] }),
-    },
-    graphAdapter: {
-      addNode: vi.fn().mockResolvedValue({ success: true, data: { id: 'n1' } }),
-      getNodeByName: vi.fn().mockResolvedValue({ success: true, data: null }),
-      updateNode: vi.fn().mockResolvedValue({ success: true }),
-      addEdge: vi.fn().mockResolvedValue({ success: true }),
-      getEdgesBetween: vi.fn().mockResolvedValue({ success: true, data: [] }),
-      updateEdge: vi.fn().mockResolvedValue({ success: true }),
-    },
+  let graph: SQLiteGraphAdapter;
+
+  beforeEach(async () => {
+    graph = new SQLiteGraphAdapter({ path: ':memory:' });
+    await graph.initialize();
   });
 
-  it('calls next() before extracting', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
+  afterEach(async () => {
+    await graph.close();
+  });
+
+  async function read(found: Partial<ExtractedEntities>, config: Partial<AutoExtractConfig> = {}) {
+    const extract = vi.fn(async () => ({ entities: [], relations: [], ...found }));
+    const middleware = autoExtract({
+      extractor: { extract },
+      graphAdapter: graph,
       agentId: 'a1',
+      ...config,
     });
+    const say = async (text: string) => {
+      await pass(middleware, { text });
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    await say('Ada invented the engine');
+    return { extract, say };
+  }
 
-    const callOrder: string[] = [];
-    const next = vi.fn().mockImplementation(async () => {
-      callOrder.push('next');
+  async function stored() {
+    const nodes = await graph.queryNodes({ agentId: 'a1' });
+    const edges = await graph.queryEdges({ agentId: 'a1' });
+    if (!nodes.success || !edges.success) throw new Error('The graph cannot be read');
+    return { nodes: nodes.data, edges: edges.data };
+  }
+
+  it('stores entities and relations, keeping the names of types the graph does not know', async () => {
+    await read({ entities: [ada, { ...engine, description: 'Computes' }], relations: [built] });
+
+    const { nodes, edges } = await stored();
+    const byName = new Map(nodes.map((node) => [node.name, node]));
+    expect(byName.get('Ada')).toMatchObject({ type: 'person', confidence: 0.9, properties: {} });
+    expect(byName.get('Engine')).toMatchObject({
+      type: 'custom',
+      description: 'Computes',
+      properties: { originalType: 'gadget' },
     });
-    extractor.extract.mockImplementation(async () => {
-      callOrder.push('extract');
-      return { entities: [], relations: [] };
-    });
-
-    const msg = { text: 'Hello world' } as ChannelMessage;
-    await mw.handle(msg, {} as MiddlewareContext, next);
-
-    expect(next).toHaveBeenCalled();
+    expect(edges).toEqual([
+      expect.objectContaining({
+        sourceNodeId: byName.get('Ada')?.id,
+        targetNodeId: byName.get('Engine')?.id,
+        type: 'custom',
+        label: 'invented',
+        confidence: 0.6,
+      }),
+    ]);
   });
 
-  it('does not block on slow extraction', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    extractor.extract.mockImplementation(
-      () => new Promise((r) => setTimeout(() => r({ entities: [], relations: [] }), 500))
-    );
-
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
-      agentId: 'a1',
-    });
-    const next = vi.fn().mockResolvedValue(undefined);
-
-    const start = Date.now();
-    await mw.handle({ text: 'test' } as ChannelMessage, {} as MiddlewareContext, next);
-    const elapsed = Date.now() - start;
-
-    expect(next).toHaveBeenCalled();
-    expect(elapsed).toBeLessThan(100);
-  });
-
-  it('creates new nodes for extracted entities', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    extractor.extract.mockResolvedValue({
+  it('stores what it hears again once, with the confidence it is most sure of', async () => {
+    await read({ entities: [ada, engine], relations: [built] });
+    await read({
       entities: [
-        { name: 'TypeScript', type: 'concept', confidence: 0.9, description: 'A language' },
+        { ...ada, confidence: 0.95, description: 'A mathematician' },
+        { ...engine, confidence: 0.1, description: 'Not sure' },
       ],
-      relations: [],
+      relations: [{ ...built, confidence: 0.7 }],
     });
+    await read({ relations: [{ ...built, from: 'Ada', to: 'Engine', confidence: 0.2 }] });
 
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
-      agentId: 'a1',
-    });
-    await mw.handle(
-      { text: 'I love TypeScript' } as ChannelMessage,
-      {} as MiddlewareContext,
-      vi.fn().mockResolvedValue(undefined)
-    );
-
-    await vi.waitFor(() => {
-      expect(graphAdapter.addNode).toHaveBeenCalled();
-    });
-    expect(graphAdapter.addNode.mock.calls[0][0].name).toBe('TypeScript');
+    const { nodes, edges } = await stored();
+    expect(
+      nodes.map(({ name, confidence, description }) => [name, confidence, description]).sort()
+    ).toEqual([
+      ['Ada', 0.95, 'A mathematician'],
+      ['Engine', 0.8, undefined],
+    ]);
+    expect(edges.map((edge) => edge.confidence)).toEqual([0.7]);
   });
 
-  it('updates existing node if confidence is higher', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    graphAdapter.getNodeByName.mockResolvedValue({
-      success: true,
-      data: { id: 'n1', confidence: 0.5 },
-    });
-    extractor.extract.mockResolvedValue({
-      entities: [{ name: 'TypeScript', type: 'concept', confidence: 0.9 }],
-      relations: [],
-    });
+  it('keeps relations of different types apart, also between entities of earlier messages', async () => {
+    const relations = ['invented', 'sold', 'Works_At'].map((type) => ({
+      ...built,
+      from: 'Ada',
+      to: 'Engine',
+      type,
+    }));
+    await read({ entities: [ada, engine], relations: relations.slice(0, 1) });
+    await read({ relations: relations.slice(1) });
 
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
-      agentId: 'a1',
-    });
-    await mw.handle(
-      { text: 'TypeScript is great' } as ChannelMessage,
-      {} as MiddlewareContext,
-      vi.fn().mockResolvedValue(undefined)
-    );
-
-    await vi.waitFor(() => {
-      expect(graphAdapter.updateNode).toHaveBeenCalledWith(
-        'n1',
-        expect.objectContaining({ confidence: 0.9 })
-      );
-    });
+    const { edges } = await stored();
+    expect(edges.map((edge) => [edge.type, edge.label]).sort()).toEqual([
+      ['custom', 'invented'],
+      ['custom', 'sold'],
+      ['works_at', undefined],
+    ]);
   });
 
-  it('does not update node if confidence is lower', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    graphAdapter.getNodeByName.mockResolvedValue({
-      success: true,
-      data: { id: 'n1', confidence: 0.95 },
+  it('leaves out a relation when it does not know one of its ends', async () => {
+    await read({
+      entities: [ada],
+      relations: [built, { ...built, from: 'Engine', to: 'Ada' }],
     });
-    extractor.extract.mockResolvedValue({
-      entities: [{ name: 'TypeScript', type: 'concept', confidence: 0.5 }],
-      relations: [],
-    });
-
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
-      agentId: 'a1',
-    });
-    await mw.handle(
-      { text: 'TypeScript' } as ChannelMessage,
-      {} as MiddlewareContext,
-      vi.fn().mockResolvedValue(undefined)
-    );
-
-    await vi.waitFor(() => {
-      expect(graphAdapter.getNodeByName).toHaveBeenCalled();
-    });
-    expect(graphAdapter.updateNode).not.toHaveBeenCalled();
+    expect((await stored()).edges).toEqual([]);
   });
 
-  it('creates edges for extracted relations', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    graphAdapter.getNodeByName
-      .mockResolvedValueOnce({ success: true, data: null })
-      .mockResolvedValueOnce({ success: true, data: null })
-      .mockResolvedValueOnce({ success: true, data: { id: 'n1' } })
-      .mockResolvedValueOnce({ success: true, data: { id: 'n2' } });
-
-    graphAdapter.addNode
-      .mockResolvedValueOnce({ success: true, data: { id: 'n1' } })
-      .mockResolvedValueOnce({ success: true, data: { id: 'n2' } });
-
-    extractor.extract.mockResolvedValue({
-      entities: [
-        { name: 'Alice', type: 'person', confidence: 0.9 },
-        { name: 'Berlin', type: 'location', confidence: 0.8 },
-      ],
-      relations: [{ from: 'Alice', to: 'Berlin', type: 'lives_in', confidence: 0.85 }],
-    });
-
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
-      agentId: 'a1',
-    });
-    await mw.handle(
-      { text: 'Alice lives in Berlin' } as ChannelMessage,
-      {} as MiddlewareContext,
-      vi.fn().mockResolvedValue(undefined)
+  it('remembers core facts a message states', async () => {
+    const facts: [string, string][] = [];
+    const { say } = await read(
+      {},
+      {
+        coreFacts: { set: async (key, value) => void facts.push([key, value]) },
+        coreFactPatterns: { city: /I live in ([^.]+)/gi },
+      }
     );
-
-    await vi.waitFor(() => {
-      expect(graphAdapter.addEdge).toHaveBeenCalled();
-    });
+    await say('I live in  Berlin .');
+    await say('I live in Paris');
+    expect(facts).toEqual([
+      ['city', 'Berlin'],
+      ['city', 'Paris'],
+    ]);
   });
 
-  it('skips edge creation when nodes are not found', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    graphAdapter.getNodeByName.mockResolvedValue({ success: true, data: null });
-
-    extractor.extract.mockResolvedValue({
-      entities: [],
-      relations: [{ from: 'Unknown1', to: 'Unknown2', type: 'related_to', confidence: 0.5 }],
-    });
-
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
+  it('answers without waiting for the extraction, and reports one that fails', async () => {
+    const onError = vi.fn();
+    let fail = (_error: Error) => {};
+    const extract = vi.fn(() => new Promise<never>((_resolve, reject) => (fail = reject)));
+    const middleware = autoExtract({
+      extractor: { extract },
+      graphAdapter: graph,
       agentId: 'a1',
+      onError,
     });
-    await mw.handle(
-      { text: 'some text' } as ChannelMessage,
-      {} as MiddlewareContext,
-      vi.fn().mockResolvedValue(undefined)
-    );
 
-    await vi.waitFor(() => {
-      expect(graphAdapter.getNodeByName).toHaveBeenCalled();
-    });
-    expect(graphAdapter.addEdge).not.toHaveBeenCalled();
+    expect((await pass(middleware, { text: 'hello' })).passed).toBe(true);
+    expect(extract).toHaveBeenCalledTimes(1);
+    fail(new Error('model down'));
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(new Error('model down')));
   });
 
-  it('checks core fact patterns', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    const coreFacts = { set: vi.fn() };
-    extractor.extract.mockResolvedValue({ entities: [], relations: [] });
-
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
-      agentId: 'a1',
-      coreFacts: coreFacts as never,
-      coreFactPatterns: {
-        city: /(?:I moved to|I live in|I'm in)\s+(.+?)(?:\.|$)/i,
-      },
-    });
-
-    await mw.handle(
-      { text: 'I moved to Berlin.' } as ChannelMessage,
-      {} as MiddlewareContext,
-      vi.fn().mockResolvedValue(undefined)
-    );
-
-    await vi.waitFor(() => {
-      expect(coreFacts.set).toHaveBeenCalledWith('city', 'Berlin');
-    });
-  });
-
-  it('skips extraction for empty messages', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
-      agentId: 'a1',
-    });
-    await mw.handle(
-      { text: '' } as ChannelMessage,
-      {} as MiddlewareContext,
-      vi.fn().mockResolvedValue(undefined)
-    );
-    await new Promise((r) => setTimeout(r, 50));
-    expect(extractor.extract).not.toHaveBeenCalled();
-  });
-
-  it('skips extraction for messages without text', async () => {
-    const { extractor, graphAdapter } = createMocks();
-    const mw = autoExtract({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
-      agentId: 'a1',
-    });
-    await mw.handle(
-      {} as ChannelMessage,
-      {} as MiddlewareContext,
-      vi.fn().mockResolvedValue(undefined)
-    );
-    await new Promise((r) => setTimeout(r, 50));
-    expect(extractor.extract).not.toHaveBeenCalled();
-  });
-
-  it('has name "auto-extract"', () => {
-    const { extractor, graphAdapter } = createMocks();
-    const mw = new AutoExtractMiddleware({
-      extractor: extractor as never,
-      graphAdapter: graphAdapter as never,
-      agentId: 'a1',
-    });
-    expect(mw.name).toBe('auto-extract');
+  it('reads nothing out of a message without text', async () => {
+    const { extract, say } = await read({});
+    extract.mockClear();
+    await say('  \n');
+    expect(extract).not.toHaveBeenCalled();
   });
 });

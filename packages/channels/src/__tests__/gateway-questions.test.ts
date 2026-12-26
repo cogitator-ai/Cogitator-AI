@@ -193,6 +193,56 @@ describe('Gateway and questions of tools', () => {
     }
   });
 
+  it('runs the message as a new turn when the run no longer waits for it', async () => {
+    const channel = createChannel();
+    const run = vi.fn().mockResolvedValueOnce(pausedOnQuestion).mockResolvedValue({ output: 'ok' });
+    const resume = vi.fn(async () => {
+      throw new CogitatorError({ message: 'not paused', code: ErrorCode.RUN_NOT_PAUSED });
+    });
+    const onError = vi.fn();
+    const gateway = new Gateway({
+      agent,
+      channels: [channel],
+      cogitator: { run, resume } as never,
+      onError,
+    });
+    await gateway.start();
+    for (const text of ['Deploy', 'eu', 'thanks']) {
+      await channel.trigger(message(text, text));
+      await gateway.idle();
+    }
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls.map((call) => (call[1] as RunOptions).input)).toEqual([
+      'Deploy',
+      'eu',
+      'thanks',
+    ]);
+    expect(onError).not.toHaveBeenCalled();
+    await gateway.stop();
+  });
+
+  it('does not take a scheduled message or one with a file for an answer', async () => {
+    const channel = createChannel();
+    const run = vi.fn(async () => pausedOnQuestion);
+    const resume = vi.fn();
+    const gateway = new Gateway({
+      agent,
+      channels: [channel],
+      cogitator: { run, resume } as never,
+    });
+    await gateway.start();
+    await channel.trigger(message('Deploy', 'm1'));
+    await channel.trigger({ ...message('Stretch', 'm2'), raw: { scheduled: true } });
+    await channel.trigger({
+      ...message('see this', 'm3'),
+      attachments: [{ type: 'image', mimeType: 'image/png' }],
+    });
+    await gateway.idle();
+    expect(resume).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(3);
+    await gateway.stop();
+  });
+
   it('ends the pause when the question expired', async () => {
     const channel = createChannel();
     const run = vi.fn(async () => pausedOnQuestion);

@@ -12,9 +12,12 @@ interface FakeMessage {
 const state = vi.hoisted(() => ({
   clients: [] as Array<{
     options: Record<string, unknown>;
+    destroyed: boolean;
     emit: (event: string, ...args: unknown[]) => void;
   }>,
   messages: new Map<string, FakeMessage>(),
+  sent: [] as Record<string, unknown>[],
+  loginError: undefined as Error | undefined,
   nextId: 0,
 }));
 
@@ -24,6 +27,7 @@ vi.mock('discord.js', () => {
     isTextBased: () => true,
     sendTyping: vi.fn().mockResolvedValue(undefined),
     send: vi.fn(async (opts: { content?: string }) => {
+      state.sent.push(opts);
       const id = `d${++state.nextId}`;
       const message: FakeMessage = {
         id,
@@ -64,10 +68,14 @@ vi.mock('discord.js', () => {
     emit(event: string, ...args: unknown[]) {
       for (const cb of this.listeners.get(event) ?? []) cb(...args);
     }
+    destroyed = false;
     async login() {
+      if (state.loginError) throw state.loginError;
       setTimeout(() => this.emit('clientReady'), 0);
     }
-    async destroy() {}
+    async destroy() {
+      this.destroyed = true;
+    }
   }
 
   return {
@@ -95,6 +103,8 @@ describe('DiscordChannel', () => {
   beforeEach(() => {
     state.clients.length = 0;
     state.messages.clear();
+    state.sent.length = 0;
+    state.loginError = undefined;
     state.nextId = 0;
   });
 
@@ -115,6 +125,64 @@ describe('DiscordChannel', () => {
     await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
 
     expect((handler.mock.calls[0][0] as ChannelMessage).text).toBe('ping');
+  });
+
+  it('takes no messages of bots, its own among them, and none that are empty', async () => {
+    const channel = new DiscordChannel({ token: 't' });
+    const handler = vi.fn().mockResolvedValue(undefined);
+    channel.onMessage(handler);
+    await channel.start();
+    const { emit } = state.clients[0];
+    const say = (overrides: Record<string, unknown>) =>
+      emit.call(state.clients[0], 'messageCreate', incoming(overrides));
+
+    say({ author: { id: 'BOT', bot: true, username: 'me' } });
+    say({ content: '<@BOT>' });
+    say({ content: 'a reply', reference: { messageId: 'd7' } });
+    await vi.waitFor(() => expect(handler).toHaveBeenCalled());
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler.mock.calls[0][0]).toMatchObject({
+      id: 'in1',
+      channelId: 'chan',
+      userId: 'u1',
+      userName: 'Ann',
+      groupId: 'g1',
+      text: 'a reply',
+      replyTo: 'd7',
+    });
+  });
+
+  it('can start again after a failed login', async () => {
+    const channel = new DiscordChannel({ token: 'bad' });
+    state.loginError = new Error('TokenInvalid');
+    await expect(channel.start()).rejects.toThrow('TokenInvalid');
+    expect(state.clients[0].destroyed).toBe(true);
+
+    state.loginError = undefined;
+    await channel.start();
+    expect(state.clients).toHaveLength(2);
+    await channel.stop();
+    expect(state.clients[1].destroyed).toBe(true);
+    await expect(channel.sendText('chan', 'x')).rejects.toThrow('not started');
+  });
+
+  it('quotes the message it answers in the first part of a long answer only', async () => {
+    const channel = new DiscordChannel({ token: 't' });
+    await channel.start();
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i}`);
+    await channel.sendText('chan', lines.join('\n'), { replyTo: 'in1' });
+
+    expect(state.sent.map((message) => message.reply)).toEqual([
+      { messageReference: 'in1', failIfNotExists: false },
+      undefined,
+    ]);
+    expect(
+      state.sent
+        .map((message) => message.content)
+        .join('\n')
+        .split('\n')
+    ).toEqual(lines);
   });
 
   it('maps attachments and allows attachment-only messages', async () => {
@@ -149,6 +217,12 @@ describe('DiscordChannel', () => {
     await channel.editText('chan', id, `${long}\nmore`);
     await channel.editText('chan', id, `${long}\nmore and more`);
     expect(state.nextId).toBe(sentAfterSend);
+    const shown = () => [...state.messages.values()].map((message) => message.content).join('\n');
+    expect(shown()).toBe(`${long}\nmore and more`);
+
+    await channel.editText('chan', id, `${long}\n${long}`);
+    expect(state.nextId).toBeGreaterThan(sentAfterSend);
+    expect(shown()).toBe(`${long}\n${long}`);
 
     await channel.editText('chan', id, 'short now');
     expect(state.messages.size).toBe(1);
@@ -175,6 +249,7 @@ describe('DiscordChannel', () => {
       buffer: new Uint8Array([65]),
       filename: 'a.txt',
     });
+    expect(state.sent).toEqual([{ files: [{ attachment: Buffer.from('A'), name: 'a.txt' }] }]);
     await expect(channel.sendFile('chan', { type: 'file', mimeType: 'x' })).rejects.toThrow(
       'buffer or a url'
     );

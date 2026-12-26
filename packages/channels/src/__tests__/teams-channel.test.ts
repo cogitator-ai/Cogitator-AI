@@ -206,6 +206,10 @@ async function waitFor(check: () => boolean, timeoutMs = 5000): Promise<void> {
   }
 }
 
+function sized(contentLength: number): Response {
+  return new Response(new Uint8Array(1), { headers: { 'content-length': String(contentLength) } });
+}
+
 function freePort(): Promise<number> {
   return new Promise((resolve) => {
     const probe = createServer();
@@ -317,6 +321,33 @@ describe('TeamsTokenVerifier', () => {
     await expect(check.verify(token())).rejects.toMatchObject({ status: 503 });
     await expect(check.verify(token())).rejects.toMatchObject({ status: 503 });
     expect(api.calls.filter((call) => call.url === METADATA)).toHaveLength(1);
+  });
+
+  it('never loads its keys over plain http', async () => {
+    const plain = JWKS.replace('https:', 'http:');
+    const api = microsoft([
+      (call) => (call.url === METADATA ? Response.json({ jwks_uri: plain }) : undefined),
+      (call) => (call.url === plain ? Response.json({ keys: [primary.jwk] }) : undefined),
+    ]);
+    await expect(verifier(api).verify(token())).rejects.toMatchObject({ status: 503 });
+    expect(api.calls.map((call) => call.url)).toEqual([METADATA]);
+  });
+
+  it('skips keys it cannot use and takes the good one next to them', async () => {
+    const api = microsoft([
+      (call) =>
+        call.url === JWKS
+          ? Response.json({
+              keys: [
+                { kty: 'EC', kid: 'ec' },
+                { kty: 'RSA', kid: 'broken', n: '', e: '' },
+                { kty: 'RSA', n: primary.jwk.n, e: primary.jwk.e },
+                primary.jwk,
+              ],
+            })
+          : undefined,
+    ]);
+    await expect(verifier(api).verify(token())).resolves.toBeDefined();
   });
 });
 
@@ -605,6 +636,21 @@ describe('TeamsChannel conversations', () => {
     const image = api.calls.find((call) => call.url.includes('/attachments/img/'));
     expect(image?.authorization).toBe('Bearer bot-token-1');
     expect(api.calls.some((call) => sameOrigin(call.url, 'https://evil.test'))).toBe(false);
+  });
+
+  it.each([
+    ['fails to download', () => new Response('an error page', { status: 500 })],
+    ['says it is over 20 MB', () => sized(20 * 1024 * 1024 + 1)],
+  ])('hands over the text without an image that %s', async (_name, answer) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const contentUrl = `${SERVICE}v3/attachments/img/views/original`;
+    const { channel, received } = created(
+      microsoft([(call) => (call.url === contentUrl ? answer() : undefined)])
+    );
+    await channel.handleWebhook(
+      request(activity({ text: 'look', attachments: [{ contentType: 'image/png', contentUrl }] }))
+    );
+    expect(received.map((msg) => [msg.text, msg.attachments])).toEqual([['look', undefined]]);
   });
 
   it('answers 503 for a message the gateway refuses while stopping, and takes it when sent again', async () => {
@@ -1052,6 +1098,55 @@ describe('TeamsChannel files', () => {
       ],
     });
   });
+
+  it.each([
+    ['is not https', 'http://onedrive.test/upload/1', 0],
+    ['refuses it', 'https://onedrive.test/upload/1', 1],
+  ])(
+    'tells the user a file was not uploaded when its address %s',
+    async (_name, uploadUrl, puts) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const api = microsoft([
+        (call) => (call.url === uploadUrl ? new Response(null, { status: 507 }) : undefined),
+      ]);
+      const { channel } = created(api);
+      await channel.handleWebhook(request(activity()));
+      await channel.sendFile('a:personal-alice', {
+        type: 'file',
+        buffer: Buffer.from('a,b'),
+        mimeType: 'text/csv',
+        filename: 'report.csv',
+      });
+      const [consent] = api.connector().at(-1)?.body?.attachments as [
+        { content: { acceptContext: { uploadId: string } } },
+      ];
+      await channel.handleWebhook(
+        request(
+          activity({
+            type: 'invoke',
+            name: 'fileConsent/invoke',
+            text: undefined,
+            value: {
+              type: 'fileUpload',
+              action: 'accept',
+              context: consent.content.acceptContext,
+              uploadInfo: {
+                name: 'report.csv',
+                uploadUrl,
+                contentUrl: 'https://onedrive.test/f',
+                uniqueId: 'unique-1',
+                fileType: 'csv',
+              },
+            },
+          })
+        )
+      );
+      await waitFor(() =>
+        api.connector().some((call) => String(call.body?.text).includes('could not be uploaded'))
+      );
+      expect(api.calls.filter((call) => call.url === uploadUrl)).toHaveLength(puts);
+    }
+  );
 
   it('refuses uploads outside personal chats and links files with a public url', async () => {
     const api = microsoft();

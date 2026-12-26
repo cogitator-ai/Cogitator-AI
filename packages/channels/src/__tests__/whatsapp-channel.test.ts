@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { ChannelMessage } from '@cogitator-ai/types';
 import { defaultThreadKey } from '../thread-key';
 
@@ -41,13 +41,20 @@ vi.mock('@whiskeysockets/baileys', () => {
 });
 
 const { WhatsAppChannel } = await import('../channels/whatsapp');
+const baileys = await import('@whiskeysockets/baileys');
 
-function upsert(socketIndex: number, message: Record<string, unknown>) {
-  state.sockets[socketIndex].listeners.get('messages.upsert')!({
-    type: 'notify',
-    messages: [message],
-  });
+function upsert(socketIndex: number, message: Record<string, unknown>, type = 'notify') {
+  state.sockets[socketIndex].listeners.get('messages.upsert')!({ type, messages: [message] });
 }
+
+function connection(socketIndex: number, update: Record<string, unknown>) {
+  state.sockets[socketIndex].listeners.get('connection.update')!(update);
+}
+
+const closed = (statusCode: number) => ({
+  connection: 'close',
+  lastDisconnect: { error: { output: { statusCode } } },
+});
 
 describe('WhatsAppChannel', () => {
   beforeEach(() => {
@@ -64,30 +71,132 @@ describe('WhatsAppChannel', () => {
     await vi.waitFor(() => expect(qrCallback).toHaveBeenCalledWith('QR-DATA'));
   });
 
-  it('stop() does not trigger a reconnect', async () => {
-    const channel = new WhatsAppChannel({ printQr: false });
+  it('saves its login whenever WhatsApp renews it, so a restart needs no new QR code', async () => {
+    const saveCreds = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(baileys.useMultiFileAuthState).mockResolvedValueOnce({
+      state: {},
+      saveCreds,
+    } as never);
+    const channel = new WhatsAppChannel({ printQr: false, sessionPath: '/sessions/wa' });
     await channel.start();
+    expect(baileys.useMultiFileAuthState).toHaveBeenLastCalledWith('/sessions/wa');
+    expect(saveCreds).not.toHaveBeenCalled();
+
+    state.sockets[0].listeners.get('creds.update')?.({});
+    expect(saveCreds).toHaveBeenCalledTimes(1);
     await channel.stop();
-    await new Promise((r) => setTimeout(r, 1200));
-    expect(state.sockets).toHaveLength(1);
   });
 
-  it('reconnects with backoff after an unexpected close', async () => {
-    vi.useFakeTimers();
-    try {
+  describe('when the connection closes', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function connected() {
       const channel = new WhatsAppChannel({ printQr: false });
       await channel.start();
-      state.sockets[0].listeners.get('connection.update')!({
-        connection: 'close',
-        lastDisconnect: { error: { output: { statusCode: 500 } } },
-      });
-      expect(state.sockets).toHaveLength(1);
+      return channel;
+    }
+
+    it('connects again, waiting twice as long each time until it is open', async () => {
+      const channel = await connected();
+      for (const [index, delay] of [1000, 2000, 4000].entries()) {
+        connection(index, closed(500));
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(state.sockets).toHaveLength(index + 1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(state.sockets).toHaveLength(index + 2);
+      }
+
+      connection(3, { connection: 'open' });
+      connection(3, closed(500));
       await vi.advanceTimersByTimeAsync(1000);
+      expect(state.sockets).toHaveLength(5);
+      await channel.sendText('1@s.whatsapp.net', 'back');
+      expect(state.sockets[4].sendMessage).toHaveBeenCalledTimes(1);
+      await channel.stop();
+    });
+
+    it('waits at most a minute', async () => {
+      const channel = await connected();
+      for (let index = 0; index < 12; index++) {
+        connection(index, closed(500));
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      expect(state.sockets).toHaveLength(13);
+      await channel.stop();
+    });
+
+    it('stays closed after a logout, a stop, and a stop while it waits', async () => {
+      await connected();
+      connection(0, closed(401));
+
+      await (await connected()).stop();
+      expect(state.sockets[1].end).toHaveBeenCalledTimes(1);
+
+      const waiting = await connected();
+      connection(2, closed(500));
+      await waiting.stop();
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(state.sockets).toHaveLength(3);
+      await expect(waiting.sendText('1@s.whatsapp.net', 'x')).rejects.toThrow('not connected');
+    });
+
+    it('keeps its connection through other updates, and the close of one it already replaced', async () => {
+      const channel = await connected();
+      connection(0, closed(500));
+      await vi.advanceTimersByTimeAsync(1000);
+      connection(0, closed(500));
+      connection(1, { connection: 'connecting' });
+      connection(1, { receivedPendingNotifications: true });
+      await vi.advanceTimersByTimeAsync(60_000);
       expect(state.sockets).toHaveLength(2);
       await channel.stop();
-    } finally {
-      vi.useRealTimers();
-    }
+    });
+  });
+
+  it('answers only new messages of others that say something', async () => {
+    const channel = new WhatsAppChannel({ printQr: false });
+    const handler = vi.fn().mockResolvedValue(undefined);
+    channel.onMessage(handler);
+    await channel.start();
+    const from = { remoteJid: '1@s.whatsapp.net' };
+    const text = { conversation: 'hi' };
+
+    upsert(0, { key: { ...from, id: 'old' }, message: text }, 'append');
+    upsert(0, { key: { ...from, id: 'own', fromMe: true }, message: text });
+    upsert(0, { key: { ...from, id: 'deleted' }, message: null });
+    upsert(0, { key: { ...from, id: 'empty' }, message: {} });
+    upsert(0, { key: from, message: text });
+    upsert(0, { key: { ...from, id: 'new' }, message: { extendedTextMessage: { text: 'hi' } } });
+    await vi.waitFor(() => expect(handler).toHaveBeenCalled());
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(handler.mock.calls.map(([msg]) => (msg as ChannelMessage).id)).toEqual(['new']);
+    expect(handler.mock.calls[0][0]).toMatchObject({ text: 'hi', userName: '1' });
+  });
+
+  it('delivers the caption when the media cannot be downloaded', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(baileys.downloadMediaMessage).mockRejectedValueOnce(new Error('gone'));
+    const channel = new WhatsAppChannel({ printQr: false });
+    const handler = vi.fn().mockResolvedValue(undefined);
+    channel.onMessage(handler);
+    await channel.start();
+    upsert(0, {
+      key: { remoteJid: '1@s.whatsapp.net', id: 'm1' },
+      message: { documentMessage: { caption: 'the report' } },
+    });
+    await vi.waitFor(() => expect(handler).toHaveBeenCalled());
+
+    expect(handler.mock.calls[0][0]).toMatchObject({ text: 'the report' });
+    expect(handler.mock.calls[0][0]).not.toHaveProperty('attachments');
+    log.mockRestore();
   });
 
   it('identifies users by phone number when Baileys 7 addresses them by LID', async () => {
@@ -187,17 +296,34 @@ describe('WhatsAppChannel', () => {
     });
   });
 
-  it('sends images as images', async () => {
+  it.each([
+    ['image', { image: Buffer.from([1]), mimetype: 'a/b' }],
+    ['audio', { audio: Buffer.from([1]), mimetype: 'a/b' }],
+    ['video', { video: Buffer.from([1]), mimetype: 'a/b' }],
+    ['file', { document: Buffer.from([1]), mimetype: 'a/b', fileName: 'f.bin' }],
+  ] as const)('sends an attachment of type %s as such', async (type, content) => {
     const channel = new WhatsAppChannel({ printQr: false });
     await channel.start();
     await channel.sendFile('1@s.whatsapp.net', {
-      type: 'image',
-      mimeType: 'image/png',
+      type,
+      mimeType: 'a/b',
+      filename: 'f.bin',
       buffer: new Uint8Array([1]),
     });
-    expect(state.sockets[0].sendMessage.mock.calls[0][1]).toEqual(
-      expect.objectContaining({ image: expect.any(Buffer), mimetype: 'image/png' })
+    expect(state.sockets[0].sendMessage.mock.calls[0]).toEqual(['1@s.whatsapp.net', content]);
+  });
+
+  it('refuses a file it cannot download and one without content', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 }));
+    const channel = new WhatsAppChannel({ printQr: false });
+    await channel.start();
+    const file = { type: 'file', mimeType: 'a/b' } as const;
+    await expect(channel.sendFile('1', { ...file, url: 'https://x.test/f' })).rejects.toThrow(
+      'HTTP 404'
     );
+    await expect(channel.sendFile('1', file)).rejects.toThrow('buffer or a url');
+    expect(state.sockets[0].sendMessage).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 
   it('throws a clear error when Baileys returns no message', async () => {

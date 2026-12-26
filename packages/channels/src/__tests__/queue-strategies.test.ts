@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
 import type {
   Channel,
   ChannelMessage,
@@ -6,10 +7,8 @@ import type {
   MessageRejectedEvent,
   RunOptions,
 } from '@cogitator-ai/types';
-import { MessageQueue, type MessageProcessing } from '../message-queue';
 import { Gateway } from '../gateway';
 import { createHookRegistry } from '../hooks';
-import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
 
 function makeMsg(text: string, id = text): ChannelMessage {
   return { id, channelType: 'test', channelId: 'c1', userId: 'u1', text, raw: {} };
@@ -22,112 +21,6 @@ function defer<T = void>() {
   });
   return { promise, resolve };
 }
-
-/** A processor whose calls each wait for their own release, or for their signal to abort */
-function heldProcessor() {
-  const calls: { text: string; signal?: AbortSignal; processing?: MessageProcessing }[] = [];
-  const started: ReturnType<typeof defer<void>>[] = [defer(), defer(), defer()];
-  const releases: ReturnType<typeof defer<void>>[] = [defer(), defer(), defer()];
-  const processor = vi.fn(
-    async (msg: ChannelMessage, signal?: AbortSignal, processing?: MessageProcessing) => {
-      const index = calls.length;
-      calls.push({ text: msg.text, signal, processing });
-      started[index].resolve();
-      await new Promise<void>((resolve) => {
-        void releases[index].promise.then(resolve);
-        signal?.addEventListener('abort', () => resolve(), { once: true });
-      });
-      return signal?.aborted !== true;
-    }
-  );
-  return { processor, calls, started, releases };
-}
-
-describe('MessageQueue strategies', () => {
-  it('enqueue answers one message after the other, as sequential does', async () => {
-    const { processor, calls, started, releases } = heldProcessor();
-    const queue = new MessageQueue('enqueue', processor);
-    const first = queue.push(makeMsg('a'), 't');
-    const second = queue.push(makeMsg('b'), 't');
-    await started[0].promise;
-    expect(calls.map((call) => call.text)).toEqual(['a']);
-    releases[0].resolve();
-    await started[1].promise;
-    releases[1].resolve();
-    expect(await first).toBe(true);
-    expect(await second).toBe(true);
-    expect(calls.map((call) => call.text)).toEqual(['a', 'b']);
-  });
-
-  it('reject refuses a message while its thread is busy, as not handled', async () => {
-    const { processor, calls, started, releases } = heldProcessor();
-    const rejected = vi.fn();
-    const queue = new MessageQueue('reject', processor, rejected);
-    const first = queue.push(makeMsg('a'), 't');
-    await started[0].promise;
-
-    expect(queue.refuses('t')).toBe(true);
-    expect(await queue.push(makeMsg('b'), 't')).toBe(false);
-    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ text: 'b' }), 't');
-    const other = queue.push(makeMsg('c'), 'u');
-    await started[1].promise;
-    releases[1].resolve();
-    releases[0].resolve();
-    await Promise.all([first, other]);
-    expect(calls.map((call) => call.text)).toEqual(['a', 'c']);
-
-    const later = queue.push(makeMsg('d'), 't');
-    await started[2].promise;
-    releases[2].resolve();
-    expect(await later).toBe(true);
-  });
-
-  it('rollback stops the processing going on, waits for it, then names it in rollbackOf', async () => {
-    const { processor, calls, started, releases } = heldProcessor();
-    const queue = new MessageQueue('rollback', processor);
-    const first = queue.push(makeMsg('a'), 't');
-    await started[0].promise;
-
-    const second = queue.push(makeMsg('b'), 't');
-    expect(calls[0].signal?.aborted).toBe(true);
-    expect(await first).toBe(false);
-    await started[1].promise;
-    expect(calls[1].processing?.rollbackOf).toBe(calls[0].signal);
-    releases[1].resolve();
-    expect(await second).toBe(true);
-  });
-
-  it('rollback skips a message stopped before it ran and rolls back to the run before it', async () => {
-    const { processor, calls, started, releases } = heldProcessor();
-    const queue = new MessageQueue('rollback', processor);
-    const first = queue.push(makeMsg('a'), 't');
-    await started[0].promise;
-    const second = queue.push(makeMsg('b'), 't');
-    const third = queue.push(makeMsg('c'), 't');
-
-    expect(await first).toBe(false);
-    expect(await second).toBe(false);
-    await started[1].promise;
-    expect(calls.map((call) => call.text)).toEqual(['a', 'c']);
-    expect(calls[1].processing?.rollbackOf).toBe(calls[0].signal);
-    releases[1].resolve();
-    expect(await third).toBe(true);
-  });
-
-  it('rollback names nothing when the processing before it finished', async () => {
-    const { processor, calls, started, releases } = heldProcessor();
-    const queue = new MessageQueue('rollback', processor);
-    const first = queue.push(makeMsg('a'), 't');
-    await started[0].promise;
-    releases[0].resolve();
-    await first;
-    const second = queue.push(makeMsg('b'), 't');
-    await started[1].promise;
-    expect(calls[1].processing?.rollbackOf).toBeUndefined();
-    releases[1].resolve();
-    await second;
-  });
-});
 
 function createChannel() {
   let handler: ((msg: ChannelMessage) => Promise<void>) | null = null;

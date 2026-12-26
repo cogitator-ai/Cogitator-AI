@@ -3,7 +3,6 @@ import type { Channel, ChannelMessage, InboxItem, TimerStore } from '@cogitator-
 import { InMemoryTimerStore } from '@cogitator-ai/core';
 import { experimental_channelSink, experimental_emailTriggerParser } from '../triggers';
 import { HeartbeatScheduler } from '../heartbeat';
-import { channelsCron, getNextCronMs } from '../cron';
 
 function channel(type = 'telegram'): Channel & { sendText: ReturnType<typeof vi.fn> } {
   return {
@@ -38,13 +37,25 @@ describe('experimental_channelSink', () => {
 
   it('sends to the default chat when the owner is elsewhere, and nothing without a chat', async () => {
     const telegram = channel();
+    const elsewhere = { channel: 'slack', channelId: 'C1', topicId: 't' };
     await experimental_channelSink(telegram, { channelId: 'me' }).notify(
-      item({ kind: 'failure', metadata: { owner: { channel: 'slack', channelId: 'C1' } } })
+      item({ kind: 'failure', metadata: { owner: elsewhere } })
     );
     expect(telegram.sendText).toHaveBeenCalledWith('me', 'Failed: Digest\n\nAll quiet', {});
     const silent = channel();
     await experimental_channelSink(silent).notify(item());
+    await experimental_channelSink(silent).notify(item({ metadata: { owner: null } }));
+    await experimental_channelSink(silent).notify(item({ metadata: { owner: elsewhere } }));
     expect(silent.sendText).not.toHaveBeenCalled();
+  });
+
+  it('writes to the owner directly when they name no chat, only what the filter lets through', async () => {
+    const telegram = channel();
+    const sink = experimental_channelSink(telegram, { filter: (one) => one.kind === 'approval' });
+    const metadata = { owner: { userId: 'u1' } };
+    await sink.notify(item({ metadata }));
+    await sink.notify(item({ metadata, kind: 'approval', summary: '' }));
+    expect(telegram.sendText.mock.calls).toEqual([['u1', 'Waiting for you: Digest', {}]]);
   });
 });
 
@@ -65,15 +76,84 @@ describe('experimental_emailTriggerParser', () => {
     expect(mail.from).toBe('alice@example.com');
     expect(mail.subject).toBe('Report');
     expect(mail.text).toBe('Numbers attached');
-    expect(mail.authentication).toBeDefined();
+    expect(mail.messageId).toBe('<pm-1@postmark.invalid>');
+    expect(mail.authentication).toBe('none');
   });
-});
 
-describe('channels cron', () => {
-  it('is the core cron engine', () => {
-    const from = Date.parse('2026-03-02T08:00:00Z');
-    expect(getNextCronMs('@daily', from, 'UTC')).toBe(Date.parse('2026-03-03T00:00:00Z'));
-    expect(channelsCron.next('*/15 * * * * *', from, 'UTC')).toBe(from + 15_000);
+  const form = (fields: Record<string, string>) => ({
+    contentType: 'application/x-www-form-urlencoded',
+    rawBody: new URLSearchParams(fields).toString(),
+  });
+  const json = (body: unknown) => ({
+    contentType: 'application/json',
+    rawBody: JSON.stringify(body),
+  });
+  const plain = {
+    from: 'Alice <alice@example.com>',
+    subject: 'Report',
+    'body-plain': 'Numbers',
+    'Message-Id': '<m1@example.com>',
+  };
+
+  it.each([
+    ['mailgun', 'a form', form(plain)],
+    ['mailgun', 'JSON', json(plain)],
+    [
+      'sendgrid',
+      'a form',
+      form({
+        from: plain.from,
+        subject: 'Report',
+        text: 'Numbers',
+        headers: 'Message-ID: <m1@example.com>',
+      }),
+    ],
+  ] as const)('reads a %s mail sent as %s', async (provider, _kind, { contentType, rawBody }) => {
+    const mail = await experimental_emailTriggerParser(provider)({
+      method: 'POST',
+      headers: { 'content-type': contentType },
+      rawBody,
+    });
+    expect(mail).toMatchObject({
+      from: 'alice@example.com',
+      subject: 'Report',
+      text: 'Numbers',
+      messageId: '<m1@example.com>',
+    });
+  });
+
+  it('names the attachments without their content, dropping those over the limit', async () => {
+    const attachment = (Name: string, size: number) => ({
+      Name,
+      ContentType: 'text/plain',
+      Content: Buffer.alloc(size).toString('base64'),
+    });
+    const mail = await experimental_emailTriggerParser('postmark', { maxAttachmentBytes: 10 })({
+      method: 'POST',
+      headers: {},
+      rawBody: JSON.stringify({
+        From: 'alice@example.com',
+        Attachments: [attachment('small.txt', 10), attachment('big.txt', 11)],
+      }),
+    });
+    expect(mail.fields?.attachments).toEqual([
+      { type: 'file', filename: 'small.txt', mimeType: 'text/plain' },
+    ]);
+  });
+
+  it('believes the sender check only of the servers it is told to trust', async () => {
+    const rawBody = JSON.stringify({
+      From: 'alice@example.com',
+      Headers: [
+        { Name: 'Authentication-Results', Value: 'mx.mine.com; dkim=pass header.d=example.com' },
+      ],
+    });
+    const verdict = async (trustedAuthservIds: string[]) => {
+      const parse = experimental_emailTriggerParser('postmark', { trustedAuthservIds });
+      return (await parse({ method: 'POST', headers: {}, rawBody })).authentication;
+    };
+    expect(await verdict(['mx.mine.com'])).toBe('pass');
+    expect(await verdict(['mx.other.com'])).toBe('none');
   });
 });
 

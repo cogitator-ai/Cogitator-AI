@@ -1,9 +1,19 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { homedir } from 'node:os';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RuntimeBuilder } from '../runtime-builder';
 import { createHookRegistry } from '../hooks';
+import { SimpleTimerStore } from '../simple-timer-store';
 import type { AssistantConfigInput } from '../assistant-config';
+import type { ToolContext } from '@cogitator-ai/types';
+
+const home = vi.hoisted(() => ({ dir: '/home/nobody' }));
+
+vi.mock('node:os', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:os')>()),
+  homedir: () => home.dir,
+}));
 
 let mockFormatForPrompt = vi.fn().mockResolvedValue('');
 
@@ -344,52 +354,238 @@ const minimalConfig = {
   memory: { adapter: 'sqlite', path: ':memory:' },
 } satisfies AssistantConfigInput;
 
+const toolNames = (agent: { tools: readonly { name: string }[] }) => agent.tools.map((t) => t.name);
+
 describe('RuntimeBuilder', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockFormatForPrompt = vi.fn().mockResolvedValue('');
+    home.dir = mkdtempSync(join(tmpdir(), 'runtime-builder-'));
   });
 
-  it('builds runtime from minimal config', async () => {
-    const builder = new RuntimeBuilder(minimalConfig, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
+  afterEach(() => {
+    rmSync(home.dir, { recursive: true, force: true });
+  });
 
-    expect(built.agent).toBeDefined();
+  it('gives an assistant its personality, memory and the basic tools by default', async () => {
+    const built = await new RuntimeBuilder(minimalConfig, { GOOGLE_API_KEY: 'my-key' }).build();
+
     expect(built.agent.name).toBe('test-bot');
-    expect(built.cogitator).toBeDefined();
-    expect(built.gateway).toBeDefined();
-    expect(built.cleanup).toBeInstanceOf(Function);
+    expect(built.agent.model).toBe('google/gemini-2.5-flash');
+    expect(built.agent.instructions).toContain('Helpful assistant');
+    expect(toolNames(built.agent)).toEqual([
+      'calculator',
+      'datetime',
+      'remember',
+      'recall',
+      'forget',
+      'download_stt_model',
+      'lookup_capabilities',
+    ]);
+    expect(built.scheduler).toBeNull();
+    await built.cleanup();
+    expect(built.cogitator.close).toHaveBeenCalledTimes(1);
+  });
 
+  it.each<[string, AssistantConfigInput['capabilities'], string[]]>([
+    ['webSearch', { webSearch: true }, ['web_search']],
+    ['github', { github: true }, ['github_api']],
+    [
+      'fileSystem',
+      { fileSystem: { paths: ['/tmp'] } },
+      ['file_read', 'file_write', 'file_list', 'file_exists', 'file_delete'],
+    ],
+    ['scheduler', { scheduler: true }, ['schedule_task', 'list_tasks', 'cancel_task']],
+    [
+      'deviceTools',
+      { deviceTools: true },
+      ['clipboard_read', 'clipboard_write', 'system_info', 'screenshot'],
+    ],
+  ])('adds the tools of the %s capability only', async (_name, capabilities, added) => {
+    const env = { GOOGLE_API_KEY: 'k', TAVILY_API_KEY: 'k' };
+    const memory = { ...minimalConfig.memory, knowledgeGraph: false };
+    const plain = await new RuntimeBuilder({ ...minimalConfig, memory }, env).build();
+    const built = await new RuntimeBuilder({ ...minimalConfig, memory, capabilities }, env).build();
+
+    const before = toolNames(plain.agent);
+    expect(toolNames(built.agent).filter((name) => !before.includes(name))).toEqual(added);
+    expect(before).not.toContain('remember');
+    expect(built.scheduler !== null).toBe(added.includes('schedule_task'));
+    await built.cleanup();
+    await plain.cleanup();
+  });
+
+  it.each<[AssistantConfigInput['llm'], Record<string, string>, Record<string, unknown>]>([
+    [{ provider: 'google', model: 'g' }, { GEMINI_API_KEY: 'k' }, { google: { apiKey: 'k' } }],
+    [{ provider: 'openai', model: 'g' }, { OPENAI_API_KEY: 'k' }, { openai: { apiKey: 'k' } }],
+    [
+      { provider: 'anthropic', model: 'g' },
+      { ANTHROPIC_API_KEY: 'k' },
+      { anthropic: { apiKey: 'k' } },
+    ],
+    [
+      { provider: 'ollama', model: 'g' },
+      { OLLAMA_URL: 'http://box:1' },
+      { ollama: { baseUrl: 'http://box:1', apiKey: undefined } },
+    ],
+  ])('runs %j with the key of its provider', async (llm, env, providers) => {
+    const built = await new RuntimeBuilder({ ...minimalConfig, llm }, env).build();
+    expect(cogitatorInstances.at(-1)?.config).toEqual({
+      llm: { defaultModel: `${llm.provider}/g`, providers },
+    });
+    expect(built.agent.model).toBe(`${llm.provider}/g`);
     await built.cleanup();
   });
 
-  it('applies the schema defaults to a config built in code', async () => {
-    const built = await new RuntimeBuilder(minimalConfig, {}).build();
+  describe('who may use the assistant', () => {
+    const from = (userId: string, text: string) => ({
+      id: `${userId}-${text}`,
+      channelType: 'whatsapp',
+      channelId: `${userId}@s.whatsapp.net`,
+      userId,
+      text,
+      raw: {},
+    });
+    const channels = { whatsapp: { ownerIds: ['1000'] } };
 
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('remember');
+    async function assistant(config: Partial<AssistantConfigInput>) {
+      sentTexts.length = 0;
+      const built = await new RuntimeBuilder(
+        { ...minimalConfig, channels, ...config },
+        { GOOGLE_API_KEY: 'k' }
+      ).build();
+      const answered = () =>
+        vi.mocked(built.cogitator.run).mock.calls.map(([, options]) => options.input);
+      return { built, answered };
+    }
+
+    it('answers only the owner and the people allowed when dmPolicy says so', async () => {
+      const { built, answered } = await assistant({
+        security: { dmPolicy: 'allowlist', allowlist: ['whatsapp:2000'] },
+      });
+      await built.gateway.injectMessage(from('1000', 'owner'));
+      await built.gateway.injectMessage(from('2000', 'friend'));
+      await built.gateway.injectMessage(from('3000', 'stranger'));
+
+      expect(answered()).toEqual(['owner', 'friend']);
+      expect(sentTexts).toEqual(['ok', 'ok', 'Not authorized.']);
+      await built.cleanup();
+    });
+
+    it('holds everyone but the owner to rateLimit', async () => {
+      const { built, answered } = await assistant({ rateLimit: { maxPerMinute: 1 } });
+      for (const text of ['one', 'two']) await built.gateway.injectMessage(from('3000', text));
+      expect(answered()).toEqual(['one']);
+      await built.cleanup();
+    });
+
+    it('takes /model from the owner, for one user or for everyone', async () => {
+      const { built, answered } = await assistant({});
+      const models = () => vi.mocked(built.cogitator.run).mock.calls.map(([agent]) => agent.model);
+
+      await built.gateway.injectMessage(from('3000', '/model big'));
+      expect(answered()).toEqual(['/model big']);
+      await built.gateway.injectMessage(from('1000', '/model big @3000'));
+      await built.gateway.injectMessage(from('3000', 'a'));
+      await built.gateway.injectMessage(from('2000', 'b'));
+      await built.gateway.injectMessage(from('1000', '/model openai/all'));
+      await built.gateway.injectMessage(from('2000', 'c'));
+
+      expect(answered()).toEqual(['/model big', 'a', 'b', 'c']);
+      expect(models()).toEqual([
+        'google/gemini-2.5-flash',
+        'google/big',
+        'google/gemini-2.5-flash',
+        'openai/all',
+      ]);
+      await built.cleanup();
+    });
+
+    it('lets only the owner of a channel change the configuration through the tools', async () => {
+      const configPath = join(home.dir, 'cogitator.yml');
+      writeFileSync(configPath, '{"name":"bot"}');
+      const onRestart = vi.fn();
+      const built = await new RuntimeBuilder(
+        { ...minimalConfig, channels, capabilities: { selfConfig: true } },
+        { GOOGLE_API_KEY: 'k' },
+        {
+          configPath,
+          configHelpers: {
+            parseYaml: (text) => JSON.parse(text) as unknown,
+            stringifyYaml: (value) => JSON.stringify(value),
+            validateConfig: (value) => value,
+          },
+          onRestart,
+        }
+      ).build();
+      const update = built.agent.tools.find((t) => t.name === 'config_update');
+      const as = async (channelType?: string, userId?: string) => {
+        const context = { channelType, userId } as ToolContext;
+        const result = await update?.execute({ updates: { name: 'new' } }, context);
+        return (result as { success: boolean }).success;
+      };
+
+      expect(await as('whatsapp', '3000')).toBe(false);
+      expect(await as('telegram', '1000')).toBe(false);
+      expect(await as(undefined, '1000')).toBe(false);
+      expect(await as()).toBe(false);
+      expect(onRestart).not.toHaveBeenCalled();
+      expect(await as('whatsapp', '1000')).toBe(true);
+      expect(await as('terminal')).toBe(true);
+      expect(onRestart).toHaveBeenCalledTimes(2);
+      await built.cleanup();
+    });
+  });
+
+  it('fires the tasks that came due while it was off', async () => {
+    sentTexts.length = 0;
+    const persistPath = join(home.dir, '.cogitator', 'timers.json');
+    const due = (description: string) => ({
+      workflowId: 'heartbeat',
+      runId: 'scheduler',
+      nodeId: 'task',
+      firesAt: Date.now() - 1000,
+      type: 'fixed' as const,
+      metadata: { description, channel: 'whatsapp', channelId: 'chat', userId: '1000' },
+    });
+    await new SimpleTimerStore({ persistPath }).schedule(due('Stretch'));
+
+    const { agent, gateway, cleanup } = await new RuntimeBuilder(
+      { ...minimalConfig, channels: { whatsapp: {} }, capabilities: { scheduler: true } },
+      { GOOGLE_API_KEY: 'k' }
+    ).build();
+    expect(agent.instructions).toContain('schedule_task');
+    await vi.waitFor(() => expect(sentTexts).toEqual(['ok']));
+    await gateway.idle();
+    await cleanup();
+    await vi.waitFor(async () =>
+      expect(await new SimpleTimerStore({ persistPath }).getOverdue()).toEqual([])
+    );
+  });
+
+  it('starts without an MCP server that does not connect, and closes the others', async () => {
+    const { MCPClient } = await import('@cogitator-ai/mcp');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.mocked(MCPClient.connect).mockRejectedValueOnce(new Error('spawn ENOENT'));
+    mcpServerTools.set('good-mcp', ['search']);
+    const built = await new RuntimeBuilder(
+      {
+        ...minimalConfig,
+        mcpServers: { bad: { command: 'bad', args: [] }, good: { command: 'good-mcp', args: [] } },
+      },
+      { GOOGLE_API_KEY: 'k' }
+    ).build();
+
+    expect(toolNames(built.agent)).toContain('mcp_good_search');
+    expect(warn.mock.calls.some((call) => String(call[0]).includes('"bad"'))).toBe(true);
+    const client = await vi.mocked(MCPClient.connect).mock.results[1]?.value;
     await built.cleanup();
+    expect(client?.close).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 
   it('rejects a config the schema refuses', () => {
     expect(() => new RuntimeBuilder({ ...minimalConfig, name: 42 } as never, {})).toThrow();
-  });
-
-  it('includes memory tools when knowledgeGraph enabled', async () => {
-    const config: AssistantConfigInput = {
-      ...minimalConfig,
-      memory: { ...minimalConfig.memory, knowledgeGraph: true },
-    };
-
-    const builder = new RuntimeBuilder(config, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('remember');
-    expect(toolNames).toContain('recall');
-    expect(toolNames).toContain('forget');
-
-    await built.cleanup();
   });
 
   it('passes SLACK_APP_TOKEN and SLACK_PORT to the Slack channel', async () => {
@@ -719,212 +915,6 @@ describe('RuntimeBuilder', () => {
     await built.cleanup();
   });
 
-  it('includes lookup_capabilities tool', async () => {
-    const builder = new RuntimeBuilder(minimalConfig, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('lookup_capabilities');
-
-    await built.cleanup();
-  });
-
-  it('includes personality in agent instructions', async () => {
-    const builder = new RuntimeBuilder(minimalConfig, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    expect(built.agent.instructions).toContain('Helpful assistant');
-
-    await built.cleanup();
-  });
-
-  it('adds datetime and calculator tools by default', async () => {
-    const builder = new RuntimeBuilder(minimalConfig, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('calculator');
-    expect(toolNames).toContain('datetime');
-
-    await built.cleanup();
-  });
-
-  it('adds web_search tool when capability enabled', async () => {
-    const config: AssistantConfigInput = {
-      ...minimalConfig,
-      capabilities: { webSearch: true },
-    };
-
-    const builder = new RuntimeBuilder(config, {
-      GOOGLE_API_KEY: 'test-key',
-      TAVILY_API_KEY: 'test-tavily-key',
-    });
-    const built = await builder.build();
-
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('web_search');
-
-    await built.cleanup();
-  });
-
-  it('adds file tools when fileSystem capability enabled', async () => {
-    const config: AssistantConfigInput = {
-      ...minimalConfig,
-      capabilities: { fileSystem: { paths: ['/tmp'] } },
-    };
-
-    const builder = new RuntimeBuilder(config, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('file_read');
-    expect(toolNames).toContain('file_write');
-    expect(toolNames).toContain('file_list');
-
-    await built.cleanup();
-  });
-
-  it('adds github_api tool when capability enabled', async () => {
-    const config: AssistantConfigInput = {
-      ...minimalConfig,
-      capabilities: { github: true },
-    };
-
-    const builder = new RuntimeBuilder(config, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('github_api');
-
-    await built.cleanup();
-  });
-
-  it('includes scheduler tools and hint when enabled', async () => {
-    const config: AssistantConfigInput = {
-      ...minimalConfig,
-      capabilities: { scheduler: true },
-    };
-
-    const builder = new RuntimeBuilder(config, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('schedule_task');
-    expect(toolNames).toContain('list_tasks');
-    expect(toolNames).toContain('cancel_task');
-    expect(built.agent.instructions).toContain('schedule_task');
-    expect(built.scheduler).not.toBeNull();
-
-    await built.cleanup();
-  });
-
-  it('adds core facts to instructions when available', async () => {
-    mockFormatForPrompt = vi.fn().mockResolvedValue('name: Alice\nlanguage: English');
-
-    const builder = new RuntimeBuilder(minimalConfig, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    expect(built.agent.instructions).toContain('What I know about the user');
-    expect(built.agent.instructions).not.toMatch(/Current date and time/);
-    expect(built.agent.instructions).toContain('name: Alice');
-
-    await built.cleanup();
-  });
-
-  it('cleanup closes resources without error', async () => {
-    const builder = new RuntimeBuilder(minimalConfig, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    await expect(built.cleanup()).resolves.not.toThrow();
-  });
-
-  it('builds cogitator with correct provider config', async () => {
-    const builder = new RuntimeBuilder(minimalConfig, { GOOGLE_API_KEY: 'my-key' });
-    await builder.build();
-
-    const latest = cogitatorInstances[cogitatorInstances.length - 1];
-    expect(latest.config).toEqual(
-      expect.objectContaining({
-        llm: expect.objectContaining({
-          defaultModel: 'google/gemini-2.5-flash',
-          providers: expect.objectContaining({
-            google: expect.objectContaining({ apiKey: 'my-key' }),
-          }),
-        }),
-      })
-    );
-  });
-
-  it('does not include memory tools when knowledgeGraph is explicitly false', async () => {
-    const config: AssistantConfigInput = {
-      ...minimalConfig,
-      memory: { ...minimalConfig.memory, knowledgeGraph: false },
-    };
-
-    const builder = new RuntimeBuilder(config, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).not.toContain('remember');
-    expect(toolNames).not.toContain('recall');
-
-    await built.cleanup();
-  });
-
-  it('adds rate limit middleware when configured', async () => {
-    const config: AssistantConfigInput = {
-      ...minimalConfig,
-      rateLimit: { maxPerMinute: 10 },
-    };
-
-    const builder = new RuntimeBuilder(config, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    expect(built.gateway).toBeDefined();
-
-    await built.cleanup();
-  });
-
-  it('returns null scheduler by default', async () => {
-    const builder = new RuntimeBuilder(minimalConfig, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    expect(built.scheduler).toBeNull();
-
-    await built.cleanup();
-  });
-
-  it('adds device tools when deviceTools capability enabled', async () => {
-    const config: AssistantConfigInput = {
-      ...minimalConfig,
-      capabilities: { deviceTools: true },
-    };
-
-    const builder = new RuntimeBuilder(config, { GOOGLE_API_KEY: 'test-key' });
-    const built = await builder.build();
-
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('clipboard_read');
-    expect(toolNames).toContain('clipboard_write');
-    expect(toolNames).toContain('system_info');
-    expect(toolNames).toContain('screenshot');
-
-    await built.cleanup();
-  });
-
-  it('uses correct model in agent config', async () => {
-    const config: AssistantConfigInput = {
-      ...minimalConfig,
-      llm: { provider: 'openai', model: 'openai/gpt-4o' },
-    };
-
-    const builder = new RuntimeBuilder(config, { OPENAI_API_KEY: 'sk-test' });
-    const built = await builder.build();
-
-    expect(built.agent.model).toBe('openai/gpt-4o');
-
-    await built.cleanup();
-  });
   it('sandboxes file tools to the configured paths', async () => {
     const config: AssistantConfigInput = {
       ...minimalConfig,
@@ -962,7 +952,9 @@ describe('RuntimeBuilder', () => {
     const perMessage = await factory({ id: 'u1', channelType: 'telegram' });
 
     expect(perMessage.id).toBe(built.agent.id);
+    expect(perMessage.instructions).toContain('What I know about the user');
     expect(perMessage.instructions).toContain('name: Bob');
+    expect(perMessage.instructions).not.toMatch(/Current date and time/);
     expect(perMessage.model).toBe('google/gemini-2.5-flash');
 
     await built.cleanup();
@@ -1123,11 +1115,11 @@ describe('RuntimeBuilder', () => {
     );
     const built = await builder.build();
 
-    const toolNames = built.agent.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toEqual(
+    const names = toolNames(built.agent);
+    expect(names).toEqual(
       expect.arrayContaining(['mcp_github_search', 'mcp_github_create_issue', 'mcp_gitlab_search'])
     );
-    expect(new Set(toolNames).size).toBe(toolNames.length);
+    expect(new Set(names).size).toBe(names.length);
     expect(built.agent.instructions).toContain(
       '- github: mcp_github_search, mcp_github_create_issue\n- gitlab: mcp_gitlab_search'
     );

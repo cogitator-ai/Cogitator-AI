@@ -1,279 +1,233 @@
 import { describe, it, expect, vi } from 'vitest';
-import { MessageQueue } from '../message-queue';
-import type { ChannelMessage } from '@cogitator-ai/types';
+import type { ChannelMessage, QueueMode } from '@cogitator-ai/types';
+import { MessageQueue, type MessageProcessing } from '../message-queue';
 
-function makeMsg(overrides: Partial<ChannelMessage> = {}): ChannelMessage {
+function makeMsg(text: string, overrides: Partial<ChannelMessage> = {}): ChannelMessage {
   return {
-    id: `msg_${Math.random().toString(36).slice(2)}`,
-    channelType: 'telegram',
-    channelId: 'ch1',
-    userId: 'user1',
-    text: 'hello',
+    id: text,
+    channelType: 'test',
+    channelId: 'c1',
+    userId: 'u1',
+    text,
     raw: {},
     ...overrides,
   };
 }
 
-function defer<T = void>() {
-  let resolve!: (v: T) => void;
-  let reject!: (e: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
+/**
+ * A queue whose processor holds each message until the test ends it. A run ends by itself when
+ * its signal aborts, unless `ignoresAbort`
+ */
+function heldQueue(mode: QueueMode, options: { ignoresAbort?: boolean } = {}) {
+  const calls: { msg: ChannelMessage; signal?: AbortSignal; processing?: MessageProcessing }[] = [];
+  const ends = new Map<string, (result: boolean | Error) => void>();
+  const rejected = vi.fn();
+  const queue = new MessageQueue(
+    mode,
+    (msg, signal, processing) => {
+      calls.push({ msg, signal, processing });
+      return new Promise<boolean>((resolve, reject) => {
+        ends.set(msg.text, (result) =>
+          result instanceof Error ? reject(result) : resolve(result)
+        );
+        if (options.ignoresAbort) return;
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    },
+    rejected
+  );
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  return {
+    queue,
+    calls,
+    rejected,
+    started: () => calls.map((call) => call.msg.text),
+    push: (text: string, thread = 't', overrides: Partial<ChannelMessage> = {}) =>
+      queue.push(makeMsg(text, overrides), thread),
+    end: async (text: string, result: boolean | Error = true) => {
+      ends.get(text)?.(result);
+      await settle();
+    },
+  };
 }
 
 describe('MessageQueue', () => {
-  describe('parallel mode', () => {
-    it('processes all messages immediately', () => {
-      const processor = vi.fn().mockResolvedValue(undefined);
-      const queue = new MessageQueue('parallel', processor);
+  it('parallel runs every message of a thread at once and tells which failed', async () => {
+    const { push, started, end } = heldQueue('parallel');
+    const results = ['a', 'b', 'c'].map((text) => push(text));
 
-      void queue.push(makeMsg({ text: 'a' }), 'thread1');
-      void queue.push(makeMsg({ text: 'b' }), 'thread1');
-      void queue.push(makeMsg({ text: 'c' }), 'thread1');
+    expect(started()).toEqual(['a', 'b', 'c']);
+    await end('a');
+    await end('b', new Error('model down'));
+    await end('c', false);
+    expect(await Promise.all(results)).toEqual([true, false, false]);
+  });
 
-      expect(processor).toHaveBeenCalledTimes(3);
-      queue.dispose();
+  it.each(['sequential', 'enqueue'] as const)(
+    '%s runs the messages of a thread one after the other, going on after a failure',
+    async (mode) => {
+      const { push, started, end } = heldQueue(mode);
+      const results = [push('a'), push('b'), push('c'), push('elsewhere', 'other')];
+      expect(started()).toEqual(['a', 'elsewhere']);
+
+      await end('a', new Error('model down'));
+      expect(await results[0]).toBe(false);
+      expect(started()).toEqual(['a', 'elsewhere', 'b']);
+      await end('b', false);
+      await end('c');
+      await end('elsewhere');
+
+      expect(started()).toEqual(['a', 'elsewhere', 'b', 'c']);
+      expect(await Promise.all(results)).toEqual([false, false, true, true]);
+    }
+  );
+
+  it('collect answers what waited as one message per topic, each with its own result', async () => {
+    const { push, calls, end } = heldQueue('collect');
+    const first = push('first', 't', { topicId: '7' });
+    const waiting = [
+      push('in 7', 't', { topicId: '7', replyTo: '41' }),
+      push('in 9', 't', { topicId: '9' }),
+      push('in 7 again', 't', { topicId: '7' }),
+    ];
+    await end('first');
+    await end('in 7\nin 7 again', new Error('model down'));
+    await end('in 9');
+
+    expect(calls.map(({ msg }) => [msg.text, msg.topicId, msg.replyTo])).toEqual([
+      ['first', '7', undefined],
+      ['in 7\nin 7 again', '7', '41'],
+      ['in 9', '9', undefined],
+    ]);
+    expect(await first).toBe(true);
+    expect(await Promise.all(waiting)).toEqual([false, true, false]);
+  });
+
+  describe('interrupt', () => {
+    it('stops the run going on, which counts as not handled even when it ends well', async () => {
+      const { push, calls, started, end } = heldQueue('interrupt', { ignoresAbort: true });
+      const old = push('old');
+      expect(calls[0]?.signal?.aborted).toBe(false);
+      const latest = push('new');
+
+      expect(calls[0]?.signal?.aborted).toBe(true);
+      expect(started()).toEqual(['old', 'new']);
+      await end('old');
+      expect(await old).toBe(false);
+
+      const newest = push('newest');
+      expect(calls[1]?.signal?.aborted).toBe(true);
+      await end('new');
+      await end('newest');
+      expect(await latest).toBe(false);
+      expect(await newest).toBe(true);
+    });
+
+    it('leaves a failed run not handled', async () => {
+      const { push, end } = heldQueue('interrupt');
+      const failed = push('a');
+      await end('a', new Error('model down'));
+      expect(await failed).toBe(false);
     });
   });
 
-  describe('sequential mode', () => {
-    it('processes second message after first completes', async () => {
-      const order: string[] = [];
-      const d1 = defer();
-      const d2 = defer();
+  it('reject refuses a message while its thread is busy and tells the listener', async () => {
+    const { queue, push, rejected, started, end } = heldQueue('reject');
+    const first = push('a');
+    expect(queue.refuses('t')).toBe(true);
+    expect(queue.refuses('u')).toBe(false);
 
-      let callCount = 0;
-      const processor = vi.fn().mockImplementation(async (msg: ChannelMessage) => {
-        const idx = callCount++;
-        order.push(`start:${msg.text}`);
-        await (idx === 0 ? d1.promise : d2.promise);
-        order.push(`end:${msg.text}`);
-      });
+    expect(await push('b')).toBe(false);
+    expect(rejected.mock.calls).toEqual([[expect.objectContaining({ text: 'b' }), 't']]);
+    const other = push('c', 'u');
+    await end('a');
+    await end('c');
+    expect(await Promise.all([first, other])).toEqual([true, true]);
 
-      const queue = new MessageQueue('sequential', processor);
+    const later = push('d');
+    await end('d');
+    expect(await later).toBe(true);
+    expect(started()).toEqual(['a', 'c', 'd']);
+  });
 
-      void queue.push(makeMsg({ text: 'first' }), 'thread1');
-      void queue.push(makeMsg({ text: 'second' }), 'thread1');
+  describe('rollback', () => {
+    it('waits until the stopped run ended, then names it in rollbackOf', async () => {
+      const { push, calls, started, end } = heldQueue('rollback', { ignoresAbort: true });
+      const first = push('a');
+      await end('');
+      const second = push('b');
+      await end('');
+      expect(calls[0]?.signal?.aborted).toBe(true);
+      expect(started()).toEqual(['a']);
 
-      await new Promise((r) => setTimeout(r, 10));
-      expect(order).toEqual(['start:first']);
-
-      d1.resolve();
-      await new Promise((r) => setTimeout(r, 10));
-      expect(order).toEqual(['start:first', 'end:first', 'start:second']);
-
-      d2.resolve();
-      await new Promise((r) => setTimeout(r, 10));
-      expect(order).toEqual(['start:first', 'end:first', 'start:second', 'end:second']);
-
-      queue.dispose();
+      await end('a');
+      expect(await first).toBe(false);
+      expect(started()).toEqual(['a', 'b']);
+      expect(calls[1]?.processing?.rollbackOf).toBe(calls[0]?.signal);
+      await end('b');
+      expect(await second).toBe(true);
     });
 
-    it('keeps threads independent', async () => {
-      const calls: string[] = [];
-      const d1 = defer();
+    it('skips a message stopped before it ran and rolls back to the run before it', async () => {
+      const { push, calls, started, end } = heldQueue('rollback');
+      const first = push('a');
+      await end('');
+      const second = push('b');
+      const third = push('c');
+      expect(await Promise.all([first, second])).toEqual([false, false]);
+      await end('c');
 
-      let firstCall = true;
-      const processor = vi.fn().mockImplementation(async (msg: ChannelMessage) => {
-        calls.push(msg.text);
-        if (firstCall) {
-          firstCall = false;
-          await d1.promise;
-        }
-      });
+      expect(started()).toEqual(['a', 'c']);
+      expect(calls[1]?.processing?.rollbackOf).toBe(calls[0]?.signal);
+      expect(await third).toBe(true);
+    });
 
-      const queue = new MessageQueue('sequential', processor);
+    it('names nothing when the run before it finished, and leaves a failed run not handled', async () => {
+      const { push, calls, end } = heldQueue('rollback');
+      const first = push('a');
+      await end('');
+      await end('a');
+      expect(await first).toBe(true);
+      const second = push('b');
+      await end('');
+      await end('b', new Error('model down'));
 
-      void queue.push(makeMsg({ text: 'thread1-msg' }), 'thread1');
-      void queue.push(makeMsg({ text: 'thread2-msg' }), 'thread2');
-
-      await new Promise((r) => setTimeout(r, 10));
-      expect(calls).toContain('thread1-msg');
-      expect(calls).toContain('thread2-msg');
-
-      d1.resolve();
-      queue.dispose();
+      expect(calls[1]?.processing?.rollbackOf).toBeUndefined();
+      expect(await second).toBe(false);
     });
   });
 
-  describe('interrupt mode', () => {
-    it('aborts current processing for new message', async () => {
-      const signals: AbortSignal[] = [];
+  it('dispose drops the messages waiting and lets the one running end', async () => {
+    const { queue, push, started, end } = heldQueue('sequential');
+    const running = push('running');
+    const waiting = push('waiting');
+    queue.dispose();
+    expect(await waiting).toBe(false);
+    await end('running');
 
-      const processor = vi
-        .fn()
-        .mockImplementation(async (_msg: ChannelMessage, signal?: AbortSignal) => {
-          if (signal) signals.push(signal);
-          await new Promise((r) => setTimeout(r, 5000));
-        });
-
-      const queue = new MessageQueue('interrupt', processor);
-
-      void queue.push(makeMsg({ text: 'old' }), 'thread1');
-      await new Promise((r) => setTimeout(r, 10));
-      expect(signals).toHaveLength(1);
-      expect(signals[0].aborted).toBe(false);
-
-      void queue.push(makeMsg({ text: 'new' }), 'thread1');
-      expect(signals[0].aborted).toBe(true);
-      expect(processor).toHaveBeenCalledTimes(2);
-
-      queue.dispose();
-    });
+    expect(await running).toBe(true);
+    expect(started()).toEqual(['running']);
   });
 
-  describe('collect mode', () => {
-    it('merges buffered messages when idle', async () => {
-      const d1 = defer();
-      const processed: string[] = [];
-
-      let firstCall = true;
-      const processor = vi.fn().mockImplementation(async (msg: ChannelMessage) => {
-        processed.push(msg.text);
-        if (firstCall) {
-          firstCall = false;
-          await d1.promise;
-        }
-      });
-
-      const queue = new MessageQueue('collect', processor);
-
-      void queue.push(makeMsg({ text: 'first' }), 'thread1');
-      await new Promise((r) => setTimeout(r, 10));
-
-      void queue.push(makeMsg({ text: 'buffered1' }), 'thread1');
-      void queue.push(makeMsg({ text: 'buffered2' }), 'thread1');
-
-      d1.resolve();
-      await new Promise((r) => setTimeout(r, 10));
-
-      expect(processed).toEqual(['first', 'buffered1\nbuffered2']);
-
+  it.each(['interrupt', 'rollback'] as const)(
+    'dispose stops the run of a %s queue',
+    async (mode) => {
+      const { queue, push } = heldQueue(mode);
+      const running = push('running');
+      await new Promise((resolve) => setImmediate(resolve));
       queue.dispose();
-    });
+      expect(await running).toBe(false);
+    }
+  );
 
-    it('merges only messages to the same topic and keeps topicId and replyTo', async () => {
-      const d1 = defer();
-      const processed: ChannelMessage[] = [];
-      let firstCall = true;
-      const processor = vi.fn().mockImplementation(async (msg: ChannelMessage) => {
-        processed.push(msg);
-        if (firstCall) {
-          firstCall = false;
-          await d1.promise;
-        }
-      });
-      const queue = new MessageQueue('collect', processor);
-
-      void queue.push(makeMsg({ text: 'first', topicId: '7' }), 'thread1');
-      await new Promise((r) => setTimeout(r, 10));
-      void queue.push(makeMsg({ text: 'in 7', topicId: '7', replyTo: '41' }), 'thread1');
-      void queue.push(makeMsg({ text: 'in 9', topicId: '9' }), 'thread1');
-      void queue.push(makeMsg({ text: 'in 7 again', topicId: '7' }), 'thread1');
-      d1.resolve();
-      await new Promise((r) => setTimeout(r, 10));
-
-      expect(processed.map((m) => [m.text, m.topicId, m.replyTo])).toEqual([
-        ['first', '7', undefined],
-        ['in 7\nin 7 again', '7', '41'],
-        ['in 9', '9', undefined],
-      ]);
-
-      queue.dispose();
-    });
-  });
-
-  describe('the promise of push', () => {
-    it('settles in sequential mode once the message is processed, after those before it', async () => {
-      const d1 = defer();
-      const events: string[] = [];
-      const queue = new MessageQueue('sequential', async (msg) => {
-        events.push(`start:${msg.text}`);
-        if (msg.text === 'first') await d1.promise;
-        events.push(`end:${msg.text}`);
-        if (msg.text === 'second') throw new Error('failed');
-      });
-
-      const settled = ['first', 'second', 'third'].map((text) =>
-        queue.push(makeMsg({ text }), 'thread1').then(() => events.push(`settled:${text}`))
-      );
-      await new Promise((r) => setTimeout(r, 5));
-      expect(events).toEqual(['start:first']);
-
-      d1.resolve();
-      await Promise.all(settled);
-      const at = (event: string) => events.indexOf(event);
-      expect(events.filter((e) => !e.startsWith('settled:'))).toEqual([
-        'start:first',
-        'end:first',
-        'start:second',
-        'end:second',
-        'start:third',
-        'end:third',
-      ]);
-      expect(events.filter((e) => e.startsWith('settled:'))).toEqual([
-        'settled:first',
-        'settled:second',
-        'settled:third',
-      ]);
-      for (const text of ['first', 'second', 'third']) {
-        expect(at(`settled:${text}`)).toBeGreaterThan(at(`end:${text}`));
-      }
-    });
-
-    it('settles every message of a collected batch once the batch is processed', async () => {
-      const d1 = defer();
-      const processed: string[] = [];
-      const queue = new MessageQueue('collect', async (msg) => {
-        processed.push(msg.text);
-        if (msg.text === 'first') await d1.promise;
-      });
-
-      const first = queue.push(makeMsg({ text: 'first' }), 'thread1');
-      const batch = [
-        queue.push(makeMsg({ text: 'a' }), 'thread1'),
-        queue.push(makeMsg({ text: 'b' }), 'thread1'),
-      ];
-      d1.resolve();
-      await Promise.all([first, ...batch]);
-
-      expect(processed).toEqual(['first', 'a\nb']);
-    });
-
-    it('settles the messages dispose drops without processing them', async () => {
-      const d1 = defer();
-      const processor = vi.fn(async () => d1.promise);
-      const queue = new MessageQueue('sequential', processor);
-
-      const first = queue.push(makeMsg({ text: 'first' }), 'thread1');
-      const dropped = queue.push(makeMsg({ text: 'dropped' }), 'thread1');
-      queue.dispose();
-      await dropped;
-      d1.resolve();
-      await first;
-
-      expect(processor).toHaveBeenCalledTimes(1);
-    });
-
-    it('settles an interrupted message when the newer one takes over', async () => {
-      const processor = vi.fn(
-        (_msg: ChannelMessage, signal?: AbortSignal) =>
-          new Promise<void>((resolve, reject) => {
-            signal?.addEventListener('abort', () => reject(new Error('aborted')));
-            setTimeout(resolve, 20);
-          })
-      );
-      const queue = new MessageQueue('interrupt', processor);
-
-      const old = queue.push(makeMsg({ text: 'old' }), 'thread1');
-      const latest = queue.push(makeMsg({ text: 'new' }), 'thread1');
-      await old;
-      await latest;
-
-      expect(processor).toHaveBeenCalledTimes(2);
-    });
-  });
+  it.each(['sequential', 'collect', 'interrupt', 'reject', 'rollback'] as const)(
+    'keeps nothing of a thread once it is idle in %s mode',
+    async (mode) => {
+      const queue = new MessageQueue(mode, async () => true);
+      await Promise.all([queue.push(makeMsg('a'), 't1'), queue.push(makeMsg('b'), 't2')]);
+      await new Promise((resolve) => setImmediate(resolve));
+      const { threads } = queue as unknown as { threads: Map<string, unknown> };
+      expect(threads.size).toBe(0);
+    }
+  );
 });

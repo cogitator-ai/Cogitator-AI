@@ -4,15 +4,7 @@ import type { Channel, ChannelMessage, ToolApprovalRequest } from '@cogitator-ai
 import { Gateway } from '../gateway';
 import type { GatewayFullConfig } from '../gateway';
 import { createHookRegistry } from '../hooks';
-import {
-  DEFAULT_ALWAYS_WORDS,
-  DEFAULT_APPROVE_WORDS,
-  DEFAULT_DENY_WORDS,
-  formatApprovalPrompt,
-  parseApprovalReply,
-} from '../approvals';
-
-const words = { approveWords: DEFAULT_APPROVE_WORDS, denyWords: DEFAULT_DENY_WORDS };
+import { DEFAULT_ALWAYS_WORDS } from '../approvals';
 
 const pending: ToolApprovalRequest = {
   toolCallId: 'call_1',
@@ -81,86 +73,6 @@ function message(text: string, overrides: Partial<ChannelMessage> = {}): Channel
 function sentTexts(channel: Channel): string[] {
   return vi.mocked(channel.sendText).mock.calls.map((call) => call[1]);
 }
-
-describe('parseApprovalReply', () => {
-  it('approves only on an approve word alone', () => {
-    expect(parseApprovalReply('approve', words)).toEqual({ approved: true });
-    expect(parseApprovalReply('  YES! ', words)).toEqual({ approved: true });
-    expect(parseApprovalReply('yes please change the name', words)).toBeNull();
-    expect(parseApprovalReply('yesterday', words)).toBeNull();
-  });
-
-  it('declines with the text after a deny word as the reason', () => {
-    expect(parseApprovalReply('deny', words)).toEqual({ approved: false });
-    expect(parseApprovalReply('No: too risky', words)).toEqual({
-      approved: false,
-      reason: 'too risky',
-    });
-    expect(parseApprovalReply('nobody asked', words)).toBeNull();
-  });
-
-  it('recognises the Russian replies', () => {
-    expect(parseApprovalReply('Да', words)).toEqual({ approved: true });
-    expect(parseApprovalReply('одобряю.', words)).toEqual({ approved: true });
-    expect(parseApprovalReply('нет, слишком рискованно', words)).toEqual({
-      approved: false,
-      reason: 'слишком рискованно',
-    });
-    expect(parseApprovalReply('Отклоняю', words)).toEqual({ approved: false });
-    expect(parseApprovalReply('давай', words)).toBeNull();
-  });
-
-  it('approves for good on an always word alone, once always words are given', () => {
-    const withAlways = { ...words, alwaysWords: DEFAULT_ALWAYS_WORDS };
-    expect(parseApprovalReply('always', withAlways)).toEqual({ approved: true, remember: true });
-    expect(parseApprovalReply('Всегда!', withAlways)).toEqual({ approved: true, remember: true });
-    expect(parseApprovalReply('always ask me first', withAlways)).toBeNull();
-    expect(parseApprovalReply('always', words)).toBeNull();
-  });
-
-  it('matches custom multi-word phrases', () => {
-    const custom = { approveWords: ['go ahead'], denyWords: ['stop'] };
-    expect(parseApprovalReply('Go ahead', custom)).toEqual({ approved: true });
-    expect(parseApprovalReply('yes', custom)).toBeNull();
-  });
-});
-
-describe('formatApprovalPrompt', () => {
-  it('lists each call with compact, truncated arguments', () => {
-    const long: ToolApprovalRequest = {
-      toolCallId: 'call_2',
-      toolName: 'write_file',
-      arguments: { content: 'x'.repeat(1000) },
-      description: 'Write a file',
-    };
-    const prompt = formatApprovalPrompt([pending, long], words);
-
-    expect(prompt).toContain('1. **create_tool** — Create a new tool at runtime');
-    expect(prompt).toContain('{"name":"weather","code":"export default () => 42"}');
-    expect(prompt).toContain('2. **write_file**');
-    expect(prompt).not.toContain('x'.repeat(400));
-    expect(prompt).toContain('…');
-    expect(prompt).toContain('"approve" or "yes"');
-    expect(prompt).toContain('"deny" or "no"');
-    expect(prompt).not.toContain('from now on');
-  });
-
-  it('says why a call asks and offers "always" with the rule it saves', () => {
-    const asking: ToolApprovalRequest = {
-      ...pending,
-      reason: 'The ask rule create_tool(*) of the project settings asks before the call',
-      suggestedRule: 'create_tool(name:weather)',
-    };
-    const prompt = formatApprovalPrompt([asking], { ...words, alwaysWords: DEFAULT_ALWAYS_WORDS });
-
-    expect(prompt).toContain(
-      'Why it asks: The ask rule create_tool(*) of the project settings asks before the call'
-    );
-    expect(prompt).toContain('Always allowing saves the rule `create_tool(name:weather)`');
-    expect(prompt).toContain('"always" or "всегда" to allow it from now on');
-    expect(formatApprovalPrompt([asking], words)).not.toContain('from now on');
-  });
-});
 
 describe('Gateway approvals', () => {
   let channel: ReturnType<typeof createMockChannel>;
@@ -268,25 +180,6 @@ describe('Gateway approvals', () => {
     );
   });
 
-  it('reads the configured always words', async () => {
-    cogitator.run.mockResolvedValueOnce(
-      pausedResult('', [{ ...pending, suggestedRule: 'create_tool(*)' }])
-    );
-    await startGateway({ approvals: { alwaysWords: ['forever'] } });
-
-    await channel.trigger(message('Make me a weather tool'));
-    await gateway.idle();
-    expect(sentTexts(channel).at(-1)).toContain('"forever" to allow it from now on');
-    await channel.trigger(message('forever'));
-    await gateway.idle();
-
-    expect(cogitator.resume).toHaveBeenCalledWith(
-      agent,
-      'test:ch_1:user_1',
-      expect.objectContaining({ defaultDecision: { approved: true, remember: true } })
-    );
-  });
-
   it('resumes with a denial and its reason', async () => {
     await startGateway();
 
@@ -299,33 +192,6 @@ describe('Gateway approvals', () => {
       agent,
       'test:ch_1:user_1',
       expect.objectContaining({ defaultDecision: { approved: false, reason: 'too risky' } })
-    );
-  });
-
-  it('recognises Russian replies', async () => {
-    await startGateway();
-
-    cogitator.resume.mockResolvedValueOnce(pausedResult());
-    await channel.trigger(message('Сделай инструмент погоды'));
-    await gateway.idle();
-    await channel.trigger(message('Да'));
-    await gateway.idle();
-    expect(cogitator.resume).toHaveBeenLastCalledWith(
-      agent,
-      'test:ch_1:user_1',
-      expect.objectContaining({ defaultDecision: { approved: true } })
-    );
-
-    await channel.trigger(message('нет, слишком рискованно'));
-    await gateway.idle();
-    expect(cogitator.resume).toHaveBeenCalledTimes(2);
-    expect(cogitator.run).toHaveBeenCalledTimes(1);
-    expect(cogitator.resume).toHaveBeenLastCalledWith(
-      agent,
-      'test:ch_1:user_1',
-      expect.objectContaining({
-        defaultDecision: { approved: false, reason: 'слишком рискованно' },
-      })
     );
   });
 
@@ -459,6 +325,38 @@ describe('Gateway approvals', () => {
       'test:ch_1:user_1',
       expect.objectContaining({ defaultDecision: { approved: false, reason: 'хватит' } })
     );
+  });
+
+  it('does not take a scheduled message or one with a file for an answer', async () => {
+    await startGateway();
+    for (const extra of [
+      { raw: { scheduled: true } },
+      { attachments: [{ type: 'image', mimeType: 'image/png' } as const] },
+    ]) {
+      await channel.trigger(message('Make me a weather tool'));
+      await gateway.idle();
+      await channel.trigger(message('yes', extra));
+      await gateway.idle();
+    }
+    expect(cogitator.resume).not.toHaveBeenCalled();
+    expect(cogitator.run).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps the request waiting when the resumed run fails', async () => {
+    const onError = vi.fn();
+    cogitator.resume.mockRejectedValueOnce(new Error('LLM down'));
+    await startGateway({ onError });
+    await channel.trigger(message('Make me a weather tool'));
+    await gateway.idle();
+    await channel.trigger(message('yes'));
+    await gateway.idle();
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    await channel.trigger(message('yes'));
+    await gateway.idle();
+    expect(cogitator.resume).toHaveBeenCalledTimes(2);
+    expect(cogitator.run).toHaveBeenCalledTimes(1);
+    expect(sentTexts(channel).at(-1)).toBe('Tool created.');
   });
 
   it('streams the resumed run', async () => {

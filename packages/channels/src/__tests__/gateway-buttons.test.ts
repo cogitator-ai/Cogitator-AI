@@ -274,6 +274,9 @@ describe('Gateway buttons', () => {
     await gateway.idle();
     await channel.press({ data: DENY_ACTION });
     await gateway.idle();
+    expect(channel.editButtons).toHaveBeenCalledWith('42', 'prompt_1', [
+      [{ text: 'Denied', disabled: true, style: 'danger' }],
+    ]);
     expect(cogitator.resume).toHaveBeenCalledWith(
       agent,
       'telegram:42:42',
@@ -342,6 +345,46 @@ describe('Gateway buttons', () => {
     await channel.trigger(message('Actually, tell me a joke'));
     await gateway.idle();
     expect(channel.editButtons).toHaveBeenCalledWith('42', 'prompt_1', null);
+  });
+
+  it('retires only the prompt that was answered, when two users wait', async () => {
+    channel = createChannel({
+      sendText: vi.fn(async (channelId: string) => `prompt_${channelId}`),
+    });
+    await startGateway();
+    await channel.trigger(message('Publish', { channelId: '1', userId: '1' }));
+    await channel.trigger(message('Publish', { channelId: '2', userId: '2' }));
+    await gateway.idle();
+
+    for (const id of ['1', '2']) {
+      vi.mocked(channel.editButtons!).mockClear();
+      await channel.press({
+        data: APPROVE_ACTION,
+        channelId: id,
+        userId: id,
+        messageId: `prompt_${id}`,
+      });
+      await gateway.idle();
+      expect(vi.mocked(channel.editButtons!).mock.calls.map((call) => call.slice(0, 2))).toEqual([
+        [id, `prompt_${id}`],
+      ]);
+    }
+    expect(cogitator.resume.mock.calls.map((call) => call[1])).toEqual([
+      'telegram:1:1',
+      'telegram:2:2',
+    ]);
+  });
+
+  it('takes the buttons off a prompt it no longer knows, telling who pressed', async () => {
+    await startGateway();
+    await channel.press({ data: APPROVE_ACTION, messageId: 'from before a restart' });
+    await gateway.idle();
+    expect(channel.editButtons).toHaveBeenCalledWith('42', 'from before a restart', null);
+    expect(channel.answerAction).toHaveBeenCalledWith(
+      'press_1',
+      expect.objectContaining({ alert: true })
+    );
+    expect(cogitator.resume).not.toHaveBeenCalled();
   });
 
   it('hands every other press to the action:received hook and answers it once', async () => {

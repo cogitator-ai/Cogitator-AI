@@ -1,169 +1,107 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Channel, StatusReactionConfig } from '@cogitator-ai/types';
 import { StatusReactionTracker } from '../status-reactions';
-import type { Channel } from '@cogitator-ai/types';
 
-function createMockChannel(): Channel & { setReaction: ReturnType<typeof vi.fn> } {
-  return {
-    type: 'telegram',
-    start: vi.fn(),
-    stop: vi.fn(),
-    onMessage: vi.fn(),
-    sendText: vi.fn(),
-    editText: vi.fn(),
-    sendFile: vi.fn(),
-    sendTyping: vi.fn(),
-    setReaction: vi.fn().mockResolvedValue(undefined),
-  };
-}
+const EYES = '\u{1F440}';
+const THINKING = '\u{1F914}';
+const FIRE = '\u{1F525}';
+const THUMBS_UP = '\u{1F44D}';
+const SCREAM = '\u{1F631}';
+const YAWN = '\u{1F971}';
+const FEAR = '\u{1F628}';
 
 describe('StatusReactionTracker', () => {
-  let channel: ReturnType<typeof createMockChannel>;
-
   beforeEach(() => {
     vi.useFakeTimers();
-    channel = createMockChannel();
   });
 
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it('reacts immediately for done phase', () => {
-    const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1');
-    tracker.setPhase('done');
-
-    expect(channel.setReaction).toHaveBeenCalledWith('ch1', 'msg1', '\u{1F44D}');
-    tracker.dispose();
-  });
-
-  it('reacts immediately for error phase', () => {
-    const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1');
-    tracker.setPhase('error');
-
-    expect(channel.setReaction).toHaveBeenCalledWith('ch1', 'msg1', '\u{1F631}');
-    tracker.dispose();
-  });
-
-  it('debounces non-terminal phases', () => {
-    const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1', {
-      debounceMs: 500,
+  function track(config: StatusReactionConfig = {}) {
+    const reactions: string[] = [];
+    const setReaction = vi.fn(async (channelId: string, messageId: string, emoji: string) => {
+      expect([channelId, messageId]).toEqual(['ch1', 'msg1']);
+      reactions.push(emoji);
     });
-
-    tracker.setPhase('queued');
-    expect(channel.setReaction).not.toHaveBeenCalled();
-
-    vi.advanceTimersByTime(500);
-    expect(channel.setReaction).toHaveBeenCalledWith('ch1', 'msg1', '\u{1F440}');
-
-    tracker.dispose();
-  });
-
-  it('skips rapid phase changes via debounce', () => {
+    const channel = { type: 'telegram', setReaction } as unknown as Channel;
     const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1', {
-      debounceMs: 500,
-    });
-
-    tracker.setPhase('queued');
-    vi.advanceTimersByTime(200);
-
-    tracker.setPhase('thinking');
-    vi.advanceTimersByTime(500);
-
-    expect(channel.setReaction).toHaveBeenCalledTimes(1);
-    expect(channel.setReaction).toHaveBeenCalledWith('ch1', 'msg1', '\u{1F914}');
-
-    tracker.dispose();
-  });
-
-  it('fires stall soft timer after stallSoftMs', () => {
-    const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1', {
+      enabled: true,
       debounceMs: 100,
       stallSoftMs: 1000,
       stallHardMs: 5000,
+      ...config,
     });
+    return { tracker, reactions, setReaction };
+  }
 
+  it('shows a phase only once it lasts, and the end at once', () => {
+    const { tracker, reactions } = track();
+    tracker.setPhase('queued');
+    vi.advanceTimersByTime(99);
     tracker.setPhase('thinking');
-    vi.advanceTimersByTime(100);
-    expect(channel.setReaction).toHaveBeenCalledTimes(1);
-
-    vi.advanceTimersByTime(1000);
-    expect(channel.setReaction).toHaveBeenCalledTimes(2);
-    expect(channel.setReaction).toHaveBeenLastCalledWith('ch1', 'msg1', '\u{1F971}');
-
-    tracker.dispose();
-  });
-
-  it('fires stall hard timer after stallHardMs', () => {
-    const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1', {
-      debounceMs: 100,
-      stallSoftMs: 1000,
-      stallHardMs: 2000,
-    });
-
-    tracker.setPhase('thinking');
-    vi.advanceTimersByTime(100);
-
-    vi.advanceTimersByTime(2000);
-    expect(channel.setReaction).toHaveBeenLastCalledWith('ch1', 'msg1', '\u{1F628}');
-
-    tracker.dispose();
-  });
-
-  it('clears stall timers on phase change', () => {
-    const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1', {
-      debounceMs: 100,
-      stallSoftMs: 500,
-    });
-
-    tracker.setPhase('thinking');
-    vi.advanceTimersByTime(100);
-    channel.setReaction.mockClear();
-
-    vi.advanceTimersByTime(300);
+    vi.advanceTimersByTime(99);
+    expect(reactions).toEqual([]);
+    vi.advanceTimersByTime(1);
     tracker.setPhase('tool');
     vi.advanceTimersByTime(100);
-
-    expect(channel.setReaction).toHaveBeenCalledTimes(1);
-    expect(channel.setReaction).toHaveBeenCalledWith('ch1', 'msg1', '\u{1F525}');
-
-    tracker.dispose();
-  });
-
-  it('dispose prevents further reactions', () => {
-    const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1', {
-      debounceMs: 100,
-    });
-
     tracker.setPhase('queued');
-    tracker.dispose();
-    vi.advanceTimersByTime(200);
-
-    expect(channel.setReaction).not.toHaveBeenCalled();
-  });
-
-  it('uses custom emojis from config', () => {
-    const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1', {
-      emojis: { done: '\u{2705}' },
-    });
-
     tracker.setPhase('done');
-    expect(channel.setReaction).toHaveBeenCalledWith('ch1', 'msg1', '\u{2705}');
-    tracker.dispose();
+    vi.advanceTimersByTime(10_000);
+    expect(reactions).toEqual([THINKING, FIRE, THUMBS_UP]);
   });
 
-  it('ignores duplicate phase', () => {
-    const tracker = new StatusReactionTracker(channel, 'ch1', 'msg1', {
-      debounceMs: 100,
-    });
+  it('shows a failure, and custom emojis where they are set', () => {
+    const { tracker, reactions } = track({ emojis: { queued: '\u{23F3}' } });
+    tracker.setPhase('queued');
+    vi.advanceTimersByTime(100);
+    tracker.setPhase('error');
+    expect(reactions).toEqual(['\u{23F3}', SCREAM]);
+  });
 
+  it('shows that a phase takes long, then very long, without starting over when it repeats', () => {
+    const { tracker, reactions } = track();
+    tracker.setPhase('queued');
+    vi.advanceTimersByTime(100);
+    vi.advanceTimersByTime(999);
+    tracker.setPhase('queued');
+    expect(reactions).toEqual([EYES]);
+    vi.advanceTimersByTime(1);
+    expect(reactions).toEqual([EYES, YAWN]);
+    vi.advanceTimersByTime(4000);
+    expect(reactions).toEqual([EYES, YAWN, FEAR]);
+  });
+
+  it('counts how long a phase takes from its own start', () => {
+    const { tracker, reactions } = track();
+    tracker.setPhase('thinking');
+    vi.advanceTimersByTime(1000);
+    tracker.setPhase('tool');
+    vi.advanceTimersByTime(1000);
+    expect(reactions).toEqual([THINKING, FIRE]);
+    vi.advanceTimersByTime(100);
+    expect(reactions).toEqual([THINKING, FIRE, YAWN]);
+  });
+
+  it('shows nothing after dispose', () => {
+    const { tracker, reactions } = track();
     tracker.setPhase('thinking');
     vi.advanceTimersByTime(100);
-
-    tracker.setPhase('thinking');
-    vi.advanceTimersByTime(100);
-
-    expect(channel.setReaction).toHaveBeenCalledTimes(1);
-
+    tracker.setPhase('tool');
     tracker.dispose();
+    tracker.setPhase('done');
+    vi.advanceTimersByTime(10_000);
+    expect(reactions).toEqual([THINKING]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('goes on when the channel refuses a reaction', async () => {
+    const { tracker, setReaction } = track();
+    setReaction.mockRejectedValueOnce(new Error('REACTION_INVALID'));
+    tracker.setPhase('queued');
+    await vi.advanceTimersByTimeAsync(100);
+    tracker.setPhase('done');
+    expect(setReaction).toHaveBeenCalledTimes(2);
   });
 });

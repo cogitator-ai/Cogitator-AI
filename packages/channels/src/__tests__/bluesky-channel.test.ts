@@ -21,7 +21,12 @@ const state = vi.hoisted(() => ({
   accepted: [] as string[],
   allRead: 0,
   proxies: [] as string[],
+  down: new Set<string>(),
 }));
+
+function failIfDown(call: string) {
+  if (state.down.has(call)) throw Object.assign(new Error('Upstream failure'), { status: 502 });
+}
 
 vi.mock('@atproto/api', () => {
   class CredentialSession {
@@ -64,6 +69,7 @@ vi.mock('@atproto/api', () => {
             };
           },
           updateRead: async (input: { convoId: string; messageId?: string }) => {
+            failIfDown('updateRead');
             state.read.push(input);
             const convo = [...state.convos, ...state.requests].find((c) => c.id === input.convoId);
             if (convo) convo.unreadCount = 0;
@@ -100,6 +106,7 @@ vi.mock('@atproto/api', () => {
       bsky: {
         notification: {
           listNotifications: async ({ limit, cursor }: { limit: number; cursor?: string }) => {
+            failIfDown('listNotifications');
             const newestFirst = [...state.notifications].sort((a, b) =>
               String(b.indexedAt).localeCompare(String(a.indexedAt))
             );
@@ -113,6 +120,7 @@ vi.mock('@atproto/api', () => {
             };
           },
           updateSeen: async ({ seenAt }: { seenAt: string }) => {
+            failIfDown('updateSeen');
             state.seenAt.push(seenAt);
             for (const n of state.notifications) if (String(n.indexedAt) <= seenAt) n.isRead = true;
           },
@@ -206,6 +214,7 @@ beforeEach(() => {
   state.accepted.length = 0;
   state.allRead = 0;
   state.proxies.length = 0;
+  state.down.clear();
 });
 
 describe('BlueskyChannel', () => {
@@ -241,6 +250,84 @@ describe('BlueskyChannel', () => {
     await channel.poll();
     expect(received).toHaveLength(2);
     await channel.stop();
+  });
+
+  function unreadPostAndMessage() {
+    state.notifications.push(
+      mention('at://did:plc:reader/app.bsky.feed.post/a', 'a post', '2026-10-09T10:01:00Z')
+    );
+    state.convos.push({
+      id: 'convo-1',
+      unreadCount: 1,
+      members: [{ did: 'did:plc:reader', handle: 'reader.bsky.social' }],
+    });
+    state.messages.set('convo-1', [
+      {
+        id: 'm1',
+        text: 'a message',
+        sender: { did: 'did:plc:reader' },
+        sentAt: '2026-10-09T10:01:00Z',
+      },
+    ]);
+  }
+
+  it('answers a post and a message once though Bluesky keeps listing them as unread', async () => {
+    unreadPostAndMessage();
+    state.down.add('updateSeen').add('updateRead');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { channel, received } = await started();
+    await channel.poll();
+    expect(received.map((m) => m.text)).toEqual(['a post', 'a message']);
+    expect([state.seenAt, state.read]).toEqual([[], []]);
+
+    state.down.clear();
+    await channel.poll();
+    expect(received).toHaveLength(2);
+    expect([state.seenAt.length, state.read.length]).toEqual([1, 1]);
+    error.mockRestore();
+    await channel.stop();
+  });
+
+  it('answers what a failed poll missed on the next one', async () => {
+    unreadPostAndMessage();
+    state.down.add('listNotifications');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { channel, received } = await started();
+    state.down.clear();
+    await channel.poll();
+    expect(received.map((m) => m.text).sort()).toEqual(['a message', 'a post']);
+    error.mockRestore();
+    await channel.stop();
+  });
+
+  it('goes on to the next message when one could not be handled', async () => {
+    unreadPostAndMessage();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const channel = new BlueskyChannel({ identifier: 'news.bsky.social', appPassword: 'app-pass' });
+    const handled = vi.fn().mockRejectedValueOnce(new Error('LLM down')).mockResolvedValue(null);
+    channel.onMessage(handled);
+    await channel.start();
+    expect(handled).toHaveBeenCalledTimes(2);
+    error.mockRestore();
+    await channel.stop();
+  });
+
+  it('polls on its interval until it is stopped', async () => {
+    vi.useFakeTimers();
+    try {
+      const { channel, received } = await started();
+      unreadPostAndMessage();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(received).toHaveLength(2);
+      await channel.stop();
+      state.notifications.push(
+        mention('at://did:plc:reader/app.bsky.feed.post/late', 'late', '2026-10-09T11:00:00Z')
+      );
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(received).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('pages back through a backlog of more than one page of notifications', async () => {

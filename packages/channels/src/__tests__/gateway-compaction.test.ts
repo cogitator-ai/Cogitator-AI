@@ -104,6 +104,7 @@ function setup(options: {
   const hooks = createHookRegistry();
   const compacted = vi.fn();
   hooks.on('session:compacted', compacted);
+  const onError = vi.fn();
   const gateway = new Gateway({
     agent,
     channels: [channel],
@@ -114,6 +115,7 @@ function setup(options: {
     } as never,
     memory: options.memory,
     hooks,
+    onError,
     session: {
       ...(options.threadKey && { threadKey: options.threadKey }),
       compaction: options.compaction ?? {
@@ -124,7 +126,7 @@ function setup(options: {
       },
     },
   });
-  return { channel, chat, getLLMBackend, compacted, gateway };
+  return { channel, chat, getLLMBackend, compacted, onError, gateway };
 }
 
 describe('Gateway summarizer', () => {
@@ -184,6 +186,72 @@ describe('Gateway summarizer', () => {
 
     const [request] = chat.mock.calls[0] ?? [];
     expect(request?.messages[0]?.content).toContain('Summarize the following conversation');
+  });
+});
+
+describe('Gateway summary compaction', () => {
+  const contents = (count: number) => Array.from({ length: count }, (_, i) => `message ${i}`);
+
+  it('replaces older messages with a summary, keeping keepRecent, before it answers', async () => {
+    const memory = new InMemoryAdapter();
+    await seed(memory, 'test:c_u1:u1', contents(6));
+    const { channel, chat, compacted, gateway } = setup({
+      memory,
+      compaction: { strategy: 'summary', threshold: 60, keepRecent: 2 },
+      answer: () => 'SUMMARY',
+    });
+    await gateway.start();
+    await channel.trigger(msg('u1'));
+    await gateway.idle();
+
+    expect(chat.mock.calls[0]?.[0].messages[1]?.content).toBe(
+      'user: message 0\nassistant: message 1\nuser: message 2\nassistant: message 3'
+    );
+    const history = await conversation(memory, 'test:c_u1:u1');
+    expect(history.map((entry) => entry.message.content)).toEqual([
+      expect.stringContaining('SUMMARY'),
+      'message 4',
+      'message 5',
+    ]);
+    expect(compacted).toHaveBeenCalledTimes(1);
+    expect(channel.sendText).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, Partial<CompactionConfig>, number, boolean]>([
+    ['tokens at the threshold', { threshold: 60 }, 6, true],
+    ['tokens below it', { threshold: 61 }, 6, false],
+    ['messages at messageThreshold', { messageThreshold: 6 }, 6, true],
+    ['messages below it', { messageThreshold: 7 }, 6, false],
+  ])('compacts by %s: %j with %i messages', async (_name, limits, count, expected) => {
+    const memory = new InMemoryAdapter();
+    await seed(memory, 'test:c_u1:u1', contents(count));
+    const { channel, chat, gateway } = setup({
+      memory,
+      compaction: { strategy: 'summary', keepRecent: 2, ...limits },
+      answer: () => 'SUMMARY',
+    });
+    await gateway.start();
+    await channel.trigger(msg('u1'));
+    await gateway.idle();
+    expect(chat).toHaveBeenCalledTimes(expected ? 1 : 0);
+  });
+
+  it('answers a message though its thread could not be compacted, and loses nothing', async () => {
+    const memory = new InMemoryAdapter();
+    await seed(memory, 'test:c_u1:u1', contents(6));
+    const { channel, compacted, onError, gateway } = setup({
+      memory,
+      compaction: { strategy: 'summary', threshold: 10, keepRecent: 2 },
+      answer: () => '  ',
+    });
+    await gateway.start();
+    await channel.trigger(msg('u1'));
+    await gateway.idle();
+
+    expect(channel.sendText).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(compacted).not.toHaveBeenCalled();
+    expect(await conversation(memory, 'test:c_u1:u1')).toHaveLength(6);
   });
 });
 

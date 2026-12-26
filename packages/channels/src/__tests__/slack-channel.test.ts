@@ -129,12 +129,14 @@ describe('SlackChannel', () => {
     expect(handler.mock.calls.map((c) => (c[0] as ChannelMessage).text)).toEqual(['hey', 'dm']);
   });
 
-  it('enables Socket Mode only with an app token', async () => {
+  it('checks requests with the signing secret, and uses Socket Mode only with an app token', async () => {
     await started({ appToken: 'xapp-1' });
     await started();
 
-    expect(state.apps[0].config).toMatchObject({ socketMode: true, appToken: 'xapp-1' });
-    expect(state.apps[1].config.socketMode).toBeUndefined();
+    expect(state.apps.map((app) => app.config)).toEqual([
+      { token: 'xoxb', signingSecret: 's', socketMode: true, appToken: 'xapp-1' },
+      { token: 'xoxb', signingSecret: 's' },
+    ]);
   });
 
   it('replies into the thread root for thread messages', async () => {
@@ -186,6 +188,80 @@ describe('SlackChannel', () => {
     );
   });
 
+  it('answers a message once when Slack delivers it again', async () => {
+    const { handler, app } = await started();
+    const message = { ts: '4.1', channel: 'C1', channel_type: 'channel', user: 'U1', text: 'hi' };
+    await app.handler!({ message });
+    await app.handler!({ message });
+    await app.handler!({ message: { ...message, channel: 'C2' } });
+    expect(handler.mock.calls.map((c) => (c[0] as ChannelMessage).channelId)).toEqual(['C1', 'C2']);
+  });
+
+  it('answers in the thread its own message went to', async () => {
+    const { channel, app } = await started();
+    const own = await channel.sendText('C1', 'which one?', { topicId: '5.0' });
+    await channel.sendText('C1', 'the first', { replyTo: own });
+    await channel.sendText('C1', 'to nobody');
+
+    expect(app.client.chat.postMessage.mock.calls.map(([sent]) => sent)).toEqual([
+      { channel: 'C1', text: 'which one?', thread_ts: '5.0' },
+      { channel: 'C1', text: 'the first', thread_ts: '5.0' },
+      { channel: 'C1', text: 'to nobody' },
+    ]);
+  });
+
+  it('edits, deletes and uploads until it is stopped, then refuses', async () => {
+    const { channel, app } = await started();
+    await channel.editText('C1', '5.0', 'new text');
+    await channel.deleteMessage('C1', '5.0');
+    const file = { type: 'file', mimeType: 'text/plain', filename: 'a.txt' } as const;
+    await channel.sendFile('C1', { ...file, buffer: new Uint8Array([65]) });
+    expect(app.client.chat.update).toHaveBeenCalledWith({
+      channel: 'C1',
+      ts: '5.0',
+      text: 'new text',
+    });
+    expect(app.client.chat.delete).toHaveBeenCalledWith({ channel: 'C1', ts: '5.0' });
+    expect(app.client.files.uploadV2).toHaveBeenCalledWith({
+      channel_id: 'C1',
+      filename: 'a.txt',
+      file: Buffer.from('A'),
+    });
+
+    await channel.stop();
+    await expect(channel.sendText('C1', 'x')).rejects.toThrow('not started');
+  });
+
+  it('fails to send when Slack returns no timestamp', async () => {
+    const { channel, app } = await started();
+    app.client.chat.postMessage.mockResolvedValueOnce({});
+    await expect(channel.sendText('C1', 'x')).rejects.toThrow('timestamp');
+  });
+
+  it('delivers the text when a file cannot be downloaded or a name not be read', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', async () => new Response('<html>Sign in</html>', { status: 403 }));
+    const { handler, app } = await started();
+    app.client.users.info.mockRejectedValueOnce(new Error('missing_scope'));
+
+    await app.handler!({
+      message: {
+        ts: '3',
+        channel: 'C',
+        user: 'U',
+        subtype: 'file_share',
+        text: 'see this',
+        files: [{ url_private: 'https://files/a.png', mimetype: 'image/png' }, {}],
+      },
+    });
+
+    const msg = handler.mock.calls[0][0] as ChannelMessage;
+    expect(msg.text).toBe('see this');
+    expect(msg).not.toHaveProperty('attachments');
+    expect(msg).not.toHaveProperty('userName');
+    log.mockRestore();
+  });
+
   it('ignores bot messages and edits but accepts file shares', async () => {
     vi.stubGlobal(
       'fetch',
@@ -195,7 +271,7 @@ describe('SlackChannel', () => {
     );
     const { handler, app } = await started();
 
-    await app.handler!({ message: { ts: '1', channel: 'C', bot_id: 'B', text: 'x' } });
+    await app.handler!({ message: { ts: '1', channel: 'C', bot_id: 'B', user: 'UB', text: 'x' } });
     await app.handler!({
       message: { ts: '2', channel: 'C', user: 'U', subtype: 'message_changed', text: 'x' },
     });
@@ -235,17 +311,28 @@ describe('SlackChannel', () => {
       url: 'https://x/a.pdf',
     });
 
-    const upload = app.client.files.uploadV2.mock.calls[0][0] as { file: unknown };
-    expect(Buffer.isBuffer(upload.file)).toBe(true);
+    expect(app.client.files.uploadV2).toHaveBeenCalledWith({
+      channel_id: 'C1',
+      filename: 'file',
+      file: Buffer.alloc(4),
+    });
+
+    vi.mocked(fetch).mockResolvedValueOnce({ ok: false, status: 404 } as Response);
+    const file = { type: 'file', mimeType: 'application/pdf' } as const;
+    await expect(channel.sendFile('C1', { ...file, url: 'https://x/b.pdf' })).rejects.toThrow(
+      '404'
+    );
+    await expect(channel.sendFile('C1', file)).rejects.toThrow('buffer or a url');
+    expect(app.client.files.uploadV2).toHaveBeenCalledTimes(1);
   });
 
   it('maps status emojis to Slack reaction names', async () => {
     const { channel, app } = await started();
     await channel.setReaction('C1', '1.1', '\u{1F44D}');
-    expect(app.client.reactions.add).toHaveBeenCalledWith({
-      channel: 'C1',
-      timestamp: '1.1',
-      name: '+1',
-    });
+    await channel.setReaction('C1', '1.1', ':party_parrot:');
+    expect(app.client.reactions.add.mock.calls.map(([added]) => added)).toEqual([
+      { channel: 'C1', timestamp: '1.1', name: '+1' },
+      { channel: 'C1', timestamp: '1.1', name: 'party_parrot' },
+    ]);
   });
 });
