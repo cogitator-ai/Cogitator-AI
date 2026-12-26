@@ -1,17 +1,18 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { CACHE_VERSION, ModelCache } from '../cache';
 import type { ModelInfo } from '../types';
 
-type CacheEntry = Parameters<ModelCache['isStale']>[0];
+const home = vi.hoisted(() => ({ dir: '' }));
 
-vi.mock('fs/promises', () => ({
-  readFile: vi.fn(),
-  writeFile: vi.fn().mockResolvedValue(undefined),
-  mkdir: vi.fn().mockResolvedValue(undefined),
-  unlink: vi.fn().mockResolvedValue(undefined),
+vi.mock('os', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:os')>()),
+  homedir: () => home.dir,
 }));
 
-const mockModel: ModelInfo = {
+const model: ModelInfo = {
   id: 'gpt-4',
   provider: 'openai',
   displayName: 'GPT-4',
@@ -20,229 +21,113 @@ const mockModel: ModelInfo = {
   capabilities: { supportsTools: true },
 };
 
-describe('ModelCache', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.useFakeTimers();
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('ModelCache in memory', () => {
+  it('serves models until the ttl passes, then only as stale ones', async () => {
+    const cache = new ModelCache({ storage: 'memory', ttl: 1000 });
+    expect(await cache.get()).toBeNull();
+    expect(await cache.getStale()).toBeNull();
+
+    await cache.set([model]);
+    vi.advanceTimersByTime(1000);
+    expect(await cache.get()).toEqual([model]);
+
+    vi.advanceTimersByTime(1);
+    expect(await cache.get()).toBeNull();
+    expect(await cache.getStale()).toEqual([model]);
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
+  it('keeps an entry set with a shorter ttl fresh only that long', async () => {
+    const cache = new ModelCache({ storage: 'memory', ttl: 10_000 });
+    await cache.set([model], { ttl: 1000 });
+
+    vi.advanceTimersByTime(500);
+    expect(await cache.get()).toHaveLength(1);
+    vi.advanceTimersByTime(1000);
+    expect(await cache.get()).toBeNull();
   });
 
-  describe('memory storage', () => {
-    it('stores and retrieves models', async () => {
-      const cache = new ModelCache({ storage: 'memory' });
-      await cache.set([mockModel]);
+  it('never keeps an entry longer than its own ttl', async () => {
+    const cache = new ModelCache({ storage: 'memory', ttl: 1000 });
+    await cache.set([model], { ttl: 60_000 });
 
-      const result = await cache.get();
+    vi.advanceTimersByTime(2000);
+    expect(await cache.get()).toBeNull();
+  });
+});
 
-      expect(result).toHaveLength(1);
-      expect(result?.[0].id).toBe('gpt-4');
-    });
+describe('ModelCache in a file', () => {
+  let dir: string;
 
-    it('returns null for empty cache', async () => {
-      const cache = new ModelCache({ storage: 'memory' });
-
-      const result = await cache.get();
-
-      expect(result).toBeNull();
-    });
-
-    it('returns null for stale cache', async () => {
-      const cache = new ModelCache({ storage: 'memory', ttl: 1000 });
-      await cache.set([mockModel]);
-
-      vi.advanceTimersByTime(2000);
-
-      const result = await cache.get();
-
-      expect(result).toBeNull();
-    });
-
-    it('keeps an entry set with a shorter ttl fresh only that long', async () => {
-      const cache = new ModelCache({ storage: 'memory', ttl: 10_000 });
-      await cache.set([mockModel], { ttl: 1000 });
-
-      vi.advanceTimersByTime(500);
-      expect(await cache.get()).toHaveLength(1);
-      vi.advanceTimersByTime(1000);
-      expect(await cache.get()).toBeNull();
-      expect(await cache.getStale()).toHaveLength(1);
-    });
-
-    it('never keeps an entry longer than its own ttl', async () => {
-      const cache = new ModelCache({ storage: 'memory', ttl: 1000 });
-      await cache.set([mockModel], { ttl: 60_000 });
-
-      vi.advanceTimersByTime(2000);
-      expect(await cache.get()).toBeNull();
-    });
-
-    it('getStale returns models even if expired', async () => {
-      const cache = new ModelCache({ storage: 'memory', ttl: 1000 });
-      await cache.set([mockModel]);
-
-      vi.advanceTimersByTime(2000);
-
-      const result = await cache.getStale();
-
-      expect(result).toHaveLength(1);
-    });
-
-    it('clears cache', async () => {
-      const cache = new ModelCache({ storage: 'memory' });
-      await cache.set([mockModel]);
-      await cache.clear();
-
-      const result = await cache.get();
-
-      expect(result).toBeNull();
-    });
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'models-cache-'));
   });
 
-  describe('file storage', () => {
-    it('reads from file cache', async () => {
-      const { readFile } = await import('fs/promises');
-      const mockEntry = {
-        models: [mockModel],
-        timestamp: Date.now(),
-        version: CACHE_VERSION,
-      };
-      vi.mocked(readFile).mockResolvedValueOnce(JSON.stringify(mockEntry));
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
 
-      const cache = new ModelCache({ storage: 'file' });
-      const result = await cache.get();
+  it('serves the next process what this one stored, until it is cleared', async () => {
+    const options = { storage: 'file', filePath: join(dir, 'new', 'dir', 'models.json') } as const;
+    const cache = new ModelCache(options);
+    await cache.set([model]);
 
-      expect(result).toHaveLength(1);
-    });
+    expect(await new ModelCache(options).get()).toEqual([model]);
 
-    it('returns null for empty file', async () => {
-      const { readFile } = await import('fs/promises');
-      vi.mocked(readFile).mockResolvedValueOnce('');
+    await cache.clear();
+    expect(await cache.get()).toBeNull();
+    await expect(stat(options.filePath)).rejects.toThrow('ENOENT');
+    await expect(cache.clear()).resolves.toBeUndefined();
+  });
 
-      const cache = new ModelCache({ storage: 'file' });
-      const result = await cache.get();
+  it('is kept in ~/.cogitator unless told otherwise', async () => {
+    home.dir = dir;
+    expect(homedir()).toBe(dir);
 
-      expect(result).toBeNull();
-    });
+    await new ModelCache({ storage: 'file' }).set([model]);
 
-    it('returns null for invalid JSON', async () => {
-      const { readFile } = await import('fs/promises');
-      vi.mocked(readFile).mockRejectedValueOnce(new Error('ENOENT'));
-
-      const cache = new ModelCache({ storage: 'file' });
-      const result = await cache.get();
-
-      expect(result).toBeNull();
-    });
-
-    it('returns null for version mismatch', async () => {
-      const { readFile } = await import('fs/promises');
-      const mockEntry = {
-        models: [mockModel],
-        timestamp: Date.now(),
-        version: '0.9.0',
-      };
-      vi.mocked(readFile).mockResolvedValueOnce(JSON.stringify(mockEntry));
-
-      const cache = new ModelCache({ storage: 'file' });
-      const result = await cache.get();
-
-      expect(result).toBeNull();
-    });
-
-    it('returns null for malformed cached model entries', async () => {
-      const { readFile } = await import('fs/promises');
-      const mockEntry = {
-        models: [{ id: 'broken-model' }],
-        timestamp: Date.now(),
-        version: CACHE_VERSION,
-      };
-      vi.mocked(readFile).mockResolvedValueOnce(JSON.stringify(mockEntry));
-
-      const cache = new ModelCache({ storage: 'file' });
-      const result = await cache.get();
-
-      expect(result).toBeNull();
-    });
-
-    it('writes to file cache', async () => {
-      const { writeFile, mkdir } = await import('fs/promises');
-
-      const cache = new ModelCache({ storage: 'file' });
-      await cache.set([mockModel]);
-
-      expect(mkdir).toHaveBeenCalled();
-      expect(writeFile).toHaveBeenCalled();
-    });
-
-    it('clears file cache by deleting the file', async () => {
-      const { unlink } = await import('fs/promises');
-
-      const cache = new ModelCache({ storage: 'file' });
-      await cache.set([mockModel]);
-      await cache.clear();
-
-      expect(unlink).toHaveBeenCalled();
-      const result = await cache.get();
-      expect(result).toBeNull();
-    });
-
-    it('handles clear errors gracefully when file does not exist', async () => {
-      const { unlink } = await import('fs/promises');
-      vi.mocked(unlink).mockRejectedValueOnce(new Error('ENOENT'));
-
-      const cache = new ModelCache({ storage: 'file' });
-      await expect(cache.clear()).resolves.not.toThrow();
-    });
-
-    it('handles write errors gracefully', async () => {
-      const { writeFile } = await import('fs/promises');
-      const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      vi.mocked(writeFile).mockRejectedValueOnce(new Error('EACCES'));
-
-      const cache = new ModelCache({ storage: 'file' });
-      await cache.set([mockModel]);
-
-      expect(consoleSpy).toHaveBeenCalled();
-      consoleSpy.mockRestore();
+    const file = join(dir, '.cogitator', 'models-cache.json');
+    expect(JSON.parse(await readFile(file, 'utf-8'))).toMatchObject({
+      models: [model],
+      version: CACHE_VERSION,
     });
   });
 
-  describe('isStale', () => {
-    it('returns true for expired entries', () => {
-      const cache = new ModelCache({ ttl: 1000 });
-      const entry: CacheEntry = {
-        models: [mockModel],
-        timestamp: Date.now() - 2000,
-        version: CACHE_VERSION,
-      };
+  it.each([
+    ['an empty file', ''],
+    ['broken JSON', '{"models": ['],
+    ['another version', { models: [model], version: '0.9.0' }],
+    ['a malformed model', { models: [{ id: 'broken-model' }], version: CACHE_VERSION }],
+  ])('reads %s as no cache', async (_name, content) => {
+    const filePath = join(dir, 'models.json');
+    await writeFile(
+      filePath,
+      typeof content === 'string' ? content : JSON.stringify({ ...content, timestamp: Date.now() })
+    );
+    const cache = new ModelCache({ storage: 'file', filePath });
 
-      expect(cache.isStale(entry)).toBe(true);
-    });
+    expect(await cache.get()).toBeNull();
+    expect(await cache.getStale()).toBeNull();
+  });
 
-    it('returns false for fresh entries', () => {
-      const cache = new ModelCache({ ttl: 1000 });
-      const entry: CacheEntry = {
-        models: [mockModel],
-        timestamp: Date.now(),
-        version: CACHE_VERSION,
-      };
+  it('keeps serving from memory when the file cannot be written', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const occupied = join(dir, 'file');
+    await writeFile(occupied, 'not a directory');
+    const cache = new ModelCache({ storage: 'file', filePath: join(occupied, 'models.json') });
 
-      expect(cache.isStale(entry)).toBe(false);
-    });
+    await cache.set([model]);
 
-    it('returns true for version mismatch', () => {
-      const cache = new ModelCache({ ttl: 1000 });
-      const entry: CacheEntry = {
-        models: [mockModel],
-        timestamp: Date.now(),
-        version: CACHE_VERSION,
-      };
-      Reflect.set(entry, 'version', '0.0.1');
-
-      expect(cache.isStale(entry)).toBe(true);
-    });
+    expect(await cache.get()).toEqual([model]);
+    expect(warn).toHaveBeenCalled();
+    expect(await readFile(occupied, 'utf-8')).toBe('not a directory');
   });
 });

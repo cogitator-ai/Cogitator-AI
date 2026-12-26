@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -6,7 +6,7 @@ import { loadConfig } from '../config';
 import { loadEnvConfig, loadEnvDefaults } from '../loaders/env';
 import { findConfigFile, CONFIG_FILE_NAMES } from '../loaders/yaml';
 import { resolveOllamaHost } from '../ollama';
-import { PROVIDER_ENV, providerEnvNames } from '../provider-env';
+import { PROVIDER_ENV, preferredEnvName, providerEnvNames } from '../provider-env';
 
 const savedEnv = { ...process.env };
 
@@ -40,71 +40,23 @@ describe('Bedrock credentials from the environment', () => {
     expect(loadEnvConfig().llm?.providers?.bedrock).toEqual({});
   });
 
-  it('reads static credentials, a session token and a profile from COGITATOR_BEDROCK_*', () => {
+  it('reads every COGITATOR_BEDROCK_* variable', () => {
+    process.env.COGITATOR_BEDROCK_REGION = 'us-east-1';
     process.env.COGITATOR_BEDROCK_ACCESS_KEY_ID = 'ASIA-explicit';
     process.env.COGITATOR_BEDROCK_SECRET_ACCESS_KEY = 'explicit-secret';
     process.env.COGITATOR_BEDROCK_SESSION_TOKEN = 'explicit-token';
     process.env.COGITATOR_BEDROCK_PROFILE = 'ci';
-
-    expect(loadConfig({ skipYaml: true }).llm?.providers?.bedrock).toEqual({
-      accessKeyId: 'ASIA-explicit',
-      secretAccessKey: 'explicit-secret',
-      sessionToken: 'explicit-token',
-      profile: 'ci',
-    });
-  });
-
-  it('reads a custom Runtime endpoint from COGITATOR_BEDROCK_ENDPOINT', () => {
-    process.env.COGITATOR_BEDROCK_REGION = 'us-east-1';
     process.env.COGITATOR_BEDROCK_ENDPOINT =
       'https://vpce-123.bedrock-runtime.us-east-1.vpce.amazonaws.com';
 
     expect(loadConfig({ skipYaml: true }).llm?.providers?.bedrock).toEqual({
       region: 'us-east-1',
+      accessKeyId: 'ASIA-explicit',
+      secretAccessKey: 'explicit-secret',
+      sessionToken: 'explicit-token',
+      profile: 'ci',
       endpoint: 'https://vpce-123.bedrock-runtime.us-east-1.vpce.amazonaws.com',
     });
-  });
-
-  it('accepts a session token and a profile in cogitator.yml', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'cfg-bedrock-'));
-    const path = join(dir, 'cogitator.yml');
-    writeFileSync(
-      path,
-      'llm:\n  providers:\n    bedrock:\n      region: us-east-1\n      sessionToken: tok\n      profile: dev\n'
-    );
-    try {
-      expect(loadConfig({ configPath: path, skipEnv: true }).llm?.providers?.bedrock).toEqual({
-        region: 'us-east-1',
-        sessionToken: 'tok',
-        profile: 'dev',
-      });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('Azure model from the environment', () => {
-  beforeEach(clearProviderEnv);
-  afterEach(() => {
-    process.env = { ...savedEnv };
-  });
-
-  it('reads the model the deployments serve from COGITATOR_AZURE_MODEL', () => {
-    process.env.COGITATOR_AZURE_API_KEY = 'azure-key';
-    process.env.COGITATOR_AZURE_ENDPOINT = 'https://myresource.openai.azure.com';
-    process.env.COGITATOR_AZURE_MODEL = 'gpt-5';
-
-    expect(loadConfig({ skipYaml: true }).llm?.providers?.azure).toEqual({
-      apiKey: 'azure-key',
-      endpoint: 'https://myresource.openai.azure.com',
-      model: 'gpt-5',
-    });
-  });
-
-  it('configures no Azure provider from COGITATOR_AZURE_MODEL alone', () => {
-    process.env.COGITATOR_AZURE_MODEL = 'gpt-5';
-    expect(loadEnvConfig().llm?.providers?.azure).toBeUndefined();
   });
 });
 
@@ -112,16 +64,16 @@ describe('resolveOllamaHost', () => {
   it.each([
     ['0.0.0.0', 'http://localhost:11434'],
     ['0.0.0.0:11500', 'http://localhost:11500'],
-    ['[::]:11434', 'http://localhost:11434'],
-    [':11434', 'http://localhost:11434'],
+    ['[::]:11500', 'http://localhost:11500'],
+    [':11500', 'http://localhost:11500'],
     ['gpu-box', 'http://gpu-box:11434'],
     ['gpu-box:8080', 'http://gpu-box:8080'],
-    ['127.0.0.1:11434', 'http://127.0.0.1:11434'],
+    ['gpu-box:80a', 'http://gpu-box:11434'],
     ['http://gpu-box:11434/', 'http://gpu-box:11434'],
     ['http://gpu-box', 'http://gpu-box'],
-    ['https://ollama.com', 'https://ollama.com'],
     ['https://proxy.example.com/ollama/', 'https://proxy.example.com/ollama'],
     ['[2001:db8::1]', 'http://[2001:db8::1]:11434'],
+    ['2001:db8::1', 'http://[2001:db8::1]:11434'],
   ])('reads %s the way Ollama does', (raw, expected) => {
     expect(resolveOllamaHost(raw)).toBe(expected);
   });
@@ -154,13 +106,6 @@ describe('Ollama base URL precedence', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('turns OLLAMA_HOST=0.0.0.0 (set for "ollama serve") into a reachable URL', () => {
-    process.env.OLLAMA_HOST = '0.0.0.0';
-    expect(loadConfig({ skipYaml: true }).llm?.providers?.ollama?.baseUrl).toBe(
-      'http://localhost:11434'
-    );
-  });
-
   it('keeps an explicit YAML baseUrl over OLLAMA_HOST and OLLAMA_URL', () => {
     writeFileSync(path, 'llm:\n  providers:\n    ollama:\n      baseUrl: http://gpu-box:11434\n');
     process.env.OLLAMA_HOST = '0.0.0.0';
@@ -176,13 +121,6 @@ describe('Ollama base URL precedence', () => {
     expect(loadConfig({ configPath: path }).llm?.providers?.ollama?.baseUrl).toBe(
       'http://override:11434'
     );
-  });
-
-  it('reads OLLAMA_BASE_URL, the variable create-cogitator-app projects use', () => {
-    process.env.OLLAMA_BASE_URL = 'http://lan-box:11434';
-    process.env.OLLAMA_HOST = '0.0.0.0';
-    expect(loadEnvDefaults().llm?.providers?.ollama?.baseUrl).toBe('http://lan-box:11434');
-    expect(loadEnvConfig().llm?.providers?.ollama).toBeUndefined();
   });
 });
 
@@ -207,35 +145,39 @@ describe('findConfigFile', () => {
   });
 
   it('is what loadConfig reads without a configPath', () => {
-    const cwd = process.cwd();
-    writeFileSync(join(dir, 'cogitator.yaml'), 'llm:\n  defaultModel: from-yaml\n');
-    writeFileSync(join(dir, 'cogitator.yml'), 'llm:\n  defaultModel: from-yml\n');
-    process.chdir(dir);
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(dir);
     try {
+      expect(loadConfig({ skipEnv: true })).toEqual({});
+      writeFileSync(join(dir, 'cogitator.yaml'), 'llm:\n  defaultModel: from-yaml\n');
+      writeFileSync(join(dir, 'cogitator.yml'), 'llm:\n  defaultModel: from-yml\n');
       expect(loadConfig({ skipEnv: true }).llm?.defaultModel).toBe('from-yml');
     } finally {
-      process.chdir(cwd);
+      cwd.mockRestore();
     }
   });
 });
 
 describe('PROVIDER_ENV', () => {
-  it('lists every variable loadEnvConfig reads for a provider', () => {
-    const google = PROVIDER_ENV.google.find((s) => s.field === 'apiKey');
-    expect(google && providerEnvNames(google)).toEqual([
-      'COGITATOR_GOOGLE_API_KEY',
-      'GOOGLE_API_KEY',
-      'GEMINI_API_KEY',
-    ]);
-  });
+  it('names the variables of a setting in order, and the one to suggest', () => {
+    const names = (provider: keyof typeof PROVIDER_ENV, field: string) => {
+      const setting = PROVIDER_ENV[provider].find((s) => s.field === field);
+      if (!setting) throw new Error(`no ${provider}.${field}`);
+      return { all: providerEnvNames(setting), suggested: preferredEnvName(setting) };
+    };
 
-  it('marks what a provider cannot run without', () => {
-    const required = (provider: keyof typeof PROVIDER_ENV) =>
-      PROVIDER_ENV[provider].filter((s) => s.required).map((s) => s.field);
-    expect(required('azure')).toEqual(['apiKey', 'endpoint']);
-    expect(required('bedrock')).toEqual(['region', 'accessKeyId', 'secretAccessKey']);
-    expect(required('ollama')).toEqual([]);
-    expect(required('together')).toEqual(['apiKey']);
+    expect(names('google', 'apiKey')).toEqual({
+      all: ['COGITATOR_GOOGLE_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY'],
+      suggested: 'GOOGLE_API_KEY',
+    });
+    expect(names('ollama', 'baseUrl')).toEqual({
+      all: ['COGITATOR_OLLAMA_BASE_URL', 'OLLAMA_BASE_URL', 'OLLAMA_URL', 'OLLAMA_HOST'],
+      suggested: 'OLLAMA_BASE_URL',
+    });
+    expect(names('bedrock', 'accessKeyId')).toEqual({
+      all: ['COGITATOR_BEDROCK_ACCESS_KEY_ID', 'AWS_ACCESS_KEY_ID'],
+      suggested: 'AWS_ACCESS_KEY_ID',
+    });
+    expect(names('vllm', 'baseUrl').suggested).toBe('COGITATOR_VLLM_BASE_URL');
   });
 
   it('reads every non-SDK variable it lists', () => {

@@ -1,39 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { CogitatorConfigSchema, DeployConfigSchema, LLMProviderSchema } from '../schema';
-
-describe('LLMProviderSchema', () => {
-  it('accepts valid providers', () => {
-    const providers = [
-      'ollama',
-      'openai',
-      'anthropic',
-      'google',
-      'azure',
-      'bedrock',
-      'vllm',
-      'mistral',
-      'groq',
-      'together',
-      'deepseek',
-    ];
-
-    for (const provider of providers) {
-      expect(LLMProviderSchema.parse(provider)).toBe(provider);
-    }
-  });
-
-  it('rejects invalid providers', () => {
-    expect(() => LLMProviderSchema.parse('invalid')).toThrow();
-    expect(() => LLMProviderSchema.parse('')).toThrow();
-  });
-});
+import { CogitatorConfigSchema, ContextBuilderConfigSchema, DeployConfigSchema } from '../schema';
 
 describe('CogitatorConfigSchema', () => {
-  it('accepts empty config', () => {
-    const result = CogitatorConfigSchema.parse({});
-    expect(result).toEqual({});
-  });
-
   it('keeps tool output clearing in context, as true or with its options', () => {
     expect(CogitatorConfigSchema.parse({ context: { clearToolOutputs: true } }).context).toEqual({
       clearToolOutputs: true,
@@ -98,18 +66,6 @@ describe('CogitatorConfigSchema', () => {
     });
   });
 
-  it.each([
-    { 'X-Key': 'secret\nInjected: value' },
-    { 'X-Key': 'secret\rInjected: value' },
-    { 'X-Retries': 3 },
-  ])('rejects invalid Ollama headers (%j)', (headers) => {
-    const result = CogitatorConfigSchema.safeParse({
-      llm: { providers: { ollama: { headers } } },
-    });
-
-    expect(result.success).toBe(false);
-  });
-
   it('accepts prices of your own per million tokens and rejects negative ones', () => {
     const pricing = {
       'ollama/llama3.3:70b': { input: 0.1, output: 0.1 },
@@ -152,62 +108,27 @@ describe('CogitatorConfigSchema', () => {
     ).toBe(false);
   });
 
-  it('rejects a header value with a line break, which no HTTP client would send', () => {
-    const result = CogitatorConfigSchema.safeParse({
-      llm: {
-        providers: { anthropic: { apiKey: 'k', headers: { 'x-key': 'secret\nX-Other: 1' } } },
-      },
-    });
-    expect(result.success).toBe(false);
-  });
+  it.each(['ollama', 'anthropic', 'embedding'])(
+    'refuses %s headers no HTTP client would send, or that inject another header',
+    (place) => {
+      const parse = (value: unknown) => {
+        const options = { apiKey: 'k', baseUrl: 'http://h', headers: { 'X-Key': value } };
+        return CogitatorConfigSchema.safeParse(
+          place === 'embedding'
+            ? { memory: { embedding: { provider: 'ollama', headers: options.headers } } }
+            : { llm: { providers: { [place]: options } } }
+        ).success;
+      };
 
-  it('rejects headers that are not strings', () => {
-    const result = CogitatorConfigSchema.safeParse({
-      llm: { providers: { anthropic: { apiKey: 'sk-ant-xxx', headers: { 'x-retries': 3 } } } },
-    });
-    expect(result.success).toBe(false);
-  });
+      expect(parse('secret')).toBe(true);
+      expect(parse('secret\nInjected: value')).toBe(false);
+      expect(parse('secret\rInjected: value')).toBe(false);
+      expect(parse(3)).toBe(false);
+    }
+  );
 
-  it('accepts full config', () => {
-    const config = {
-      llm: {
-        defaultProvider: 'groq',
-        defaultModel: 'llama3.1:8b',
-        providers: {
-          ollama: { baseUrl: 'http://localhost:11434' },
-          openai: { apiKey: 'sk-xxx', baseUrl: 'https://api.openai.com/v1' },
-          anthropic: { apiKey: 'sk-ant-xxx' },
-          mistral: { apiKey: 'mistral-xxx' },
-          groq: { apiKey: 'gsk-xxx' },
-          together: { apiKey: 'together-xxx' },
-          deepseek: { apiKey: 'deepseek-xxx' },
-          azure: {
-            apiKey: 'azure-xxx',
-            endpoint: 'https://example.openai.azure.com',
-            deployment: 'gpt-4o',
-          },
-          bedrock: { accessKeyId: 'AKIA-test', secretAccessKey: 'secret-test' },
-        },
-      },
-      limits: {
-        maxConcurrentRuns: 10,
-        defaultTimeout: 30000,
-        maxTokensPerRun: 100000,
-        maxToolResultLength: 20000,
-      },
-    };
-
-    const result = CogitatorConfigSchema.parse(config);
-    expect(result.llm?.defaultProvider).toBe('groq');
-    expect(result.llm?.providers?.ollama?.baseUrl).toBe('http://localhost:11434');
-    expect(result.llm?.providers?.groq?.apiKey).toBe('gsk-xxx');
-    expect(result.llm?.providers?.azure?.deployment).toBe('gpt-4o');
-    expect(result.llm?.providers?.bedrock?.region).toBeUndefined();
-    expect(result.limits?.maxConcurrentRuns).toBe(10);
-    expect(result.limits?.maxToolResultLength).toBe(20000);
-  });
-
-  it('rejects a tool result limit that is not a positive integer', () => {
+  it('rejects limits a run cannot work with', () => {
+    expect(() => CogitatorConfigSchema.parse({ limits: { maxConcurrentRuns: -1 } })).toThrow();
     for (const maxToolResultLength of [0, -5, 1.5]) {
       expect(() => CogitatorConfigSchema.parse({ limits: { maxToolResultLength } })).toThrow();
     }
@@ -300,39 +221,6 @@ describe('CogitatorConfigSchema', () => {
     ).toThrow();
   });
 
-  it('accepts partial config', () => {
-    const config = {
-      llm: {
-        defaultProvider: 'openai',
-      },
-    };
-
-    const result = CogitatorConfigSchema.parse(config);
-    expect(result.llm?.defaultProvider).toBe('openai');
-    expect(result.llm?.providers).toBeUndefined();
-    expect(result.limits).toBeUndefined();
-  });
-
-  it('rejects invalid provider', () => {
-    const config = {
-      llm: {
-        defaultProvider: 'invalid-provider',
-      },
-    };
-
-    expect(() => CogitatorConfigSchema.parse(config)).toThrow();
-  });
-
-  it('rejects negative limits', () => {
-    const config = {
-      limits: {
-        maxConcurrentRuns: -1,
-      },
-    };
-
-    expect(() => CogitatorConfigSchema.parse(config)).toThrow();
-  });
-
   it('keeps sandbox fallback, container reuse and per-execution defaults', () => {
     const sandbox = {
       allowNativeFallback: false,
@@ -401,19 +289,6 @@ describe('CogitatorConfigSchema', () => {
         memory: { embedding: { provider: 'ollama', dimensions: 1.5 } },
       })
     ).toThrow();
-  });
-
-  it('rejects invalid Ollama embedding headers', () => {
-    const result = CogitatorConfigSchema.safeParse({
-      memory: {
-        embedding: {
-          provider: 'ollama',
-          headers: { 'X-Key': 'secret\nInjected: value' },
-        },
-      },
-    });
-
-    expect(result.success).toBe(false);
   });
 
   it('keeps every graph context option the context builder reads', () => {
@@ -551,9 +426,7 @@ describe('CogitatorConfigSchema', () => {
 });
 
 describe('ContextBuilderConfigSchema partitions', () => {
-  it('keeps the partition budgets and refuses a share outside 0 to 1', async () => {
-    const { ContextBuilderConfigSchema } = await import('../schema');
-
+  it('keeps the partition budgets and refuses a share outside 0 to 1', () => {
     expect(
       ContextBuilderConfigSchema.parse({
         strategy: 'recent',

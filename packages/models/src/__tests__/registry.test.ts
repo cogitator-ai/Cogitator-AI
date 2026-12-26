@@ -1,599 +1,468 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import {
   ModelRegistry,
+  getModel,
   getModelRegistry,
   getPrice,
-  getModel,
   listModels,
   shutdownModels,
 } from '../registry';
-import { BUILTIN_MODELS } from '../providers/index';
+import { ModelCache } from '../cache';
 import { LITELLM_SNAPSHOT } from '../snapshot';
 import { LITELLM_URL } from '../fetcher';
 import { OPENROUTER_MODELS_URL } from '../openrouter-catalogue';
+import type { LiteLLMModelData, LiteLLMModelEntry, ModelInfo, RegistryOptions } from '../types';
+import { serve, serveLiteLLM } from './serve';
 
-describe('ModelRegistry', () => {
-  let registry: ModelRegistry;
+const memory = { ttl: 60_000, storage: 'memory' } as const;
 
-  beforeEach(() => {
-    registry = new ModelRegistry({ fallbackToBuiltin: true });
-  });
+/** A catalogue entry of `provider` that costs `price` USD per million tokens, in and out. */
+function entry(provider: string, price: number, rest: LiteLLMModelEntry = {}): LiteLLMModelEntry {
+  return {
+    litellm_provider: provider,
+    input_cost_per_token: price / 1e6,
+    output_cost_per_token: price / 1e6,
+    ...rest,
+  };
+}
 
-  describe('getModel', () => {
-    it('should return model by exact id', () => {
-      const model = registry.getModel('gpt-4o');
-      expect(model).toBeDefined();
-      expect(model?.id).toBe('gpt-4o');
-      expect(model?.provider).toBe('openai');
-    });
+function offline() {
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));
+}
 
-    it('should return model by alias', () => {
-      const model = registry.getModel('claude-sonnet-4-5');
-      expect(model).toBeDefined();
-      expect(model?.provider).toBe('anthropic');
-    });
+async function initialized(options: RegistryOptions = {}): Promise<ModelRegistry> {
+  const registry = new ModelRegistry({ cache: memory, ...options });
+  await registry.initialize();
+  return registry;
+}
 
-    it('should resolve gemini-3-pro to the active 3.1 preview', () => {
-      const model = registry.getModel('gemini-3-pro');
-      expect(model?.id).toBe('gemini-3.1-pro-preview');
-      expect(model?.deprecated).toBeFalsy();
-
-      const oldPreview = registry.getModel('google/gemini-3-pro-preview');
-      expect(oldPreview?.deprecated).toBe(true);
-    });
-
-    it.each([
-      ['gemini-flash', 'gemini-3.8-flash'],
-      ['gemini-3-flash', 'gemini-3.8-flash'],
-      ['gemini-flash-lite', 'gemini-3.5-flash-lite'],
-      ['gemini-3-flash-lite', 'gemini-3.5-flash-lite'],
-      ['gemini-pro', 'gemini-3.1-pro-preview'],
-      ['claude-sonnet-5.5', 'claude-sonnet-5-5'],
-      ['claude-haiku-4.5', 'claude-haiku-4-5-20251001'],
-    ])('should resolve alias %s to %s', (alias, id) => {
-      expect(registry.getModel(alias)?.id).toBe(id);
-    });
-
-    it('should return null for unknown model', () => {
-      const model = registry.getModel('unknown-model-xyz');
-      expect(model).toBeNull();
-    });
-
-    it('should handle provider prefix in model id', () => {
-      const model = registry.getModel('openai/gpt-4o');
-      expect(model).toBeDefined();
-      expect(model?.id).toBe('gpt-4o');
-    });
-
-    it('should be case insensitive', () => {
-      const model = registry.getModel('GPT-4O');
-      expect(model).toBeDefined();
-      expect(model?.id).toBe('gpt-4o');
-    });
-  });
-
-  describe('getPrice', () => {
-    it('should return pricing for known model', () => {
-      const price = registry.getPrice('gpt-4o');
-      expect(price).toBeDefined();
-      expect(price?.input).toBeGreaterThan(0);
-      expect(price?.output).toBeGreaterThan(0);
-    });
-
-    it('should return null for unknown model', () => {
-      const price = registry.getPrice('unknown-model');
-      expect(price).toBeNull();
-    });
-
-    it('should return correct pricing for gpt-4o-mini', () => {
-      const price = registry.getPrice('gpt-4o-mini');
-      expect(price).toBeDefined();
-      expect(price?.input).toBe(0.15);
-      expect(price?.output).toBe(0.6);
-    });
-
-    it('should return correct pricing for claude-sonnet-4-5', () => {
-      const price = registry.getPrice('claude-sonnet-4-5-20250929');
-      expect(price).toBeDefined();
-      expect(price?.input).toBe(3);
-      expect(price?.output).toBe(15);
-    });
-  });
-
-  describe('listModels', () => {
-    it('should return all builtin models', () => {
-      const models = registry.listModels();
-      expect(models.length).toBeGreaterThanOrEqual(BUILTIN_MODELS.length);
-    });
-
-    it('should filter by provider', () => {
-      const openaiModels = registry.listModels({ provider: 'openai' });
-      expect(openaiModels.every((m) => m.provider === 'openai')).toBe(true);
-      expect(openaiModels.length).toBeGreaterThan(0);
-    });
-
-    it('should filter by tool support', () => {
-      const toolModels = registry.listModels({ supportsTools: true });
-      expect(toolModels.every((m) => m.capabilities?.supportsTools)).toBe(true);
-    });
-
-    it('should filter by vision support', () => {
-      const visionModels = registry.listModels({ supportsVision: true });
-      expect(visionModels.every((m) => m.capabilities?.supportsVision)).toBe(true);
-    });
-
-    it('should filter by context window', () => {
-      const largeContextModels = registry.listModels({ minContextWindow: 100000 });
-      expect(largeContextModels.every((m) => m.contextWindow >= 100000)).toBe(true);
-    });
-
-    it('should filter by max price', () => {
-      const cheapModels = registry.listModels({ maxPricePerMillion: 1 });
-      expect(cheapModels.every((m) => (m.pricing.input + m.pricing.output) / 2 <= 1)).toBe(true);
-    });
-
-    it('should filter out models with tool support when supportsTools is false', () => {
-      const modelsWithoutTools = registry.listModels({ supportsTools: false });
-      expect(modelsWithoutTools.length).toBeGreaterThan(0);
-      expect(
-        modelsWithoutTools.every((m) => (m.capabilities?.supportsTools ?? false) === false)
-      ).toBe(true);
-    });
-
-    it('should filter out models with vision support when supportsVision is false', () => {
-      const modelsWithoutVision = registry.listModels({ supportsVision: false });
-      expect(modelsWithoutVision.length).toBeGreaterThan(0);
-      expect(
-        modelsWithoutVision.every((m) => (m.capabilities?.supportsVision ?? false) === false)
-      ).toBe(true);
-    });
-  });
-
-  describe('listProviders', () => {
-    it('should return all providers', () => {
-      const providers = registry.listProviders();
-      expect(providers.length).toBeGreaterThan(0);
-
-      const providerIds = providers.map((p) => p.id);
-      expect(providerIds).toContain('openai');
-      expect(providerIds).toContain('anthropic');
-      expect(providerIds).toContain('google');
-    });
-
-    it('should include model count per provider', () => {
-      const providers = registry.listProviders();
-      const openai = providers.find((p) => p.id === 'openai');
-      expect(openai?.models.length).toBeGreaterThan(0);
-    });
-  });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
-describe('Global helpers', () => {
-  it('getModelRegistry should return singleton', () => {
-    const reg1 = getModelRegistry();
-    const reg2 = getModelRegistry();
-    expect(reg1).toBe(reg2);
-  });
+describe('lookups before initialization', () => {
+  const registry = new ModelRegistry();
 
-  it('getPrice should work without initialization', () => {
-    const price = getPrice('gpt-4o');
-    expect(price).toBeDefined();
-  });
-
-  it('getModel should work without initialization', () => {
-    const model = getModel('gpt-4o');
-    expect(model).toBeDefined();
-  });
-
-  it('listModels should work without initialization', () => {
-    const models = listModels();
-    expect(models.length).toBeGreaterThan(0);
-  });
-});
-
-describe('ModelRegistry initialization', () => {
-  const originalFetch = globalThis.fetch;
-
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-  });
-
-  it('should fallback to builtin when network fails', async () => {
-    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Network error'));
-
-    const reg = new ModelRegistry({ fallbackToBuiltin: true });
-    await reg.initialize();
-
-    expect(reg.isInitialized()).toBe(true);
-    expect(reg.getModelCount()).toBeGreaterThan(0);
-  });
-
-  it('falls back to the bundled LiteLLM copy when the network fails', async () => {
-    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Network error'));
-
-    const reg = new ModelRegistry({ cache: { ttl: 60_000, storage: 'memory' } });
-    await reg.initialize();
-
-    expect(reg.getModelCount()).toBeGreaterThan(Object.keys(LITELLM_SNAPSHOT.models).length / 2);
-    expect(reg.getPricing('groq/openai/gpt-oss-120b')?.input).toBeGreaterThan(0);
-  });
-
-  it('bundles only priced models, with the MIT notice of the catalogue', () => {
-    const entries = Object.values(LITELLM_SNAPSHOT.models);
-
-    expect(
-      entries.every(
-        (entry) =>
-          entry.input_cost_per_token !== undefined ||
-          entry.output_cost_per_token !== undefined ||
-          entry.input_cost_per_character !== undefined ||
-          entry.output_cost_per_character !== undefined
-      )
-    ).toBe(true);
-    expect(LITELLM_SNAPSHOT.license).toContain('Permission is hereby granted');
-    expect(LITELLM_SNAPSHOT.license).toContain('Copyright (c) 2023 Berri AI');
-  });
-
-  it('should throw when fallbackToBuiltin is false and network fails', async () => {
-    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Network error'));
-
-    const reg = new ModelRegistry({ fallbackToBuiltin: false });
-    await expect(reg.initialize()).rejects.toThrow('Network error');
-  });
-
-  it('should start autoRefresh even when loaded from cache', async () => {
-    globalThis.fetch = vi.fn().mockRejectedValue(new Error('no network'));
-
-    const reg = new ModelRegistry({
-      fallbackToBuiltin: true,
-      autoRefresh: true,
-      refreshInterval: 1000,
-    });
-    await reg.initialize();
-
-    expect(reg.isInitialized()).toBe(true);
-    reg.shutdown();
-  });
-
-  it('loads the full catalogue even after a lookup fell back to the offline one', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve({
-          'deepseek/deepseek-v9-preview': {
-            max_tokens: 8192,
-            input_cost_per_token: 0.00000028,
-            output_cost_per_token: 0.00000042,
-            litellm_provider: 'deepseek',
-          },
-        }),
-    });
-    const reg = new ModelRegistry({ cache: { ttl: 60_000, storage: 'memory' } });
-
-    expect(reg.getPrice('deepseek/deepseek-v9-preview')).toBeNull();
-    expect(reg.isInitialized()).toBe(false);
-
-    await reg.initialize();
-
-    expect(reg.isInitialized()).toBe(true);
-    expect(reg.getPrice('deepseek/deepseek-v9-preview')).toEqual({ input: 0.28, output: 0.42 });
-    expect(reg.getModel('gpt-4o')).not.toBeNull();
-  });
-
-  it('fetches the catalogue once for initializations that overlap', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
-    globalThis.fetch = fetchMock;
-    const reg = new ModelRegistry({ cache: { ttl: 60_000, storage: 'memory' } });
-
-    await Promise.all([reg.initialize(), reg.initialize()]);
-
-    const urls = fetchMock.mock.calls.map(([url]) => String(url));
-    expect(urls.sort()).toEqual([LITELLM_URL, OPENROUTER_MODELS_URL].sort());
-  });
-
-  it('should resolve fetched model ids case-insensitively', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve({
-          'custom/Mixed-Case-Model': {
-            max_tokens: 4096,
-            input_cost_per_token: 0,
-            output_cost_per_token: 0,
-            litellm_provider: 'openai',
-          },
-        }),
-    });
-
-    const reg = new ModelRegistry({
-      fallbackToBuiltin: false,
-      cache: { ttl: 60_000, storage: 'memory' },
-    });
-    await reg.initialize();
-
-    expect(reg.getModel('custom/MIXED-case-model')?.id).toBe('custom/Mixed-Case-Model');
-    expect(reg.getModel('mixed-case-model')?.id).toBe('custom/Mixed-Case-Model');
-    expect(reg.getModel('openai/MIXED-CASE-MODEL')?.id).toBe('custom/Mixed-Case-Model');
-  });
-
-  it('should merge fetched builtin updates without losing local metadata', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve({
-          'gemini-3-pro-preview': {
-            max_input_tokens: 1048576,
-            max_output_tokens: 65535,
-            input_cost_per_token: 0.000002,
-            output_cost_per_token: 0.000012,
-            litellm_provider: 'vertex_ai',
-          },
-          'o3-2025-04-16': {
-            max_input_tokens: 200000,
-            max_output_tokens: 100000,
-            input_cost_per_token: 0.000002,
-            output_cost_per_token: 0.000008,
-            litellm_provider: 'openai',
-            supports_function_calling: true,
-            supports_tool_choice: true,
-          },
-        }),
-    });
-
-    const reg = new ModelRegistry({
-      fallbackToBuiltin: true,
-      cache: { ttl: 60_000, storage: 'memory' },
-    });
-    await reg.initialize();
-
-    const deprecatedPreview = reg.getModel('gemini-3-pro-preview');
-    expect(deprecatedPreview?.deprecated).toBe(true);
-    expect(deprecatedPreview?.pricing).toEqual({ input: 2, output: 12 });
-
-    const o3 = reg.getModel('o3-2025-04-16');
-    expect(o3?.capabilities?.supportsTools).toBe(true);
-    expect(o3?.capabilities?.supportsFunctions).toBe(true);
-    expect(o3?.capabilities?.supportsStreaming).toBe(true);
-  });
-
-  it('should merge fetched builtin ids case-insensitively', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve({
-          'openai/GPT-4O': {
-            max_input_tokens: 128000,
-            max_output_tokens: 16384,
-            input_cost_per_token: 0.0000025,
-            output_cost_per_token: 0.00001,
-            litellm_provider: 'openai',
-          },
-        }),
-    });
-
-    const reg = new ModelRegistry({
-      fallbackToBuiltin: true,
-      cache: { ttl: 60_000, storage: 'memory' },
-    });
-    await reg.initialize();
-
-    const openai = reg.getProvider('openai');
-    const gpt4oEntries = openai?.models.filter((id) => id.toLowerCase() === 'gpt-4o') ?? [];
-    expect(gpt4oEntries).toHaveLength(1);
-  });
-
-  it('carries deprecationDate from the catalogue onto a built-in model', async () => {
-    globalThis.fetch = vi.fn((input: string | URL) => {
-      const url = String(input);
-      if (url === OPENROUTER_MODELS_URL) {
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              data: [
-                {
-                  id: 'vendor/preserve-date',
-                  context_length: 8192,
-                  pricing: { prompt: '0.000001', completion: '0.000002' },
-                  expiration_date: null,
-                },
-                {
-                  id: 'vendor/override-date',
-                  context_length: 8192,
-                  pricing: { prompt: '0.000001', completion: '0.000002' },
-                  expiration_date: '2099-09-01',
-                },
-              ],
-              links: { next: null },
-            }),
-        });
-      }
-      return Promise.resolve({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            'gpt-6-luna': {
-              max_input_tokens: 128000,
-              max_output_tokens: 16384,
-              input_cost_per_token: 0.0000025,
-              output_cost_per_token: 0.00001,
-              litellm_provider: 'openai',
-              deprecation_date: '2099-06-01',
-            },
-            'openrouter/vendor/preserve-date': {
-              max_tokens: 8192,
-              input_cost_per_token: 0.000001,
-              output_cost_per_token: 0.000002,
-              litellm_provider: 'openrouter',
-              deprecation_date: '2099-03-01',
-            },
-            'openrouter/vendor/override-date': {
-              max_tokens: 8192,
-              input_cost_per_token: 0.000001,
-              output_cost_per_token: 0.000002,
-              litellm_provider: 'openrouter',
-              deprecation_date: '2099-03-01',
-            },
-          }),
-      });
-    }) as unknown as typeof fetch;
-
-    const reg = new ModelRegistry({
-      fallbackToBuiltin: true,
-      cache: { ttl: 60_000, storage: 'memory' },
-    });
-    await reg.initialize();
-
-    const luna = reg.getModel('gpt-6-luna');
-    expect(luna?.deprecationDate).toBe('2099-06-01');
-    expect(luna?.deprecated).toBeFalsy();
-    expect(
-      reg.listModels({ provider: 'openai', excludeDeprecated: true }).map((m) => m.id)
-    ).toContain('gpt-6-luna');
-
-    expect(reg.getModel('openrouter/vendor/preserve-date')?.deprecationDate).toBe('2099-03-01');
-    expect(reg.getModel('openrouter/vendor/override-date')?.deprecationDate).toBe('2099-09-01');
-  });
-
-  it('deprecates the catalogue entries a deprecated built-in model has as aliases', async () => {
-    globalThis.fetch = vi.fn((input: string | URL) =>
-      Promise.resolve({
-        ok: true,
-        json: () =>
-          Promise.resolve(
-            String(input) === OPENROUTER_MODELS_URL
-              ? { data: [], links: { next: null } }
-              : Object.fromEntries(
-                  ['gpt-4.1', 'gpt-4.1-2025-04-14', 'gpt-4o-2024-11-20', 'gpt-6-luna'].map((id) => [
-                    id,
-                    {
-                      max_input_tokens: 128000,
-                      input_cost_per_token: 0.000003,
-                      output_cost_per_token: 0.000009,
-                      litellm_provider: 'openai',
-                      deprecation_date: '2099-01-14',
-                    },
-                  ])
-                )
-          ),
-      })
-    ) as unknown as typeof fetch;
-
-    const reg = new ModelRegistry({
-      fallbackToBuiltin: true,
-      cache: { ttl: 60_000, storage: 'memory' },
-    });
-    await reg.initialize();
-
-    const active = reg
-      .listModels({ provider: 'openai', excludeDeprecated: true })
-      .map((model) => model.id);
-    expect(active).toContain('gpt-6-luna');
-    for (const id of ['gpt-4.1', 'gpt-4.1-2025-04-14', 'gpt-4o-2024-11-20']) {
-      expect(active, id).not.toContain(id);
-      expect(reg.getModel(id), id).toMatchObject({
-        provider: 'openai',
-        deprecated: true,
-        deprecationDate: '2099-01-14',
-        pricing: { input: 3, output: 9 },
-      });
+  it('finds a model by id, provider prefix and alias, in any case', () => {
+    for (const name of ['gpt-4o', 'openai/gpt-4o', 'GPT-4O']) {
+      expect(registry.getModel(name), name).toMatchObject({ id: 'gpt-4o', provider: 'openai' });
     }
+    expect(registry.getModel('gemini-flash')?.id).toBe('gemini-3.8-flash');
+    expect(registry.getModel('google/gemini-flash')?.id).toBe('gemini-3.8-flash');
+    expect(registry.getModel('claude-sonnet-5.5')?.id).toBe('claude-sonnet-5-5');
+  });
+
+  it('resolves gemini-3-pro to the active 3.1 preview', () => {
+    const model = registry.getModel('gemini-3-pro');
+    expect(model?.id).toBe('gemini-3.1-pro-preview');
+    expect(model?.deprecated).toBeFalsy();
+    expect(registry.getModel('google/gemini-3-pro-preview')?.deprecated).toBe(true);
+  });
+
+  it('knows neither a model nor a price for an unknown name', () => {
+    expect(registry.getModel('unknown-model-xyz')).toBeNull();
+    expect(registry.getPrice('unknown-model-xyz')).toBeNull();
+  });
+
+  it('lists the offline models and providers', () => {
+    expect(new ModelRegistry().getProvider('openai')?.models).toContain('gpt-4o');
+    expect(new ModelRegistry().listProviders().length).toBeGreaterThan(0);
+    expect(new ModelRegistry().listModels().length).toBeGreaterThan(0);
+  });
+
+  it('counts a model of unknown capabilities among the ones without them', () => {
+    const jev = expect.objectContaining({ id: 'typesafe/jev-1.13' });
+
+    expect(registry.listModels({ supportsTools: false })).toContainEqual(jev);
+    expect(registry.listModels({ supportsVision: false })).toContainEqual(jev);
+  });
+
+  it('works through the shared registry until it is shut down', () => {
+    const shared = getModelRegistry();
+
+    expect(getModel('gpt-4o')?.id).toBe('gpt-4o');
+    expect(getPrice('gpt-4o')).toEqual({ input: 2.5, output: 10 });
+    expect(listModels({ provider: 'openai' }).length).toBeGreaterThan(0);
+    expect(getModelRegistry()).toBe(shared);
+
+    shutdownModels();
+    expect(getModelRegistry()).not.toBe(shared);
+    shutdownModels();
   });
 });
 
-describe('ModelRegistry filters', () => {
-  let registry: ModelRegistry;
+describe('listing models and providers', () => {
+  const CATALOGUE: LiteLLMModelData = {
+    'acme_labs/tools': entry('acme_labs', 4, {
+      max_input_tokens: 1000,
+      supports_function_calling: true,
+    }),
+    'acme_labs/vision': entry('acme_labs', 2, { max_input_tokens: 2000, supports_vision: true }),
+    'acme_labs/free': entry('acme_labs', 0, { max_input_tokens: 3000 }),
+    'acme_labs/unpriced': { litellm_provider: 'acme_labs', max_input_tokens: 4000 },
+    'acme_labs/retired': entry('acme_labs', 8, {
+      max_input_tokens: 500,
+      deprecation_date: '2020-01-31',
+    }),
+  };
 
-  beforeEach(() => {
-    registry = new ModelRegistry({ fallbackToBuiltin: true });
+  it.each([
+    [{}, ['free', 'retired', 'tools', 'unpriced', 'vision']],
+    [{ supportsTools: true }, ['tools']],
+    [{ supportsTools: false }, ['free', 'retired', 'unpriced', 'vision']],
+    [{ supportsVision: true }, ['vision']],
+    [{ supportsVision: false }, ['free', 'retired', 'tools', 'unpriced']],
+    [{ minContextWindow: 2000 }, ['free', 'unpriced', 'vision']],
+    [{ maxPricePerMillion: 2 }, ['free', 'vision']],
+    [{ maxPricePerMillion: 0 }, ['free']],
+    [{ excludeDeprecated: true }, ['free', 'tools', 'unpriced', 'vision']],
+  ])('filters by %j', async (filter, ids) => {
+    serveLiteLLM(CATALOGUE);
+    const registry = await initialized();
+
+    const models = registry.listModels({ provider: 'acme_labs', ...filter });
+
+    expect(models.map((model) => model.id).sort()).toEqual(ids);
   });
 
-  it('should exclude deprecated models', () => {
-    const activeModels = registry.listModels({ excludeDeprecated: true });
-    expect(activeModels.every((m) => !m.deprecated)).toBe(true);
-    expect(activeModels.length).toBeGreaterThan(0);
+  it('does not price a model the catalogue lists without a price', async () => {
+    serveLiteLLM(CATALOGUE);
+    const registry = await initialized();
 
-    const allModels = registry.listModels();
-    expect(activeModels.length).toBeLessThan(allModels.length);
+    expect(registry.getModel('acme_labs/unpriced')?.priceUnknown).toBe(true);
+    expect(registry.getPricing('acme_labs/unpriced')).toBeNull();
+    expect(registry.getPrice('acme_labs/unpriced')).toBeNull();
+    expect(registry.getPrice('acme_labs/free')).toEqual({ input: 0, output: 0 });
   });
 
-  it('should return empty array for impossible filter', () => {
-    const result = registry.listModels({ provider: 'nonexistent-provider-xyz' });
-    expect(result).toEqual([]);
-  });
+  it('lists the providers of the catalogue with their models', async () => {
+    serveLiteLLM(CATALOGUE);
+    const registry = await initialized();
 
-  it('should allow maxPricePerMillion to be zero', async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve({
-          'ollama/free-model': {
-            max_tokens: 4096,
-            input_cost_per_token: 0,
-            output_cost_per_token: 0,
-            litellm_provider: 'ollama',
-          },
-          'ollama/unlisted-price': {
-            max_tokens: 8192,
-            litellm_provider: 'ollama',
-          },
-        }),
-    });
-
-    const reg = new ModelRegistry({
-      fallbackToBuiltin: false,
-      cache: { ttl: 60_000, storage: 'memory' },
-    });
-    try {
-      await reg.initialize();
-
-      const freeModels = reg.listModels({ maxPricePerMillion: 0 });
-      expect(freeModels.map((m) => m.id)).toContain('free-model');
-      expect(freeModels.every((m) => (m.pricing.input + m.pricing.output) / 2 <= 0)).toBe(true);
-      expect(freeModels.map((m) => m.id)).not.toContain('unlisted-price');
-
-      expect(reg.getModel('ollama/unlisted-price')).toMatchObject({
-        priceUnknown: true,
-        contextWindow: 8192,
-      });
-      expect(reg.getPricing('ollama/unlisted-price')).toBeNull();
-      expect(reg.getPrice('ollama/unlisted-price')).toBeNull();
-      expect(reg.getPricing('ollama/free-model')).toMatchObject({ input: 0, output: 0 });
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-});
-
-describe('ModelRegistry getProvider', () => {
-  let registry: ModelRegistry;
-
-  beforeEach(() => {
-    registry = new ModelRegistry({ fallbackToBuiltin: true });
-  });
-
-  it('should return provider by id', () => {
-    const provider = registry.getProvider('openai');
-    expect(provider).not.toBeNull();
-    expect(provider!.id).toBe('openai');
-    expect(provider!.name).toBe('OpenAI');
-    expect(provider!.models.length).toBeGreaterThan(0);
-  });
-
-  it('should return null for unknown provider', () => {
+    const acme = registry.getProvider('acme_labs');
+    expect(acme).toMatchObject({ id: 'acme_labs', name: 'Acme Labs' });
+    expect(acme?.models).toHaveLength(5);
+    expect(registry.listProviders()).toContain(acme);
+    expect(registry.getProvider('openai')).toMatchObject({ name: 'OpenAI' });
     expect(registry.getProvider('nonexistent')).toBeNull();
   });
 });
 
-describe('shutdownModels', () => {
-  it('should reset the default registry', () => {
-    const reg1 = getModelRegistry();
-    expect(reg1).toBeDefined();
+describe('the best listing of a bare name', () => {
+  const EXPIRED = { deprecation_date: '2020-01-31' };
 
-    shutdownModels();
+  it.each<[string, string, LiteLLMModelData]>([
+    [
+      'an active model over a deprecated one',
+      'zeta/m',
+      { 'alpha/m': entry('alpha', 1, EXPIRED), 'zeta/m': entry('zeta', 1) },
+    ],
+    [
+      'a priced listing over one without a price',
+      'zeta/m',
+      { 'alpha/m': { litellm_provider: 'alpha' }, 'zeta/m': entry('zeta', 1) },
+    ],
+    [
+      'a major provider over another',
+      'groq/m',
+      { 'alpha/m': entry('alpha', 1), 'groq/m': entry('groq', 1) },
+    ],
+    [
+      'the shorter id',
+      'zeta/v/m',
+      { 'alpha/v/w/m': entry('alpha', 1), 'zeta/v/m': entry('zeta', 1) },
+    ],
+    [
+      'the first provider by name otherwise',
+      'alpha/m',
+      { 'zeta/m': entry('zeta', 1), 'alpha/m': entry('alpha', 1) },
+    ],
+  ])('is %s', async (_rule, catalogId, catalogue) => {
+    for (const entries of [Object.entries(catalogue), Object.entries(catalogue).reverse()]) {
+      serveLiteLLM(Object.fromEntries(entries));
+      expect((await initialized()).getModel('m')?.catalogId).toBe(catalogId);
+    }
+  });
+});
 
-    const reg2 = getModelRegistry();
-    expect(reg2).not.toBe(reg1);
+describe('initialize', () => {
+  it('falls back to the bundled LiteLLM copy when the network fails', async () => {
+    offline();
+    const registry = await initialized();
+
+    expect(registry.isInitialized()).toBe(true);
+    expect(registry.getModelCount()).toBeGreaterThan(
+      Object.keys(LITELLM_SNAPSHOT.models).length / 2
+    );
+    expect(registry.getPricing('groq/openai/gpt-oss-120b')?.input).toBeGreaterThan(0);
+  });
+
+  it('fails without the fallback, and loads once the network is back', async () => {
+    offline();
+    const registry = new ModelRegistry({ cache: memory, fallbackToBuiltin: false });
+    await expect(registry.initialize()).rejects.toThrow('Network error');
+    expect(registry.isInitialized()).toBe(false);
+
+    serveLiteLLM({ 'acme/m': entry('acme', 1) });
+    await registry.initialize();
+    expect(registry.getPrice('acme/m')).toEqual({ input: 1, output: 1 });
+  });
+
+  it('loads the full catalogue even after a lookup fell back to the offline one', async () => {
+    serveLiteLLM({ 'acme/m': entry('acme', 1) });
+    const registry = new ModelRegistry({ cache: memory });
+    expect(registry.getPrice('acme/m')).toBeNull();
+    expect(registry.isInitialized()).toBe(false);
+
+    await registry.initialize();
+
+    expect(registry.isInitialized()).toBe(true);
+    expect(registry.getPrice('acme/m')).toEqual({ input: 1, output: 1 });
+    expect(registry.getModel('gpt-4o')).not.toBeNull();
+  });
+
+  it('fetches the catalogue once however often it is called', async () => {
+    const fetchMock = serveLiteLLM({});
+    const registry = new ModelRegistry({ cache: memory });
+
+    await Promise.all([registry.initialize(), registry.initialize()]);
+    await registry.initialize();
+
+    const urls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(urls.sort()).toEqual([LITELLM_URL, OPENROUTER_MODELS_URL].sort());
+  });
+});
+
+describe('cached catalogue', () => {
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+  });
+
+  /** A cache file an earlier process left, listing `acme/m` at 1 USD. */
+  async function cacheFile() {
+    const dir = await mkdtemp(join(tmpdir(), 'models-registry-'));
+    dirs.push(dir);
+    const cache = { ttl: 60_000, storage: 'file', filePath: join(dir, 'models.json') } as const;
+    const model: ModelInfo = {
+      id: 'm',
+      provider: 'acme',
+      displayName: 'M',
+      pricing: { input: 1, output: 1 },
+      contextWindow: 4096,
+    };
+    await new ModelCache(cache).set([model]);
+    return cache;
+  }
+
+  it('answers from a fresh cache at once and takes the current prices when they arrive', async () => {
+    const cache = await cacheFile();
+    let answer: () => void = () => undefined;
+    const allowed = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const answered = serveLiteLLM({ 'acme/m': entry('acme', 2) });
+    vi.stubGlobal('fetch', (url: string) => allowed.then(() => answered(url)));
+
+    const registry = await initialized({ cache });
+    expect(registry.isInitialized()).toBe(true);
+    expect(registry.getPrice('acme/m')).toEqual({ input: 1, output: 1 });
+
+    answer();
+    await vi.waitFor(() => expect(registry.getPrice('acme/m')).toEqual({ input: 2, output: 2 }));
+    expect((await new ModelCache(cache).get())?.find((m) => m.id === 'm')?.pricing.input).toBe(2);
+  });
+
+  it('keeps the cached catalogue when the refresh behind it fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const cache = await cacheFile();
+    offline();
+
+    const registry = await initialized({ cache });
+    await vi.waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('Background refresh failed'),
+        expect.anything()
+      )
+    );
+
+    expect(registry.getPrice('acme/m')).toEqual({ input: 1, output: 1 });
+  });
+
+  it('prefers an expired cache to the bundled copy when the network fails', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const cache = await cacheFile();
+    vi.advanceTimersByTime(cache.ttl + 1);
+    offline();
+
+    const registry = await initialized({ cache });
+
+    expect(registry.isInitialized()).toBe(true);
+    expect(registry.getPrice('acme/m')).toEqual({ input: 1, output: 1 });
+  });
+});
+
+describe('refresh', () => {
+  it('replaces the loaded catalogue, dropping what it no longer lists', async () => {
+    serveLiteLLM({ 'acme/old': entry('acme', 1), 'acme/m': entry('acme', 1) });
+    const registry = await initialized();
+
+    serveLiteLLM({ 'zeta/m': entry('zeta', 2) });
+    await registry.refresh();
+
+    expect(registry.getModel('acme/old')).toBeNull();
+    expect(registry.getModel('old')).toBeNull();
+    expect(registry.getModel('m')?.provider).toBe('zeta');
+    expect(registry.getProvider('acme')).toBeNull();
+    expect(registry.listModels({ provider: 'acme' })).toEqual([]);
+  });
+
+  it('runs on every interval with autoRefresh until shutdown', async () => {
+    vi.useFakeTimers();
+    serveLiteLLM({ 'acme/m': entry('acme', 1) });
+    const registry = await initialized({ autoRefresh: true, refreshInterval: 1000 });
+
+    serveLiteLLM({ 'acme/m': entry('acme', 2) });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(registry.getPrice('acme/m')?.input).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(registry.getPrice('acme/m')?.input).toBe(2);
+
+    registry.shutdown();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('leaves no timer behind without autoRefresh', async () => {
+    vi.useFakeTimers();
+    serveLiteLLM({});
+    await initialized();
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('catalogue over the built-in models', () => {
+  it('resolves fetched model ids case-insensitively', async () => {
+    serveLiteLLM({ 'custom/Mixed-Case-Model': entry('openai', 0) });
+    const registry = await initialized();
+
+    for (const name of ['custom/MIXED-case-model', 'mixed-case-model', 'openai/MIXED-CASE-MODEL']) {
+      expect(registry.getModel(name)?.id, name).toBe('custom/Mixed-Case-Model');
+    }
+  });
+
+  it('takes prices from the catalogue without losing what only the built-in model knows', async () => {
+    serveLiteLLM({
+      'gemini-3-pro-preview': entry('vertex_ai', 2),
+      'gemini/gemini-3.8-flash': entry('gemini', 7),
+      'openai/GPT-4O': entry('openai', 3, { supports_tool_choice: true }),
+    });
+    const registry = await initialized();
+
+    expect(registry.getModel('gemini-3-pro-preview')).toMatchObject({
+      deprecated: true,
+      pricing: { input: 2, output: 2 },
+    });
+    expect(registry.getModel('gemini-flash')).toMatchObject({
+      pricing: { input: 7, output: 7 },
+      capabilities: { supportsTools: true },
+    });
+    expect(registry.getModel('gpt-4o')).toMatchObject({
+      pricing: { input: 3, output: 3 },
+      capabilities: {
+        supportsTools: true,
+        supportsFunctions: true,
+        supportsStreaming: true,
+        supportsVision: true,
+        supportsJson: true,
+      },
+    });
+    const ids = registry.getProvider('openai')?.models.map((id) => id.toLowerCase());
+    expect(ids?.filter((id) => id === 'gpt-4o')).toHaveLength(1);
+  });
+
+  it('carries deprecationDate from the catalogue onto a built-in model', async () => {
+    const listing = (id: string, expiration_date: string | null) => ({
+      id,
+      context_length: 8192,
+      pricing: { prompt: '0.000001', completion: '0.000002' },
+      expiration_date,
+    });
+    const until = (deprecation_date: string) => ({ deprecation_date });
+    serve({
+      [LITELLM_URL]: {
+        'gpt-6-luna': entry('openai', 1, until('2099-06-01')),
+        'openrouter/vendor/preserve-date': entry('openrouter', 1, until('2099-03-01')),
+        'openrouter/vendor/override-date': entry('openrouter', 1, until('2099-03-01')),
+      },
+      [OPENROUTER_MODELS_URL]: {
+        data: [
+          listing('vendor/preserve-date', null),
+          listing('vendor/override-date', '2099-09-01'),
+        ],
+        links: { next: null },
+      },
+    });
+    const registry = await initialized();
+
+    const luna = registry.getModel('gpt-6-luna');
+    expect(luna?.deprecationDate).toBe('2099-06-01');
+    expect(luna?.deprecated).toBeFalsy();
+    expect(registry.getModel('openrouter/vendor/preserve-date')?.deprecationDate).toBe(
+      '2099-03-01'
+    );
+    expect(registry.getModel('openrouter/vendor/override-date')?.deprecationDate).toBe(
+      '2099-09-01'
+    );
+  });
+
+  it('deprecates the catalogue entries a deprecated built-in model has as aliases', async () => {
+    const retired = ['gpt-4.1', 'gpt-4.1-2025-04-14', 'gpt-4o-2024-11-20'];
+    serveLiteLLM(
+      Object.fromEntries(
+        [...retired, 'gpt-6-luna'].map((id) => [
+          id,
+          entry('openai', 3, { deprecation_date: '2099-01-14' }),
+        ])
+      )
+    );
+    const registry = await initialized();
+
+    const active = registry
+      .listModels({ provider: 'openai', excludeDeprecated: true })
+      .map((model) => model.id);
+    expect(active).toContain('gpt-6-luna');
+    for (const id of retired) {
+      expect(active, id).not.toContain(id);
+      expect(registry.getModel(id), id).toMatchObject({
+        provider: 'openai',
+        deprecated: true,
+        deprecationDate: '2099-01-14',
+        pricing: { input: 3, output: 3 },
+      });
+    }
+  });
+});
+
+describe('LITELLM_SNAPSHOT', () => {
+  it('bundles only priced models, with the MIT notice of the catalogue', () => {
+    for (const [id, model] of Object.entries(LITELLM_SNAPSHOT.models)) {
+      expect(
+        model.input_cost_per_token ??
+          model.output_cost_per_token ??
+          model.input_cost_per_character ??
+          model.output_cost_per_character,
+        id
+      ).toBeDefined();
+    }
+    expect(LITELLM_SNAPSHOT.license).toContain('Permission is hereby granted');
+    expect(LITELLM_SNAPSHOT.license).toContain('Copyright (c) 2023 Berri AI');
   });
 });

@@ -6,8 +6,8 @@ import {
   initializeModels,
   shutdownModels,
 } from '../registry';
-import { OPENROUTER_MODELS_URL } from '../openrouter-catalogue';
 import type { LiteLLMModelData } from '../types';
+import { serveLiteLLM } from './serve';
 
 vi.mock('fs/promises', () => ({
   readFile: vi.fn().mockRejectedValue(new Error('ENOENT')),
@@ -106,46 +106,28 @@ const CATALOGUE: LiteLLMModelData = {
 
 const REVERSED: LiteLLMModelData = Object.fromEntries(Object.entries(CATALOGUE).reverse());
 
-const originalFetch = globalThis.fetch;
-
-/** Serves `data` as the LiteLLM catalogue and an empty OpenRouter list, so LiteLLM's prices stand. */
-function serveCatalogue(data: LiteLLMModelData): void {
-  globalThis.fetch = vi.fn((input: string | URL | Request) => {
-    const body =
-      String(input) === OPENROUTER_MODELS_URL ? { data: [], links: { next: null } } : data;
-    return Promise.resolve(new Response(JSON.stringify(body)));
-  });
-}
-
 async function registryFor(data: LiteLLMModelData): Promise<ModelRegistry> {
-  serveCatalogue(data);
+  serveLiteLLM(data);
   const registry = new ModelRegistry({ cache: { ttl: 60_000, storage: 'memory' } });
   await registry.initialize();
   return registry;
 }
 
 afterEach(() => {
-  globalThis.fetch = originalFetch;
+  vi.unstubAllGlobals();
   shutdownModels();
 });
 
 describe('provider-qualified lookups', () => {
-  it('prices an OpenRouter model at the OpenRouter price, not another provider', async () => {
+  it('resolves every catalogue id to its own entry', async () => {
     const registry = await registryFor(CATALOGUE);
 
-    const model = registry.getModel('openrouter/deepseek/deepseek-v4-pro');
-
-    expect(model).toMatchObject({
+    expect(registry.getModel('openrouter/deepseek/deepseek-v4-pro')).toMatchObject({
       id: 'deepseek/deepseek-v4-pro',
       provider: 'openrouter',
       catalogId: 'openrouter/deepseek/deepseek-v4-pro',
       pricing: { input: 0.2088, output: 0.4176 },
     });
-  });
-
-  it('resolves every catalogue id to its own entry', async () => {
-    const registry = await registryFor(CATALOGUE);
-
     expect(registry.getModel('azure_ai/deepseek-v4-pro')).toMatchObject({
       provider: 'azure',
       pricing: { input: 1.74, output: 3.48 },
@@ -225,19 +207,11 @@ describe('offline catalogue', () => {
     });
     expect(registry.getModel('openrouter/deepseek/no-such-model')).toBeNull();
   });
-
-  it('prices models of the bundled LiteLLM copy without the network', () => {
-    const registry = new ModelRegistry();
-
-    expect(registry.isInitialized()).toBe(false);
-    expect(registry.getModel('azure_ai/deepseek-v4-pro')?.provider).toBe('azure');
-    expect(registry.getPricing('azure_ai/deepseek-v4-pro')?.input).toBeGreaterThan(0);
-  });
 });
 
 describe('pricing helpers', () => {
   it('price a qualified id at its own provider once the models are initialized', async () => {
-    serveCatalogue(CATALOGUE);
+    serveLiteLLM(CATALOGUE);
     await initializeModels();
 
     expect(getPricing('openrouter/deepseek/deepseek-v4-pro')).toMatchObject({

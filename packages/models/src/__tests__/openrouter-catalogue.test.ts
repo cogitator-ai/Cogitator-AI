@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LITELLM_URL } from '../fetcher';
 import {
@@ -11,24 +14,7 @@ import { ModelCache } from '../cache';
 import { ModelRegistry, PARTIAL_CATALOGUE_TTL_MS } from '../registry';
 import { OPENROUTER_SNAPSHOT } from '../snapshot';
 import type { LiteLLMModelData } from '../types';
-
-const files = vi.hoisted(() => new Map<string, string>());
-
-vi.mock('fs/promises', () => ({
-  readFile: vi.fn((path: string) => {
-    const content = files.get(path);
-    return content === undefined ? Promise.reject(new Error('ENOENT')) : Promise.resolve(content);
-  }),
-  writeFile: vi.fn((path: string, content: string) => {
-    files.set(path, content);
-    return Promise.resolve();
-  }),
-  mkdir: vi.fn().mockResolvedValue(undefined),
-  unlink: vi.fn((path: string) => {
-    files.delete(path);
-    return Promise.resolve();
-  }),
-}));
+import { serve } from './serve';
 
 /** A page of OpenRouter's `GET /api/v1/models`, the fields it serves trimmed to a few. */
 const PAGE = {
@@ -125,22 +111,6 @@ function parsedPage(): OpenRouterModelEntry[] {
   return parseOpenRouterModels(PAGE).models;
 }
 
-function jsonResponse(body: unknown) {
-  return { ok: true, status: 200, statusText: 'OK', json: () => Promise.resolve(body) };
-}
-
-/** Serves `routes` by URL, refusing any other request so no test reaches the network. */
-function serve(routes: Record<string, unknown>) {
-  const fetchMock = vi.fn((input: string | URL) => {
-    const url = String(input);
-    if (!(url in routes)) return Promise.reject(new Error(`unexpected request to ${url}`));
-    const body = routes[url];
-    return body instanceof Error ? Promise.reject(body) : Promise.resolve(jsonResponse(body));
-  });
-  vi.stubGlobal('fetch', fetchMock);
-  return fetchMock;
-}
-
 async function initializedRegistry(): Promise<ModelRegistry> {
   const registry = new ModelRegistry({ cache: { ttl: 60_000, storage: 'memory' } });
   await registry.initialize();
@@ -150,7 +120,6 @@ async function initializedRegistry(): Promise<ModelRegistry> {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
-  files.clear();
 });
 
 describe('parseOpenRouterModels', () => {
@@ -223,6 +192,36 @@ describe('transformOpenRouterData', () => {
     expect(free?.priceUnknown).toBeUndefined();
   });
 
+  it('does not take a price it cannot read for a free model', () => {
+    const models = transformOpenRouterData([
+      { id: 'a/blank', pricing: { prompt: ' ', completion: '0' } },
+      { id: 'a/half', pricing: { prompt: '0.000001', completion: '' } },
+      { id: 'a/text', pricing: { prompt: 'free', completion: 'free' } },
+    ]);
+
+    expect(models.map((model) => model.priceUnknown)).toEqual([true, true, true]);
+  });
+
+  it('sorts by id, keeps the first of two entries and fills in what an entry leaves out', () => {
+    const pricing = { prompt: '0', completion: '0' };
+    const models = transformOpenRouterData([
+      { id: 'b/m', pricing, top_provider: { context_length: 8192 } },
+      { id: 'a/m', name: 'First', pricing, supported_parameters: ['structured_outputs'] },
+      { id: 'A/M', name: 'Second', pricing },
+    ]);
+
+    expect(models).toMatchObject([
+      { id: 'a/m', displayName: 'First', contextWindow: 4096 },
+      { id: 'b/m', displayName: 'b/m', contextWindow: 8192 },
+    ]);
+    expect(models[0].capabilities).toEqual({
+      supportsTools: false,
+      supportsFunctions: false,
+      supportsJson: true,
+    });
+    expect(models[1].capabilities).toBeUndefined();
+  });
+
   it('leaves out models that do not answer in text and deprecates expired ones', () => {
     const models = transformOpenRouterData(parsedPage(), NOW);
 
@@ -289,13 +288,14 @@ describe('fetchOpenRouterData', () => {
     await expect(fetchOpenRouterData()).rejects.toThrow(/did not end/);
   });
 
-  it('fails on an error status', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({ ok: false, status: 503, statusText: 'Unavailable' })
-    );
+  it('stops on a list that never ends', async () => {
+    let page = 0;
+    vi.stubGlobal('fetch', () => {
+      const body = { data: [], links: { next: `/api/v1/models?page=${++page}` } };
+      return Promise.resolve(new Response(JSON.stringify(body)));
+    });
 
-    await expect(fetchOpenRouterData()).rejects.toThrow(/503/);
+    await expect(fetchOpenRouterData()).rejects.toThrow('did not end after 20 pages');
   });
 });
 
@@ -318,6 +318,7 @@ describe('ModelRegistry with OpenRouter', () => {
       [LITELLM_URL]: {
         ...LITELLM,
         'openrouter/deepseek/deepseek-v4-pro': { litellm_provider: 'openrouter', mode: 'chat' },
+        'openrouter/vendor/router': { litellm_provider: 'openrouter', mode: 'chat' },
         'openrouter/openrouter/auto': {
           litellm_provider: 'openrouter',
           mode: 'chat',
@@ -325,10 +326,14 @@ describe('ModelRegistry with OpenRouter', () => {
           output_cost_per_token: 0.000002,
         },
       },
-      [OPENROUTER_MODELS_URL]: PAGE,
+      [OPENROUTER_MODELS_URL]: {
+        ...PAGE,
+        data: [...PAGE.data, { id: 'vendor/router', pricing: { prompt: '-1', completion: '-1' } }],
+      },
     });
     const registry = await initializedRegistry();
 
+    expect(registry.getPrice('openrouter/vendor/router')).toBeNull();
     expect(registry.getModel('openrouter/deepseek/deepseek-v4-pro')?.priceUnknown).toBeUndefined();
     expect(registry.getPrice('openrouter/deepseek/deepseek-v4-pro')).toEqual({
       input: 0.888966,
@@ -389,10 +394,11 @@ describe('ModelRegistry with OpenRouter', () => {
 
   it('caches a catalogue with the bundled OpenRouter copy only briefly', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
+    const dir = await mkdtemp(join(tmpdir(), 'models-openrouter-'));
     try {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const day = 24 * 60 * 60 * 1000;
-      const cache = { ttl: day, storage: 'file', filePath: '/cache/models.json' } as const;
+      const cache = { ttl: day, storage: 'file', filePath: join(dir, 'models.json') } as const;
       const cachedNow = () => new ModelCache(cache).get();
 
       serve({ [LITELLM_URL]: LITELLM, [OPENROUTER_MODELS_URL]: new Error('offline') });
@@ -409,6 +415,7 @@ describe('ModelRegistry with OpenRouter', () => {
       expect(await cachedNow()).not.toBeNull();
     } finally {
       vi.useRealTimers();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 

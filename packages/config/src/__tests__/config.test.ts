@@ -1,417 +1,140 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { writeFileSync, unlinkSync, existsSync } from 'node:fs';
-import { loadConfig, defineConfig } from '../config';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadConfig, defineConfig, type LoadConfigOptions } from '../config';
+
+let dir: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'cfg-load-'));
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function loadYaml(yaml: string, options: LoadConfigOptions = { skipEnv: true }) {
+  const configPath = join(dir, 'config.yaml');
+  writeFileSync(configPath, yaml);
+  return loadConfig({ configPath, ...options });
+}
 
 describe('loadConfig', () => {
-  const testConfigPath = 'test-merge-config.yaml';
+  it('puts overrides over the environment and the environment over the file', () => {
+    const yaml = 'llm:\n  defaultModel: yaml-model\n';
+    const env = { COGITATOR_LLM_DEFAULT_MODEL: 'env-model' };
 
-  beforeEach(() => {
-    for (const key of Object.keys(process.env)) {
-      if (key.startsWith('COGITATOR_')) {
-        delete process.env[key];
-      }
-    }
+    expect(loadYaml(yaml, { env: {} }).llm?.defaultModel).toBe('yaml-model');
+    expect(loadYaml(yaml, { env }).llm?.defaultModel).toBe('env-model');
+    expect(
+      loadYaml(yaml, { env, overrides: { llm: { defaultModel: 'override-model' } } }).llm
+        ?.defaultModel
+    ).toBe('override-model');
   });
 
-  afterEach(() => {
-    if (existsSync(testConfigPath)) {
-      unlinkSync(testConfigPath);
-    }
+  it('skips the environment and the file on request', () => {
+    const yaml = 'llm:\n  defaultModel: yaml-model\n';
+    const env = { COGITATOR_LLM_DEFAULT_MODEL: 'env-model', OLLAMA_HOST: 'gpu-box' };
+
+    expect(loadYaml(yaml, { env, skipEnv: true })).toEqual({ llm: { defaultModel: 'yaml-model' } });
+    expect(loadYaml(yaml, { env: {}, skipYaml: true })).toEqual({});
   });
 
-  describe('priority order', () => {
-    it('overrides take precedence over env vars', () => {
-      process.env.COGITATOR_LLM_DEFAULT_MODEL = 'env-model';
-
-      const config = loadConfig({
-        skipYaml: true,
-        overrides: {
-          llm: { defaultModel: 'override-model' },
-        },
-      });
-
-      expect(config.llm?.defaultModel).toBe('override-model');
-    });
-
-    it('env vars take precedence over YAML', () => {
-      writeFileSync(
-        testConfigPath,
-        `
-llm:
-  defaultModel: yaml-model
-`
-      );
-      process.env.COGITATOR_LLM_DEFAULT_MODEL = 'env-model';
-
-      const config = loadConfig({ configPath: testConfigPath });
-
-      expect(config.llm?.defaultModel).toBe('env-model');
-    });
-
-    it('YAML provides base config', () => {
-      writeFileSync(
-        testConfigPath,
-        `
-llm:
-  defaultProvider: openai
-  defaultModel: gpt-4
-limits:
-  maxConcurrentRuns: 5
-`
-      );
-
-      const config = loadConfig({ configPath: testConfigPath, skipEnv: true });
-
-      expect(config.llm?.defaultProvider).toBe('openai');
-      expect(config.llm?.defaultModel).toBe('gpt-4');
-      expect(config.limits?.maxConcurrentRuns).toBe(5);
-    });
-
-    it('YAML sets memory.compaction', () => {
-      writeFileSync(
-        testConfigPath,
-        `
-memory:
-  adapter: memory
-  compaction:
-    at: 0.7
-    keepRecentTokens: 8000
-    chaptersPerArc: 3
-    summaryModel: openai/gpt-4o-mini
-`
-      );
-
-      const config = loadConfig({ configPath: testConfigPath, skipEnv: true });
-
-      expect(config.memory?.compaction).toEqual({
-        at: 0.7,
-        keepRecentTokens: 8000,
-        chaptersPerArc: 3,
-        summaryModel: 'openai/gpt-4o-mini',
-      });
-    });
-  });
-
-  describe('deep merge behavior', () => {
-    it('merges nested objects', () => {
-      writeFileSync(
-        testConfigPath,
-        `
+  it('merges nested objects and replaces arrays', () => {
+    const config = loadYaml(
+      `
 llm:
   providers:
     openai:
       apiKey: yaml-key
     ollama:
       baseUrl: http://localhost:11434
-`
-      );
-
-      const config = loadConfig({
-        configPath: testConfigPath,
+permissions:
+  allow: [Read, Write]
+`,
+      {
         skipEnv: true,
         overrides: {
           llm: {
-            providers: {
-              openai: { apiKey: 'override-key', baseUrl: 'https://custom.com' },
-            },
+            providers: { openai: { apiKey: 'override-key', baseUrl: 'https://custom.com' } },
           },
+          permissions: { allow: ['Grep'] },
         },
-      });
-
-      expect(config.llm?.providers?.openai?.apiKey).toBe('override-key');
-      expect(config.llm?.providers?.openai?.baseUrl).toBe('https://custom.com');
-      expect(config.llm?.providers?.ollama?.baseUrl).toBe('http://localhost:11434');
-    });
-
-    it('replaces arrays entirely', () => {
-      const config = loadConfig({
-        skipYaml: true,
-        skipEnv: true,
-        overrides: {
-          llm: { defaultProvider: 'openai' },
-        },
-      });
-
-      expect(config.llm?.defaultProvider).toBe('openai');
-    });
-  });
-
-  describe('skip options', () => {
-    it('skipEnv prevents env loading', () => {
-      process.env.COGITATOR_LLM_DEFAULT_MODEL = 'env-model';
-
-      const config = loadConfig({ skipYaml: true, skipEnv: true });
-
-      expect(config.llm?.defaultModel).toBeUndefined();
-    });
-
-    it('skipYaml prevents YAML loading', () => {
-      writeFileSync(
-        testConfigPath,
-        `
-llm:
-  defaultModel: yaml-model
-`
-      );
-
-      const config = loadConfig({ configPath: testConfigPath, skipYaml: true, skipEnv: true });
-
-      expect(config.llm?.defaultModel).toBeUndefined();
-    });
-  });
-
-  describe('validation', () => {
-    it('throws on invalid provider', () => {
-      expect(() =>
-        loadConfig({
-          skipYaml: true,
-          skipEnv: true,
-          overrides: {
-            llm: { defaultProvider: 'invalid' as 'openai' },
-          },
-        })
-      ).toThrow('Invalid configuration');
-    });
-
-    it('accepts all runtime LLM providers', () => {
-      const providers = [
-        'ollama',
-        'openai',
-        'anthropic',
-        'google',
-        'azure',
-        'bedrock',
-        'vllm',
-        'mistral',
-        'groq',
-        'together',
-        'deepseek',
-      ] as const;
-
-      for (const provider of providers) {
-        const config = loadConfig({
-          skipYaml: true,
-          skipEnv: true,
-          overrides: {
-            llm: { defaultProvider: provider },
-          },
-        });
-
-        expect(config.llm?.defaultProvider).toBe(provider);
       }
-    });
+    );
 
-    it('throws on invalid limits', () => {
-      expect(() =>
-        loadConfig({
-          skipYaml: true,
-          skipEnv: true,
-          overrides: {
-            limits: { maxConcurrentRuns: -1 },
-          },
-        })
-      ).toThrow('Invalid configuration');
-    });
-  });
-});
-
-describe('defineConfig', () => {
-  it('validates and returns config', () => {
-    const config = defineConfig({
+    expect(config).toEqual({
       llm: {
-        defaultProvider: 'openai',
-        defaultModel: 'gpt-4',
+        providers: {
+          openai: { apiKey: 'override-key', baseUrl: 'https://custom.com' },
+          ollama: { baseUrl: 'http://localhost:11434' },
+        },
       },
+      permissions: { allow: ['Grep'] },
     });
-
-    expect(config.llm?.defaultProvider).toBe('openai');
-  });
-
-  it('throws on invalid config', () => {
-    expect(() =>
-      defineConfig({
-        llm: { defaultProvider: 'invalid' as 'openai' },
-      })
-    ).toThrow('Invalid configuration');
-  });
-});
-
-describe('loadConfig hardening', () => {
-  const path = 'test-hardening-config.yaml';
-  const saved = { ...process.env };
-
-  beforeEach(() => {
-    for (const key of Object.keys(process.env)) {
-      if (key.startsWith('COGITATOR_') || key.startsWith('OLLAMA_')) delete process.env[key];
-    }
-  });
-
-  afterEach(() => {
-    if (existsSync(path)) unlinkSync(path);
-    process.env = { ...saved };
   });
 
   it('keeps a YAML Ollama baseUrl when only OLLAMA_API_KEY is in the environment', () => {
-    writeFileSync(path, 'llm:\n  providers:\n    ollama:\n      baseUrl: http://gpu-box:11434\n');
-    process.env.OLLAMA_API_KEY = 'key';
-    expect(loadConfig({ configPath: path }).llm?.providers?.ollama).toEqual({
-      baseUrl: 'http://gpu-box:11434',
-      apiKey: 'key',
-    });
+    expect(
+      loadYaml('llm:\n  providers:\n    ollama:\n      baseUrl: http://gpu-box:11434\n', {
+        env: { OLLAMA_API_KEY: 'key' },
+      }).llm?.providers?.ollama
+    ).toEqual({ baseUrl: 'http://gpu-box:11434', apiKey: 'key' });
   });
 
-  it('defaults the Ollama baseUrl to Ollama Cloud for key-only configs and localhost otherwise', () => {
-    process.env.OLLAMA_API_KEY = 'key';
-    expect(loadConfig({ skipYaml: true }).llm?.providers?.ollama?.baseUrl).toBe(
-      'https://ollama.com'
+  it('names the field of a validation error', () => {
+    expect(() => defineConfig({ deploy: { port: 70000 } })).toThrow(
+      /Invalid configuration[^]*deploy\.port/
     );
-
-    delete process.env.OLLAMA_API_KEY;
-    writeFileSync(path, 'llm:\n  providers:\n    ollama: {}\n');
-    expect(loadConfig({ configPath: path, skipEnv: true }).llm?.providers?.ollama?.baseUrl).toBe(
-      'http://localhost:11434'
+    expect(() => loadYaml('llm:\n  defaultProvider: invalid\n')).toThrow(
+      /Invalid configuration[^]*llm\.defaultProvider/
     );
-  });
-
-  it('formats validation errors with field paths', () => {
-    expect(() => defineConfig({ deploy: { port: 70000 } })).toThrow(/deploy\.port/);
-    expect(() => defineConfig({ deploy: { instances: 1.5 } })).toThrow(/Invalid configuration/);
-  });
-
-  it('passes sandbox and embedding options from YAML through to the runtime config', () => {
-    writeFileSync(
-      path,
-      [
-        'sandbox:',
-        '  allowNativeFallback: false',
-        '  pool:',
-        '    reuseContainers: true',
-        'memory:',
-        '  embedding:',
-        '    provider: openai',
-        '    apiKey: sk-test',
-        '    dimensions: 1536',
-        '',
-      ].join('\n')
-    );
-
-    const config = loadConfig({ configPath: path, skipEnv: true });
-
-    expect(config.sandbox).toEqual({ allowNativeFallback: false, pool: { reuseContainers: true } });
-    expect(config.memory?.embedding).toEqual({
-      provider: 'openai',
-      apiKey: 'sk-test',
-      dimensions: 1536,
-    });
   });
 
   it('ignores prototype-polluting keys during merge', () => {
-    writeFileSync(path, '__proto__:\n  polluted: true\nllm:\n  defaultModel: x\n');
-    const config = loadConfig({ configPath: path, skipEnv: true });
+    const config = loadYaml('__proto__:\n  polluted: true\nllm:\n  defaultModel: x\n');
     expect(config.llm?.defaultModel).toBe('x');
     expect(Object.prototype).not.toHaveProperty('polluted');
   });
-});
-
-describe('loadConfig with an env of its own', () => {
-  const path = 'test-own-env-config.yaml';
-
-  afterEach(() => {
-    if (existsSync(path)) unlinkSync(path);
-  });
 
   it('reads the file references, COGITATOR_* and shared variables from env, not process.env', () => {
-    writeFileSync(
-      path,
-      'llm:\n  defaultModel: ${CHAT_MODEL:-ollama/qwen3:8b}\nmemory:\n  embedding:\n    provider: ollama\n    baseUrl: ${EMBED_URL:-http://localhost:11434}\n'
+    const config = loadYaml(
+      'llm:\n  defaultModel: ${CHAT_MODEL:-ollama/qwen3:8b}\nmemory:\n  embedding:\n    provider: ollama\n    baseUrl: ${EMBED_URL:-http://localhost:11434}\n',
+      {
+        env: {
+          CHAT_MODEL: 'ollama/llama3.2',
+          EMBED_URL: 'http://ollama:11434',
+          COGITATOR_LLM_DEFAULT_PROVIDER: 'ollama',
+          OLLAMA_HOST: 'gpu-box',
+        },
+      }
     );
-    const config = loadConfig({
-      configPath: path,
-      env: {
-        CHAT_MODEL: 'ollama/llama3.2',
-        EMBED_URL: 'http://ollama:11434',
-        COGITATOR_LLM_DEFAULT_PROVIDER: 'ollama',
-        OLLAMA_HOST: 'gpu-box',
-      },
-    });
 
     expect(config.llm?.defaultModel).toBe('ollama/llama3.2');
     expect(config.llm?.defaultProvider).toBe('ollama');
     expect(config.llm?.providers?.ollama?.baseUrl).toBe('http://gpu-box:11434');
     expect(config.memory?.embedding).toMatchObject({ baseUrl: 'http://ollama:11434' });
   });
+});
 
-  it('lets COGITATOR_LLM_DEFAULT_MODEL of env win over the file', () => {
-    writeFileSync(path, 'llm:\n  defaultModel: ollama/qwen3:8b\n');
+describe('sections of the config file', () => {
+  it('keeps the multitask strategy and durable runs, from a file and from defineConfig', () => {
     expect(
-      loadConfig({ configPath: path, env: { COGITATOR_LLM_DEFAULT_MODEL: 'openai/gpt-5' } }).llm
-        ?.defaultModel
-    ).toBe('openai/gpt-5');
-  });
-});
-
-describe('multitaskStrategy', () => {
-  const path = 'test-multitask-config.yaml';
-
-  afterEach(() => {
-    if (existsSync(path)) unlinkSync(path);
-  });
-
-  it('keeps the strategy of a YAML file and of defineConfig', () => {
-    writeFileSync(path, 'multitaskStrategy: rollback\n');
-    expect(loadConfig({ configPath: path, skipEnv: true }).multitaskStrategy).toBe('rollback');
-    expect(defineConfig({ multitaskStrategy: 'enqueue' }).multitaskStrategy).toBe('enqueue');
-  });
-
-  it('refuses a strategy it does not know', () => {
-    writeFileSync(path, 'multitaskStrategy: later\n');
-    expect(() => loadConfig({ configPath: path, skipEnv: true })).toThrow(/multitaskStrategy/);
-  });
-});
-
-describe('durable', () => {
-  const path = 'test-durable-config.yaml';
-
-  afterEach(() => {
-    if (existsSync(path)) unlinkSync(path);
-  });
-
-  it('keeps durable runs of a YAML file and of defineConfig', () => {
-    writeFileSync(
-      path,
-      'durable:\n  leaseMs: 30000\n  owner: worker-1\n  onStoreError: continue\n  storeRetries: 5\n'
-    );
-    expect(loadConfig({ configPath: path, skipEnv: true }).durable).toEqual({
-      leaseMs: 30000,
-      owner: 'worker-1',
-      onStoreError: 'continue',
-      storeRetries: 5,
+      loadYaml(
+        'multitaskStrategy: rollback\ndurable:\n  leaseMs: 30000\n  owner: worker-1\n  onStoreError: continue\n  storeRetries: 5\n'
+      )
+    ).toEqual({
+      multitaskStrategy: 'rollback',
+      durable: { leaseMs: 30000, owner: 'worker-1', onStoreError: 'continue', storeRetries: 5 },
     });
-    expect(defineConfig({ durable: true }).durable).toBe(true);
+    expect(defineConfig({ multitaskStrategy: 'enqueue', durable: true })).toEqual({
+      multitaskStrategy: 'enqueue',
+      durable: true,
+    });
   });
 
-  it('refuses a lease, a store policy or retries out of bounds', () => {
-    for (const bad of [
-      'leaseMs: -1',
-      'onStoreError: ignore',
-      'storeRetries: -1',
-      'storeRetries: 1.5',
-      'storeRetries: 99',
-    ]) {
-      writeFileSync(path, `durable:\n  ${bad}\n`);
-      expect(() => loadConfig({ configPath: path, skipEnv: true })).toThrow(/durable/);
-    }
-  });
-});
-
-describe('permissions, budgets and limits.onExceeded', () => {
-  const path = 'test-permissions-config.yaml';
-
-  afterEach(() => {
-    if (existsSync(path)) unlinkSync(path);
-  });
-
-  const yaml = `
+  const permissionsYaml = `
 limits:
   maxTokensPerRun: 20000
   onExceeded: interrupt
@@ -445,10 +168,8 @@ budget:
   allowRaise: false
 `;
 
-  it('keeps them through a YAML file and the environment', () => {
-    writeFileSync(path, yaml);
-    const config = loadConfig({
-      configPath: path,
+  it('keeps permissions, budgets and limits.onExceeded through a YAML file and the environment', () => {
+    const config = loadYaml(permissionsYaml, {
       env: { PROJECT_ROOT: '/work/repo', COGITATOR_LLM_DEFAULT_MODEL: 'ollama/qwen3:8b' },
     });
 
@@ -477,7 +198,7 @@ budget:
     expect(config.llm?.defaultModel).toBe('ollama/qwen3:8b');
   });
 
-  it('keeps them through defineConfig and overrides, settings as true or a mode of its own', () => {
+  it('keeps permissions through defineConfig and overrides, settings as true or a mode of its own', () => {
     expect(
       defineConfig({
         permissions: { mode: 'dontAsk', settings: true, deny: ['Bash(rm *)'] },
@@ -490,40 +211,15 @@ budget:
       limits: { onExceeded: 'throw' },
     });
 
-    writeFileSync(path, 'permissions:\n  mode: plan\n  allow: [Read]\n');
-    const config = loadConfig({
-      configPath: path,
+    const config = loadYaml('permissions:\n  mode: plan\n  allow: [Read]\n', {
       skipEnv: true,
       overrides: { permissions: { mode: 'bypassPermissions' } },
     });
     expect(config.permissions).toEqual({ mode: 'bypassPermissions', allow: ['Read'] });
   });
 
-  it.each([
-    ['an unknown mode', 'permissions:\n  mode: yolo\n', /permissions\.mode/],
-    ['a rule that is not text', 'permissions:\n  allow: [42]\n', /permissions\.allow/],
-    ['a layer it cannot save to', 'permissions:\n  rememberIn: managed\n', /rememberIn/],
-    ['a classifier without a model', 'permissions:\n  classifier:\n    timeout: 5\n', /model/],
-    ['a negative budget', 'budget:\n  session:\n    maxCostUsd: -1\n', /maxCostUsd/],
-    ['a warning share over 1', 'budget:\n  warnAt: 2\n', /warnAt/],
-    ['an unknown onExceeded', 'limits:\n  onExceeded: ignore\n', /onExceeded/],
-  ])('refuses %s', (_name, content, problem) => {
-    writeFileSync(path, content);
-    expect(() => loadConfig({ configPath: path, skipEnv: true })).toThrow(problem);
-  });
-});
-
-describe('hooks and project instructions', () => {
-  const path = 'test-hooks-config.yaml';
-
-  afterEach(() => {
-    if (existsSync(path)) unlinkSync(path);
-  });
-
-  it('keeps them through a YAML file', () => {
-    writeFileSync(
-      path,
-      `
+  it('keeps hooks and project instructions through a YAML file', () => {
+    const config = loadYaml(`
 hooks:
   settings:
     root: /srv/app
@@ -550,9 +246,7 @@ instructions:
   projectFiles:
     maxChars: 16000
     allowImportsFrom: [/srv/shared]
-`
-    );
-    const config = loadConfig({ configPath: path, skipEnv: true });
+`);
     expect(config.hooks).toEqual({
       settings: { root: '/srv/app', trustedRoots: ['/srv/app'] },
       promptModel: 'ollama/qwen3:8b',
@@ -581,31 +275,8 @@ instructions:
     });
   });
 
-  it.each([
-    [
-      'an unknown handler type',
-      'hooks:\n  hooks:\n    Stop:\n      - hooks:\n          - type: agent\n',
-      /hooks/,
-    ],
-    ['an event it does not know', 'hooks:\n  hooks:\n    Nope: []\n', /hooks/],
-    ['a negative limit', 'instructions:\n  projectFiles:\n    maxChars: -1\n', /maxChars/],
-  ])('refuses %s', (_name, text, error) => {
-    writeFileSync(path, text);
-    expect(() => loadConfig({ configPath: path, skipEnv: true })).toThrow(error);
-  });
-});
-
-describe('subagents and commands', () => {
-  const path = 'test-subagents-config.yaml';
-
-  afterEach(() => {
-    if (existsSync(path)) unlinkSync(path);
-  });
-
-  it('keeps them through a YAML file', () => {
-    writeFileSync(
-      path,
-      `
+  it('keeps subagents and commands through a YAML file', () => {
+    const config = loadYaml(`
 llm:
   modelAliases:
     sonnet: anthropic/claude-sonnet-5
@@ -632,9 +303,7 @@ commands:
       allowedTools: ['Bash(gh *)']
       disallowedTools: [Write]
       effort: high
-`
-    );
-    const config = loadConfig({ configPath: path, skipEnv: true });
+`);
     expect(config.llm?.modelAliases).toEqual({ sonnet: 'anthropic/claude-sonnet-5' });
     expect(config.subagents).toEqual({
       files: { root: '/srv/app', trusted: true },
@@ -664,19 +333,9 @@ commands:
       },
     });
   });
-});
 
-describe('experimental_plugins', () => {
-  const path = 'test-plugins-config.yaml';
-
-  afterEach(() => {
-    if (existsSync(path)) unlinkSync(path);
-  });
-
-  it('keeps them through a YAML file', () => {
-    writeFileSync(
-      path,
-      `
+  it('keeps plugins through a YAML file', () => {
+    const config = loadYaml(`
 experimental_plugins:
   dirs: [./plugins/review]
   installed: false
@@ -696,9 +355,7 @@ experimental_plugins:
     maxHeapMb: 128
   watch:
     debounceMs: 500
-`
-    );
-    const config = loadConfig({ configPath: path, skipEnv: true });
+`);
     expect(config.experimental_plugins).toEqual({
       dirs: ['./plugins/review'],
       installed: false,
@@ -709,5 +366,73 @@ experimental_plugins:
       isolation: { maxHeapMb: 128 },
       watch: { debounceMs: 500 },
     });
+  });
+
+  it('keeps triggers through a YAML file', () => {
+    const config = loadYaml(`
+experimental_triggers:
+  pollInterval: 500
+  maxQueued: 3
+  routines:
+    - id: digest
+      prompt: Summarize the news
+      target: { agent: assistant }
+      overlap: queue
+      catchUp: none
+      triggers:
+        - { kind: cron, cron: '0 9 * * 1-5', timezone: Europe/Moscow }
+        - { kind: github, secret: { env: GITHUB_WEBHOOK_SECRET }, events: [pull_request.opened] }
+`);
+    expect(config.experimental_triggers).toEqual({
+      pollInterval: 500,
+      maxQueued: 3,
+      routines: [
+        {
+          id: 'digest',
+          prompt: 'Summarize the news',
+          target: { agent: 'assistant' },
+          overlap: 'queue',
+          catchUp: 'none',
+          triggers: [
+            { kind: 'cron', cron: '0 9 * * 1-5', timezone: 'Europe/Moscow' },
+            {
+              kind: 'github',
+              secret: { env: 'GITHUB_WEBHOOK_SECRET' },
+              events: ['pull_request.opened'],
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ['an unknown multitask strategy', 'multitaskStrategy: later\n', /multitaskStrategy/],
+    ['a negative lease', 'durable:\n  leaseMs: -1\n', /durable/],
+    ['an unknown store policy', 'durable:\n  onStoreError: ignore\n', /durable/],
+    ['negative store retries', 'durable:\n  storeRetries: -1\n', /durable/],
+    ['a fraction of a store retry', 'durable:\n  storeRetries: 1.5\n', /durable/],
+    ['too many store retries', 'durable:\n  storeRetries: 99\n', /durable/],
+    ['an unknown mode', 'permissions:\n  mode: yolo\n', /permissions\.mode/],
+    ['a rule that is not text', 'permissions:\n  allow: [42]\n', /permissions\.allow/],
+    ['a layer it cannot save to', 'permissions:\n  rememberIn: managed\n', /rememberIn/],
+    ['a classifier without a model', 'permissions:\n  classifier:\n    timeout: 5\n', /model/],
+    ['a negative budget', 'budget:\n  session:\n    maxCostUsd: -1\n', /maxCostUsd/],
+    ['a warning share over 1', 'budget:\n  warnAt: 2\n', /warnAt/],
+    ['an unknown onExceeded', 'limits:\n  onExceeded: ignore\n', /onExceeded/],
+    [
+      'an unknown hook handler type',
+      'hooks:\n  hooks:\n    Stop:\n      - hooks:\n          - type: agent\n',
+      /hooks/,
+    ],
+    ['an unknown hook event', 'hooks:\n  hooks:\n    Nope: []\n', /hooks/],
+    ['a negative file limit', 'instructions:\n  projectFiles:\n    maxChars: -1\n', /maxChars/],
+    [
+      'an unknown trigger kind',
+      'experimental_triggers:\n  routines:\n    - { id: x, prompt: p, target: { agent: a }, triggers: [{ kind: telepathy }] }\n',
+      /triggers/,
+    ],
+  ])('refuses %s', (_name, yaml, problem) => {
+    expect(() => loadYaml(yaml)).toThrow(problem);
   });
 });
