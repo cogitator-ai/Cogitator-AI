@@ -15,8 +15,11 @@ export const DEFAULT_SANDBOX_CONFIG: ToolSandboxConfig = {
  */
 const WORKER_STARTUP_TIMEOUT_MS = 10_000;
 
-/** How often a running worker is asked how much memory its typed arrays take. */
+/** How often a running worker is asked how much memory it takes. */
 const MEMORY_POLL_MS = 50;
+
+/** Garbage V8 may not have collected yet, which is not held against a tool. */
+const HEAP_SLACK_BYTES = 64 * 1024 * 1024;
 
 /**
  * Any `import` at all. In a vm context `import()` fails with an error that belongs to the host,
@@ -412,7 +415,7 @@ export class ToolSandbox {
             failure(`Execution timeout: exceeded ${this.config.maxExecutionTime}ms`, startTime)
           );
         }, this.config.maxExecutionTime);
-        memoryPoll = this.watchArrayMemory(worker, () => settle(outOfMemory()));
+        memoryPoll = this.watchMemory(worker, () => settle(outOfMemory()));
       });
 
       worker.on('message', (msg: WorkerMessage) => {
@@ -455,18 +458,21 @@ export class ToolSandbox {
   }
 
   /**
-   * Typed arrays live outside the heap `resourceLimits` bounds. The worker checks them when the
-   * tool is done, this ends one that takes too much while it still runs, where Node can tell.
+   * Ends a tool that takes too much while it still runs, where Node can tell. Typed arrays live
+   * outside the heap `resourceLimits` bounds, and the heap itself is not bounded at all when the
+   * process runs with `--max-old-space-size`: V8 puts that flag above the limits of a worker.
    */
-  private watchArrayMemory(
+  private watchMemory(
     worker: Worker | undefined,
     exceeded: () => void
   ): ReturnType<typeof setInterval> | undefined {
     if (typeof worker?.getHeapStatistics !== 'function') return undefined;
+    const { maxMemory } = this.config;
+    const maxHeap = maxMemory * 1.5 + HEAP_SLACK_BYTES;
     return setInterval(() => {
       worker.getHeapStatistics().then(
-        ({ external_memory: used }) => {
-          if (used > this.config.maxMemory) exceeded();
+        ({ external_memory: arrays, used_heap_size: heap }) => {
+          if (arrays > maxMemory || heap > maxHeap) exceeded();
         },
         () => undefined
       );
