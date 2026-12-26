@@ -1289,15 +1289,48 @@ describe('RedisAdapter memory files', () => {
     ]);
   });
 
+  it('keeps a redaction and a withdrawal that come at once, whichever is first', async () => {
+    const redaction = { content: '[gone]', sha256: 'new', at };
+    const redact = () => adapter.redactFileVersions(['v1'], redaction);
+    const withdraw = () => adapter.withdrawFileVersions(['v1'], at);
+    for (const [first, between] of [
+      [redact, withdraw],
+      [withdraw, redact],
+    ] as const) {
+      let stored = JSON.stringify(version('v1'));
+      let raced = false;
+      mockRedisClient.eval.mockImplementation(async (script, _count, _key, _field, ...values) => {
+        if (script === READ_FIELD) return stored;
+        if (!raced) {
+          raced = true;
+          await between();
+        }
+        const [expected, next] = values.length === 2 ? values : [stored, values[0]];
+        if (expected !== stored) return 0;
+        stored = String(next);
+        return 1;
+      });
+
+      expect((await first()).success).toBe(true);
+      expect(JSON.parse(stored)).toMatchObject({
+        content: '[gone]',
+        sha256: 'new',
+        redacted: {},
+        withdrawn: {},
+      });
+    }
+  });
+
   it('writes a redaction over the content, and nothing for a version that is gone', async () => {
-    mockRedisClient.eval.mockImplementation(async (script: string, _count, key) =>
-      script === READ_FIELD && key === 'cogitator:file:v1' ? JSON.stringify(version('v1')) : null
-    );
+    mockRedisClient.eval.mockImplementation(async (script: string, _count, key) => {
+      if (script !== READ_FIELD) return 1;
+      return key === 'cogitator:file:v1' ? JSON.stringify(version('v1')) : null;
+    });
 
     const redaction = { content: '[gone]', sha256: 'new', at, reason: 'asked' };
     expect((await adapter.redactFileVersions(['v1', 'missing'], redaction)).success).toBe(true);
 
-    const written = scriptCalls("redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])");
+    const written = scriptCalls("redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])");
     expect(written.map((call) => call[1])).toEqual(['cogitator:file:v1']);
     expect(JSON.parse(String(written[0]?.at(-1)))).toEqual(
       JSON.parse(

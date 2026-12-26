@@ -36,10 +36,11 @@ vi.mock('pg', () => {
   }
   class Pool {
     query = query;
-    connect = async () => ({
-      query,
-      release: (destroy?: boolean) => void server.released.push(destroy),
-    });
+    connect = async () => {
+      const answer = server.answer('connect', []);
+      if (answer instanceof Error) throw answer;
+      return { query, release: (destroy?: boolean) => void server.released.push(destroy) };
+    };
     end = async () => {
       const answer = server.answer('end', []);
       if (answer instanceof Error) throw answer;
@@ -322,10 +323,14 @@ describe('PostgresAdapter failures', () => {
   });
 
   it('does not return a connection to the pool with a transaction it could not undo', async () => {
-    server.answer = (sql) => (sql === 'BEGIN' ? [] : new Error('connection lost'));
+    server.answer = (sql) => (/^(connect|BEGIN)$/.test(sql) ? [] : new Error('connection lost'));
 
     expect(await adapter.addEntry(entry)).toEqual({ success: false, error: 'connection lost' });
-    expect(server.released).toEqual([true]);
+    expect(await adapter.putFileVersions([version])).toEqual({
+      success: false,
+      error: 'connection lost',
+    });
+    expect(server.released).toEqual([true, true]);
   });
 
   it('tells a taken place in a file history from other failures, and writes none of them', async () => {

@@ -89,6 +89,7 @@ export const ContextBuilderConfigSchema = z.object({
       maxDepth: z.number().optional(),
       includeInferred: z.boolean().optional(),
       entityTypes: z.array(z.string()).optional(),
+      userId: z.string().optional(),
     })
     .optional(),
   partitions: z
@@ -107,6 +108,7 @@ export const ContextBuilderConfigSchema = z.object({
       z.object({ share: z.number().min(0).max(1).optional(), required: z.boolean().optional() })
     )
     .optional(),
+  timeZone: z.string().optional(),
 });
 
 export const EmbeddingProviderSchema = z.enum(['openai', 'ollama', 'google']);

@@ -1414,7 +1414,8 @@ export class MongoDBAdapter
    * Takes the place of each version (a document whose id is its scope, path and sequence, which
    * a second writer cannot insert again), then adds the versions in one document, so a reader
    * sees all of them or none. When a place is taken already, the places this call took are let
-   * go again and nothing is added.
+   * go again and nothing is added. When the connection fails after the versions were added, they
+   * are taken back before their places are let go, and keep them when they cannot be.
    */
   async putFileVersions(versions: MemoryFileVersion[]): Promise<MemoryResult<MemoryFileVersion[]>> {
     if (!this.db) return this.failure('Not connected');
@@ -1423,6 +1424,7 @@ export class MongoDBAdapter
     if (new Set(places).size !== places.length) return this.failure(MEMORY_FILE_CONFLICT);
     const batchId = `batch_${versions[0]!.id}`;
     let taken = 0;
+    let adding = false;
     try {
       for (const [at, place] of places.entries()) {
         await this.takePlace(place, batchId, versions[at]!.id);
@@ -1433,6 +1435,7 @@ export class MongoDBAdapter
         await this.filePlaces.deleteMany({ _id: { $in: places }, batchId });
         return this.failure(MEMORY_FILE_CONFLICT);
       }
+      adding = true;
       await this.fileBatches.insertOne({
         _id: batchId,
         agentIds: [...new Set(versions.map((version) => version.scope.agentId))],
@@ -1448,9 +1451,18 @@ export class MongoDBAdapter
       }
       return this.success(versions.map((version) => structuredClone(version)));
     } catch (err) {
-      await this.filePlaces
-        .deleteMany({ _id: { $in: places.slice(0, taken) } })
-        .catch(() => undefined);
+      const added = adding && !isDuplicateKey(err);
+      const takenBack =
+        !added ||
+        (await this.fileBatches.deleteOne({ _id: batchId }).then(
+          () => true,
+          () => false
+        ));
+      if (takenBack) {
+        await this.filePlaces
+          .deleteMany({ _id: { $in: places.slice(0, taken) }, batchId })
+          .catch(() => undefined);
+      }
       return isDuplicateKey(err)
         ? this.failure(MEMORY_FILE_CONFLICT)
         : this.failure((err as Error).message);

@@ -133,6 +133,36 @@ describe('GraphContextBuilder', () => {
     expect(two.edges.every((e) => e.targetNodeId === chain[1]!.id)).toBe(true);
   });
 
+  it('finds names in any script', async () => {
+    await node('Алиса');
+    await node('José');
+    const found = async (input: string) =>
+      names((await new GraphContextBuilder(graph).buildContext(agentId, input)).nodes);
+
+    expect(await found('Что любит Алиса?')).toEqual(['Алиса']);
+    expect(await found('Where is José?')).toEqual(['José']);
+  });
+
+  it('finds the nodes of a user behind those of many others', async () => {
+    for (let i = 0; i < 20; i++) {
+      await node(`Anna ${i}`, { embedding: [1, 0], metadata: { userId: `u${i}` } });
+    }
+    await node('Anna mine', { embedding: [2, 1], metadata: { userId: 'me' } });
+    const embeddingService: EmbeddingService = {
+      model: 'fake',
+      dimensions: 2,
+      embed: async () => [1, 0],
+      embedBatch: async (texts) => texts.map(() => [1, 0]),
+    };
+    const found = async (builder: GraphContextBuilder, input: string) =>
+      names((await builder.buildContext(agentId, input, { userId: 'me' })).nodes);
+
+    expect(await found(new GraphContextBuilder(graph), 'anna?')).toEqual(['Anna mine']);
+    expect(await found(new GraphContextBuilder(graph, embeddingService), 'who?')).toEqual([
+      'Anna mine',
+    ]);
+  });
+
   it("finds nodes by meaning, but never another user's", async () => {
     await node('Hamster', { embedding: [1, 0], type: 'object' });
     await node('Dog', { embedding: [1, 0], type: 'object', metadata: { userId: 'u2' } });

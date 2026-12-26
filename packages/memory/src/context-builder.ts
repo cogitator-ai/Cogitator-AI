@@ -1229,7 +1229,8 @@ export class ContextBuilder {
    * The longest run of newest entries that fits the budget. A tool result too large for the room
    * left stays as a short note in its place and the run goes on past it, so one big output does
    * not cut the history off. Any other entry that does not fit ends the run instead of being
-   * skipped, so the model never sees a reply without the message it answers.
+   * skipped, so the model never sees a reply without the message it answers. Tool results whose
+   * call did not fit go with it, since providers refuse them alone.
    */
   private selectRecentEntries(entries: MemoryEntry[], availableTokens: number): MemoryEntry[] {
     const kept: MemoryEntry[] = [];
@@ -1249,7 +1250,8 @@ export class ContextBuilder {
       kept.unshift(note);
       usedTokens += noteTokens;
     }
-    return kept;
+    const first = kept.findIndex((entry) => entry.message.role !== 'tool');
+    return first === -1 ? [] : kept.slice(first);
   }
 
   /**

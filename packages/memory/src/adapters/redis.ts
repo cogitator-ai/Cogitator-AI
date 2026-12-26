@@ -664,15 +664,6 @@ end
 return 1
 `;
 
-/** Sets field ARGV[1] of the record KEYS[1] to ARGV[2] when the record exists */
-const SET_IF_PRESENT = `
-if redis.call('EXISTS', KEYS[1]) == 1 then
-  redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-  return 1
-end
-return 0
-`;
-
 /** Deletes a file version: KEYS its record, its place, its agent's index, ARGV its id */
 const DROP_FILE = `
 redis.call('DEL', KEYS[1])
@@ -1573,6 +1564,25 @@ export class RedisAdapter
     throw new Error(`Record ${recordKey} changed on every one of ${MAX_WRITE_ATTEMPTS} attempts`);
   }
 
+  /**
+   * Swaps the data of a record for the changed one only while it is unchanged, read again when
+   * another write came between, so neither undoes the other. A record that is gone stays gone.
+   */
+  private async changeRecord(
+    client: RedisClient,
+    recordKey: string,
+    change: (data: string) => object
+  ): Promise<void> {
+    for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+      const data = await client.eval(READ_FIELD, 1, recordKey, RECORD_DATA);
+      if (typeof data !== 'string') return;
+      const changed = JSON.stringify(change(data));
+      const swapped = await client.eval(SWAP_FIELD, 1, recordKey, RECORD_DATA, data, changed);
+      if (Number(swapped) === 1) return;
+    }
+    throw new Error(`Record ${recordKey} changed on every one of ${MAX_WRITE_ATTEMPTS} attempts`);
+  }
+
   /** Deletes a record and takes it out of its indexes, retrying when another writer moved it */
   private async dropRecord(client: RedisClient, recordKey: string, id: string): Promise<void> {
     for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
@@ -1734,9 +1744,7 @@ export class RedisAdapter
     return this.run(async (client) => {
       for (const id of new Set(ids)) {
         const key = this.key('file', id);
-        const data = await client.eval(READ_FIELD, 1, key, RECORD_DATA);
-        if (typeof data !== 'string') continue;
-        const redacted = JSON.stringify({
+        await this.changeRecord(client, key, (data) => ({
           ...parseFileVersion(data),
           content: redaction.content,
           sha256: redaction.sha256,
@@ -1744,8 +1752,7 @@ export class RedisAdapter
             at: redaction.at,
             ...(redaction.reason !== undefined && { reason: redaction.reason }),
           },
-        });
-        await client.eval(SET_IF_PRESENT, 1, key, RECORD_DATA, redacted);
+        }));
       }
       return this.success(undefined);
     });
@@ -1755,10 +1762,10 @@ export class RedisAdapter
     return this.run(async (client) => {
       for (const id of new Set(ids)) {
         const key = this.key('file', id);
-        const data = await client.eval(READ_FIELD, 1, key, RECORD_DATA);
-        if (typeof data !== 'string') continue;
-        const withdrawn = JSON.stringify({ ...parseFileVersion(data), withdrawn: { at } });
-        await client.eval(SET_IF_PRESENT, 1, key, RECORD_DATA, withdrawn);
+        await this.changeRecord(client, key, (data) => ({
+          ...parseFileVersion(data),
+          withdrawn: { at },
+        }));
       }
       return this.success(undefined);
     });
@@ -1806,24 +1813,10 @@ export class RedisAdapter
     return this.run(async (client) => {
       for (const itemId of new Set(itemIds)) {
         const key = this.key('item', itemId);
-        for (let attempt = 0; ; attempt++) {
-          const data = await client.eval(READ_FIELD, 1, key, RECORD_DATA);
-          if (typeof data !== 'string') break;
+        await this.changeRecord(client, key, (data) => {
           const item = parseItem(data);
-          const counted = JSON.stringify({
-            ...item,
-            timesRetrieved: (item.timesRetrieved ?? 0) + 1,
-            lastRetrievedAt: at,
-          });
-          if (Number(await client.eval(SWAP_FIELD, 1, key, RECORD_DATA, data, counted)) === 1) {
-            break;
-          }
-          if (attempt + 1 >= MAX_WRITE_ATTEMPTS) {
-            throw new Error(
-              `Item ${itemId} changed on every one of ${MAX_WRITE_ATTEMPTS} attempts`
-            );
-          }
-        }
+          return { ...item, timesRetrieved: (item.timesRetrieved ?? 0) + 1, lastRetrievedAt: at };
+        });
       }
       return this.success(undefined);
     });

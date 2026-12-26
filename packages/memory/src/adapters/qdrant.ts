@@ -211,16 +211,13 @@ export class QdrantAdapter implements EmbeddingAdapter {
 
     const id = `emb_src_${createHash('sha1').update(embedding.sourceId).digest('hex').slice(0, 24)}`;
     const full: Embedding = { ...embedding, id, createdAt: new Date() };
+    const pointId = qdrantPointId(id);
     try {
-      await this.client.delete(this.collection, {
-        wait: true,
-        filter: { must: [{ key: 'sourceId', match: { value: embedding.sourceId } }] },
-      });
       await this.client.upsert(this.collection, {
         wait: true,
         points: [
           {
-            id: qdrantPointId(id),
+            id: pointId,
             vector: full.vector,
             payload: {
               embeddingId: id,
@@ -232,6 +229,13 @@ export class QdrantAdapter implements EmbeddingAdapter {
             },
           },
         ],
+      });
+      await this.client.delete(this.collection, {
+        wait: true,
+        filter: {
+          must: [{ key: 'sourceId', match: { value: embedding.sourceId } }],
+          must_not: [{ has_id: [pointId] }],
+        },
       });
       return this.success(full);
     } catch (err) {

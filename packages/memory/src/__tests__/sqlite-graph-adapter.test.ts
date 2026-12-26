@@ -339,6 +339,50 @@ describe('SQLiteGraphAdapter', () => {
       expect(new Set(found.visitedEdges.map(({ id }) => id)).size).toBe(found.visitedEdges.length);
     });
 
+    it('reaches every node within the depth, also those a longer path came to first', async () => {
+      const [a, b, c, d] = [await node('A'), await node('B'), await node('C'), await node('D')];
+      await edge(a, b);
+      await edge(b, c);
+      await edge(a, c);
+      await edge(c, d);
+
+      const found = ok(
+        await adapter.traverse({
+          agentId: 'agent1',
+          startNodeId: a.id,
+          maxDepth: 2,
+          direction: 'outgoing',
+        })
+      );
+
+      expect(names(found.visitedNodes)).toEqual(['A', 'B', 'C', 'D']);
+      expect(found.paths.map((path) => names(path.nodes).join(''))).toEqual(['AB', 'ACD']);
+    });
+
+    it('gives as many paths as the limit says, still as deep as asked', async () => {
+      const a = await node('A');
+      for (const name of ['B', 'C', 'D']) {
+        const near = await node(name);
+        await edge(a, near);
+        await edge(near, await node(`${name}2`));
+      }
+
+      const found = ok(
+        await adapter.traverse({
+          agentId: 'agent1',
+          startNodeId: a.id,
+          maxDepth: 2,
+          direction: 'outgoing',
+          limit: 2,
+        })
+      );
+
+      expect(found.paths.map((path) => names(path.nodes))).toEqual([
+        ['A', 'B', 'B2'],
+        ['A', 'C', 'C2'],
+      ]);
+    });
+
     it('fails for a start that does not exist', async () => {
       expect(
         await adapter.traverse({
@@ -420,10 +464,37 @@ describe('SQLiteGraphAdapter', () => {
       ['to Bob', alice.id, bob.id],
       ['from Carol', carol.id, alice.id],
     ]);
-    expect(await adapter.mergeNodes('node_missing', [])).toEqual({
+  });
+
+  it('deletes nothing when it merges into a missing node or a node into itself', async () => {
+    const alice = await node('Alice');
+    const bob = await node('Bob');
+    await edge(alice, bob);
+
+    expect(await adapter.mergeNodes('node_missing', [alice.id])).toEqual({
       success: false,
       error: 'Target node not found: node_missing',
     });
+    expect(ok(await adapter.mergeNodes(alice.id, [alice.id]))).toMatchObject({
+      name: 'Alice',
+      aliases: [],
+    });
+    expect(names(ok(await adapter.queryNodes({ agentId: 'agent1' }))).sort()).toEqual([
+      'Alice',
+      'Bob',
+    ]);
+    expect(ok(await adapter.queryEdges({ agentId: 'agent1' }))).toHaveLength(1);
+  });
+
+  it('finds names by a part of them in any case and any script', async () => {
+    await node('Алиса Иванова');
+    await node('ÉLODIE');
+    const find = async (namePattern: string) =>
+      names(ok(await adapter.queryNodes({ agentId: 'agent1', namePattern })));
+
+    expect(await find('алиса')).toEqual(['Алиса Иванова']);
+    expect(await find('élo')).toEqual(['ÉLODIE']);
+    expect(await find('%')).toEqual([]);
   });
 
   it('counts and clears the graph of one agent only', async () => {

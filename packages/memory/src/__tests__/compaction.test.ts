@@ -56,6 +56,53 @@ describe('CompactionService', () => {
 
   const summary: CompactionConfig = { strategy: 'summary', threshold: 10, keepRecent: 4 };
 
+  describe('with a tool result where the kept tail starts', () => {
+    async function addToolTurns(turns: number) {
+      for (let i = 1; i <= turns; i++) {
+        await add({ role: 'user', content: `Question ${i}` });
+        await add(
+          { role: 'assistant', content: '' },
+          { toolCalls: [{ id: `c${i}`, name: 'search', arguments: {} }] }
+        );
+        await add({ role: 'tool', content: `Result ${i}`, toolCallId: `c${i}`, name: 'search' });
+        await add({ role: 'assistant', content: `Answer ${i}` });
+      }
+    }
+
+    it.each<[CompactionConfig['strategy'], string[]]>([
+      ['summary', ['system']],
+      ['sliding-window', []],
+      ['hybrid', ['system']],
+    ])('%s keeps the call it answers', async (strategy, head) => {
+      await addToolTurns(3);
+      const result = await service.compact(threadId, { ...summary, strategy, keepRecent: 2 });
+
+      const kept = await entriesOf();
+      expect(kept.map((entry) => entry.message.role)).toEqual([
+        ...head,
+        'assistant',
+        'tool',
+        'assistant',
+      ]);
+      expect(result.compactedMessages).toBe(kept.length);
+    });
+
+    it('leaves a thread alone when nothing comes before the call', async () => {
+      await add(
+        { role: 'assistant', content: '' },
+        { toolCalls: [{ id: 'c1', name: 'search', arguments: {} }] }
+      );
+      await add({ role: 'tool', content: 'Result', toolCallId: 'c1', name: 'search' });
+      await add({ role: 'assistant', content: 'Answer' });
+
+      const result = await service.compact(threadId, { ...summary, keepRecent: 2 });
+
+      expect(summarize).not.toHaveBeenCalled();
+      expect(await entriesOf()).toHaveLength(3);
+      expect(result).toMatchObject({ originalMessages: 3, compactedMessages: 3 });
+    });
+  });
+
   it.each<[CompactionConfig['strategy'], number, (string | undefined)[], number]>([
     ['summary', 10, ['[Conversation summary]\nSummary of 6 messages'], 5],
     ['summary', 4, [], 4],

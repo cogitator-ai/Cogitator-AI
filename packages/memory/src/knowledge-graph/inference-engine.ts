@@ -62,6 +62,7 @@ const DEFAULT_RULES: Omit<InferenceRule, 'id'>[] = [
         1: ['location'],
         2: ['location'],
       },
+      allowReverseTraversal: false,
     },
     conclusion: {
       edgeType: 'located_in',
@@ -78,6 +79,7 @@ const DEFAULT_RULES: Omit<InferenceRule, 'id'>[] = [
       edgeTypes: ['part_of', 'part_of'],
       minPathLength: 2,
       maxPathLength: 3,
+      allowReverseTraversal: false,
     },
     conclusion: {
       edgeType: 'part_of',
@@ -273,10 +275,6 @@ export class GraphInferenceEngine implements InferenceEngine {
     currentDepth = 1,
     allowReverse = true
   ): Promise<GraphEdge[][]> {
-    if (remainingTypes.length === 0) return [[]];
-    if (currentDepth >= maxDepth) return [];
-
-    const nextType = remainingTypes[0];
     const currentNodeId = currentEdge.targetNodeId;
 
     if (nodeTypeConstraints?.[currentDepth]) {
@@ -288,6 +286,10 @@ export class GraphInferenceEngine implements InferenceEngine {
         }
       }
     }
+
+    if (remainingTypes.length === 0) return [[]];
+    if (currentDepth >= maxDepth) return [];
+    const nextType = remainingTypes[0];
 
     const forwardResult = await this.graphAdapter.queryEdges({
       agentId,

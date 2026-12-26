@@ -75,7 +75,7 @@ describe('memory config schemas', () => {
   });
 
   it('keep the budgets and the graph options of a context builder', () => {
-    const config: ContextBuilderConfig = {
+    const config: Required<ContextBuilderConfig> = {
       maxTokens: 8192,
       reserveTokens: 512,
       strategy: 'hybrid',
@@ -83,8 +83,9 @@ describe('memory config schemas', () => {
       includeFacts: false,
       includeSemanticContext: true,
       includeGraphContext: true,
-      graphContextOptions: { maxNodes: 5, maxDepth: 2 },
+      graphContextOptions: { maxNodes: 5, maxDepth: 2, userId: 'u1' },
       partitions: { facts: { share: 0.2 }, recall: { share: 1, required: true } },
+      timeZone: 'Asia/Tokyo',
     };
 
     expect(ContextBuilderConfigSchema.parse(config)).toEqual(config);

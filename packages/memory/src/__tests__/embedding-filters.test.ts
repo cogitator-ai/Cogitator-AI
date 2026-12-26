@@ -59,6 +59,24 @@ describe('InMemoryEmbeddingAdapter', () => {
     ).toEqual(['c1']);
   });
 
+  it('finds the words of a user below many better matches of others', async () => {
+    const store = new InMemoryEmbeddingAdapter();
+    const add = (sourceId: string, content: string, userId: string) =>
+      store.addEmbedding({
+        sourceId,
+        sourceType: 'fact',
+        vector: [1],
+        content,
+        metadata: { userId },
+      });
+    for (let i = 0; i < 30; i++) await add(`other${i}`, 'parcel', 'bob');
+    await add('mine', 'the parcel went to Porto by train', 'ana');
+
+    expect(
+      sources(await store.keywordSearch({ query: 'parcel', limit: 5, filter: { userId: 'ana' } }))
+    ).toEqual(['mine']);
+  });
+
   it('scores by the angle between vectors, whatever their length', async () => {
     const store = new InMemoryEmbeddingAdapter();
     const vectors = { long: [30, 40], zero: [0, 0], otherSize: [3, 4, 0] };

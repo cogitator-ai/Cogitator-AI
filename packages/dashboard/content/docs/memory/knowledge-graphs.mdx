@@ -241,7 +241,7 @@ const stats = unwrap(await graph.getGraphStats('agent-1'));
 
 ### Graph Traversal
 
-Traverse the graph from a starting node, following edges up to a specified depth:
+Traverse the graph from a starting node, following edges up to a specified depth. The walk goes level by level, so every node within `maxDepth` is reached over the fewest edges, and `limit` caps the number of paths:
 
 ```typescript
 const traversal = unwrap(

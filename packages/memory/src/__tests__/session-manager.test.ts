@@ -145,4 +145,40 @@ describe('SessionManager', () => {
 
     await expect(act(id)).rejects.toThrow('store is down');
   });
+
+  it('loses no change of a session when several come at once', async () => {
+    const { id } = await manager.getOrCreate(params);
+    await Promise.all([
+      ...Array.from({ length: 10 }, () => manager.incrementMessageCount(id)),
+      manager.update(id, { metadata: { theme: 'dark' } }),
+      manager.archive(id),
+      manager.incrementMessageCount(id),
+    ]);
+
+    expect(await manager.get(id)).toMatchObject({
+      messageCount: 11,
+      status: 'archived',
+      metadata: { theme: 'dark' },
+    });
+  });
+
+  it('goes on after a change that failed', async () => {
+    const { id } = await manager.getOrCreate(params);
+    vi.spyOn(adapter, 'updateThread').mockResolvedValueOnce({ success: false, error: 'disk full' });
+    const failed = manager.archive(id);
+    const counted = manager.incrementMessageCount(id);
+
+    await expect(failed).rejects.toThrow('disk full');
+    await counted;
+    expect(await manager.get(id)).toMatchObject({ messageCount: 1, status: 'active' });
+  });
+
+  it('does not write a new session over one it could not read', async () => {
+    const { id } = await manager.getOrCreate(params);
+    await manager.incrementMessageCount(id);
+    vi.spyOn(adapter, 'getThread').mockResolvedValueOnce({ success: false, error: 'timeout' });
+
+    await expect(manager.getOrCreate(params)).rejects.toThrow('timeout');
+    expect((await manager.get(id))?.messageCount).toBe(1);
+  });
 });

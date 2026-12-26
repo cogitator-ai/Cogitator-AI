@@ -586,8 +586,26 @@ type StrategyFn = (
   config: CompactionConfig
 ) => Promise<CompactionResult>;
 
+/**
+ * Where the newest `keepRecent` entries start, moved back to the call a kept tool result answers,
+ * which providers refuse without it
+ */
+function recentStart(entries: readonly MemoryEntry[], keepRecent: number): number {
+  let start = Math.max(0, entries.length - keepRecent);
+  while (start > 0 && entries[start]?.message.role === 'tool') start--;
+  return start;
+}
+
+const unchangedBy: StrategyFn = async (_service, sessionId, entries) => ({
+  sessionId,
+  originalMessages: entries.length,
+  compactedMessages: entries.length,
+  summaryTokens: 0,
+});
+
 const summaryStrategy: StrategyFn = async (service, sessionId, entries, config) => {
-  const splitAt = entries.length - config.keepRecent;
+  const splitAt = recentStart(entries, config.keepRecent);
+  if (splitAt === 0) return unchangedBy(service, sessionId, entries, config);
   const oldEntries = entries.slice(0, splitAt);
   const recentEntries = entries.slice(splitAt);
   const oldMessages = oldEntries.map((e) => e.message);
@@ -601,35 +619,30 @@ const summaryStrategy: StrategyFn = async (service, sessionId, entries, config) 
   return {
     sessionId,
     originalMessages: entries.length,
-    compactedMessages: config.keepRecent + 1,
+    compactedMessages: recentEntries.length + 1,
     summaryTokens,
   };
 };
 
 const slidingWindowStrategy: StrategyFn = async (service, sessionId, entries, config) => {
-  const splitAt = entries.length - config.keepRecent;
-  const oldEntries = entries.slice(0, splitAt);
+  const splitAt = recentStart(entries, config.keepRecent);
+  if (splitAt === 0) return unchangedBy(service, sessionId, entries, config);
+  const recentEntries = entries.slice(splitAt);
 
-  await service.dropEntries(sessionId, oldEntries, entries.slice(splitAt));
+  await service.dropEntries(sessionId, entries.slice(0, splitAt), recentEntries);
 
   return {
     sessionId,
     originalMessages: entries.length,
-    compactedMessages: config.keepRecent,
+    compactedMessages: recentEntries.length,
     summaryTokens: 0,
   };
 };
 
-const hybridStrategy: StrategyFn = async (service, sessionId, entries, config) => {
-  const splitAt = entries.length - config.keepRecent;
-  const oldEntries = entries.slice(0, splitAt);
-
-  if (oldEntries.length <= 5) {
-    return slidingWindowStrategy(service, sessionId, entries, config);
-  }
-
-  return summaryStrategy(service, sessionId, entries, config);
-};
+const hybridStrategy: StrategyFn = async (service, sessionId, entries, config) =>
+  recentStart(entries, config.keepRecent) <= 5
+    ? slidingWindowStrategy(service, sessionId, entries, config)
+    : summaryStrategy(service, sessionId, entries, config);
 
 /**
  * Where the kept tail of `conversation` starts: the newest `keepRecentTokens` tokens of whole
@@ -651,9 +664,7 @@ function tailStart(conversation: readonly MemoryEntry[], config: CompactionConfi
     }
     return start;
   }
-  let start = Math.max(0, conversation.length - config.keepRecent);
-  while (start > 0 && conversation[start]?.message.role === 'tool') start--;
-  return start;
+  return recentStart(conversation, config.keepRecent);
 }
 
 const DEFAULT_CHAPTER_TOKENS = 4000;

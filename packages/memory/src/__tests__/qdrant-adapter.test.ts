@@ -191,11 +191,24 @@ describe('QdrantAdapter', () => {
       expect(unrelated?.id).not.toBe(first?.id);
       expect(mockClient.delete.mock.calls[0]).toEqual([
         'docs',
-        { wait: true, filter: { must: [{ key: 'sourceId', match: { value: 'entry_1' } }] } },
+        {
+          wait: true,
+          filter: {
+            must: [{ key: 'sourceId', match: { value: 'entry_1' } }],
+            must_not: [{ has_id: [first?.id] }],
+          },
+        },
       ]);
-      expect(mockClient.delete.mock.invocationCallOrder[0]).toBeLessThan(
-        mockClient.upsert.mock.invocationCallOrder[0]!
-      );
+    });
+
+    it('deletes nothing of a source whose new point could not be written', async () => {
+      mockClient.upsert.mockRejectedValueOnce(new Error('disk full'));
+
+      expect(await adapter.replaceBySource(embedding())).toEqual({
+        success: false,
+        error: 'disk full',
+      });
+      expect(mockClient.delete).not.toHaveBeenCalled();
     });
 
     it('reads the points of sources with their vectors, page by page', async () => {

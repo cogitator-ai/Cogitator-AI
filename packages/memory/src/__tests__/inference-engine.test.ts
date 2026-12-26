@@ -131,6 +131,28 @@ describe('GraphInferenceEngine', () => {
     expect(await engine.infer('agent2')).toEqual([]);
   });
 
+  it('puts a place or a part inside what holds the one around it, not inside its neighbor', async () => {
+    const city = (name: string): [string, EntityType] => [name, 'location'];
+    await edge(city('Paris'), 'located_in', city('France'));
+    await edge(city('Lyon'), 'located_in', city('France'));
+    await edge(city('France'), 'located_in', city('Europe'));
+    await edge(['Wheel', 'object'], 'part_of', ['Car', 'object']);
+    await edge(['Door', 'object'], 'part_of', ['Car', 'object']);
+    await edge(['Hub', 'object'], 'part_of', ['Wheel', 'object']);
+
+    expect(said(await engine.infer(agentId)).sort()).toEqual([
+      'Hub part_of Car',
+      'Lyon located_in Europe',
+      'Paris located_in Europe',
+    ]);
+  });
+
+  it('takes only people for colleagues, at both ends', async () => {
+    await edge(['Alice', 'person'], 'works_at', ['Acme', 'organization']);
+    await edge(['Robot', 'object'], 'works_at', ['Acme', 'organization']);
+    expect(await engine.infer(agentId)).toEqual([]);
+  });
+
   it('adds nothing the graph says already or that leads back to where it started', async () => {
     await edge(['Rain', 'event'], 'causes', ['Flood', 'event']);
     await edge(['Flood', 'event'], 'causes', ['Rain', 'event']);
