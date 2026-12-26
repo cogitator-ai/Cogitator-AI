@@ -165,9 +165,12 @@ describe('WebChatChannel', () => {
     expect((await connect('/chat')).hello.type).toBe('connected');
   });
 
-  it('refuses to start on a port that is taken', async () => {
+  it.each<[string, Partial<WebChatConfig>]>([
+    ['alone', {}],
+    ['with routes', { routes: { '/hook': (_req, res) => void res.end() } }],
+  ])('refuses to start %s on a port that is taken', async (_name, config) => {
     const { port } = await serve();
-    await expect(new WebChatChannel({ port }).start()).rejects.toThrow('EADDRINUSE');
+    await expect(new WebChatChannel({ port, ...config }).start()).rejects.toThrow('EADDRINUSE');
   });
 
   it.each<[string, Partial<WebChatConfig>]>([

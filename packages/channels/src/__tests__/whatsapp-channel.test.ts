@@ -121,6 +121,40 @@ describe('WhatsAppChannel', () => {
       await channel.stop();
     });
 
+    it('tries again when it cannot connect, waiting longer', async () => {
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const channel = await connected();
+      vi.mocked(baileys.useMultiFileAuthState).mockRejectedValueOnce(new Error('EMFILE'));
+      connection(0, closed(500));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(log).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(state.sockets).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.sockets).toHaveLength(2);
+      await channel.stop();
+      log.mockRestore();
+    });
+
+    it('opens no connection when it is stopped while it reads its login', async () => {
+      const channel = await connected();
+      let read = () => {};
+      vi.mocked(baileys.useMultiFileAuthState).mockReturnValueOnce(
+        new Promise((resolve) => {
+          read = () => resolve({ state: {}, saveCreds: vi.fn() } as never);
+        })
+      );
+      connection(0, closed(500));
+      await vi.advanceTimersByTimeAsync(1000);
+      await channel.stop();
+      await channel.start();
+      expect(state.sockets).toHaveLength(2);
+      read();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(state.sockets).toHaveLength(2);
+      await channel.stop();
+    });
+
     it('waits at most a minute', async () => {
       const channel = await connected();
       for (let index = 0; index < 12; index++) {

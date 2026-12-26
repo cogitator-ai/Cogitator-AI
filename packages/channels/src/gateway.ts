@@ -1550,8 +1550,9 @@ export class Gateway {
   }
 
   /**
-   * Streams one run into its buffer. A run the user stopped keeps what it wrote so far as its
-   * reply instead of failing.
+   * Streams one run into its buffer. A run the user or {@link stop} stopped keeps what it wrote so
+   * far as its reply instead of failing. One that {@link stop} aborted before it wrote anything
+   * leaves its message unanswered.
    */
   private async streamRun(
     agent: Agent,
@@ -1564,9 +1565,11 @@ export class Gateway {
     stop: AbortController | undefined,
     replyTo: string | undefined
   ): Promise<void> {
-    const stoppedByUser = () => stop?.signal.aborted === true;
+    const stopped = () => stop?.signal.aborted === true;
     const keepWhatWasWritten = async () => {
       await stream.finish();
+      const unanswered = stream.getMessageIds().length === 0;
+      if (unanswered && stop?.signal.reason === GATEWAY_STOPPED) return;
       this.answeredKeys.add(answerKey(msg));
       await this.hooks?.emit('stream:finished', {
         msg,
@@ -1589,7 +1592,7 @@ export class Gateway {
         },
       });
     } catch (error) {
-      if (stoppedByUser()) {
+      if (stopped()) {
         await keepWhatWasWritten();
         return;
       }
@@ -1600,7 +1603,7 @@ export class Gateway {
       throw error;
     }
 
-    if (stoppedByUser()) {
+    if (stopped()) {
       await keepWhatWasWritten();
       return;
     }

@@ -5,6 +5,7 @@ import type { ChannelMessage } from '@cogitator-ai/types';
 import { ThreadsAccount } from '../channels/threads/account';
 import { ThreadsChannel, verifyThreadsSignature } from '../channels/threads/channel';
 import { ThreadsFeed } from '../channels/threads/feed';
+import { statusOfRawRequest } from './raw-request';
 
 const SECRET = 'app-secret';
 const later = () => new Date(Date.now() + 60_000).toISOString();
@@ -259,6 +260,13 @@ describe('ThreadsChannel webhooks', () => {
     expect(posted.status).toBe(200);
     await settle();
     expect(received.map((m) => m.text)).toEqual(['over HTTP']);
+    expect((await fetch(`http://127.0.0.1:${port}/elsewhere`)).status).toBe(404);
+  });
+
+  it('answers a request line that is no address, and goes on', async () => {
+    const port = await freePort();
+    await started(graph(), { port });
+    expect(await statusOfRawRequest(port, 'POST //% HTTP/1.1')).toContain('400');
     expect((await fetch(`http://127.0.0.1:${port}/elsewhere`)).status).toBe(404);
   });
 
