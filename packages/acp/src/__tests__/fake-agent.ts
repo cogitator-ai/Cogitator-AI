@@ -2,17 +2,23 @@ import {
   agent as createAgentApp,
   type AgentApp,
   type AgentContext,
+  type ContentBlock,
+  type PromptResponse,
+  type SessionConfigOption,
 } from '@agentclientprotocol/sdk';
 
 /** What the fake agent did and was told, for assertions */
 export interface FakeAgentLog {
   sessions: string[];
-  prompts: Array<{ sessionId: string; text: string }>;
+  prompts: Array<{ sessionId: string; text: string; blocks: ContentBlock[] }>;
   permissions: Array<{ toolCallId: string; outcome: string }>;
   cancels: string[];
   modes: string[];
   errors: string[];
   closed: string[];
+  /** The sessions it was asked to take up again, as `load <id>` or `resume <id>` */
+  taken: string[];
+  configured: string[];
 }
 
 /**
@@ -28,6 +34,13 @@ export function fakeAcpAgent(
     initializes?: () => Promise<void> | undefined;
     /** What each `authenticate` waits for before it is answered */
     authenticates?: () => Promise<void> | undefined;
+    /** How it takes up a session again, `load` by default */
+    takesUp?: 'load' | 'resume' | 'never';
+    /** What taking up a session waits for, or fails with */
+    takeUp?: (client: AgentContext, sessionId: string) => Promise<void>;
+    configOptions?: SessionConfigOption[];
+    /** Answers every prompt instead of the script */
+    prompt?: (client: AgentContext, sessionId: string) => Promise<PromptResponse>;
   } = {}
 ): {
   app: AgentApp;
@@ -41,7 +54,10 @@ export function fakeAcpAgent(
     modes: [],
     errors: [],
     closed: [],
+    taken: [],
+    configured: [],
   };
+  const takesUp = options.takesUp ?? 'load';
   const cancelled = new Map<string, () => void>();
   let next = 0;
   const update = (
@@ -55,9 +71,9 @@ export function fakeAcpAgent(
       return {
         protocolVersion: 1,
         agentCapabilities: {
-          loadSession: true,
+          loadSession: takesUp === 'load',
           promptCapabilities: { image: true },
-          sessionCapabilities: { close: {} },
+          sessionCapabilities: { close: {}, ...(takesUp === 'resume' && { resume: {} }) },
         },
         authMethods: [{ id: 'fake', name: 'Fake login' }],
         agentInfo: { name: 'fake-agent', version: '1.0.0' },
@@ -82,9 +98,23 @@ export function fakeAcpAgent(
             { id: 'plan', name: 'Plan' },
           ],
         },
+        ...(options.configOptions && { configOptions: options.configOptions }),
       };
     })
-    .onRequest('session/load', () => ({}))
+    .onRequest('session/load', async ({ params, client }) => {
+      log.taken.push(`load ${params.sessionId}`);
+      await options.takeUp?.(client, params.sessionId);
+      return {};
+    })
+    .onRequest('session/resume', async ({ params, client }) => {
+      log.taken.push(`resume ${params.sessionId}`);
+      await options.takeUp?.(client, params.sessionId);
+      return {};
+    })
+    .onRequest('session/set_config_option', ({ params }) => {
+      log.configured.push(`${params.configId}=${String(params.value)}`);
+      return { configOptions: options.configOptions ?? [] };
+    })
     .onRequest('session/close', ({ params }) => {
       log.closed.push(params.sessionId);
       return {};
@@ -100,7 +130,8 @@ export function fakeAcpAgent(
     .onRequest('session/prompt', async ({ params, client }) => {
       const sessionId = params.sessionId;
       const text = params.prompt.map((block) => (block.type === 'text' ? block.text : '')).join('');
-      log.prompts.push({ sessionId, text });
+      log.prompts.push({ sessionId, text, blocks: params.prompt });
+      if (options.prompt) return options.prompt(client, sessionId);
       const steps = text.split(';').map((step) => step.trim());
       const send = (value: Record<string, unknown>) => update(client, sessionId, value as never);
       for (const step of steps) {

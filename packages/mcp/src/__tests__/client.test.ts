@@ -1,295 +1,163 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { MCPClient, connectMCPServer } from '../client/mcp-client';
+import type { IncomingMessage } from 'node:http';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { McpServer } from '@modelcontextprotocol/server';
+import { tool } from '@cogitator-ai/core';
+import type { ToolContext } from '@cogitator-ai/types';
+import { MCPClient, MCPToolInterruptedError, connectMCPServer } from '../client/mcp-client';
+import { MCPServer } from '../server/mcp-server';
+import type { MCPClientConfig } from '../types';
+import { listen, serveModern } from './support/http';
 
-vi.mock('@modelcontextprotocol/client', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@modelcontextprotocol/client')>();
-  class Client {
-    onclose?: () => void;
-    setRequestHandler = vi.fn();
-    setNotificationHandler = vi.fn();
-    getNegotiatedProtocolVersion = vi.fn().mockReturnValue('2025-11-25');
-    getDiscoverResult = vi.fn().mockReturnValue(undefined);
-    getInstructions = vi.fn().mockReturnValue(undefined);
-    connect = vi.fn().mockResolvedValue(undefined);
-    close = vi.fn().mockResolvedValue(undefined);
-    getServerCapabilities = vi.fn().mockReturnValue({
-      tools: true,
-      resources: true,
-      prompts: true,
-    });
-    getServerVersion = vi.fn().mockReturnValue({ name: 'mock-server', version: '1.0.0' });
-    listTools = vi.fn().mockResolvedValue({
-      tools: [
-        {
-          name: 'test_tool',
-          description: 'A test tool',
-          inputSchema: {
-            type: 'object',
-            properties: { input: { type: 'string' } },
-            required: ['input'],
-          },
-        },
-      ],
-    });
-    callTool = vi.fn().mockResolvedValue({
-      content: [{ type: 'text', text: '{"result": "success"}' }],
-    });
-    listResources = vi.fn().mockResolvedValue({
-      resources: [
-        {
-          uri: 'file://test.txt',
-          name: 'test.txt',
-          description: 'Test file',
-          mimeType: 'text/plain',
-        },
-      ],
-    });
-    readResource = vi.fn().mockResolvedValue({
-      contents: [{ uri: 'file://test.txt', text: 'Hello World' }],
-    });
-    listPrompts = vi.fn().mockResolvedValue({
-      prompts: [
-        {
-          name: 'test_prompt',
-          description: 'A test prompt',
-          arguments: [{ name: 'arg1', description: 'First argument', required: true }],
-        },
-      ],
-    });
-    getPrompt = vi.fn().mockResolvedValue({
-      messages: [{ role: 'user', content: { type: 'text', text: 'Hello' } }],
-    });
-  }
-  return { ...actual, Client };
+const cleanups: Array<() => Promise<unknown>> = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-vi.mock('../client/transports', () => ({
-  createStdioTransport: vi.fn().mockReturnValue({}),
-  createHttpTransport: vi.fn().mockReturnValue({}),
-}));
+async function connect(url: string, config: Partial<MCPClientConfig> = {}): Promise<MCPClient> {
+  const client = await MCPClient.connect({ transport: 'http', url, ...config });
+  cleanups.push(() => client.close());
+  return client;
+}
 
-describe('MCPClient', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+/** A server with one tool, dropping the connection of the first `drops` calls */
+async function flakyServer(drops: number) {
+  const calls: string[] = [];
+  const server = await serveModern(
+    () => {
+      const built = new McpServer({ name: 'flaky', version: '1.0.0' });
+      built.registerTool(
+        'order',
+        { description: 'Orders', inputSchema: z.object({}) },
+        async () => ({ content: [{ type: 'text', text: 'ordered' }] })
+      );
+      return built;
+    },
+    {
+      before: (req: IncomingMessage) => {
+        if (req.headers['mcp-method'] !== 'tools/call') return;
+        calls.push('call');
+        if (calls.length <= drops) req.destroy();
+      },
+    }
+  );
+  cleanups.push(server.close);
+  return { url: server.url, calls };
+}
+
+describe('MCPClient.connect', () => {
+  it.each<[MCPClientConfig, string]>([
+    [{ transport: 'stdio' }, 'Command is required'],
+    [{ transport: 'http' }, 'URL is required'],
+    [{ transport: 'legacy-sse' }, 'URL is required'],
+    [{ transport: 'carrier-pigeon' as 'stdio' }, 'Unknown transport type'],
+  ])('refuses %j', async (config, message) => {
+    await expect(MCPClient.connect(config)).rejects.toThrow(message);
   });
 
-  describe('connect', () => {
-    it('connects with stdio transport', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test-command',
-        args: ['--arg1'],
-      });
-
-      expect(client.isConnected()).toBe(true);
-      await client.close();
+  it('gives up on a server that never answers, and closes its connection', async () => {
+    const open = new Set<unknown>();
+    const mute = await listen(({ socket }) => {
+      open.add(socket);
+      socket.once('close', () => open.delete(socket));
     });
-
-    it('connects with http transport', async () => {
-      const client = await MCPClient.connect({
-        transport: 'http',
-        url: 'http://localhost:3000',
-      });
-
-      expect(client.isConnected()).toBe(true);
-      await client.close();
-    });
-
-    it('throws error for stdio without command', async () => {
-      await expect(
-        MCPClient.connect({
-          transport: 'stdio',
-        })
-      ).rejects.toThrow('Command is required');
-    });
-
-    it('throws error for http without url', async () => {
-      await expect(
-        MCPClient.connect({
-          transport: 'http',
-        })
-      ).rejects.toThrow('URL is required');
-    });
-
-    it('connects with sse transport (alias for http)', async () => {
-      const client = await MCPClient.connect({
-        transport: 'sse',
-        url: 'http://localhost:3000',
-      });
-
-      expect(client.isConnected()).toBe(true);
-      await client.close();
-    });
-
-    it('throws for unknown transport type', async () => {
-      await expect(
-        MCPClient.connect({
-          transport: 'unknown' as 'stdio',
-        })
-      ).rejects.toThrow('Unknown transport type');
-    });
+    cleanups.push(mute.close);
+    await expect(connect(mute.url, { timeout: 200, protocol: 'legacy' })).rejects.toThrow(
+      'Connection timeout'
+    );
+    await vi.waitFor(() => expect(open.size).toBe(0));
   });
 
-  describe('capabilities', () => {
-    it('returns server capabilities', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      const caps = client.getCapabilities();
-
-      expect(caps.tools).toBe(true);
-      expect(caps.resources).toBe(true);
-      expect(caps.prompts).toBe(true);
-
-      await client.close();
-    });
+  it('reads a server without tools, resources or prompts as one with none', async () => {
+    const server = await serveModern(() => new McpServer({ name: 'bare', version: '1.0.0' }));
+    cleanups.push(server.close);
+    const client = await connect(server.url, { transport: 'sse' });
+    expect(client.getCapabilities()).toEqual({ tools: false, resources: false, prompts: false });
+    expect(await client.getTools()).toEqual([]);
+    expect(await client.listResources()).toEqual([]);
+    expect(await client.listPrompts()).toEqual([]);
+    expect(server.methods).toEqual(['server/discover']);
   });
 
-  describe('tools', () => {
-    it('lists tool definitions', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      const tools = await client.listToolDefinitions();
-
-      expect(tools).toHaveLength(1);
-      expect(tools[0].name).toBe('test_tool');
-      expect(tools[0].description).toBe('A test tool');
-
-      await client.close();
-    });
-
-    it('gets tools as Cogitator tools', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      const tools = await client.getTools();
-
-      expect(tools).toHaveLength(1);
-      expect(tools[0].name).toBe('test_tool');
-      expect(tools[0].parameters).toBeDefined();
-      expect(tools[0].mcp).toEqual({ server: 'mock-server', tool: 'test_tool' });
-
-      await client.close();
-    });
-
-    it('calls a tool', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      const result = await client.callTool('test_tool', { input: 'test' });
-
-      expect(result).toEqual({ result: 'success' });
-
-      await client.close();
-    });
-  });
-
-  describe('resources', () => {
-    it('lists resources', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      const resources = await client.listResources();
-
-      expect(resources).toHaveLength(1);
-      expect(resources[0].uri).toBe('file://test.txt');
-
-      await client.close();
-    });
-
-    it('reads a resource', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      const content = await client.readResource('file://test.txt');
-
-      expect(content.text).toBe('Hello World');
-
-      await client.close();
-    });
-  });
-
-  describe('prompts', () => {
-    it('lists prompts', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      const prompts = await client.listPrompts();
-
-      expect(prompts).toHaveLength(1);
-      expect(prompts[0].name).toBe('test_prompt');
-
-      await client.close();
-    });
-
-    it('gets a prompt', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      const messages = await client.getPrompt('test_prompt', { arg1: 'value' });
-
-      expect(messages).toHaveLength(1);
-      expect(messages[0].role).toBe('user');
-
-      await client.close();
-    });
-  });
-
-  describe('close', () => {
-    it('close is idempotent', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      await client.close();
-      await client.close();
-
-      expect(client.isConnected()).toBe(false);
-    });
-  });
-
-  describe('reconnecting', () => {
-    it('reports not reconnecting initially', async () => {
-      const client = await MCPClient.connect({
-        transport: 'stdio',
-        command: 'test',
-      });
-
-      expect(client.isReconnecting()).toBe(false);
-      await client.close();
-    });
-  });
-});
-
-describe('connectMCPServer', () => {
-  it('connects and returns tools and cleanup', async () => {
-    const { client, tools, cleanup } = await connectMCPServer({
-      transport: 'stdio',
-      command: 'test',
-    });
-
-    expect(client.isConnected()).toBe(true);
-    expect(tools).toHaveLength(1);
-
+  it('connectMCPServer hands over the tools and a cleanup that ends the connection', async () => {
+    const { url } = await flakyServer(0);
+    const { client, tools, cleanup } = await connectMCPServer({ transport: 'http', url });
+    const context = { agentId: 'a', runId: 'r', signal: new AbortController().signal };
+    expect(tools.map(({ name, mcp }) => [name, mcp])).toEqual([
+      ['order', { server: 'flaky', tool: 'order' }],
+    ]);
+    expect(await tools[0]!.execute({}, context)).toBe('ordered');
     await cleanup();
     expect(client.isConnected()).toBe(false);
+    await expect(tools[0]!.execute({}, context)).rejects.toThrow('closed');
+  });
+});
+
+describe('MCPClient.callTool over a connection that drops', () => {
+  const retry = { maxRetries: 2, initialDelay: 1 };
+
+  it('sends an idempotent call again, up to maxRetries', async () => {
+    const once = await flakyServer(1);
+    const client = await connect(once.url, { retry });
+    expect(await client.callTool('order', {}, { idempotent: true })).toBe('ordered');
+    expect(once.calls).toHaveLength(2);
+
+    const always = await flakyServer(Infinity);
+    const hopeless = await connect(always.url, { retry });
+    await expect(hopeless.callTool('order', {}, { idempotent: true })).rejects.toThrow();
+    expect(always.calls).toHaveLength(3);
+  });
+});
+
+describe.each(['auto', 'legacy'] as const)('a call that ends early, protocol %s', (protocol) => {
+  async function heldServer() {
+    const signals: AbortSignal[] = [];
+    const server = new MCPServer({
+      name: 'held',
+      version: '1.0.0',
+      transport: 'http',
+      host: '127.0.0.1',
+      port: 0,
+      sessions: true,
+    });
+    server.registerTool(
+      tool({
+        name: 'held',
+        description: 'Runs until it is stopped',
+        parameters: z.object({}),
+        execute: (_params, { signal }: ToolContext) => {
+          signals.push(signal);
+          return new Promise((_, reject) =>
+            signal.addEventListener('abort', () => reject(new Error('stopped')))
+          );
+        },
+      })
+    );
+    await server.start();
+    cleanups.push(() => server.stop());
+    const client = await connect(`http://127.0.0.1:${server.getPort()}/mcp`, { protocol });
+    return { client, signals };
+  }
+
+  it('stops the tool on the server when the caller aborts', async () => {
+    const { client, signals } = await heldServer();
+    const controller = new AbortController();
+    const call = client.callTool('held', {}, { signal: controller.signal });
+    call.catch(() => undefined);
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]!.aborted).toBe(false);
+    controller.abort(new Error('enough'));
+    await expect(call).rejects.toThrow();
+    await vi.waitFor(() => expect(signals[0]!.aborted).toBe(true));
+  });
+
+  it('stops it once the timeout of the call passed, saying the tool may have run', async () => {
+    const { client, signals } = await heldServer();
+    const error = await client.callTool('held', {}, { timeout: 200 }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(MCPToolInterruptedError);
+    expect((error as MCPToolInterruptedError).reason).toBe('timeout');
+    expect((error as Error).message).toContain('timed out after 200ms');
+    await vi.waitFor(() => expect(signals.at(-1)?.aborted).toBe(true));
   });
 });

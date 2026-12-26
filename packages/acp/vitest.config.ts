@@ -2,6 +2,7 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
+    server: { deps: { external: [/\/packages\/[^/]+\/dist\//] } },
     globals: true,
     environment: 'node',
     include: ['src/**/*.test.ts', 'src/__tests__/**/*.test.ts'],

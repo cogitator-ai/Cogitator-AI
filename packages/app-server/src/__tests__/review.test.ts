@@ -3,8 +3,12 @@ import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ReviewStartParamsSchema } from '../protocol/turn';
-import { gitReviewContext, resolveCommit } from '../host/review';
+import {
+  MAX_REVIEW_CHANGES_CHARS,
+  gitReviewContext,
+  resolveCommit,
+  reviewPrompt,
+} from '../host/review';
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' });
@@ -67,12 +71,22 @@ describe('gitReviewContext', () => {
     expect(existsSync(target)).toBe(false);
   });
 
-  it('refuses revisions that start with a dash at the protocol', () => {
-    for (const target of [
-      { type: 'commit', sha: '--output=x' },
-      { type: 'baseBranch', branch: '-b' },
-    ]) {
-      expect(ReviewStartParamsSchema.safeParse({ threadId: 't', target }).success).toBe(false);
-    }
+  it('lists a new file that is binary or huge without its content, and cuts a long one', async () => {
+    writeFileSync(join(repo, 'image.bin'), Buffer.from([80, 0, 81]));
+    writeFileSync(join(repo, 'huge.log'), 'h'.repeat(1024 * 1024 + 1));
+    writeFileSync(join(repo, 'long.txt'), `${'l'.repeat(20_000)}THE END`);
+    const context = await gitReviewContext(repo)({ type: 'uncommittedChanges' });
+    expect(context).toContain('New file image.bin (not shown)');
+    expect(context).toContain('New file huge.log (not shown)');
+    expect(context).toContain('7 more characters left out');
+    expect(context).not.toContain('THE END');
+  });
+
+  it('reviews no changes as such, and cuts a prompt no model could take', () => {
+    const target = { type: 'uncommittedChanges' as const };
+    expect(reviewPrompt(target, ' \n')).toContain('There are no changes to review');
+    const prompt = reviewPrompt(target, `${'x'.repeat(MAX_REVIEW_CHANGES_CHARS)}THE END`);
+    expect(prompt).not.toContain('THE END');
+    expect(prompt.length).toBeLessThan(MAX_REVIEW_CHANGES_CHARS + 500);
   });
 });

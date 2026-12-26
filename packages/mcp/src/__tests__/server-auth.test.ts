@@ -1,9 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { z } from 'zod';
 import type { Tool, ToolContext } from '@cogitator-ai/types';
 import { MCPServer } from '../server/mcp-server';
 import { MCPClient } from '../client/mcp-client';
-import type { MCPAuthFunction } from '../types';
+import type { MCPAuthFunction, MCPServerConfig } from '../types';
 
 const tokens: Record<string, string> = { 'token-alice': 'alice', 'token-bob': 'bob' };
 const orders: Record<string, string[]> = { alice: ['A-1'], bob: ['B-1', 'B-2'] };
@@ -214,5 +214,84 @@ describe('MCPServer sessions', () => {
     expect(await alice.callTool('my_orders', {})).toEqual({ userId: 'alice', orders: ['A-1'] });
     await alice.close();
     await server.stop();
+  });
+});
+
+describe('MCPServer over HTTP', () => {
+  const list = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+  };
+  const servers: MCPServer[] = [];
+
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map((server) => server.stop()));
+  });
+
+  async function serve(config: Partial<MCPServerConfig> = {}): Promise<string> {
+    const server = new MCPServer({
+      name: 'guarded',
+      version: '1.0.0',
+      transport: 'http',
+      host: '127.0.0.1',
+      port: 0,
+      ...config,
+    });
+    server.registerTool(myOrders);
+    await server.start();
+    servers.push(server);
+    return `http://127.0.0.1:${server.getPort()}/mcp`;
+  }
+
+  it('refuses a body over maxBodySize', async () => {
+    const url = await serve({ maxBodySize: 200 });
+    const post = (padding: number) =>
+      fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...list, params: { _meta: { padding: 'x'.repeat(padding) } } }),
+      });
+    expect((await post(10)).status).toBe(200);
+    expect((await post(300)).status).toBe(413);
+  });
+
+  it('serves no client of an older revision when told so', async () => {
+    const url = await serve({ legacyClients: false });
+    const connect = (protocol: 'legacy' | 'auto') =>
+      MCPClient.connect({ transport: 'http', url, protocol });
+    await expect(connect('legacy')).rejects.toThrow();
+    const client = await connect('auto');
+    expect(await client.callTool('my_orders', {})).toEqual({ orders: [] });
+    await client.close();
+  });
+
+  it('ends a session its client deletes, and refuses other methods', async () => {
+    const url = await serve({ sessions: true });
+    const init = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'test', version: '1.0.0' },
+        },
+      }),
+    });
+    await init.text();
+    const session = {
+      ...headers,
+      'mcp-session-id': init.headers.get('mcp-session-id')!,
+      'mcp-protocol-version': '2025-11-25',
+    };
+    const post = () => fetch(url, { method: 'POST', headers: session, body: JSON.stringify(list) });
+    expect((await post()).status).toBe(200);
+    expect((await fetch(url, { method: 'DELETE', headers: session })).status).toBe(200);
+    expect((await post()).status).toBe(404);
+    expect((await fetch(url, { method: 'PUT', headers: session, body: '{}' })).status).toBe(405);
   });
 });

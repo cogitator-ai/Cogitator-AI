@@ -1,6 +1,8 @@
 import {
   client as createClientApp,
   type ClientCapabilities,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
   type CreateTerminalRequest,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
@@ -124,6 +126,7 @@ export interface TestClientOptions {
   onPermission?: (
     params: RequestPermissionRequest
   ) => RequestPermissionResponse | Promise<RequestPermissionResponse>;
+  onForm?: (params: CreateElicitationRequest) => CreateElicitationResponse;
   files?: Map<string, string>;
   /** What a terminal running `command` prints and exits with */
   terminal?: (request: CreateTerminalRequest) => { output: string; exitCode: number };
@@ -148,6 +151,10 @@ export function connectClient(acp: AcpAgent, options: TestClientOptions = {}) {
           outcome: { outcome: 'selected', optionId: 'allow_once' },
         }
       );
+    })
+    .onRequest('elicitation/create', ({ params }) => {
+      if (!options.onForm) throw new Error('No forms here');
+      return options.onForm(params);
     })
     .onRequest('fs/read_text_file', ({ params }) => {
       reads.push(params.path);

@@ -64,6 +64,57 @@ describe('serveStdio', () => {
     await host.close();
   });
 
+  it('answers a line over the limit with a parse error and serves the next one', async () => {
+    const { host } = createTestHost({ backend: scriptedBackend([answer('x')]).backend });
+    const io = stdio();
+    const served = serveStdio(createAppServer(host), {
+      input: io.input,
+      output: io.output,
+      maxLineBytes: 1000,
+    });
+    io.send({ id: 9, method: 'thread/start', params: { threadId: 'x'.repeat(5000) } });
+    io.send(initialize);
+    io.input.end();
+    await served;
+    expect(io.messages).toMatchObject([
+      { id: null, error: { code: -32700 } },
+      { id: 1, result: { protocolVersion: 1 } },
+    ]);
+    await host.close();
+  });
+
+  it('reports a client that reads no more, and still ends its turns', async () => {
+    const scripted = scriptedBackend([{ hold: true }]);
+    const { host, notifications } = createTestHost({ backend: scripted.backend });
+    const errors: string[] = [];
+    const input = new PassThrough();
+    const output = new EventEmitter() as EventEmitter & StdioOutput;
+    let gone = false;
+    output.write = (_chunk, callback) => {
+      queueMicrotask(() => callback?.(gone ? new Error('EPIPE') : undefined));
+      return true;
+    };
+    const served = serveStdio(createAppServer(host), {
+      input,
+      output,
+      onError: (error) => errors.push(error.message),
+    });
+    const thread = await host.startThread({});
+    const start = { threadId: thread.id, input: [{ type: 'text', text: 'long job' }] };
+    input.write(`${JSON.stringify(initialize)}\n`);
+    input.write(`${JSON.stringify({ id: 2, method: 'turn/start', params: start })}\n`);
+    await waitUntil(() => scripted.requests.length === 1);
+    gone = true;
+    input.end();
+    await served;
+    expect(errors).toContain('EPIPE');
+    expect(notifications.at(-1)).toMatchObject({
+      method: 'turn/completed',
+      params: { turn: { status: 'interrupted' } },
+    });
+    await host.close();
+  });
+
   it('interrupts the turns going on when the input ends, then resolves', async () => {
     const scripted = scriptedBackend([{ hold: true, first: 'thinking' }]);
     const { host } = createTestHost({ backend: scripted.backend });

@@ -19,6 +19,7 @@ import type { MCPClientConfig, MCPToolContext } from '../types';
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
@@ -143,7 +144,7 @@ describe('a call whose run pauses on a server question', () => {
     const { survey, runs } = surveyTool();
     const url = await serveTools([survey]);
     const store = new InMemoryMCPClientRoundStore();
-    const client = await connect(url, { rounds: { store, ttlMs: 200 } });
+    const client = await connect(url, { rounds: { store, ttlMs: 60_000 } });
 
     await expect(
       client.callTool('survey', { room: 'blue' }, { toolCallId: 'tc-2', interrupt: runOf([]) })
@@ -154,7 +155,7 @@ describe('a call whose run pauses on a server question', () => {
     ).rejects.toBeInstanceOf(Paused);
     expect(runs).toHaveBeenCalledTimes(2);
 
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 60_001 });
     expect(await store.get('tc-2')).toBeUndefined();
   });
 

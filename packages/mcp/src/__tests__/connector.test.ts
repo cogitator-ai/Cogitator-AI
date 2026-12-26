@@ -6,8 +6,9 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { experimental_mcpConnector, mcpClientConfigOf } from '../client/connector';
+import { listen, serveLegacy } from './support/http';
 
-/** Each test starts real server processes, twice when the client probes the protocol revision */
+/** The stdio test starts a real process twice, since the client asks for the newer revision first */
 vi.setConfig({ testTimeout: 30_000 });
 
 const SERVER = join(__dirname, 'fixtures', 'ping-server.mjs');
@@ -32,6 +33,8 @@ describe('experimental_mcpConnector', () => {
   });
 
   it('connects a stdio server and names its tools mcp__<server>__<tool>', async () => {
+    vi.stubEnv('KEPT_VALUE', 'from-parent');
+    vi.stubEnv('DEMO_VALUE', 'from-parent');
     const connect = experimental_mcpConnector();
     const connection = await connect(
       [
@@ -51,8 +54,37 @@ describe('experimental_mcpConnector', () => {
       expect(await ping?.execute({ word: 'back' }, context)).toBe('pong back');
       const env = connection.tools.find((tool) => tool.name === 'mcp__plugin_demo_srv__env');
       expect(await env?.execute({ name: 'DEMO_VALUE' }, context)).toBe('from-env');
+      expect(await env?.execute({ name: 'KEPT_VALUE' }, context)).toBe('from-parent');
     } finally {
+      vi.unstubAllEnvs();
       await connection.close();
+    }
+  });
+
+  it('closes the servers it connected when a later one fails', async () => {
+    const first = await serveLegacy(() => {
+      const server = new McpServer({ name: 'first', version: '1.0.0' });
+      server.registerTool('ping', { description: 'Answers pong' }, async () => ({
+        content: [{ type: 'text', text: 'pong' }],
+      }));
+      return server;
+    });
+    const broken = await listen((_request, response) => {
+      void first.streaming(1).then(() => response.writeHead(500).end());
+    });
+    try {
+      const connecting = experimental_mcpConnector()(
+        [
+          { name: 'first', config: { url: first.url } },
+          { name: 'broken', config: { url: broken.url } },
+        ],
+        { agent: 'demo@inline', signal: new AbortController().signal }
+      );
+      await expect(connecting).rejects.toThrow();
+      await first.left();
+    } finally {
+      await broken.close();
+      await first.close();
     }
   });
 

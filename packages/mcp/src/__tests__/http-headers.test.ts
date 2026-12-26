@@ -153,10 +153,8 @@ describe('who owns tasks and rounds', () => {
       name: 'slow',
       description: 'Takes a while',
       parameters: z.object({}),
-      execute: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        return 'done';
-      },
+      execute: (_params, { signal }) =>
+        new Promise((resolve) => signal.addEventListener('abort', () => resolve('stopped'))),
     }) as Tool;
     const server = new MCPServer({
       name: 'owners',

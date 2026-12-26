@@ -91,24 +91,6 @@ describe('MCPClient.callTool result mapping', () => {
     expect((error as Error).message).toBe('denied');
     expect(calls).toHaveBeenCalledTimes(1);
   });
-
-  it('forwards signal and timeout to the SDK', async () => {
-    const seen: unknown[] = [];
-    state.callToolImpl = (_params, options) => {
-      seen.push(options);
-      return Promise.resolve({ content: [{ type: 'text', text: 'ok' }] });
-    };
-    const client = await MCPClient.connect({ transport: 'stdio', command: 'x' });
-    const controller = new AbortController();
-
-    await client.callTool('t', {}, { signal: controller.signal, timeout: 1234 });
-
-    expect(seen[0]).toEqual({
-      signal: controller.signal,
-      timeout: 1234,
-      allowInputRequired: true,
-    });
-  });
 });
 
 describe('MCPClient retry policy', () => {

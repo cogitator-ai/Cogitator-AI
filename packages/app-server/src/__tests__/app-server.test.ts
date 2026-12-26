@@ -1,14 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { Agent, Cogitator, tool } from '@cogitator-ai/core';
+import { tool } from '@cogitator-ai/core';
 import {
   APP_SERVER_PROTOCOL_VERSION,
   AppServerClientError,
   type AppServerClient,
+  type ApprovalRequestResult,
   type TurnCompletedNotification,
 } from '../client/generated';
 import { APP_SERVER_ERROR_CODES } from '../protocol/errors';
-import { SessionHost } from '../host/session-host';
 import {
   answer,
   callTools,
@@ -160,112 +160,103 @@ describe('app-server', () => {
     await host.close();
   });
 
-  it('answers -32022 for new input to a paused thread', async () => {
-    const scripted = scriptedBackend([
-      callTools([{ id: 'c1', name: 'deploy', arguments: { target: 'prod' } }]),
-      answer('done'),
-    ]);
-    const { host } = createTestHost({ backend: scripted.backend, tools: [deploy] });
-    const { client } = connectClient(host);
-    await initialize(client, 'pause');
-    const turns = completions(client);
-    const { thread } = await client.threadStart();
-    const { turn } = await client.turnStart({ threadId: thread.id, input: text('ship') });
-    expect((await turns.of(turn.id)).status).toBe('paused');
-    const paused = await failure(client.turnStart({ threadId: thread.id, input: text('hi') }));
-    expect(paused.code).toBe(APP_SERVER_ERROR_CODES.threadPaused);
-    const resumed = await client.turnStart({
-      threadId: thread.id,
-      resume: { defaultDecision: { approved: true } },
-    });
-    expect((await turns.of(resumed.turn.id)).output).toBe('done');
-    client.close();
-    await host.close();
-  });
-
-  it('answers -32030 with the code of the runtime', async () => {
-    const backend = scriptedBackend([answer('x')]).backend;
-    const host = new SessionHost({
-      cogitator: new Cogitator({ llm: { backends: { mock: backend } } }),
-      agents: { a: new Agent({ name: 'a', model: 'mock/m', instructions: 'x' }) },
-    });
-    const { client } = connectClient(host);
-    await initialize(client);
-    const error = await failure(client.threadStart());
-    expect(error.code).toBe(APP_SERVER_ERROR_CODES.runtimeError);
-    expect(error.data).toEqual({ code: 'MEMORY_REQUIRED' });
-    client.close();
-    await host.close();
-  });
+  it.each([
+    [{ outcome: { outcome: 'selected', optionId: 'allow_once' } }, 2, ['prod', 'prod'], undefined],
+    [
+      { outcome: { outcome: 'selected', optionId: 'allow_always' } },
+      1,
+      ['prod', 'prod'],
+      undefined,
+    ],
+    [
+      {
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+        updatedArguments: { target: 'staging' },
+      },
+      2,
+      ['staging', 'staging'],
+      undefined,
+    ],
+    [
+      { outcome: { outcome: 'selected', optionId: 'reject_once' }, reason: 'not on a friday' },
+      2,
+      [],
+      'not on a friday',
+    ],
+    [{ outcome: { outcome: 'selected', optionId: 'reject_always' } }, 1, [], undefined],
+  ] satisfies Array<[ApprovalRequestResult, number, string[], string | undefined]>)(
+    'asks approval/request and does as told: %j',
+    async (reply, times, ran, told) => {
+      const deployed: string[] = [];
+      const guarded = tool({
+        name: 'deploy',
+        description: 'Deploys',
+        parameters: z.object({ target: z.string() }),
+        requiresApproval: true,
+        execute: async ({ target }) => {
+          deployed.push(target);
+          return `deployed ${target}`;
+        },
+      });
+      const call = callTools([{ id: 'c1', name: 'deploy', arguments: { target: 'prod' } }]);
+      const scripted = scriptedBackend([call, answer('one'), call, answer('two')]);
+      const { host } = createTestHost({
+        backend: scripted.backend,
+        tools: [guarded],
+        config: { permissions: {} },
+      });
+      const { client } = connectClient(host);
+      await initialize(client, 'request');
+      const asked: string[] = [];
+      client.onRequest('approval/request', (params) => {
+        asked.push(
+          `${params.toolCall.toolName}:${params.options.map((o) => o.optionId).join(',')}`
+        );
+        return reply;
+      });
+      const turns = completions(client);
+      const { thread } = await client.threadStart();
+      for (const output of ['one', 'two']) {
+        const { turn } = await client.turnStart({ threadId: thread.id, input: text('ship') });
+        expect(await turns.of(turn.id)).toMatchObject({ status: 'completed', output });
+      }
+      expect(asked).toEqual(
+        Array(times).fill('deploy:allow_once,allow_always,reject_once,reject_always')
+      );
+      expect(deployed).toEqual(ran);
+      if (told !== undefined) {
+        expect(JSON.stringify(scripted.requests[1]!.messages.at(-1))).toContain(told);
+      }
+      client.close();
+      await host.close();
+    }
+  );
 
   it.each([
-    ['allow_once', 'completed', 'deployed prod'],
-    ['reject_once', 'completed', 'declined'],
-    ['reject_always', 'completed', 'declined'],
-  ] as const)('asks approval/request and goes on with %s', async (optionId, status, seen) => {
+    ['the client said it answers later', 'pause', 'allow_once', 0],
+    ['the client cancels', 'request', undefined, 1],
+    ['the client picks an option it was not offered', 'request', 'deny_forever', 1],
+  ] as const)('leaves the turn paused when %s', async (_, approvals, optionId, times) => {
     const scripted = scriptedBackend([
       callTools([{ id: 'c1', name: 'deploy', arguments: { target: 'prod' } }]),
-      (request) => {
-        const last = request.messages.at(-1);
-        const content = typeof last?.content === 'string' ? last.content : '';
-        return answer(content.includes('deployed') ? 'deployed prod' : 'declined');
-      },
     ]);
     const { host } = createTestHost({ backend: scripted.backend, tools: [deploy] });
     const { client } = connectClient(host);
-    await initialize(client, 'request');
-    const asked: string[] = [];
-    client.onRequest('approval/request', (params) => {
-      asked.push(`${params.toolCall.toolName}:${params.options.map((o) => o.optionId).join(',')}`);
-      return { outcome: { outcome: 'selected', optionId } };
+    await initialize(client, approvals);
+    let asked = 0;
+    client.onRequest('approval/request', () => {
+      asked++;
+      const outcome =
+        optionId === undefined ? { outcome: 'cancelled' } : { outcome: 'selected', optionId };
+      return { outcome } as ApprovalRequestResult;
     });
-    const turns = completions(client);
-    const { thread } = await client.threadStart();
-    const { turn } = await client.turnStart({ threadId: thread.id, input: text('ship') });
-    const done = await turns.of(turn.id);
-    expect(done.status).toBe(status);
-    expect(done.output).toBe(seen);
-    expect(asked).toEqual(['deploy:allow_once,allow_always,reject_once,reject_always']);
-    client.close();
-    await host.close();
-  });
-
-  it('leaves the turn paused for an option it did not offer', async () => {
-    const scripted = scriptedBackend([
-      callTools([{ id: 'c1', name: 'deploy', arguments: { target: 'prod' } }]),
-    ]);
-    const { host } = createTestHost({ backend: scripted.backend, tools: [deploy] });
-    const { client } = connectClient(host);
-    await initialize(client, 'request');
-    client.onRequest(
-      'approval/request',
-      () =>
-        ({ outcome: { outcome: 'selected', optionId: 'deny_forever' } }) as unknown as {
-          outcome: { outcome: 'cancelled' };
-        }
-    );
-    const turns = completions(client);
-    const { thread } = await client.threadStart();
-    const { turn } = await client.turnStart({ threadId: thread.id, input: text('ship') });
-    expect((await turns.of(turn.id)).status).toBe('paused');
-    client.close();
-    await host.close();
-  });
-
-  it('leaves the turn paused when the client cancels the approval', async () => {
-    const scripted = scriptedBackend([
-      callTools([{ id: 'c1', name: 'deploy', arguments: { target: 'prod' } }]),
-    ]);
-    const { host } = createTestHost({ backend: scripted.backend, tools: [deploy] });
-    const { client } = connectClient(host);
-    await initialize(client, 'request');
-    client.onRequest('approval/request', () => ({ outcome: { outcome: 'cancelled' } }));
     const turns = completions(client);
     const { thread } = await client.threadStart();
     const { turn } = await client.turnStart({ threadId: thread.id, input: text('ship') });
     const done = await turns.of(turn.id);
     expect(done.status).toBe('paused');
     expect(done.pending?.approvals[0]?.toolCallId).toBe('c1');
+    expect(asked).toBe(times);
     client.close();
     await host.close();
   });

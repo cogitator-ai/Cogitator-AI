@@ -1,10 +1,10 @@
 import { McpServer } from '@modelcontextprotocol/server';
-import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 
 const MIME = 'text/html;profile=mcp-app';
 
-serveStdio(() => {
+/** A server that sets visibility on tools without an app, and part of `_meta.ui` on the content */
+export function boardServer(): McpServer {
   const server = new McpServer({ name: 'apps', version: '1.0.0' });
   server.registerTool(
     'show_board',
@@ -116,4 +116,4 @@ serveStdio(() => {
     })
   );
   return server;
-});
+}
