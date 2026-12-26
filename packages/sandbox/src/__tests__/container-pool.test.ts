@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, vi } from 'vitest';
@@ -44,6 +44,7 @@ describe.skipIf(!docker)('sandbox containers on a real Docker', { concurrent: tr
     expect,
   }) => {
     await withDir(async (dir) => {
+      chmodSync(dir, 0o755);
       writeFileSync(join(dir, 'input.txt'), 'from the host');
       const executor = new DockerSandboxExecutor();
       expect(await executor.connect()).toMatchObject({ success: true });
