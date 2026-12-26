@@ -1,142 +1,65 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { EnergyVAD } from '../../vad/energy-vad';
-import type { VADEvent } from '../../types';
 
-function generateSilence(length: number): Float32Array {
-  return new Float32Array(length);
-}
-
-function generateSpeech(length: number, amplitude = 0.5): Float32Array {
-  const samples = new Float32Array(length);
-  for (let i = 0; i < length; i++) {
-    samples[i] = amplitude * Math.sin((2 * Math.PI * 440 * i) / 16000);
-  }
-  return samples;
-}
+const CHUNK = 480;
+const silence = () => new Float32Array(CHUNK);
+const speech = (level = 0.5) => new Float32Array(CHUNK).fill(level);
 
 describe('EnergyVAD', () => {
-  let vad: EnergyVAD;
+  it('goes from silence to speech, through a short pause, to its end after 500 ms', () => {
+    const vad = new EnergyVAD();
+    expect(vad.process(silence())).toEqual({ type: 'silence' });
+    expect(vad.process(speech())).toEqual({ type: 'speech_start' });
+    expect(vad.process(speech(0.25))).toEqual({ type: 'speech', probability: 0.25 });
 
-  beforeEach(() => {
-    vad = new EnergyVAD();
-  });
-
-  it('has correct name', () => {
-    expect(vad.name).toBe('energy');
-  });
-
-  it('returns silence for silent audio', () => {
-    const event = vad.process(generateSilence(480));
-    expect(event).toEqual({ type: 'silence' });
-  });
-
-  it('detects speech_start when amplitude crosses threshold', () => {
-    const event = vad.process(generateSpeech(480));
-    expect(event).toEqual({ type: 'speech_start' });
-  });
-
-  it('returns speech events during active speech with probability', () => {
-    vad.process(generateSpeech(480));
-    const event = vad.process(generateSpeech(480, 0.3));
-    expect(event.type).toBe('speech');
-    expect((event as Extract<VADEvent, { type: 'speech' }>).probability).toBeGreaterThan(0);
-    expect((event as Extract<VADEvent, { type: 'speech' }>).probability).toBeLessThanOrEqual(1);
-  });
-
-  it('returns higher probability for louder speech', () => {
-    vad.process(generateSpeech(480, 0.5));
-    const quietEvent = vad.process(generateSpeech(480, 0.1));
-    vad.reset();
-    vad.process(generateSpeech(480, 0.5));
-    const loudEvent = vad.process(generateSpeech(480, 0.8));
-
-    const quietProb = (quietEvent as Extract<VADEvent, { type: 'speech' }>).probability;
-    const loudProb = (loudEvent as Extract<VADEvent, { type: 'speech' }>).probability;
-    expect(loudProb).toBeGreaterThan(quietProb);
-  });
-
-  it('detects speech_end after enough silence', () => {
-    vad.process(generateSpeech(480));
-
-    const chunkDurationMs = (480 / 16000) * 1000;
-    const chunksNeeded = Math.ceil(500 / chunkDurationMs);
-
-    const events: VADEvent[] = [];
-    for (let i = 0; i < chunksNeeded; i++) {
-      events.push(vad.process(generateSilence(480)));
+    for (let i = 0; i < 16; i++) {
+      expect(vad.process(silence())).toEqual({ type: 'speech', probability: 0 });
     }
-
-    const speechEnd = events.find(
-      (e): e is Extract<VADEvent, { type: 'speech_end' }> => e.type === 'speech_end'
-    );
-    expect(speechEnd).toBeDefined();
-    expect(speechEnd!.duration).toBeGreaterThan(0);
-  });
-
-  it('reports correct speech duration in speech_end', () => {
-    const chunkSize = 480;
-    const chunkDurationMs = (chunkSize / 16000) * 1000;
-
-    vad.process(generateSpeech(chunkSize));
-    vad.process(generateSpeech(chunkSize));
-    vad.process(generateSpeech(chunkSize));
-
-    const silenceChunksNeeded = Math.ceil(500 / chunkDurationMs);
-    const events: VADEvent[] = [];
-    for (let i = 0; i < silenceChunksNeeded; i++) {
-      events.push(vad.process(generateSilence(chunkSize)));
+    expect(vad.process(speech()).type).toBe('speech');
+    for (let i = 0; i < 16; i++) {
+      expect(vad.process(silence()).type).toBe('speech');
     }
-
-    const speechEnd = events.find(
-      (e): e is Extract<VADEvent, { type: 'speech_end' }> => e.type === 'speech_end'
-    );
-    expect(speechEnd).toBeDefined();
-    const duration = speechEnd!.duration;
-    expect(duration).toBeGreaterThanOrEqual(3 * chunkDurationMs);
-    expect(duration).toBeLessThan(3 * chunkDurationMs + 600);
+    expect(vad.process(silence())).toEqual({ type: 'speech_end', duration: 90 });
+    expect(vad.process(silence())).toEqual({ type: 'silence' });
   });
 
-  it('reset clears state back to idle', () => {
-    vad.process(generateSpeech(480));
-    expect(vad.process(generateSpeech(480)).type).toBe('speech');
+  it('counts the next utterance from zero', () => {
+    const vad = new EnergyVAD({ silenceDuration: 30 });
+    for (let turn = 0; turn < 2; turn++) {
+      expect(vad.process(speech())).toEqual({ type: 'speech_start' });
+      expect(vad.process(silence())).toEqual({ type: 'speech_end', duration: 30 });
+    }
+  });
 
+  it('needs a level above the threshold', () => {
+    const vad = new EnergyVAD({ threshold: 0.5 });
+    expect(vad.process(speech(0.5))).toEqual({ type: 'silence' });
+    expect(vad.process(speech(0.51))).toEqual({ type: 'speech_start' });
+  });
+
+  it('hears 0.01 by default, not less', () => {
+    expect(new EnergyVAD().process(speech(0.009)).type).toBe('silence');
+    expect(new EnergyVAD().process(speech(0.011)).type).toBe('speech_start');
+  });
+
+  it('gives a probability of at most 1 and ignores an empty chunk', () => {
+    const vad = new EnergyVAD();
+    vad.process(speech());
+    expect(vad.process(speech(3))).toEqual({ type: 'speech', probability: 1 });
+    expect(vad.process(new Float32Array(0))).toEqual({ type: 'silence' });
+    expect(vad.process(speech()).type).toBe('speech');
+  });
+
+  it('starts over after reset', () => {
+    const vad = new EnergyVAD({ silenceDuration: 60 });
+    vad.process(speech());
+    vad.process(speech());
+    vad.process(silence());
     vad.reset();
 
-    const event = vad.process(generateSpeech(480));
-    expect(event).toEqual({ type: 'speech_start' });
-  });
-
-  it('works with default config values', () => {
-    const defaultVad = new EnergyVAD();
-    const event = defaultVad.process(generateSilence(480));
-    expect(event).toEqual({ type: 'silence' });
-  });
-
-  it('respects custom threshold', () => {
-    const highThreshold = new EnergyVAD({ threshold: 0.9 });
-    const event = highThreshold.process(generateSpeech(480, 0.5));
-    expect(event).toEqual({ type: 'silence' });
-  });
-
-  it('respects custom silenceDuration', () => {
-    const shortSilence = new EnergyVAD({ silenceDuration: 50 });
-    shortSilence.process(generateSpeech(480));
-
-    const chunkDurationMs = (480 / 16000) * 1000;
-    const chunksNeeded = Math.ceil(50 / chunkDurationMs);
-
-    const events: VADEvent[] = [];
-    for (let i = 0; i < chunksNeeded; i++) {
-      events.push(shortSilence.process(generateSilence(480)));
-    }
-    expect(events.some((e) => e.type === 'speech_end')).toBe(true);
-  });
-
-  it('stays in speaking state during brief silence', () => {
-    vad.process(generateSpeech(480));
-
-    const event = vad.process(generateSilence(480));
-    expect(event.type).toBe('speech');
+    expect(vad.process(speech())).toEqual({ type: 'speech_start' });
+    expect(vad.process(silence()).type).toBe('speech');
+    expect(vad.process(silence())).toEqual({ type: 'speech_end', duration: 30 });
   });
 
   it('clones with the same settings and a fresh state', () => {
@@ -146,6 +69,8 @@ describe('EnergyVAD', () => {
     expect(copy.sampleRate).toBe(8000);
     expect(copy.process(new Float32Array(160).fill(0.05)).type).toBe('silence');
     expect(copy.process(new Float32Array(160).fill(0.5)).type).toBe('speech_start');
+    expect(copy.process(new Float32Array(799)).type).toBe('speech');
+    expect(copy.process(new Float32Array(1)).type).toBe('speech_end');
     expect(vad.process(new Float32Array(160).fill(0.5)).type).toBe('speech');
   });
 });

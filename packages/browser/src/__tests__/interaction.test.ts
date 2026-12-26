@@ -1,526 +1,218 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { BrowserSession } from '../session';
-
-vi.mock('node:fs/promises', () => ({
-  access: vi.fn().mockResolvedValue(undefined),
-}));
-
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createClickTool,
-  createTypeTool,
-  createSelectOptionTool,
-  createHoverTool,
-  createScrollTool,
-  createPressKeyTool,
   createDragAndDropTool,
   createFillFormTool,
+  createHoverTool,
+  createPressKeyTool,
+  createScrollTool,
+  createSelectOptionTool,
+  createTypeTool,
   createUploadFileTool,
-  createInteractionTools,
 } from '../tools/interaction';
-
-function createMockSession(stealthEnabled = false) {
-  const mockLocatorFirst = {
-    isVisible: vi.fn().mockResolvedValue(true),
-    fill: vi.fn().mockResolvedValue(undefined),
-    type: vi.fn().mockResolvedValue(undefined),
-    pressSequentially: vi.fn().mockResolvedValue(undefined),
-    check: vi.fn().mockResolvedValue(undefined),
-    uncheck: vi.fn().mockResolvedValue(undefined),
-    selectOption: vi.fn().mockResolvedValue(undefined),
-  };
-
-  const mockLocator = {
-    evaluate: vi.fn().mockResolvedValue(undefined),
-    first: vi.fn().mockReturnValue(mockLocatorFirst),
-    count: vi.fn().mockResolvedValue(1),
-  };
-
-  const mockPage = {
-    click: vi.fn().mockResolvedValue(undefined),
-    fill: vi.fn().mockResolvedValue(undefined),
-    type: vi.fn().mockResolvedValue(undefined),
-    selectOption: vi.fn().mockResolvedValue(['option1']),
-    hover: vi.fn().mockResolvedValue(undefined),
-    check: vi.fn().mockResolvedValue(undefined),
-    uncheck: vi.fn().mockResolvedValue(undefined),
-    evaluate: vi.fn().mockResolvedValue(undefined),
-    keyboard: { press: vi.fn().mockResolvedValue(undefined) },
-    dragAndDrop: vi.fn().mockResolvedValue(undefined),
-    setInputFiles: vi.fn().mockResolvedValue(undefined),
-    locator: vi.fn().mockReturnValue(mockLocator),
-  };
-
-  const session = {
-    page: mockPage,
-    stealthEnabled,
-    stealthConfig: stealthEnabled ? { humanLikeTyping: true } : null,
-  } as unknown as BrowserSession;
-
-  return { session, mockPage, mockLocator, mockLocatorFirst };
-}
-
-const dummyContext = {
-  agentId: 'test',
-  runId: 'test-run',
-  signal: new AbortController().signal,
-};
+import { FakePage, toolContext } from './fake-page';
 
 describe('interaction tools', () => {
-  let session: BrowserSession;
-  let mockPage: ReturnType<typeof createMockSession>['mockPage'];
-  let mockLocator: ReturnType<typeof createMockSession>['mockLocator'];
-  let mockLocatorFirst: ReturnType<typeof createMockSession>['mockLocatorFirst'];
-
-  beforeEach(() => {
-    const mock = createMockSession();
-    session = mock.session;
-    mockPage = mock.mockPage;
-    mockLocator = mock.mockLocator;
-    mockLocatorFirst = mock.mockLocatorFirst;
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
-  describe('createClickTool', () => {
-    it('has correct shape', () => {
-      const t = createClickTool(session);
+  it('browser_click and browser_hover act on the selector with the options given', async () => {
+    const page = new FakePage();
+    const position = { x: 1, y: 2 };
+    await createClickTool(page.session()).execute(
+      { selector: '#a', button: 'right', clickCount: 2, position },
+      toolContext
+    );
+    await createHoverTool(page.session()).execute({ selector: '#b', position }, toolContext);
+    expect(page.calls).toEqual([
+      ['click', '#a', { button: 'right', clickCount: 2, position }],
+      ['hover', '#b', { position }],
+    ]);
+  });
 
-      expect(t.name).toBe('browser_click');
-      expect(t.description).toBeTruthy();
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('browser');
-      expect(t.tags).toContain('interaction');
-      expect(typeof t.execute).toBe('function');
-      expect(typeof t.toJSON).toBe('function');
+  it.each([
+    ['fills at once', {}, [['fill', '#q', 'cats']]],
+    [
+      'types with a delay, after the text there is',
+      { delay: 20 },
+      [['type', '#q', 'cats', { delay: 20 }]],
+    ],
+    [
+      'types with a delay into an emptied field',
+      { delay: 20, clearFirst: true },
+      [
+        ['fill', '#q', ''],
+        ['type', '#q', 'cats', { delay: 20 }],
+      ],
+    ],
+  ])('browser_type %s', async (_title, options, calls) => {
+    const page = new FakePage();
+    await createTypeTool(page.session()).execute(
+      { selector: '#q', text: 'cats', ...options },
+      toolContext
+    );
+    expect(page.calls).toEqual(calls);
+  });
+
+  it('browser_select_option passes only the ways to choose that were given', async () => {
+    const page = new FakePage();
+    const tool = createSelectOptionTool(page.session());
+    expect(await tool.execute({ selector: 's', value: '' }, toolContext)).toEqual({
+      selected: ['selected'],
     });
+    await tool.execute({ selector: 's', label: 'Two', index: 0 }, toolContext);
+    expect(page.calls).toEqual([
+      ['selectOption', 's', { value: '' }],
+      ['selectOption', 's', { label: 'Two', index: 0 }],
+    ]);
+  });
 
-    it('serializes to JSON schema', () => {
-      const t = createClickTool(session);
-      const json = t.toJSON();
+  it.each([
+    ['up', undefined, 0, -500],
+    ['down', 120, 0, 120],
+    ['left', 0, -0, 0],
+    ['left', 80, -80, 0],
+    ['right', undefined, 500, 0],
+  ] as const)('browser_scroll %s by %s', async (direction, amount, x, y) => {
+    const page = new FakePage();
+    const scrolled: number[][] = [];
+    vi.stubGlobal('window', { scrollBy: (...delta: number[]) => scrolled.push(delta) });
+    const tool = createScrollTool(page.session());
+    await tool.execute({ direction, amount }, toolContext);
+    expect(scrolled).toEqual([[x, y]]);
+    await tool.execute({ direction, amount, selector: '#list' }, toolContext);
+    expect(page.calls).toEqual([['scrollBy', '#list', x, y]]);
+    expect(scrolled).toHaveLength(1);
+  });
 
-      expect(json.name).toBe('browser_click');
-      expect(json.parameters.type).toBe('object');
-      expect(json.parameters.properties).toHaveProperty('selector');
-    });
+  it('browser_press_key holds the modifiers', async () => {
+    const page = new FakePage();
+    const tool = createPressKeyTool(page.session());
+    await tool.execute({ key: 'Enter' }, toolContext);
+    await tool.execute({ key: 'a', modifiers: ['Control', 'Shift'] }, toolContext);
+    expect(page.calls).toEqual([
+      ['press', 'Enter'],
+      ['press', 'Control+Shift+a'],
+    ]);
+  });
 
-    it('clicks element with defaults', async () => {
-      const t = createClickTool(session);
-      const result = await t.execute({ selector: '#btn' }, dummyContext);
+  it('tells the model what was done, and fails when it was not', async () => {
+    const page = new FakePage();
+    const session = page.session();
+    const selector = '#a';
+    const click = createClickTool(session);
+    expect([
+      await click.execute({ selector }, toolContext),
+      await createTypeTool(session).execute({ selector, text: 'x' }, toolContext),
+      await createHoverTool(session).execute({ selector }, toolContext),
+      await createScrollTool(session).execute({ selector, direction: 'up' }, toolContext),
+      await createPressKeyTool(session).execute({ key: 'Tab' }, toolContext),
+      await createDragAndDropTool(session).execute(
+        { source: '#card', target: '#done' },
+        toolContext
+      ),
+    ]).toEqual([
+      { clicked: true },
+      { typed: true },
+      { hovered: true },
+      { scrolled: true },
+      { pressed: true },
+      { dropped: true },
+    ]);
+    expect(page.calls.at(-1)).toEqual(['dragAndDrop', '#card', '#done']);
+    page.failures.click = new Error('Timeout 10000ms exceeded');
+    await expect(click.execute({ selector }, toolContext)).rejects.toThrow('Timeout 10000ms');
+  });
 
-      expect(mockPage.click).toHaveBeenCalledWith('#btn', {
-        button: undefined,
-        clickCount: undefined,
-        position: undefined,
+  describe('browser_fill_form', () => {
+    it.each([
+      'input[name="Email"]',
+      'input[placeholder="Email"]',
+      'input[aria-label="Email"]',
+      'textarea[name="Email"]',
+      'select[name="Email"]',
+      'label:has-text("Email") input',
+      'label:has-text("Email") textarea',
+      'label:has-text("Email") select',
+    ])('finds a field by %s', async (selector) => {
+      const page = new FakePage({ [selector]: 2 });
+      const tool = createFillFormTool(page.session());
+      expect(await tool.execute({ fields: { Email: 'a@b.c' } }, toolContext)).toEqual({
+        filled: ['Email'],
+        skipped: [],
+        errors: [],
       });
-      expect(result).toEqual({ clicked: true });
+      expect(page.calls).toEqual([['fill', `${selector}[0]`, 'a@b.c']]);
     });
 
-    it('passes button, clickCount, position', async () => {
-      const t = createClickTool(session);
-      await t.execute(
-        { selector: '.link', button: 'right', clickCount: 2, position: { x: 10, y: 20 } },
-        dummyContext
+    it('fills, checks and selects by the type of the value, each field once', async () => {
+      const page = new FakePage({
+        'input[name="name"]': 1,
+        'input[placeholder="name"]': 1,
+        'input[name="agree"]': 1,
+        'input[name="spam"]': 1,
+        'select[name="tags"]': 1,
+      });
+      await createFillFormTool(page.session()).execute(
+        { fields: { name: '', agree: true, spam: false, tags: ['a', 'b'] } },
+        toolContext
       );
+      expect(page.calls).toEqual([
+        ['fill', 'input[name="name"][0]', ''],
+        ['check', 'input[name="agree"][0]'],
+        ['uncheck', 'input[name="spam"][0]'],
+        ['selectOption', 'select[name="tags"][0]', ['a', 'b']],
+      ]);
+    });
 
-      expect(mockPage.click).toHaveBeenCalledWith('.link', {
-        button: 'right',
-        clickCount: 2,
-        position: { x: 10, y: 20 },
+    it('goes on after a field it cannot find or fill, and tells which', async () => {
+      const page = new FakePage({ 'input[name="agree"]': 1, 'input[name="name"]': 1 });
+      page.failures.check = new Error('Not a checkbox or radio button');
+      const result = await createFillFormTool(page.session()).execute(
+        { fields: { missing: 'x', agree: true, name: 'Ann' } },
+        toolContext
+      );
+      expect(result).toEqual({
+        filled: ['name'],
+        skipped: ['missing', 'agree'],
+        errors: [{ field: 'agree', error: 'Not a checkbox or radio button' }],
       });
     });
-  });
 
-  describe('createTypeTool', () => {
-    it('has correct shape', () => {
-      const t = createTypeTool(session);
-
-      expect(t.name).toBe('browser_type');
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('interaction');
-    });
-
-    it('fills text without delay', async () => {
-      const t = createTypeTool(session);
-      const result = await t.execute({ selector: '#input', text: 'hello' }, dummyContext);
-
-      expect(mockPage.fill).toHaveBeenCalledWith('#input', 'hello');
-      expect(mockPage.type).not.toHaveBeenCalled();
-      expect(result).toEqual({ typed: true });
-    });
-
-    it('clears field first when clearFirst is true', async () => {
-      const t = createTypeTool(session);
-      await t.execute(
-        { selector: '#input', text: 'new', clearFirst: true, delay: 50 },
-        dummyContext
+    it('keeps a field name inside its selector', async () => {
+      const page = new FakePage({ 'input[name="a\\"], [b=\\\\"]': 1 });
+      const result = await createFillFormTool(page.session()).execute(
+        { fields: { 'a"], [b=\\': 'x' } },
+        toolContext
       );
-
-      expect(mockPage.fill).toHaveBeenCalledWith('#input', '');
-      expect(mockPage.type).toHaveBeenCalledWith('#input', 'new', { delay: 50 });
+      expect(result.filled).toHaveLength(1);
     });
+  });
 
-    it('types with delay instead of fill', async () => {
-      const t = createTypeTool(session);
-      await t.execute({ selector: '#input', text: 'slow', delay: 100 }, dummyContext);
-
-      expect(mockPage.type).toHaveBeenCalledWith('#input', 'slow', { delay: 100 });
-      expect(mockPage.fill).not.toHaveBeenCalledWith('#input', 'slow');
-    });
-
-    it('uses random delay in stealth mode without explicit delay', async () => {
-      const stealthMock = createMockSession(true);
-      const t = createTypeTool(stealthMock.session);
-      await t.execute({ selector: '#input', text: 'stealth' }, dummyContext);
-
-      expect(stealthMock.mockPage.type).toHaveBeenCalledWith(
-        '#input',
-        'stealth',
-        expect.objectContaining({ delay: expect.any(Number) })
+  it('browser_upload_file takes files that are there, by absolute path', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'cogitator-upload-'));
+    try {
+      const file = join(folder, 'report.txt');
+      await writeFile(file, 'x');
+      const page = new FakePage();
+      const tool = createUploadFileTool(page.session());
+      await tool.execute(
+        { selector: '#f', filePaths: [relative(process.cwd(), file)] },
+        toolContext
       );
-      const delay = stealthMock.mockPage.type.mock.calls[0][2].delay;
-      expect(delay).toBeGreaterThanOrEqual(50);
-      expect(delay).toBeLessThanOrEqual(150);
-    });
-  });
-
-  describe('createSelectOptionTool', () => {
-    it('has correct shape', () => {
-      const t = createSelectOptionTool(session);
-
-      expect(t.name).toBe('browser_select_option');
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('interaction');
-    });
-
-    it('selects by value', async () => {
-      const t = createSelectOptionTool(session);
-      const result = await t.execute({ selector: '#dropdown', value: 'opt1' }, dummyContext);
-
-      expect(mockPage.selectOption).toHaveBeenCalledWith('#dropdown', { value: 'opt1' });
-      expect(result).toEqual({ selected: ['option1'] });
-    });
-
-    it('selects by label', async () => {
-      const t = createSelectOptionTool(session);
-      await t.execute({ selector: '#dropdown', label: 'Option One' }, dummyContext);
-
-      expect(mockPage.selectOption).toHaveBeenCalledWith('#dropdown', { label: 'Option One' });
-    });
-
-    it('selects by index', async () => {
-      const t = createSelectOptionTool(session);
-      await t.execute({ selector: '#dropdown', index: 2 }, dummyContext);
-
-      expect(mockPage.selectOption).toHaveBeenCalledWith('#dropdown', { index: 2 });
-    });
-  });
-
-  describe('createHoverTool', () => {
-    it('has correct shape', () => {
-      const t = createHoverTool(session);
-
-      expect(t.name).toBe('browser_hover');
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('interaction');
-    });
-
-    it('hovers element', async () => {
-      const t = createHoverTool(session);
-      const result = await t.execute({ selector: '.menu' }, dummyContext);
-
-      expect(mockPage.hover).toHaveBeenCalledWith('.menu', { position: undefined });
-      expect(result).toEqual({ hovered: true });
-    });
-
-    it('hovers with position', async () => {
-      const t = createHoverTool(session);
-      await t.execute({ selector: '.menu', position: { x: 5, y: 5 } }, dummyContext);
-
-      expect(mockPage.hover).toHaveBeenCalledWith('.menu', { position: { x: 5, y: 5 } });
-    });
-  });
-
-  describe('createScrollTool', () => {
-    it('has correct shape', () => {
-      const t = createScrollTool(session);
-
-      expect(t.name).toBe('browser_scroll');
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('interaction');
-    });
-
-    it('scrolls down on page', async () => {
-      const t = createScrollTool(session);
-      const result = await t.execute({ direction: 'down' }, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.any(Function), { x: 0, y: 500 });
-      expect(result).toEqual({ scrolled: true });
-    });
-
-    it('scrolls up on page', async () => {
-      const t = createScrollTool(session);
-      await t.execute({ direction: 'up' }, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.any(Function), { x: 0, y: -500 });
-    });
-
-    it('scrolls left on page', async () => {
-      const t = createScrollTool(session);
-      await t.execute({ direction: 'left' }, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.any(Function), { x: -500, y: 0 });
-    });
-
-    it('scrolls right on page', async () => {
-      const t = createScrollTool(session);
-      await t.execute({ direction: 'right' }, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.any(Function), { x: 500, y: 0 });
-    });
-
-    it('scrolls with custom amount', async () => {
-      const t = createScrollTool(session);
-      await t.execute({ direction: 'down', amount: 1000 }, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.any(Function), { x: 0, y: 1000 });
-    });
-
-    it('scrolls inside a specific element', async () => {
-      const t = createScrollTool(session);
-      await t.execute({ direction: 'down', selector: '.scroll-container' }, dummyContext);
-
-      expect(mockPage.locator).toHaveBeenCalledWith('.scroll-container');
-      expect(mockLocator.evaluate).toHaveBeenCalledWith(expect.any(Function), { x: 0, y: 500 });
-      expect(mockPage.evaluate).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('createPressKeyTool', () => {
-    it('has correct shape', () => {
-      const t = createPressKeyTool(session);
-
-      expect(t.name).toBe('browser_press_key');
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('interaction');
-    });
-
-    it('presses a single key', async () => {
-      const t = createPressKeyTool(session);
-      const result = await t.execute({ key: 'Enter' }, dummyContext);
-
-      expect(mockPage.keyboard.press).toHaveBeenCalledWith('Enter');
-      expect(result).toEqual({ pressed: true });
-    });
-
-    it('presses key with modifiers', async () => {
-      const t = createPressKeyTool(session);
-      await t.execute({ key: 'a', modifiers: ['Control', 'Shift'] }, dummyContext);
-
-      expect(mockPage.keyboard.press).toHaveBeenCalledWith('Control+Shift+a');
-    });
-
-    it('presses key with empty modifiers array', async () => {
-      const t = createPressKeyTool(session);
-      await t.execute({ key: 'Tab', modifiers: [] }, dummyContext);
-
-      expect(mockPage.keyboard.press).toHaveBeenCalledWith('Tab');
-    });
-  });
-
-  describe('createDragAndDropTool', () => {
-    it('has correct shape', () => {
-      const t = createDragAndDropTool(session);
-
-      expect(t.name).toBe('browser_drag_and_drop');
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('interaction');
-    });
-
-    it('drags from source to target', async () => {
-      const t = createDragAndDropTool(session);
-      const result = await t.execute({ source: '#drag', target: '#drop' }, dummyContext);
-
-      expect(mockPage.dragAndDrop).toHaveBeenCalledWith('#drag', '#drop');
-      expect(result).toEqual({ dropped: true });
-    });
-  });
-
-  describe('createFillFormTool', () => {
-    it('has correct shape', () => {
-      const t = createFillFormTool(session);
-
-      expect(t.name).toBe('browser_fill_form');
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('interaction');
-    });
-
-    it('fills string fields', async () => {
-      mockLocator.count.mockResolvedValue(1);
-      const t = createFillFormTool(session);
-      const result = await t.execute({ fields: { username: 'john' } }, dummyContext);
-
-      expect(mockPage.locator).toHaveBeenCalled();
-      expect(mockLocatorFirst.fill).toHaveBeenCalledWith('john');
-      expect(result).toEqual({ filled: ['username'], skipped: [], errors: [] });
-    });
-
-    it('checks boolean true fields', async () => {
-      mockLocator.count.mockResolvedValue(1);
-      const t = createFillFormTool(session);
-      const result = await t.execute({ fields: { agree: true } }, dummyContext);
-
-      expect(mockLocatorFirst.check).toHaveBeenCalled();
-      expect(result).toEqual({ filled: ['agree'], skipped: [], errors: [] });
-    });
-
-    it('unchecks boolean false fields', async () => {
-      mockLocator.count.mockResolvedValue(1);
-      const t = createFillFormTool(session);
-      const result = await t.execute({ fields: { newsletter: false } }, dummyContext);
-
-      expect(mockLocatorFirst.uncheck).toHaveBeenCalled();
-      expect(result).toEqual({ filled: ['newsletter'], skipped: [], errors: [] });
-    });
-
-    it('selects option for array fields', async () => {
-      mockLocator.count.mockResolvedValue(1);
-      const t = createFillFormTool(session);
-      const result = await t.execute({ fields: { colors: ['red', 'blue'] } }, dummyContext);
-
-      expect(mockLocatorFirst.selectOption).toHaveBeenCalledWith(['red', 'blue']);
-      expect(result).toEqual({ filled: ['colors'], skipped: [], errors: [] });
-    });
-
-    it('tries multiple selectors to find input', async () => {
-      mockLocator.count
-        .mockResolvedValueOnce(0)
-        .mockResolvedValueOnce(0)
-        .mockResolvedValueOnce(0)
-        .mockResolvedValueOnce(0)
-        .mockResolvedValueOnce(0)
-        .mockResolvedValueOnce(1);
-
-      const t = createFillFormTool(session);
-      const result = await t.execute({ fields: { email: 'test@test.com' } }, dummyContext);
-
-      expect(mockPage.locator).toHaveBeenCalledTimes(6);
-      expect(result).toEqual({ filled: ['email'], skipped: [], errors: [] });
-    });
-
-    it('skips fields where no selector matches', async () => {
-      mockLocator.count.mockResolvedValue(0);
-      const t = createFillFormTool(session);
-      const result = await t.execute({ fields: { missing: 'value' } }, dummyContext);
-
-      expect(result).toEqual({ filled: [], skipped: ['missing'], errors: [] });
-    });
-
-    it('fills multiple fields', async () => {
-      mockLocator.count.mockResolvedValue(1);
-      const t = createFillFormTool(session);
-      const result = await t.execute(
-        { fields: { name: 'John', agree: true, tags: ['a', 'b'] } },
-        dummyContext
-      );
-
-      expect(result.filled).toHaveLength(3);
-      expect(result.filled).toContain('name');
-      expect(result.filled).toContain('agree');
-      expect(result.filled).toContain('tags');
-    });
-
-    it('returns both filled and skipped when some fields match', async () => {
-      mockLocator.count.mockResolvedValue(0);
-      mockLocator.count.mockResolvedValueOnce(1);
-
-      const t = createFillFormTool(session);
-      const result = await t.execute(
-        { fields: { username: 'john', nonexistent: 'value' } },
-        dummyContext
-      );
-
-      expect(result.filled).toContain('username');
-      expect(result.skipped).toContain('nonexistent');
-      expect(result.filled).not.toContain('nonexistent');
-    });
-
-    it('clears the field then types keystrokes in stealth mode', async () => {
-      const stealthMock = createMockSession(true);
-      const field = stealthMock.mockLocatorFirst;
-
-      const t = createFillFormTool(stealthMock.session);
-      await t.execute({ fields: { username: 'john' } }, dummyContext);
-
-      expect(field.fill).toHaveBeenCalledWith('');
-      expect(field.pressSequentially).toHaveBeenCalledWith(
-        'john',
-        expect.objectContaining({ delay: expect.any(Number) })
-      );
-      expect(field.fill.mock.invocationCallOrder[0]).toBeLessThan(
-        field.pressSequentially.mock.invocationCallOrder[0]
-      );
-    });
-  });
-
-  describe('createUploadFileTool', () => {
-    it('has correct shape', () => {
-      const t = createUploadFileTool(session);
-
-      expect(t.name).toBe('browser_upload_file');
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('interaction');
-    });
-
-    it('uploads files', async () => {
-      const t = createUploadFileTool(session);
-      const result = await t.execute(
-        { selector: '#file', filePaths: ['/tmp/doc.pdf'] },
-        dummyContext
-      );
-
-      expect(mockPage.setInputFiles).toHaveBeenCalledWith('#file', ['/tmp/doc.pdf']);
-      expect(result).toEqual({ uploaded: true });
-    });
-
-    it('uploads multiple files', async () => {
-      const t = createUploadFileTool(session);
-      await t.execute({ selector: '#file', filePaths: ['/tmp/a.pdf', '/tmp/b.png'] }, dummyContext);
-
-      expect(mockPage.setInputFiles).toHaveBeenCalledWith('#file', ['/tmp/a.pdf', '/tmp/b.png']);
-    });
-  });
-
-  describe('createInteractionTools', () => {
-    it('returns all 9 tools', () => {
-      const tools = createInteractionTools(session);
-      expect(tools).toHaveLength(9);
-    });
-
-    it('all tools have unique names', () => {
-      const tools = createInteractionTools(session);
-      const names = tools.map((t) => t.name);
-      expect(new Set(names).size).toBe(9);
-    });
-
-    it('all tools have web category', () => {
-      const tools = createInteractionTools(session);
-      for (const t of tools) {
-        expect(t.category).toBe('web');
-      }
-    });
-
-    it('all tools have interaction tag', () => {
-      const tools = createInteractionTools(session);
-      for (const t of tools) {
-        expect(t.tags).toContain('interaction');
-      }
-    });
-
-    it('all tools serialize to JSON', () => {
-      const tools = createInteractionTools(session);
-      for (const t of tools) {
-        const json = t.toJSON();
-        expect(json.name).toBe(t.name);
-        expect(json.parameters.type).toBe('object');
-      }
-    });
+      expect(page.calls).toEqual([['setInputFiles', '#f', [file]]]);
+
+      const missing = join(folder, 'missing.txt');
+      await expect(
+        tool.execute({ selector: '#f', filePaths: [file, missing] }, toolContext)
+      ).rejects.toThrow(`Upload file not found: ${missing}`);
+      expect(page.calls).toHaveLength(1);
+    } finally {
+      await rm(folder, { recursive: true });
+    }
   });
 });

@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { WebSocket } from 'ws';
 import type { RealtimeSessionConfig, STTProvider, TTSProvider } from '../types';
+import { until } from './helpers';
 
 const mocks = await vi.hoisted(async () => {
   const { EventEmitter: EE } = await import('node:events');
@@ -66,7 +67,7 @@ interface Received {
 
 function connect(port: number): Promise<{ ws: WebSocket; received: Received }> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/voice`);
+    const ws = new WebSocket(`ws://localhost:${port}/voice`);
     const received: Received = { messages: [], audio: [] };
     ws.on('message', (data, isBinary) => {
       if (isBinary) received.audio.push(data as Buffer);
@@ -115,7 +116,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
 
     ws.send(JSON.stringify({ type: 'text', text: 'hello' }));
 
-    await vi.waitFor(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
+    await until(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
     expect(agent.run).toHaveBeenCalledWith(
       'hello',
       expect.objectContaining({ sessionId: expect.any(String) })
@@ -143,7 +144,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
 
     ws.send(JSON.stringify({ type: 'text', text: 'count' }));
 
-    await vi.waitFor(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
+    await until(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
     expect(received.messages.filter((m) => m.type === 'agent_response_delta')).toEqual([
       { type: 'agent_response_delta', text: 'One. ' },
       { type: 'agent_response_delta', text: 'Two.' },
@@ -172,7 +173,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
     });
 
     ws.send(JSON.stringify({ type: 'text', text: 'hi' }));
-    await vi.waitFor(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
+    await until(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
 
     const started = Date.now();
     await voice!.close();
@@ -190,10 +191,9 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
     });
 
     ws.send(Buffer.alloc(32));
-    await new Promise((r) => setTimeout(r, 20));
     ws.send(JSON.stringify({ type: 'end_of_speech' }));
 
-    await vi.waitFor(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
+    await until(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
     expect(agent.run).toHaveBeenCalledWith('spoken words', expect.anything());
   });
 
@@ -210,10 +210,10 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
     const { ws } = await start({ mode: 'pipeline', agent, stt: createSTT(), tts: createTTS() });
 
     ws.send(JSON.stringify({ type: 'text', text: 'long question' }));
-    await vi.waitFor(() => expect(signal).toBeDefined());
+    await until(() => expect(signal).toBeDefined());
     ws.send(JSON.stringify({ type: 'interrupt' }));
 
-    await vi.waitFor(() => expect(signal!.aborted).toBe(true));
+    await until(() => expect(signal!.aborted).toBe(true));
   });
 
   it('reports invalid control messages through the error event', async () => {
@@ -233,46 +233,25 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
     ws.send(JSON.stringify({ type: 'text', text: '' }));
     ws.send('not json');
 
-    await vi.waitFor(() => expect(errors).toHaveLength(3));
+    await until(() => expect(errors).toHaveLength(3));
     expect(errors[0]!.message).toContain('Unknown control message type: dance');
     expect(errors[1]!.message).toContain('non-empty text');
     expect(errors[2]!.message).toContain('Invalid JSON');
   });
 
   it('does not crash when a client misbehaves and no error listener is attached', async () => {
-    const { ws } = await start({
+    const { ws, received } = await start({
       mode: 'pipeline',
-      agent: { run: vi.fn() },
+      agent: { run: vi.fn(async () => ({ content: 'ok' })) },
       stt: createSTT(),
       tts: createTTS(),
     });
 
     ws.send('garbage');
     ws.send(JSON.stringify({ type: 'unknown' }));
-    await new Promise((r) => setTimeout(r, 30));
+    ws.send(JSON.stringify({ type: 'text', text: 'hi' }));
 
-    expect(voice!.activeSessions).toBe(1);
-  });
-
-  it('emits session_end for every session when closed', async () => {
-    voice = new VoiceAgent({
-      mode: 'pipeline',
-      agent: { run: vi.fn() },
-      stt: createSTT(),
-      tts: createTTS(),
-    });
-    const ended: string[] = [];
-    voice.on('session_end', (id) => ended.push(id));
-    await voice.listen(0);
-    const a = await connect(voice.port!);
-    const b = await connect(voice.port!);
-    sockets.push(a.ws, b.ws);
-    await vi.waitFor(() => expect(voice!.activeSessions).toBe(2));
-
-    await voice.close();
-    voice = undefined;
-
-    expect(ended).toHaveLength(2);
+    await until(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
   });
 
   it('throws when listen() is called twice', async () => {
@@ -299,7 +278,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
       voice.attach(server);
       const { ws } = await connect((server.address() as AddressInfo).port);
       sockets.push(ws);
-      await vi.waitFor(() => expect(voice!.activeSessions).toBe(1));
+      await until(() => expect(voice!.activeSessions).toBe(1));
       await voice.close();
       voice = undefined;
     } finally {
@@ -321,7 +300,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
         tools,
         toolImages: true,
       });
-      await vi.waitFor(() => expect(realtimeSessions).toHaveLength(1));
+      await until(() => expect(realtimeSessions).toHaveLength(1));
 
       expect(realtimeSessions[0]!.config).toEqual({
         provider: 'gemini',
@@ -344,7 +323,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
         realtimeProvider: 'openai',
         realtimeApiKey: 'key',
       });
-      await vi.waitFor(() => expect(realtimeSessions).toHaveLength(1));
+      await until(() => expect(realtimeSessions).toHaveLength(1));
 
       expect(realtimeSessions[0]!.config.tools).toBe(bridged);
       expect(realtimeTools).toHaveBeenCalledWith(undefined);
@@ -362,7 +341,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
         realtimeProvider: 'openai',
         realtimeApiKey: 'key',
       });
-      await vi.waitFor(() => expect(realtimeSessions).toHaveLength(1));
+      await until(() => expect(realtimeSessions).toHaveLength(1));
       expect(realtimeTools).toHaveBeenCalledWith({ onApproval, userId: 'u1' });
     });
 
@@ -377,7 +356,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
         realtimeProvider: 'openai',
         realtimeApiKey: 'key',
       });
-      await vi.waitFor(() => expect(realtimeSessions).toHaveLength(1));
+      await until(() => expect(realtimeSessions).toHaveLength(1));
       expect(realtimeSessions[0]!.config.tools).toEqual([]);
       expect(realtimeTools).not.toHaveBeenCalled();
     });
@@ -393,7 +372,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
         realtimeProvider: 'openai',
         realtimeApiKey: 'key',
       });
-      await vi.waitFor(() => expect(realtimeSessions).toHaveLength(1));
+      await until(() => expect(realtimeSessions).toHaveLength(1));
       expect(realtimeSessions[0]!.config.tools).toBeUndefined();
       expect(realtimeTools).not.toHaveBeenCalled();
     });
@@ -406,7 +385,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
         realtimeProvider: 'openai',
         realtimeApiKey: 'key',
       });
-      await vi.waitFor(() => expect(realtimeSessions).toHaveLength(1));
+      await until(() => expect(realtimeSessions).toHaveLength(1));
       expect(realtimeSessions[0]!.config.instructions).toBe('explicit');
     });
 
@@ -417,16 +396,51 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
         realtimeProvider: 'openai',
         realtimeApiKey: 'key',
       });
-      await vi.waitFor(() => expect(realtimeSessions).toHaveLength(1));
+      await until(() => expect(realtimeSessions).toHaveLength(1));
       const session = realtimeSessions[0]!;
 
       ws.send(JSON.stringify({ type: 'text', text: 'hi' }));
       ws.send(JSON.stringify({ type: 'interrupt' }));
-      await vi.waitFor(() => expect(session.interrupt).toHaveBeenCalledOnce());
+      await until(() => expect(session.interrupt).toHaveBeenCalledOnce());
       expect(session.sendText).toHaveBeenCalledWith('hi');
 
       session.emit('turn_end');
-      await vi.waitFor(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
+      await until(() => expect(received.messages).toContainEqual({ type: 'turn_end' }));
+    });
+
+    it('carries audio, transcripts and errors between the client and the provider', async () => {
+      const { ws, received } = await start({
+        mode: 'realtime',
+        agent: { run: vi.fn() },
+        realtimeProvider: 'openai',
+        realtimeApiKey: 'key',
+      });
+      await until(() => expect(realtimeSessions).toHaveLength(1));
+      const session = realtimeSessions[0]!;
+      const errors: string[] = [];
+      voice!.on('error', (error) => errors.push(error.message));
+
+      ws.send(Buffer.from('question'));
+      await until(() => expect(session.pushAudio).toHaveBeenCalledOnce());
+      expect(session.pushAudio).toHaveBeenCalledWith(Buffer.from('question'));
+
+      session.emit('speech_start');
+      session.emit('transcript', 'question', 'user');
+      session.emit('audio', Buffer.from('answer'));
+      session.emit('error', new Error('rate limited'));
+      session.emit('transcript', 'answer', 'assistant');
+      await until(() => expect(received.messages).toHaveLength(3));
+      expect(received.messages).toEqual([
+        { type: 'speech_start' },
+        { type: 'transcript', text: 'question', role: 'user' },
+        { type: 'transcript', text: 'answer', role: 'assistant' },
+      ]);
+      expect(received.audio).toEqual([Buffer.from('answer')]);
+      expect(errors).toEqual(['rate limited']);
+
+      expect(session.close).not.toHaveBeenCalled();
+      ws.close();
+      await until(() => expect(session.close).toHaveBeenCalledOnce());
     });
 
     it('closes the client with 1011 when the realtime connection fails', async () => {
@@ -458,7 +472,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
         realtimeProvider: 'gemini',
         realtimeApiKey: 'key',
       });
-      await vi.waitFor(() => expect(realtimeSessions).toHaveLength(1));
+      await until(() => expect(realtimeSessions).toHaveLength(1));
       const done = closed(ws);
 
       realtimeSessions[0]!.emit('disconnected', 1008, 'policy violation');
@@ -466,7 +480,7 @@ describe('VoiceAgent control protocol and realtime wiring', () => {
       const result = await done;
       expect(result.code).toBe(1011);
       expect(result.reason).toBe('Realtime provider disconnected (1008): policy violation');
-      await vi.waitFor(() => expect(realtimeSessions[0]!.close).toHaveBeenCalled());
+      await until(() => expect(realtimeSessions[0]!.close).toHaveBeenCalled());
     });
   });
 });

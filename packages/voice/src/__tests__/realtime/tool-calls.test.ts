@@ -1,41 +1,21 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import { Cogitator, tool, toolOutput } from '@cogitator-ai/core';
 import type { ToolInvoker } from '@cogitator-ai/types';
-import type { RealtimeTool, RealtimeToolContext } from '../../types.js';
+import type { RealtimeSessionConfig, RealtimeTool, RealtimeToolContext } from '../../types';
+import { until } from '../helpers';
+import { FakeWebSocket } from './fake-ws';
 
-type MockWebSocket = EventEmitter & {
-  send: ReturnType<typeof vi.fn>;
-  close: ReturnType<typeof vi.fn>;
-  terminate: ReturnType<typeof vi.fn>;
-  readyState: number;
-};
+vi.mock('ws', async () => (await import('./fake-ws')).fakeWsModule);
 
-let mockWs: MockWebSocket;
+import { RealtimeSession } from '../../realtime/realtime-session';
+import { createRealtimeTools } from '../../realtime/cogitator-tools';
 
-vi.mock('ws', async () => {
-  const { EventEmitter: EE } = await import('node:events');
-  class MockWS extends EE {
-    static OPEN = 1;
-    send = vi.fn();
-    close = vi.fn();
-    terminate = vi.fn();
-    readyState = 1;
+type Provider = RealtimeSessionConfig['provider'];
 
-    constructor() {
-      super();
-      mockWs = this as unknown as MockWebSocket;
-      setTimeout(() => this.emit('open'), 0);
-    }
-  }
-  return { WebSocket: MockWS };
-});
-
-import { OpenAIRealtimeAdapter } from '../../realtime/openai-realtime.js';
-import { GeminiRealtimeAdapter } from '../../realtime/gemini-realtime.js';
-import { RealtimeSession } from '../../realtime/realtime-session.js';
-import { createRealtimeTools } from '../../realtime/cogitator-tools.js';
+interface GeminiResponses {
+  functionResponses: Array<{ id: string; response: { result: unknown } | { error: string } }>;
+}
 
 const closers: Array<() => void | Promise<void>> = [];
 
@@ -43,251 +23,153 @@ afterEach(async () => {
   for (const close of closers.splice(0)) await close();
 });
 
-function sent(): Array<Record<string, unknown>> {
-  return mockWs.send.mock.calls.map(([raw]) => JSON.parse(raw as string));
-}
-
-function openAICalls(calls: Array<[name: string, callId: string, args: unknown]>): string {
-  return JSON.stringify({
-    type: 'response.done',
-    response: {
-      status: 'completed',
-      output: calls.map(([name, call_id, args]) => ({
-        type: 'function_call',
-        name,
-        call_id,
-        arguments: JSON.stringify(args),
-      })),
-    },
-  });
-}
-
-function functionOutputs(): Array<{ callId: string; output: unknown }> {
-  return sent()
-    .filter(
-      (event) =>
-        event.type === 'conversation.item.create' &&
-        (event.item as { type: string }).type === 'function_call_output'
-    )
-    .map((event) => {
-      const item = event.item as { call_id: string; output: string };
-      return { callId: item.call_id, output: JSON.parse(item.output) };
-    });
-}
-
-/** A tool that waits until its signal aborts, reporting the context it got. */
-function hangingTool(name: string, contexts: RealtimeToolContext[]): RealtimeTool {
-  return {
-    name,
-    description: `${name} tool`,
-    parameters: { type: 'object', properties: {} },
-    execute: (_args, context) => {
-      contexts.push(context);
-      return new Promise((_resolve, reject) => {
-        context.signal.addEventListener('abort', () => reject(new Error('aborted')));
-      });
-    },
-  };
-}
-
-async function connectOpenAI(tools: RealtimeTool[], sessionId?: string) {
-  const adapter = new OpenAIRealtimeAdapter({
-    provider: 'openai',
+/** Connects a session and hands back the server's side of it: calls to make, answers it got */
+async function connect(provider: Provider, tools: RealtimeTool[], sessionId?: string) {
+  const session = new RealtimeSession({
+    provider,
     apiKey: 'key',
     tools,
     ...(sessionId !== undefined && { sessionId }),
   });
-  closers.push(() => adapter.close());
-  await adapter.connect();
-  mockWs.send.mockClear();
-  return adapter;
-}
-
-async function connectGemini(tools: RealtimeTool[]) {
-  const adapter = new GeminiRealtimeAdapter({ provider: 'gemini', apiKey: 'key', tools });
-  closers.push(() => adapter.close());
-  const connecting = adapter.connect();
-  await vi.waitFor(() => expect(mockWs).toBeDefined());
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  mockWs.emit('message', JSON.stringify({ setupComplete: {} }));
+  closers.push(() => session.close());
+  const connecting = session.connect();
+  const ws = FakeWebSocket.last;
+  ws.accept();
+  if (provider === 'gemini') ws.receive({ setupComplete: {} });
   await connecting;
-  mockWs.send.mockClear();
-  return adapter;
+  ws.sent();
+
+  const answers: Array<{ id: string; answer: unknown }> = [];
+  const read = () => {
+    for (const message of ws.sent()) {
+      const item = message.item as { call_id: string; output: string } | undefined;
+      if (item) answers.push({ id: item.call_id, answer: JSON.parse(item.output) });
+      const responses = (message.toolResponse as GeminiResponses | undefined)?.functionResponses;
+      for (const { id, response } of responses ?? []) {
+        answers.push({ id, answer: 'result' in response ? response.result : response });
+      }
+    }
+    return answers;
+  };
+  return {
+    session,
+    ws,
+    call: (...calls: Array<[name: string, id: string, args: Record<string, unknown>]>) =>
+      ws.receive(
+        provider === 'gemini'
+          ? { toolCall: { functionCalls: calls.map(([name, id, args]) => ({ id, name, args })) } }
+          : {
+              type: 'response.done',
+              response: {
+                status: 'completed',
+                output: calls.map(([name, call_id, args]) => ({
+                  type: 'function_call',
+                  name,
+                  call_id,
+                  arguments: JSON.stringify(args),
+                })),
+              },
+            }
+      ),
+    cancel: (...ids: string[]) => ws.receive({ toolCallCancellation: { ids } }),
+    answers: async (count: number) => {
+      await until(() => expect(read()).toHaveLength(count));
+      return answers;
+    },
+    /** What was answered once the work already under way had time to finish */
+    settled: async () => {
+      for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+      return read();
+    },
+  };
 }
 
-describe('realtime tool results split for people', () => {
-  const editing: RealtimeTool = {
-    name: 'edit',
-    description: 'Edits',
+function toolOf(name: string, execute: RealtimeTool['execute']): RealtimeTool {
+  return {
+    name,
+    description: `${name} tool`,
     parameters: { type: 'object', properties: {} },
-    execute: async () =>
+    execute,
+  };
+}
+
+/** A tool that waits until its signal aborts, reporting the context it got. */
+function hangingTool(contexts: RealtimeToolContext[]): RealtimeTool {
+  return toolOf('wait', (_args, context) => {
+    contexts.push(context);
+    return new Promise((_resolve, reject) => {
+      context.signal.addEventListener('abort', () => reject(new Error('aborted')));
+    });
+  });
+}
+
+describe.each(['openai', 'gemini'] as const)('tool calls of a %s session', (provider) => {
+  it('give the model only the content of a toolOutput result', async () => {
+    const edit = toolOf('edit', async () =>
       toolOutput({
         content: { replacements: 1 },
         details: { diff: 'secret diff' },
         presentation: { label: 'Edit file' },
-      }),
-  };
-
-  it('give the OpenAI model only the content of a toolOutput result', async () => {
-    await connectOpenAI([editing]);
-    mockWs.emit('message', openAICalls([['edit', 'call_1', {}]]));
-    await vi.waitFor(() => expect(functionOutputs()).toHaveLength(1));
-    expect(functionOutputs()).toEqual([{ callId: 'call_1', output: { replacements: 1 } }]);
+      })
+    );
+    const { call, answers } = await connect(provider, [edit]);
+    call(['edit', 'call_1', {}]);
+    expect(await answers(1)).toEqual([{ id: 'call_1', answer: { replacements: 1 } }]);
   });
 
-  it('give the Gemini model only the content of a toolOutput result', async () => {
-    await connectGemini([editing]);
-    mockWs.emit(
-      'message',
-      JSON.stringify({ toolCall: { functionCalls: [{ id: 'g1', name: 'edit', args: {} }] } })
-    );
-    await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(1));
-    expect(JSON.stringify(sent())).not.toContain('secret diff');
-    expect(sent()[0]).toEqual({
-      toolResponse: {
-        functionResponses: [{ id: 'g1', name: 'edit', response: { result: { replacements: 1 } } }],
-      },
-    });
+  it('get the call id, the session id and a signal that aborts when the session closes', async () => {
+    const contexts: RealtimeToolContext[] = [];
+    const { session, call, settled } = await connect(provider, [hangingTool(contexts)], 'client-7');
+    call(['wait', 'call_1', {}]);
+    expect(contexts).toEqual([
+      { callId: 'call_1', sessionId: 'client-7', signal: expect.any(AbortSignal) },
+    ]);
+    expect(contexts[0]!.signal.aborted).toBe(false);
+
+    session.close();
+    expect(contexts[0]!.signal.reason).toEqual(new Error('Realtime session closed'));
+    expect(await settled()).toEqual([]);
+  });
+
+  it('are cancelled when the connection drops, and not answered on the next one', async () => {
+    const contexts: RealtimeToolContext[] = [];
+    const { session, ws, call } = await connect(provider, [hangingTool(contexts)]);
+    call(['wait', 'call_1', {}]);
+    ws.drop(1006, 'gone');
+    expect(contexts[0]!.signal.reason).toEqual(new Error('Realtime connection closed (code 1006)'));
+
+    const again = session.connect();
+    const next = FakeWebSocket.last;
+    next.accept();
+    if (provider === 'gemini') next.receive({ setupComplete: {} });
+    await again;
+    expect(next.sent()).toHaveLength(1);
   });
 });
 
-describe('realtime tool call context', () => {
-  it('hands OpenAI tools the call id, a live signal and the session id', async () => {
+describe('tool calls Gemini cancels', () => {
+  it('are aborted and left out of the answer of their message', async () => {
     const contexts: RealtimeToolContext[] = [];
-    await connectOpenAI([hangingTool('wait', contexts)], 'client-7');
-
-    mockWs.emit('message', openAICalls([['wait', 'call_1', {}]]));
-    await vi.waitFor(() => expect(contexts).toHaveLength(1));
-
-    expect(contexts[0]).toMatchObject({ callId: 'call_1', sessionId: 'client-7' });
-    expect(contexts[0]!.signal.aborted).toBe(false);
-  });
-
-  it('cancels running OpenAI tool calls when the session closes, without answering them', async () => {
-    const contexts: RealtimeToolContext[] = [];
-    const adapter = await connectOpenAI([hangingTool('wait', contexts)]);
-
-    mockWs.emit('message', openAICalls([['wait', 'call_1', {}]]));
-    await vi.waitFor(() => expect(contexts).toHaveLength(1));
-    adapter.close();
-
+    let finish!: (result: string) => void;
+    const slow = toolOf('slow', () => new Promise((resolve) => (finish = resolve)));
+    const { call, cancel, answers } = await connect('gemini', [hangingTool(contexts), slow]);
+    call(['wait', 'g1', {}], ['slow', 'g2', {}]);
+    cancel('g1');
     expect(contexts[0]!.signal.aborted).toBe(true);
-    expect((contexts[0]!.signal.reason as Error).message).toBe('Realtime session closed');
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(mockWs.send).not.toHaveBeenCalled();
+    finish('done');
+    expect(await answers(1)).toEqual([{ id: 'g2', answer: 'done' }]);
   });
 
-  it('cancels running OpenAI tool calls when the connection drops', async () => {
+  it('get no answer even when they had finished and their message still runs', async () => {
     const contexts: RealtimeToolContext[] = [];
-    await connectOpenAI([hangingTool('wait', contexts)]);
-
-    mockWs.emit('message', openAICalls([['wait', 'call_1', {}]]));
-    await vi.waitFor(() => expect(contexts).toHaveLength(1));
-    mockWs.emit('close', 1006, Buffer.from('gone'));
-
-    expect(contexts[0]!.signal.aborted).toBe(true);
-  });
-
-  it('aborts and leaves unanswered the Gemini calls Gemini cancels', async () => {
-    const contexts: RealtimeToolContext[] = [];
-    const quick: RealtimeTool = {
-      name: 'quick',
-      description: 'quick tool',
-      parameters: { type: 'object', properties: {} },
-      execute: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        return 'done';
-      },
-    };
-    await connectGemini([hangingTool('wait', contexts), quick]);
-
-    mockWs.emit(
-      'message',
-      JSON.stringify({
-        toolCall: {
-          functionCalls: [
-            { id: 'g1', name: 'wait', args: {} },
-            { id: 'g2', name: 'quick', args: {} },
-          ],
-        },
-      })
-    );
-    await vi.waitFor(() => expect(contexts).toHaveLength(1));
-    expect(contexts[0]!.callId).toBe('g1');
-
-    mockWs.emit('message', JSON.stringify({ toolCallCancellation: { ids: ['g1'] } }));
-    expect(contexts[0]!.signal.aborted).toBe(true);
-
-    await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(1));
-    const [message] = sent();
-    expect(message).toEqual({
-      toolResponse: {
-        functionResponses: [{ id: 'g2', name: 'quick', response: { result: 'done' } }],
-      },
-    });
-  });
-
-  it('leaves unanswered a Gemini call cancelled after it finished, while its batch still runs', async () => {
-    const contexts: RealtimeToolContext[] = [];
-    const quickDone = vi.fn();
-    const quick: RealtimeTool = {
-      name: 'quick',
-      description: 'quick tool',
-      parameters: { type: 'object', properties: {} },
-      execute: async () => {
-        quickDone();
-        return 'done';
-      },
-    };
-    await connectGemini([hangingTool('wait', contexts), quick]);
-
-    mockWs.emit(
-      'message',
-      JSON.stringify({
-        toolCall: {
-          functionCalls: [
-            { id: 'g1', name: 'wait', args: {} },
-            { id: 'g2', name: 'quick', args: {} },
-          ],
-        },
-      })
-    );
-    await vi.waitFor(() => expect(quickDone).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    mockWs.emit('message', JSON.stringify({ toolCallCancellation: { ids: ['g1', 'g2'] } }));
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(contexts[0]!.signal.aborted).toBe(true);
-    expect(mockWs.send).not.toHaveBeenCalled();
-  });
-
-  it('sends no Gemini toolResponse when every call of it was cancelled', async () => {
-    const contexts: RealtimeToolContext[] = [];
-    await connectGemini([hangingTool('wait', contexts)]);
-
-    mockWs.emit(
-      'message',
-      JSON.stringify({ toolCall: { functionCalls: [{ id: 'g1', name: 'wait', args: {} }] } })
-    );
-    await vi.waitFor(() => expect(contexts).toHaveLength(1));
-    mockWs.emit('message', JSON.stringify({ toolCallCancellation: { ids: ['g1'] } }));
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(mockWs.send).not.toHaveBeenCalled();
-  });
-
-  it('cancels running Gemini tool calls when the session closes', async () => {
-    const contexts: RealtimeToolContext[] = [];
-    const adapter = await connectGemini([hangingTool('wait', contexts)]);
-
-    mockWs.emit(
-      'message',
-      JSON.stringify({ toolCall: { functionCalls: [{ id: 'g1', name: 'wait', args: {} }] } })
-    );
-    await vi.waitFor(() => expect(contexts).toHaveLength(1));
-    adapter.close();
-
-    expect(contexts[0]!.signal.aborted).toBe(true);
+    const quick = toolOf('quick', async () => 'done');
+    const { ws, call, cancel, settled } = await connect('gemini', [hangingTool(contexts), quick]);
+    const send = vi.spyOn(ws, 'send');
+    call(['wait', 'g1', {}], ['quick', 'g2', {}]);
+    expect(await settled()).toEqual([]);
+    cancel('g1', 'g2', 'unknown');
+    await settled();
+    expect(send).not.toHaveBeenCalled();
   });
 });
 
@@ -302,82 +184,42 @@ describe('createRealtimeTools', () => {
     execute: deleteFile,
   });
 
-  async function session(
-    options: Parameters<typeof createRealtimeTools>[2] = {},
-    cogitator = new Cogitator()
-  ) {
+  function runtime(options?: ConstructorParameters<typeof Cogitator>[0]) {
+    const cogitator = new Cogitator(options);
     closers.push(() => cogitator.close());
-    const realtime = new RealtimeSession({
-      provider: 'openai',
-      apiKey: 'key',
-      sessionId: 'client-1',
-      tools: createRealtimeTools(cogitator, [deleteTool], options),
-    });
-    closers.push(() => realtime.close());
-    await realtime.connect();
-    mockWs.send.mockClear();
-    return realtime;
+    return cogitator;
   }
+
+  const session = (
+    options: Parameters<typeof createRealtimeTools>[2] = {},
+    cogitator = runtime(),
+    provider: Provider = 'openai'
+  ) => connect(provider, createRealtimeTools(cogitator, [deleteTool], options), 'client-1');
 
   afterEach(() => deleteFile.mockClear());
 
-  it('refuses a Gemini call that needs approval nobody gives, like an OpenAI one', async () => {
-    const cogitator = new Cogitator();
-    closers.push(() => cogitator.close());
-    await connectGemini(createRealtimeTools(cogitator, [deleteTool]));
-
-    mockWs.emit(
-      'message',
-      JSON.stringify({
-        toolCall: { functionCalls: [{ id: 'g9', name: 'delete_file', args: { path: '/x' } }] },
-      })
-    );
-    await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(1));
-
-    expect(deleteFile).not.toHaveBeenCalled();
-    expect(sent()[0]).toEqual({
-      toolResponse: {
-        functionResponses: [
-          {
-            id: 'g9',
-            name: 'delete_file',
-            response: { error: 'Tool "delete_file" needs approval, and nobody approved this call' },
-          },
-        ],
-      },
-    });
-  });
-
   it('does not run a Gemini call cancelled while its approval waits', async () => {
-    const cogitator = new Cogitator();
-    closers.push(() => cogitator.close());
     let approve: (() => void) | undefined;
-    await connectGemini(
-      createRealtimeTools(cogitator, [deleteTool], {
+    const { call, cancel, settled } = await session(
+      {
         onApproval: () =>
           new Promise((resolve) => {
             approve = () => resolve({ approved: true });
           }),
-      })
+      },
+      runtime(),
+      'gemini'
     );
-
-    mockWs.emit(
-      'message',
-      JSON.stringify({
-        toolCall: { functionCalls: [{ id: 'g10', name: 'delete_file', args: { path: '/x' } }] },
-      })
-    );
-    await vi.waitFor(() => expect(approve).toBeDefined());
-    mockWs.emit('message', JSON.stringify({ toolCallCancellation: { ids: ['g10'] } }));
+    call(['delete_file', 'g10', { path: '/x' }]);
+    await until(() => expect(approve).toBeDefined());
+    cancel('g10');
     approve!();
-
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await settled()).toEqual([]);
     expect(deleteFile).not.toHaveBeenCalled();
-    expect(mockWs.send).not.toHaveBeenCalled();
   });
 
   it('describes each tool with its JSON schema and result limit', () => {
-    const [realtimeTool] = createRealtimeTools(new Cogitator(), [deleteTool]);
+    const [realtimeTool] = createRealtimeTools(runtime(), [deleteTool]);
     expect(realtimeTool).toMatchObject({
       name: 'delete_file',
       description: 'Delete a file',
@@ -390,25 +232,27 @@ describe('createRealtimeTools', () => {
     });
   });
 
-  it('refuses a call that needs approval when nobody can approve it', async () => {
-    await session();
-
-    mockWs.emit('message', openAICalls([['delete_file', 'call_1', { path: '/etc/hosts' }]]));
-    await vi.waitFor(() => expect(functionOutputs()).toHaveLength(1));
-
-    expect(deleteFile).not.toHaveBeenCalled();
-    expect(functionOutputs()[0]).toEqual({
-      callId: 'call_1',
-      output: { error: 'Tool "delete_file" needs approval, and nobody approved this call' },
-    });
-  });
+  it.each(['openai', 'gemini'] as const)(
+    'refuses a call of %s that needs approval when nobody can approve it',
+    async (provider) => {
+      const { call, answers } = await session({}, runtime(), provider);
+      call(['delete_file', 'call_1', { path: '/etc/hosts' }]);
+      expect(await answers(1)).toEqual([
+        {
+          id: 'call_1',
+          answer: { error: 'Tool "delete_file" needs approval, and nobody approved this call' },
+        },
+      ]);
+      expect(deleteFile).not.toHaveBeenCalled();
+    }
+  );
 
   it('asks onApproval with the call and runs it once approved', async () => {
     const onApproval = vi.fn(async () => ({ approved: true as const }));
-    await session({ onApproval });
+    const { call, answers } = await session({ onApproval });
 
-    mockWs.emit('message', openAICalls([['delete_file', 'call_2', { path: '/tmp/a' }]]));
-    await vi.waitFor(() => expect(functionOutputs()).toHaveLength(1));
+    call(['delete_file', 'call_2', { path: '/tmp/a' }]);
+    const [answer] = await answers(1);
 
     expect(onApproval).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -421,41 +265,46 @@ describe('createRealtimeTools', () => {
       expect.objectContaining({ callId: 'call_2', sessionId: 'client-1' })
     );
     expect(deleteFile).toHaveBeenCalledTimes(1);
-    expect(functionOutputs()[0]).toEqual({ callId: 'call_2', output: 'deleted /tmp/a' });
+    expect(answer).toEqual({ id: 'call_2', answer: 'deleted /tmp/a' });
   });
 
   it('passes the reason of a declined call to the model', async () => {
-    await session({ onApproval: async () => ({ approved: false, reason: 'not today' }) });
+    const { call, answers } = await session({
+      onApproval: async () => ({ approved: false, reason: 'not today' }),
+    });
 
-    mockWs.emit('message', openAICalls([['delete_file', 'call_3', { path: '/tmp/a' }]]));
-    await vi.waitFor(() => expect(functionOutputs()).toHaveLength(1));
+    call(['delete_file', 'call_3', { path: '/tmp/a' }]);
+    const [answer] = await answers(1);
 
     expect(deleteFile).not.toHaveBeenCalled();
-    expect(functionOutputs()[0]!.output).toEqual({
+    expect(answer!.answer).toEqual({
       error: 'The user declined this tool call: not today',
     });
   });
 
   it('lets the guardrails decide when no onApproval is given', async () => {
     const onToolApproval = vi.fn(async (_toolName: string) => true);
-    await session({}, new Cogitator({ guardrails: { enabled: true, onToolApproval } }));
+    const { call, answers } = await session(
+      {},
+      runtime({ guardrails: { enabled: true, onToolApproval } })
+    );
 
-    mockWs.emit('message', openAICalls([['delete_file', 'call_4', { path: '/tmp/b' }]]));
-    await vi.waitFor(() => expect(functionOutputs()).toHaveLength(1));
+    call(['delete_file', 'call_4', { path: '/tmp/b' }]);
+    const [answer] = await answers(1);
 
     expect(onToolApproval).toHaveBeenCalledTimes(1);
     expect(onToolApproval.mock.calls[0]![0]).toBe('delete_file');
-    expect(functionOutputs()[0]!.output).toBe('deleted /tmp/b');
+    expect(answer!.answer).toBe('deleted /tmp/b');
   });
 
   it('validates the arguments against the tool schema before running it', async () => {
-    await session({ onApproval: async () => ({ approved: true }) });
+    const { call, answers } = await session({ onApproval: async () => ({ approved: true }) });
 
-    mockWs.emit('message', openAICalls([['delete_file', 'call_5', { path: 42 }]]));
-    await vi.waitFor(() => expect(functionOutputs()).toHaveLength(1));
+    call(['delete_file', 'call_5', { path: 42 }]);
+    const [answer] = await answers(1);
 
     expect(deleteFile).not.toHaveBeenCalled();
-    expect(JSON.stringify(functionOutputs()[0]!.output)).toContain('error');
+    expect(JSON.stringify(answer!.answer)).toContain('error');
   });
 
   it('keeps the tool timeout', async () => {
@@ -466,21 +315,11 @@ describe('createRealtimeTools', () => {
       timeout: 20,
       execute: () => new Promise<string>(() => {}),
     });
-    const cogitator = new Cogitator();
-    closers.push(() => cogitator.close());
-    const realtime = new RealtimeSession({
-      provider: 'openai',
-      apiKey: 'key',
-      tools: createRealtimeTools(cogitator, [slow]),
-    });
-    closers.push(() => realtime.close());
-    await realtime.connect();
-    mockWs.send.mockClear();
+    const { call, answers } = await connect('openai', createRealtimeTools(runtime(), [slow]));
+    call(['slow', 'call_6', {}]);
+    const [answer] = await answers(1);
 
-    mockWs.emit('message', openAICalls([['slow', 'call_6', {}]]));
-    await vi.waitFor(() => expect(functionOutputs()).toHaveLength(1));
-
-    expect(functionOutputs()[0]!.output).toEqual({
+    expect(answer!.answer).toEqual({
       error: 'Tool "slow" timed out after 20ms',
     });
   });

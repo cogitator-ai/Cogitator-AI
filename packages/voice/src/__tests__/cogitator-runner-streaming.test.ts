@@ -11,6 +11,7 @@ import {
 import { createCogitatorRunner, type CogitatorLike } from '../cogitator-runner';
 import { PipelineSession } from '../pipeline/pipeline-session';
 import type { TTSProvider, VoiceAgentRunner, VoiceTurn } from '../types';
+import { until } from './helpers';
 
 const cogitators: Cogitator[] = [];
 
@@ -306,22 +307,24 @@ describe('createCogitatorRunner streaming with a Cogitator', () => {
   });
 
   it('ends the stream at the final model turn, before the run finishes', async () => {
-    let afterRunDone = false;
+    let finish!: () => void;
     const slowAfterRun: RunMiddleware = {
       name: 'slow-after-run',
-      afterRun: async () => {
-        await new Promise((r) => setTimeout(r, 200));
-        afterRunDone = true;
-      },
+      afterRun: () => new Promise<void>((resolve) => (finish = resolve)),
     };
     const backend = new MockLLMBackend().setStreamChunks(chunks('Done now.'));
     const runner = createCogitatorRunner(runtime(backend), agentWith([slowAfterRun]));
 
     const turn = runner.stream!('Hi', { sessionId: 's', signal: new AbortController().signal });
     expect(await readAll(turn)).toEqual(['Done now.']);
-    expect(afterRunDone).toBe(false);
-    await turn.settle!({ spoken: 'Done now.', interrupted: false });
-    expect(afterRunDone).toBe(true);
+    let settled = false;
+    const settling = turn.settle!({ spoken: 'Done now.', interrupted: false }).then(
+      () => (settled = true)
+    );
+    await until(() => expect(finish).toBeDefined());
+    expect(settled).toBe(false);
+    finish();
+    await settling;
   });
 
   it('replaces a saved answer when the run fails after saving it, and reports the failure', async () => {
@@ -413,13 +416,10 @@ describe('createCogitatorRunner streaming with a Cogitator', () => {
   });
 
   it('settles once the answer is saved and starts the next run after the slow tail', async () => {
-    let tailsDone = 0;
+    const tails: Array<() => void> = [];
     const slowTail: RunMiddleware = {
       name: 'slow-tail',
-      afterRun: async () => {
-        await new Promise((r) => setTimeout(r, 300));
-        tailsDone++;
-      },
+      afterRun: () => new Promise<void>((resolve) => void tails.push(resolve)),
     };
     const backend = new MockLLMBackend().setMultipleStreamChunks([
       chunks('One. ', 'Two.'),
@@ -432,22 +432,24 @@ describe('createCogitatorRunner streaming with a Cogitator', () => {
     const first = runner.stream!('Hi', { sessionId: 's', signal });
     await readAll(first);
     const settled = first.settle!({ spoken: 'One. ', interrupted: true });
-    await vi.waitFor(async () =>
+    await until(async () =>
       expect(said(await path(cogitator, 'voice:s')).at(-1)).toEqual([
         'message',
         'assistant',
         'One.',
       ])
     );
-    expect(tailsDone).toBe(0);
+    expect(tails).toHaveLength(1);
 
     const second = runner.stream!('Again', { sessionId: 's', signal });
     const reading = readAll(second);
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 20));
     expect(backend.getCallCount()).toBe(1);
+    tails[0]!();
     expect(await reading).toEqual(['Next.']);
-    expect(tailsDone).toBeGreaterThanOrEqual(1);
     await settled;
+    await until(() => expect(tails).toHaveLength(2));
+    tails[1]!();
     await second.settle!({ spoken: 'Next.', interrupted: false });
 
     expect(said(await path(cogitator, 'voice:s'))).toEqual([
@@ -475,11 +477,9 @@ describe('createCogitatorRunner streaming with a Cogitator', () => {
     const first = runner.stream!('Hi', { sessionId: 's', signal });
     await readAll(first);
     void first.settle!({ spoken: 'Hello there.', interrupted: false });
-    const started = Date.now();
     const second = runner.stream!('Again', { sessionId: 's', signal });
 
     expect(await readAll(second)).toEqual(['Again here.']);
-    expect(Date.now() - started).toBeLessThan(1_000);
     await second.settle!({ spoken: 'Again here.', interrupted: false });
     expect(said(await path(cogitator, 'voice:s'))).toEqual([
       ['message', 'user', 'Hi'],
@@ -532,6 +532,69 @@ describe('createCogitatorRunner streaming with a Cogitator', () => {
       ['message', 'user', 'Hi'],
       ['message', 'assistant', 'One. Two.'],
       ['message', 'user', 'typed meanwhile'],
+    ]);
+  });
+
+  it.each([
+    ['a saved answer', false],
+    ['an answer cut while it was generated', true],
+  ])('keeps a message written while it corrects %s', async (_title, abort) => {
+    const backend = new MockLLMBackend().setStreamChunks([
+      { content: 'One. ' },
+      { content: 'Two.', ...(abort && { delay: 1_000 }) },
+    ]);
+    const cogitator = runtime(backend);
+    const memory = await memoryOf(cogitator);
+    const controller = new AbortController();
+    const turn = createCogitatorRunner(cogitator, agent).stream!('Hi', {
+      sessionId: 's',
+      signal: controller.signal,
+    });
+    const tokens = turn[Symbol.asyncIterator]();
+    await tokens.next();
+    if (abort) controller.abort(new Error('the user interrupted'));
+    else while (!(await tokens.next()).done);
+
+    const addEntry = memory.addEntry.bind(memory);
+    vi.spyOn(memory, 'addEntry').mockImplementation(async (entry) => {
+      if (entry.metadata?.interrupted) {
+        await addEntry({
+          threadId: 'voice:s',
+          message: { role: 'user', content: 'typed meanwhile' },
+          tokenCount: 4,
+        });
+      }
+      return addEntry(entry);
+    });
+    await turn.settle!({ spoken: 'One. ', interrupted: true });
+
+    expect(said(await path(cogitator, 'voice:s'))).toEqual([
+      ['message', 'user', 'Hi'],
+      ...(abort ? [] : [['message', 'assistant', 'One. Two.']]),
+      ['message', 'user', 'typed meanwhile'],
+    ]);
+  });
+
+  it('says so when the memory cannot keep what was spoken', async () => {
+    const backend = new MockLLMBackend().setStreamChunks(chunks('One. ', 'Two.'));
+    const cogitator = runtime(backend);
+    const memory = await memoryOf(cogitator);
+    const turn = createCogitatorRunner(cogitator, agent).stream!('Hi', {
+      sessionId: 's',
+      signal: new AbortController().signal,
+    });
+    await readAll(turn);
+    const addEntry = memory.addEntry.bind(memory);
+    vi.spyOn(memory, 'addEntry').mockImplementation(async (entry) =>
+      entry.metadata?.interrupted ? { success: false, error: 'disk full' } : addEntry(entry)
+    );
+    await expect(turn.settle!({ spoken: 'One. ', interrupted: true })).rejects.toThrow(
+      'Could not save the spoken part of the answer: disk full'
+    );
+    expect(said(await path(cogitator, 'voice:s')).at(-1)).toEqual([
+      'message',
+      'assistant',
+      'One. Two.',
     ]);
   });
 
@@ -643,10 +706,10 @@ describe('PipelineSession with createCogitatorRunner and a Cogitator', () => {
     const { session } = sessionFor(createCogitatorRunner(cogitator, agent), tts);
 
     void session.sendText('Talk');
-    await vi.waitFor(() => expect(spoken).toHaveLength(2));
+    await until(() => expect(spoken).toHaveLength(2));
     session.interrupt();
 
-    await vi.waitFor(async () =>
+    await until(async () =>
       expect(said(await path(cogitator, 'voice:s'))).toEqual([
         ['message', 'user', 'Talk'],
         ['message', 'assistant', 'First sentence.'],

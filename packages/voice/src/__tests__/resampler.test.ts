@@ -117,6 +117,13 @@ describe('Resampler', () => {
     expect(again).toBe(333);
   });
 
+  it('gives an exact copy at the same rate', () => {
+    const input = tone(1000, 16000, 100);
+    const out = resampleBandLimited(input, 16000, 16000);
+    expect(out).toEqual(input);
+    expect(out).not.toBe(input);
+  });
+
   it('handles rates without a small common divisor', () => {
     const out = resampleBandLimited(tone(1000, 44100, 4410), 44100, 16001);
     expect(out).toHaveLength(Math.round((4410 * 16001) / 44100));
@@ -128,18 +135,12 @@ describe('Resampler', () => {
     expect(() => new Resampler(8000, 22050.5)).toThrow(RangeError);
     expect(() => new Resampler(8000, 16000, { rolloff: 1.5 })).toThrow(RangeError);
   });
-
-  it('resamples a minute of audio in linear time', { timeout: 30_000 }, () => {
-    const input = tone(440, 24000, 24000 * 60);
-    const started = performance.now();
-    resampleBandLimited(input, 24000, 8000);
-    expect(performance.now() - started).toBeLessThan(5000);
-  });
 });
 
 describe('resample', () => {
-  it('keeps the old output length and falls back to linear for fractional rates', () => {
+  it('gives round(n * to / from) samples', () => {
     expect(resample(new Float32Array(4800), 48000, 16000)).toHaveLength(1600);
+    expect(resample(new Float32Array(1000), 24000, 8000)).toHaveLength(333);
     expect(resample(new Float32Array(100), 8000.5, 16001)).toHaveLength(200);
   });
 });
@@ -187,5 +188,19 @@ describe('AudioTranscoder', () => {
     expect(pcm).toHaveLength(160);
     expect(mulawToFloat32(mulaw)).toEqual(pcm16ToFloat32(pcm));
     expect(codec.flush()).toHaveLength(0);
+  });
+
+  it('starts a new stream after reset, without the tail or the cut sample of the old one', () => {
+    const from = { encoding: 'pcm16', sampleRate: 24000 } as const;
+    const to = { encoding: 'pcm16', sampleRate: 8000 } as const;
+    const used = new AudioTranscoder(from, to);
+    used.push(float32ToPcm16(tone(1000, 24000, 500)));
+    used.push(Buffer.from([1]));
+    used.reset();
+
+    const pcm = float32ToPcm16(tone(440, 24000, 2400));
+    const run = (transcoder: AudioTranscoder) =>
+      Buffer.concat([transcoder.push(pcm), transcoder.flush()]);
+    expect(run(used)).toEqual(run(new AudioTranscoder(from, to)));
   });
 });

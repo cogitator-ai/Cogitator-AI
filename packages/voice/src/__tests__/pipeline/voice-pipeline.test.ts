@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { VoicePipeline } from '../../pipeline/voice-pipeline';
 import type { STTProvider, TTSProvider, VADEvent, VADProvider } from '../../types';
 import { float32ToPcm16 } from '../../audio';
+import { until } from '../helpers';
 
 function createMockSTT(): STTProvider {
   return {
@@ -46,20 +47,6 @@ describe('VoicePipeline', () => {
     pipeline = new VoicePipeline({ stt, tts, agent });
   });
 
-  it('creates with required config', () => {
-    expect(pipeline).toBeInstanceOf(VoicePipeline);
-  });
-
-  it('creates with optional VAD and sampleRate', () => {
-    const vad: VADProvider = {
-      name: 'mock-vad',
-      process: vi.fn().mockReturnValue({ type: 'silence' }),
-      reset: vi.fn(),
-    };
-    const p = new VoicePipeline({ stt, tts, agent, vad, sampleRate: 48000 });
-    expect(p).toBeInstanceOf(VoicePipeline);
-  });
-
   describe('a VAD per session', () => {
     /** Starts speaking on loud audio, and stays speaking until reset */
     class LatchVAD implements VADProvider {
@@ -101,7 +88,7 @@ describe('VoicePipeline', () => {
       const started = vi.fn();
       second.on('speech_start', started);
       first.pushAudio(loud);
-      await vi.waitFor(() => expect(made[0]!.speaking).toBe(true));
+      await until(() => expect(made[0]!.speaking).toBe(true));
       expect(made[1]!.speaking).toBe(false);
       expect(started).not.toHaveBeenCalled();
 
@@ -168,13 +155,28 @@ describe('VoicePipeline', () => {
   });
 
   describe('process()', () => {
-    it('runs full STT -> Agent -> TTS pipeline', async () => {
+    it('transcribes, runs the agent and speaks the answer with the ttsOptions', async () => {
       const audio = Buffer.from('test-audio');
-      await pipeline.process(audio);
+      const ttsOptions = { format: 'pcm16' as const, voice: 'nova' };
+      const result = await new VoicePipeline({ stt, tts, agent, ttsOptions }).process(audio);
 
       expect(stt.transcribe).toHaveBeenCalledWith(audio);
       expect(agent.run).toHaveBeenCalledWith('Hello', undefined);
-      expect(tts.synthesize).toHaveBeenCalledWith('Hi there!', undefined);
+      expect(tts.synthesize).toHaveBeenCalledWith('Hi there!', ttsOptions);
+      expect(result).toEqual({
+        transcript: 'Hello',
+        response: 'Hi there!',
+        audio: Buffer.from('audio-data'),
+      });
+    });
+
+    it('fails with the error of the step that failed', async () => {
+      vi.mocked(tts.synthesize).mockRejectedValueOnce(new Error('TTS failed'));
+      await expect(pipeline.process(Buffer.from('audio'))).rejects.toThrow('TTS failed');
+      agent.run.mockRejectedValueOnce(new Error('Agent failed'));
+      await expect(pipeline.process(Buffer.from('audio'))).rejects.toThrow('Agent failed');
+      vi.mocked(stt.transcribe).mockRejectedValueOnce(new Error('STT failed'));
+      await expect(pipeline.process(Buffer.from('audio'))).rejects.toThrow('STT failed');
     });
 
     it('answers with run() and one synthesis even when the runner streams', async () => {
@@ -192,65 +194,6 @@ describe('VoicePipeline', () => {
       expect(() =>
         new VoicePipeline({ stt, tts, agent, maxSentenceLength: 0 }).createSession()
       ).toThrow(RangeError);
-    });
-
-    it('passes ttsOptions to synthesize', async () => {
-      const ttsOptions = { format: 'pcm16' as const, voice: 'nova' };
-      const p = new VoicePipeline({ stt, tts, agent, ttsOptions });
-
-      await p.process(Buffer.from('test-audio'));
-
-      expect(tts.synthesize).toHaveBeenCalledWith('Hi there!', ttsOptions);
-    });
-
-    it('returns transcript, response, and audio', async () => {
-      const audio = Buffer.from('test-audio');
-      const result = await pipeline.process(audio);
-
-      expect(result.transcript).toBe('Hello');
-      expect(result.response).toBe('Hi there!');
-      expect(result.audio).toEqual(Buffer.from('audio-data'));
-    });
-
-    it('passes transcript to agent correctly', async () => {
-      (stt.transcribe as ReturnType<typeof vi.fn>).mockResolvedValue({
-        text: 'What is the weather?',
-      });
-      agent.run.mockResolvedValue({ content: 'It is sunny today.' });
-
-      const result = await pipeline.process(Buffer.from('audio'));
-
-      expect(agent.run).toHaveBeenCalledWith('What is the weather?', undefined);
-      expect(result.transcript).toBe('What is the weather?');
-      expect(result.response).toBe('It is sunny today.');
-    });
-
-    it('propagates STT errors', async () => {
-      (stt.transcribe as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('STT failed'));
-
-      await expect(pipeline.process(Buffer.from('audio'))).rejects.toThrow('STT failed');
-    });
-
-    it('propagates agent errors', async () => {
-      agent.run.mockRejectedValue(new Error('Agent failed'));
-
-      await expect(pipeline.process(Buffer.from('audio'))).rejects.toThrow('Agent failed');
-    });
-
-    it('propagates TTS errors', async () => {
-      (tts.synthesize as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('TTS failed'));
-
-      await expect(pipeline.process(Buffer.from('audio'))).rejects.toThrow('TTS failed');
-    });
-  });
-
-  describe('createSession()', () => {
-    it('returns a PipelineSession', () => {
-      const session = pipeline.createSession();
-      expect(session).toBeDefined();
-      expect(typeof session.pushAudio).toBe('function');
-      expect(typeof session.interrupt).toBe('function');
-      expect(typeof session.close).toBe('function');
     });
   });
 });

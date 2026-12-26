@@ -1,222 +1,150 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-
-const mockFetch = vi.fn();
-vi.stubGlobal('fetch', mockFetch);
-
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
 import { ElevenLabsTTS } from '../../tts/elevenlabs-tts.js';
+import type { TTSOptions } from '../../types.js';
+
+const mockFetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
+
+function request() {
+  const [url, init] = mockFetch.mock.calls[0]!;
+  const { origin, pathname, searchParams } = new URL(url);
+  return {
+    endpoint: origin + pathname,
+    format: searchParams.get('output_format'),
+    init,
+    body: JSON.parse(init.body as string) as Record<string, unknown>,
+  };
+}
 
 describe('ElevenLabsTTS', () => {
-  let tts: ElevenLabsTTS;
+  const tts = new ElevenLabsTTS({ apiKey: 'el-test-key' });
 
   beforeEach(() => {
-    vi.clearAllMocks();
-    mockFetch.mockResolvedValue({
-      ok: true,
-      arrayBuffer: () => Promise.resolve(new Uint8Array([1, 2, 3, 4]).buffer),
-    });
-    tts = new ElevenLabsTTS({ apiKey: 'el-test-key' });
+    vi.stubGlobal('fetch', mockFetch);
+    mockFetch.mockReset().mockImplementation(async () => new Response(new Uint8Array([1, 2, 3])));
   });
 
   afterEach(() => {
-    vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
-  it('has correct name', () => {
-    expect(tts.name).toBe('elevenlabs');
+  afterAll(() => {
+    vi.unstubAllGlobals();
   });
 
-  it('synthesize() sends correct HTTP request', async () => {
-    await tts.synthesize('Hello world');
+  it('posts the text with the default voice and model and returns the audio', async () => {
+    expect(await tts.synthesize('Hello world')).toEqual(Buffer.from([1, 2, 3]));
 
-    expect(mockFetch).toHaveBeenCalledOnce();
-    const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-    expect(url).toContain('https://api.elevenlabs.io/v1/text-to-speech/');
+    const { endpoint, format, init, body } = request();
+    expect(endpoint).toBe('https://api.elevenlabs.io/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM');
+    expect(format).toBe('mp3_44100_128');
     expect(init.method).toBe('POST');
-    expect(init.headers).toEqual(
-      expect.objectContaining({
-        'xi-api-key': 'el-test-key',
-        'Content-Type': 'application/json',
-      })
+    expect(init.headers).toEqual({
+      'xi-api-key': 'el-test-key',
+      'Content-Type': 'application/json',
+    });
+    expect(body).toEqual({
+      text: 'Hello world',
+      model_id: 'eleven_flash_v2_5',
+      voice_settings: { stability: 0.5, similarity_boost: 0.75 },
+    });
+  });
+
+  it('takes voice and model from the config, and voice and speed of the call first', async () => {
+    const custom = new ElevenLabsTTS({ apiKey: 'k', voiceId: 'mine', model: 'eleven_v3' });
+    await custom.synthesize('test');
+    expect(request().endpoint).toMatch(/\/mine$/);
+    expect(request().body.model_id).toBe('eleven_v3');
+
+    mockFetch.mockClear();
+    await custom.synthesize('test', { voice: 'a/b', speed: 1.1 });
+    expect(request().endpoint).toMatch(/\/a%2Fb$/);
+    expect(request().body.voice_settings).toMatchObject({ speed: 1.1 });
+  });
+
+  it.each([
+    ['mp3', 'mp3_44100_128'],
+    ['pcm16', 'pcm_24000'],
+    ['mulaw', 'ulaw_8000'],
+    ['opus', 'opus_48000_32'],
+  ] as const)('asks for %s as %s', async (format, expected) => {
+    await tts.synthesize('test', { format });
+    expect(request().format).toBe(expected);
+  });
+
+  it('names the rates of its raw formats as it asks for them', () => {
+    expect(tts.rawSampleRates).toEqual({ pcm16: 24000, mulaw: 8000 });
+  });
+
+  it.each([
+    ['WAV', 'test', { format: 'wav' }, 'does not support WAV'],
+    ['AAC', 'test', { format: 'aac' }, 'does not support AAC'],
+    ['an empty text', ' \n', {}, 'text must not be empty'],
+  ] as [string, string, TTSOptions, string][])(
+    'refuses %s without a request',
+    async (_name, text, options, message) => {
+      await expect(tts.synthesize(text, options)).rejects.toThrow(message);
+      await expect(tts.streamSynthesize(text, options).next()).rejects.toThrow(message);
+      expect(mockFetch).not.toHaveBeenCalled();
+    }
+  );
+
+  it('gives up when no answer came within 60 s, but lets a slow body finish', async () => {
+    vi.useFakeTimers();
+    await tts.synthesize('test');
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(request().init.signal!.aborted).toBe(false);
+
+    mockFetch.mockImplementationOnce(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal!.addEventListener('abort', () => reject(init.signal!.reason as Error));
+        })
     );
-
-    const body = JSON.parse(init.body as string);
-    expect(body.text).toBe('Hello world');
+    const assertion = expect(tts.synthesize('test')).rejects.toThrow('timed out after 60000ms');
+    await vi.advanceTimersByTimeAsync(60_000);
+    await assertion;
   });
 
-  it('uses eleven_flash_v2_5 model by default', async () => {
-    await tts.synthesize('test');
-
-    const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse(init.body as string);
-    expect(body.model_id).toBe('eleven_flash_v2_5');
+  it('throws with the status and the body of a refused request', async () => {
+    mockFetch.mockImplementation(async () => new Response('Rate limited', { status: 429 }));
+    const message = 'ElevenLabs API error 429: Rate limited';
+    await expect(tts.synthesize('test')).rejects.toThrow(message);
+    await expect(tts.streamSynthesize('test').next()).rejects.toThrow(message);
   });
 
-  it('uses default voice ID (Rachel)', async () => {
-    await tts.synthesize('test');
-
-    const [url] = mockFetch.mock.calls[0] as [string];
-    expect(url).toContain('/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM');
-  });
-
-  it('passes custom voiceId from config', async () => {
-    const custom = new ElevenLabsTTS({ apiKey: 'key', voiceId: 'custom-voice-123' });
-    await custom.synthesize('test');
-
-    const [url] = mockFetch.mock.calls[0] as [string];
-    expect(url).toContain('/v1/text-to-speech/custom-voice-123');
-  });
-
-  it('option voice overrides config voiceId', async () => {
-    const custom = new ElevenLabsTTS({ apiKey: 'key', voiceId: 'config-voice' });
-    await custom.synthesize('test', { voice: 'option-voice' });
-
-    const [url] = mockFetch.mock.calls[0] as [string];
-    expect(url).toContain('/v1/text-to-speech/option-voice');
-  });
-
-  it('returns audio Buffer from response', async () => {
-    const result = await tts.synthesize('Hello');
-
-    expect(result).toBeInstanceOf(Buffer);
-    expect(result).toEqual(Buffer.from([1, 2, 3, 4]));
-  });
-
-  it('maps mp3 format to mp3_44100_128', async () => {
-    await tts.synthesize('test', { format: 'mp3' });
-
-    const [url] = mockFetch.mock.calls[0] as [string];
-    const parsed = new URL(url);
-    expect(parsed.searchParams.get('output_format')).toBe('mp3_44100_128');
-  });
-
-  it('maps pcm16 format to pcm_24000 (same rate as OpenAI pcm output)', async () => {
-    await tts.synthesize('test', { format: 'pcm16' });
-
-    const [url] = mockFetch.mock.calls[0] as [string];
-    const parsed = new URL(url);
-    expect(parsed.searchParams.get('output_format')).toBe('pcm_24000');
-  });
-
-  it('passes speed through voice_settings', async () => {
-    await tts.synthesize('test', { speed: 1.1 });
-
-    const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse(init.body as string);
-    expect(body.voice_settings.speed).toBe(1.1);
-  });
-
-  it('applies the timeout only until response headers arrive', async () => {
-    vi.useFakeTimers();
-    try {
-      await tts.synthesize('test');
-      const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-      const signal = init.signal!;
-      vi.advanceTimersByTime(120_000);
-      expect(signal.aborted).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('aborts the request when headers do not arrive within 60s', async () => {
-    vi.useFakeTimers();
-    try {
-      mockFetch.mockImplementationOnce(
-        (_url: string, init: RequestInit) =>
-          new Promise((_resolve, reject) => {
-            init.signal!.addEventListener('abort', () => reject(init.signal!.reason as Error));
-          })
-      );
-      const pending = tts.synthesize('test');
-      const assertion = expect(pending).rejects.toThrow('timed out after 60000ms');
-      await vi.advanceTimersByTimeAsync(60_000);
-      await assertion;
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('uses mp3_44100_128 when no format specified', async () => {
-    await tts.synthesize('test');
-
-    const [url] = mockFetch.mock.calls[0] as [string];
-    const parsed = new URL(url);
-    expect(parsed.searchParams.get('output_format')).toBe('mp3_44100_128');
-  });
-
-  it('sends voice_settings in request body', async () => {
-    await tts.synthesize('test');
-
-    const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse(init.body as string);
-    expect(body.voice_settings).toEqual({
-      stability: 0.5,
-      similarity_boost: 0.75,
-    });
-  });
-
-  it('passes custom model from config', async () => {
-    const custom = new ElevenLabsTTS({ apiKey: 'key', model: 'eleven_multilingual_v2' });
-    await custom.synthesize('test');
-
-    const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse(init.body as string);
-    expect(body.model_id).toBe('eleven_multilingual_v2');
-  });
-
-  it('handles API error responses', async () => {
-    mockFetch.mockResolvedValue({
-      ok: false,
-      status: 401,
-      text: () => Promise.resolve('Invalid API key'),
+  describe('streamSynthesize()', () => {
+    it('yields the chunks of the /stream endpoint as they come', async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([10, 20]));
+          controller.enqueue(new Uint8Array([30, 40]));
+          controller.close();
+        },
+      });
+      mockFetch.mockResolvedValue(new Response(body));
+      const chunks: Buffer[] = [];
+      for await (const chunk of tts.streamSynthesize('test')) chunks.push(chunk);
+      expect(chunks).toEqual([Buffer.from([10, 20]), Buffer.from([30, 40])]);
+      expect(request().endpoint).toMatch(/\/21m00Tcm4TlvDq8ikWAM\/stream$/);
     });
 
-    await expect(tts.synthesize('test')).rejects.toThrow('ElevenLabs API error 401');
-  });
-
-  it('streamSynthesize() uses /stream endpoint', async () => {
-    const rawChunk1 = new Uint8Array([10, 20]);
-    const rawChunk2 = new Uint8Array([30, 40]);
-    const rawChunks = [rawChunk1, rawChunk2];
-    let idx = 0;
-
-    mockFetch.mockResolvedValue({
-      ok: true,
-      body: {
-        getReader: () => ({
-          read: () => {
-            if (idx < rawChunks.length) {
-              return Promise.resolve({ done: false, value: rawChunks[idx++] });
-            }
-            return Promise.resolve({ done: true, value: undefined });
-          },
-          releaseLock: vi.fn(),
-          cancel: vi.fn(),
-        }),
-      },
+    it('cancels the download when the reader stops early', async () => {
+      const cancel = vi.fn();
+      const body = new ReadableStream<Uint8Array>({
+        pull: (controller) => controller.enqueue(new Uint8Array([1])),
+        cancel,
+      });
+      mockFetch.mockResolvedValue(new Response(body));
+      for await (const chunk of tts.streamSynthesize('test')) {
+        expect(chunk).toEqual(Buffer.from([1]));
+        break;
+      }
+      expect(cancel).toHaveBeenCalledOnce();
     });
 
-    const collected: Buffer[] = [];
-    for await (const chunk of tts.streamSynthesize('test')) {
-      collected.push(chunk);
-    }
-
-    const [url] = mockFetch.mock.calls[0] as [string];
-    expect(url).toContain('/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM/stream');
-
-    expect(collected).toHaveLength(2);
-    expect(collected[0]).toEqual(Buffer.from([10, 20]));
-    expect(collected[1]).toEqual(Buffer.from([30, 40]));
-  });
-
-  it('streamSynthesize() throws on API error', async () => {
-    mockFetch.mockResolvedValue({
-      ok: false,
-      status: 429,
-      text: () => Promise.resolve('Rate limited'),
+    it('fails for an answer without a body', async () => {
+      mockFetch.mockResolvedValue(new Response(null));
+      await expect(tts.streamSynthesize('test').next()).rejects.toThrow('empty response body');
     });
-
-    const gen = tts.streamSynthesize('test');
-    await expect(gen.next()).rejects.toThrow('ElevenLabs API error 429');
   });
 });

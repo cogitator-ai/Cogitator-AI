@@ -12,6 +12,7 @@ import type {
 } from '../../types';
 import { AsyncQueue } from '../../async-queue';
 import { PipelineSession } from '../../pipeline/pipeline-session';
+import { until } from '../helpers';
 
 interface Deferred<T = void> {
   promise: Promise<T>;
@@ -188,12 +189,12 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, tts);
 
     const done = session.sendText('hello');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     const turn = turns[0]!;
     turn.deltas.push('Hi there');
     turn.deltas.push('. How');
 
-    await vi.waitFor(() => expect(recorded.audio).toEqual(['Hi there.|1', 'Hi there.|2']));
+    await until(() => expect(recorded.audio).toEqual(['Hi there.|1', 'Hi there.|2']));
     expect(session.currentState).toBe('speaking');
     expect(recorded.responses).toEqual([]);
 
@@ -225,14 +226,14 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, tts);
 
     const done = session.sendText('question');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     const turn = turns[0]!;
     turn.deltas.push('First part. Second');
-    await vi.waitFor(() => expect(recorded.audio).toHaveLength(2));
+    await until(() => expect(recorded.audio).toHaveLength(2));
 
     session.interrupt();
     await done;
-    await vi.waitFor(() => expect(turn.outcomes).toHaveLength(1));
+    await until(() => expect(turn.outcomes).toHaveLength(1));
 
     expect(turn.signal?.aborted).toBe(true);
     expect(turn.outcomes[0]).toEqual({ spoken: 'First part. ', interrupted: true });
@@ -249,15 +250,15 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, control.tts);
 
     void session.sendText('question');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     const turn = turns[0]!;
     turn.deltas.push('One. Two. Three.');
     turn.deltas.end();
-    await vi.waitFor(() => expect(recorded.audio).toContain('Two.|1'));
+    await until(() => expect(recorded.audio).toContain('Two.|1'));
     expect(recorded.responses).toEqual(['One. Two. Three.']);
 
     session.interrupt();
-    await vi.waitFor(() => expect(turn.outcomes).toHaveLength(1));
+    await until(() => expect(turn.outcomes).toHaveLength(1));
 
     expect(turn.outcomes[0]).toEqual({ spoken: 'One. ', interrupted: true });
     expect(recorded.audio).toEqual(['One.|1', 'One.|2', 'Two.|1']);
@@ -269,12 +270,12 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, chunkedTTS().tts);
 
     void session.sendText('question');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     turns[0]!.deltas.push('Still thinking');
     await flush();
     session.interrupt();
 
-    await vi.waitFor(() => expect(turns[0]!.outcomes).toEqual([{ spoken: '', interrupted: true }]));
+    await until(() => expect(turns[0]!.outcomes).toEqual([{ spoken: '', interrupted: true }]));
     expect(recorded.audio).toEqual([]);
   });
 
@@ -284,7 +285,7 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, tts);
 
     const done = session.sendText('question');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     turns[0]!.deltas.end();
     await done;
 
@@ -299,9 +300,9 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, chunkedTTS().tts);
 
     const done = session.sendText('question');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     turns[0]!.deltas.push('Said this. And');
-    await vi.waitFor(() => expect(recorded.audio).toHaveLength(2));
+    await until(() => expect(recorded.audio).toHaveLength(2));
     turns[0]!.deltas.fail(new Error('model down'));
     await done;
 
@@ -311,6 +312,25 @@ describe('PipelineSession with a streaming runner', () => {
     expect(session.currentState).toBe('idle');
   });
 
+  it('reports an answer that cannot start, and answers the next question', async () => {
+    const { runner, turns } = streamingRunner();
+    vi.mocked(runner.stream!).mockImplementationOnce(() => {
+      throw new Error('no such agent');
+    });
+    const { session, recorded } = start(runner, chunkedTTS().tts);
+    await session.sendText('first');
+    expect(recorded.errors).toEqual(['no such agent']);
+    expect(session.currentState).toBe('idle');
+
+    const done = session.sendText('second');
+    await until(() => expect(turns).toHaveLength(1));
+    turns[0]!.deltas.push('Yes.');
+    turns[0]!.deltas.end();
+    await done;
+    expect(recorded.responses).toEqual(['Yes.']);
+    expect(recorded.turnEnds).toBe(1);
+  });
+
   it('stops generating when speech synthesis fails', async () => {
     const { runner, turns } = streamingRunner();
     const control = chunkedTTS();
@@ -318,7 +338,7 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, control.tts);
 
     const done = session.sendText('question');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     turns[0]!.deltas.push('One. Two. Three');
     await done;
 
@@ -335,9 +355,9 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, chunkedTTS().tts);
 
     void session.sendText('first');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     turns[0]!.deltas.push('Partial. Answer');
-    await vi.waitFor(() => expect(recorded.audio).toHaveLength(2));
+    await until(() => expect(recorded.audio).toHaveLength(2));
 
     const second = session.sendText('second');
     await flush();
@@ -346,7 +366,7 @@ describe('PipelineSession with a streaming runner', () => {
     expect(turns[0]!.outcomes).toEqual([{ spoken: 'Partial. ', interrupted: true }]);
 
     settled.resolve();
-    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    await until(() => expect(turns).toHaveLength(2));
     turns[1]!.deltas.push('Second answer.');
     turns[1]!.deltas.end();
     await second;
@@ -362,7 +382,7 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, chunkedTTS().tts);
 
     const done = session.sendText('question');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     turns[0]!.deltas.push('Fine.');
     turns[0]!.deltas.end();
     await done;
@@ -376,7 +396,7 @@ describe('PipelineSession with a streaming runner', () => {
     const { session } = start(runner, chunkedTTS().tts);
 
     void session.sendText('question');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     turns[0]!.deltas.push('Never finished');
 
     await session.close();
@@ -390,7 +410,7 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, chunkedTTS().tts);
 
     const done = session.sendText('weather?');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     turns[0]!.deltas.push('Let me check.\n');
     turns[0]!.deltas.push('It is sunny.');
     turns[0]!.deltas.end('It is sunny.');
@@ -409,12 +429,12 @@ describe('PipelineSession with a streaming runner', () => {
     const { session, recorded } = start(runner, chunkedTTS().tts, { settleTimeout: 30 });
 
     void session.sendText('first');
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    await until(() => expect(turns).toHaveLength(1));
     turns[0]!.deltas.push('Partial. Answer');
-    await vi.waitFor(() => expect(recorded.audio).toHaveLength(2));
+    await until(() => expect(recorded.audio).toHaveLength(2));
 
     const second = session.sendText('second');
-    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    await until(() => expect(turns).toHaveLength(2));
     turns[1]!.deltas.end();
     await second;
     expect(recorded.turnEnds).toBe(1);
@@ -451,11 +471,11 @@ describe('PipelineSession with a streaming runner', () => {
       const { session, recorded } = start(runner, chunkedTTS().tts, { vad, bargeIn: true });
 
       void session.sendText('question');
-      await vi.waitFor(() => expect(signal).toBeDefined());
+      await until(() => expect(signal).toBeDefined());
       vad.next({ type: 'speech_start' });
       session.pushAudio(Buffer.alloc(64));
 
-      await vi.waitFor(() => expect(session.currentState).toBe('listening'));
+      await until(() => expect(session.currentState).toBe('listening'));
       expect(signal!.aborted).toBe(true);
       expect(recorded.speechStarts).toBe(1);
     });
@@ -469,9 +489,9 @@ describe('PipelineSession with a streaming runner', () => {
       const { session, recorded } = start(runner, control.tts, { vad, stt, bargeIn });
 
       void session.sendText('question');
-      await vi.waitFor(() => expect(turns).toHaveLength(1));
+      await until(() => expect(turns).toHaveLength(1));
       turns[0]!.deltas.push('Long answer. More');
-      await vi.waitFor(() => expect(session.currentState).toBe('speaking'));
+      await until(() => expect(session.currentState).toBe('speaking'));
       return { session, recorded, turns, vad, stt };
     }
 
@@ -482,15 +502,13 @@ describe('PipelineSession with a streaming runner', () => {
       vad.next({ type: 'speech_start' });
       session.pushAudio(Buffer.alloc(64));
 
-      await vi.waitFor(() => expect(session.currentState).toBe('listening'));
+      await until(() => expect(session.currentState).toBe('listening'));
       expect(turns[0]!.signal?.aborted).toBe(true);
       expect(recorded.speechStarts).toBe(1);
       expect(stt.streams).toHaveLength(1);
       expect(stt.streams[0]!.written).toHaveLength(1);
       expect(vad.reset).toHaveBeenCalledTimes(resets);
-      await vi.waitFor(() =>
-        expect(turns[0]!.outcomes).toEqual([{ spoken: '', interrupted: true }])
-      );
+      await until(() => expect(turns[0]!.outcomes).toEqual([{ spoken: '', interrupted: true }]));
     });
 
     it('interrupts a turn that is still thinking', async () => {
@@ -499,13 +517,13 @@ describe('PipelineSession with a streaming runner', () => {
       const { session } = start(runner, chunkedTTS().tts, { vad, bargeIn: true });
 
       void session.sendText('question');
-      await vi.waitFor(() => expect(turns).toHaveLength(1));
+      await until(() => expect(turns).toHaveLength(1));
       expect(session.currentState).toBe('processing');
 
       vad.next({ type: 'speech_start' });
       session.pushAudio(Buffer.alloc(64));
 
-      await vi.waitFor(() => expect(session.currentState).toBe('listening'));
+      await until(() => expect(session.currentState).toBe('listening'));
       expect(turns[0]!.signal?.aborted).toBe(true);
     });
 

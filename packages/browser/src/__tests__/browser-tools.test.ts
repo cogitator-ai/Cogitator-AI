@@ -1,138 +1,109 @@
-import { describe, it, expect, vi } from 'vitest';
-import { browserTools } from '../tools/index';
+import { describe, expect, it } from 'vitest';
+import type { BrowserToolModule } from '@cogitator-ai/types';
 import type { BrowserSession } from '../session';
+import { browserTools } from '../tools/index';
 
-vi.mock('playwright', () => ({
-  chromium: { launch: vi.fn() },
-}));
+const NAMES = {
+  navigation: [
+    'browser_navigate',
+    'browser_go_back',
+    'browser_go_forward',
+    'browser_reload',
+    'browser_wait_for_navigation',
+    'browser_get_current_url',
+    'browser_wait_for_selector',
+  ],
+  interaction: [
+    'browser_click',
+    'browser_type',
+    'browser_select_option',
+    'browser_hover',
+    'browser_scroll',
+    'browser_press_key',
+    'browser_drag_and_drop',
+    'browser_fill_form',
+    'browser_upload_file',
+  ],
+  extraction: [
+    'browser_get_text',
+    'browser_get_html',
+    'browser_get_attribute',
+    'browser_get_links',
+    'browser_query_selector_all',
+    'browser_extract_table',
+    'browser_extract_structured',
+  ],
+  vision: [
+    'browser_screenshot',
+    'browser_screenshot_element',
+    'browser_find_by_description',
+    'browser_click_by_description',
+  ],
+  network: [
+    'browser_intercept_request',
+    'browser_wait_for_response',
+    'browser_block_resources',
+    'browser_capture_har',
+    'browser_get_api_calls',
+    'browser_remove_interceptor',
+  ],
+};
+const MODULES = Object.keys(NAMES) as BrowserToolModule[];
 
-function createMockSession(): BrowserSession {
-  const mockPage = {
-    goto: vi.fn(),
-    goBack: vi.fn(),
-    goForward: vi.fn(),
-    reload: vi.fn(),
-    url: vi.fn().mockReturnValue('about:blank'),
-    title: vi.fn().mockResolvedValue(''),
-    waitForURL: vi.fn(),
-    waitForSelector: vi.fn(),
-    click: vi.fn(),
-    fill: vi.fn(),
-    type: vi.fn(),
-    selectOption: vi.fn(),
-    hover: vi.fn(),
-    evaluate: vi.fn(),
-    keyboard: { press: vi.fn(), type: vi.fn() },
-    dragAndDrop: vi.fn(),
-    setInputFiles: vi.fn(),
-    textContent: vi.fn(),
-    innerHTML: vi.fn(),
-    content: vi.fn(),
-    getAttribute: vi.fn(),
-    screenshot: vi.fn().mockResolvedValue(Buffer.from('')),
-    viewportSize: vi.fn().mockReturnValue({ width: 1280, height: 720 }),
-    accessibility: { snapshot: vi.fn().mockResolvedValue(null) },
-    locator: vi.fn().mockReturnValue({
-      screenshot: vi.fn(),
-      boundingBox: vi.fn(),
-      evaluate: vi.fn(),
-      count: vi.fn().mockResolvedValue(0),
-      nth: vi.fn(),
-      first: vi.fn(),
-    }),
-    getByRole: vi.fn().mockReturnValue({ count: vi.fn().mockResolvedValue(0) }),
-    getByText: vi.fn().mockReturnValue({ count: vi.fn().mockResolvedValue(0) }),
-    getByLabel: vi.fn().mockReturnValue({ count: vi.fn().mockResolvedValue(0) }),
-    getByPlaceholder: vi.fn().mockReturnValue({ count: vi.fn().mockResolvedValue(0) }),
-    route: vi.fn(),
-    unroute: vi.fn(),
-    waitForResponse: vi.fn(),
-    on: vi.fn(),
-    removeListener: vi.fn(),
-    mouse: { move: vi.fn(), click: vi.fn(), wheel: vi.fn() },
+function createSession() {
+  const log: string[] = [];
+  const session = {
+    ensureStarted: async () => void log.push('started'),
+    onStart: () => () => undefined,
+    get page() {
+      log.push('page');
+      return { url: () => 'https://site.test/', title: async () => 'Site' };
+    },
   };
-
-  return {
-    page: mockPage,
-    context: null,
-    stealthEnabled: false,
-    stealthConfig: null,
-    onStart: vi.fn().mockReturnValue(() => undefined),
-  } as unknown as BrowserSession;
+  return { session: session as unknown as BrowserSession, log };
 }
 
+const context = { agentId: 'a', runId: 'r', signal: new AbortController().signal };
+
 describe('browserTools', () => {
-  const session = createMockSession();
-
-  it('returns all 33 tools with no options', () => {
-    const tools = browserTools(session);
-    expect(tools).toHaveLength(33);
+  it('gives the tools of every module by default, in a stable order', () => {
+    const { session } = createSession();
+    const names = browserTools(session).map((tool) => tool.name);
+    expect(names).toEqual(MODULES.flatMap((module) => NAMES[module]));
+    expect(browserTools(session, { modules: [] })).toEqual([]);
   });
 
-  it('all tools have unique names', () => {
-    const tools = browserTools(session);
-    const names = tools.map((t) => t.name);
-    expect(new Set(names).size).toBe(names.length);
+  it.each(MODULES)('gives only the tools of the module %s when asked', (module) => {
+    const tools = browserTools(createSession().session, { modules: [module] });
+    expect(tools.map((tool) => tool.name)).toEqual(NAMES[module]);
   });
 
-  it('all tool names start with browser_', () => {
-    const tools = browserTools(session);
-    for (const t of tools) {
-      expect(t.name).toMatch(/^browser_/);
+  it('names the modules there are for one it does not know', () => {
+    const modules = ['vison'] as unknown as BrowserToolModule[];
+    expect(() => browserTools(createSession().session, { modules })).toThrow(
+      'Unknown browser tools module "vison". Available modules: navigation, interaction, extraction, vision, network'
+    );
+  });
+
+  it('describes every tool to a model by an object schema', () => {
+    for (const tool of browserTools(createSession().session)) {
+      expect(tool.toJSON()).toMatchObject({
+        name: tool.name,
+        description: expect.stringMatching(/\w+/),
+        parameters: { type: 'object' },
+      });
     }
   });
 
-  it('returns 7 navigation tools', () => {
+  it('starts the browser before a tool uses it', async () => {
+    const { session, log } = createSession();
     const tools = browserTools(session, { modules: ['navigation'] });
-    expect(tools).toHaveLength(7);
-  });
-
-  it('returns 9 interaction tools', () => {
-    const tools = browserTools(session, { modules: ['interaction'] });
-    expect(tools).toHaveLength(9);
-  });
-
-  it('returns 7 extraction tools', () => {
-    const tools = browserTools(session, { modules: ['extraction'] });
-    expect(tools).toHaveLength(7);
-  });
-
-  it('returns 4 vision tools', () => {
-    const tools = browserTools(session, { modules: ['vision'] });
-    expect(tools).toHaveLength(4);
-  });
-
-  it('returns 6 network tools', () => {
-    const tools = browserTools(session, { modules: ['network'] });
-    expect(tools).toHaveLength(6);
-  });
-
-  it('combines modules correctly', () => {
-    const tools = browserTools(session, { modules: ['navigation', 'extraction'] });
-    expect(tools).toHaveLength(14);
-  });
-
-  it('all tools have valid toJSON()', () => {
-    const tools = browserTools(session);
-    for (const t of tools) {
-      const json = t.toJSON();
-      expect(json).toHaveProperty('name');
-      expect(json).toHaveProperty('description');
-      expect(json).toHaveProperty('parameters');
-      expect(typeof json.name).toBe('string');
-      expect(typeof json.description).toBe('string');
-    }
-  });
-
-  it('all tools have category web', () => {
-    const tools = browserTools(session);
-    for (const t of tools) {
-      expect(t.category).toBe('web');
-    }
-  });
-
-  it('returns 0 tools for empty modules array', () => {
-    const tools = browserTools(session, { modules: [] });
-    expect(tools).toHaveLength(0);
+    const currentUrl = tools.find((tool) => tool.name === 'browser_get_current_url')!;
+    expect(log).toEqual([]);
+    expect(await currentUrl.execute({}, context)).toEqual({
+      url: 'https://site.test/',
+      title: 'Site',
+    });
+    expect(log).toEqual(['started', 'page']);
   });
 });

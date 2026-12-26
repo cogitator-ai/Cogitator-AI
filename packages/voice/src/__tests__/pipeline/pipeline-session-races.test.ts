@@ -10,6 +10,7 @@ import type {
 } from '../../types';
 import { PipelineSession } from '../../pipeline/pipeline-session';
 import { VoicePipeline } from '../../pipeline/voice-pipeline';
+import { until } from '../helpers';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -97,7 +98,7 @@ describe('PipelineSession race conditions and edge cases', () => {
     session.pushAudio(Buffer.alloc(4));
     await flush();
     stt.streams[0]!.result.resolve({ text: 'first' });
-    await vi.waitFor(() => expect(agent.run).toHaveBeenCalledOnce());
+    await until(() => expect(agent.run).toHaveBeenCalledOnce());
 
     session.interrupt();
 
@@ -134,7 +135,7 @@ describe('PipelineSession race conditions and edge cases', () => {
     vad.next({ type: 'speech_start' });
     session.pushAudio(Buffer.alloc(4));
 
-    await vi.waitFor(() => expect(speechStart).toHaveBeenCalledOnce());
+    await until(() => expect(speechStart).toHaveBeenCalledOnce());
     expect(errors.map((e) => e.message)).toEqual(['vad exploded']);
   });
 

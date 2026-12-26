@@ -29,6 +29,8 @@ function upgradeRequest(signature: string | undefined): IncomingMessage {
 describe('Twilio request signatures', () => {
   it('matches the example of the Twilio documentation', () => {
     expect(twilioSignature(AUTH_TOKEN, DOC_URL, DOC_PARAMS)).toBe(DOC_SIGNATURE);
+    const reversed = Object.fromEntries(Object.entries(DOC_PARAMS).reverse());
+    expect(twilioSignature(AUTH_TOKEN, DOC_URL, reversed)).toBe(DOC_SIGNATURE);
     expect(
       validateTwilioSignature({
         authToken: AUTH_TOKEN,
@@ -58,15 +60,20 @@ describe('Twilio request signatures', () => {
     expect(validateTwilioSignature({ ...base, signature: undefined })).toBe(false);
   });
 
-  it('accepts the URL signed with or without its default port', () => {
-    const signature = twilioSignature(AUTH_TOKEN, 'https://mycompany.com:443/voice', {});
-    expect(
-      validateTwilioSignature({
-        authToken: AUTH_TOKEN,
-        signature,
-        url: 'https://mycompany.com/voice',
-      })
-    ).toBe(true);
+  it.each([
+    ['https://a.test/voice', 'https://a.test:443/voice', true],
+    ['https://a.test:443/voice?x=1#y', 'https://a.test/voice?x=1#y', true],
+    ['wss://u:p@a.test/voice', 'wss://u:p@a.test:443/voice', true],
+    ['http://a.test/voice', 'http://a.test:80/voice', true],
+    ['ws://a.test/voice', 'ws://a.test:80/voice', true],
+    ['https://a.test/voice', 'https://a.test:80/voice', false],
+    ['https://a.test:8443/voice', 'https://a.test:8443/voice', true],
+    ['https://a.test:8443/voice', 'https://a.test/voice', false],
+    ['https://a.test:8443/voice', 'https://a.test:443/voice', false],
+    ['not a url', 'not a url', true],
+  ])('for %s takes the signature of %s: %s', (url, signed, valid) => {
+    const signature = twilioSignature(AUTH_TOKEN, signed);
+    expect(validateTwilioSignature({ authToken: AUTH_TOKEN, signature, url })).toBe(valid);
   });
 
   it('signs the distinct values of a repeated parameter in order, as the Twilio libraries do', () => {
@@ -113,6 +120,23 @@ describe('Twilio request signatures', () => {
       expect(
         validateTwilioWebhook({ authToken: AUTH_TOKEN, signature, url, body: `${body} ` })
       ).toBe(false);
+    });
+
+    it('refuses a JSON body whose hash is right but whose URL Twilio did not sign', () => {
+      const body = JSON.stringify({ event: 'forged' });
+      const hash = createHash('sha256').update(body).digest('hex');
+      const url = `https://mycompany.com/hook?bodySHA256=${hash}`;
+      for (const signature of [undefined, twilioSignature('guess', url)]) {
+        expect(validateTwilioWebhook({ authToken: AUTH_TOKEN, signature, url, body })).toBe(false);
+      }
+    });
+
+    it('refuses a URL it cannot read, whatever the signature', () => {
+      const url = '/voice';
+      const signature = twilioSignature(AUTH_TOKEN, url);
+      expect(validateTwilioWebhook({ authToken: AUTH_TOKEN, signature, url, body: '' })).toBe(
+        false
+      );
     });
   });
 
@@ -181,7 +205,19 @@ describe('TwilioSessionTokens', () => {
     expect(() => tokens.issue()).toThrow('Too many');
     tokens.consume(first);
     expect(() => tokens.issue()).not.toThrow();
-    expect(() => new TwilioSessionTokens({ maxPending: 0 })).toThrow(RangeError);
+  });
+
+  it('makes room for new tokens as old ones expire', () => {
+    vi.useFakeTimers();
+    const tokens = new TwilioSessionTokens({ maxPending: 1, ttl: 1_000 });
+    tokens.issue();
+    vi.advanceTimersByTime(999);
+    expect(tokens.size).toBe(1);
+    expect(() => tokens.issue()).toThrow('Too many');
+    vi.advanceTimersByTime(1);
+    expect(() => tokens.issue()).not.toThrow();
+    vi.advanceTimersByTime(1_000);
+    expect(tokens.size).toBe(0);
   });
 
   it('refuses an unknown or missing token', () => {
@@ -206,7 +242,8 @@ describe('TwilioSessionTokens', () => {
     expect(tokens.size).toBe(0);
   });
 
-  it('rejects a ttl that is not positive', () => {
+  it('rejects limits that would refuse every token', () => {
     expect(() => new TwilioSessionTokens({ ttl: 0 })).toThrow(RangeError);
+    expect(() => new TwilioSessionTokens({ maxPending: 0 })).toThrow(RangeError);
   });
 });
