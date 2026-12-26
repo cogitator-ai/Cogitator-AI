@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createServer } from 'node:net';
 import type { ChannelAction, ChannelMessage, ChannelStop } from '@cogitator-ai/types';
+import { statusOfRawRequest } from './raw-request';
 
 type Handler = (ctx: unknown) => Promise<void>;
 type Middleware = (ctx: unknown, next: () => Promise<void>) => Promise<void>;
@@ -14,6 +15,7 @@ const state = vi.hoisted(() => ({
     start: ReturnType<typeof import('vitest').vi.fn>;
     stop: ReturnType<typeof import('vitest').vi.fn>;
     init: ReturnType<typeof import('vitest').vi.fn>;
+    failPolling: (err: Error) => void;
     updates: unknown[];
     handleUpdate: (update: unknown) => Promise<void>;
   }>,
@@ -41,8 +43,9 @@ vi.mock('grammy', async (importOriginal) => {
     };
     start = vi.fn((opts: { onStart?: () => void }) => {
       opts.onStart?.();
-      return new Promise<void>(() => {});
+      return new Promise<void>((_, reject) => (this.failPolling = reject));
     });
+    failPolling: (err: Error) => void = () => {};
     stop = vi.fn().mockResolvedValue(undefined);
     init = vi.fn().mockResolvedValue(undefined);
     updates: unknown[] = [];
@@ -179,6 +182,25 @@ describe('TelegramChannel', () => {
       expect(msg.attachments).toEqual([
         { type, mimeType, filename, buffer: Buffer.from([1, 2, 3]) },
       ]);
+    });
+
+    it('delivers the caption of a file it cannot download', async () => {
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { channel, bot, raw } = await started();
+      raw('getFile').mockRejectedValue(apiError(400, 'Bad Request: file is too big'));
+      const handler = vi.fn().mockResolvedValue(undefined);
+      channel.onMessage(handler);
+
+      const document = { file_id: 'f' };
+      await bot.handlers.get('message:document')!(ctx({ document, caption: 'sum this up' }));
+      await bot.handlers.get('message:document')!(ctx({ document }));
+
+      expect(handler).toHaveBeenCalledTimes(1);
+      const msg = handler.mock.calls[0][0] as ChannelMessage;
+      expect(msg.text).toBe('sum this up');
+      expect(msg.attachments).toBeUndefined();
+      expect(log).toHaveBeenCalledTimes(2);
+      log.mockRestore();
     });
 
     it('takes a GIF once, though Telegram sends it as a document too', async () => {
@@ -409,6 +431,7 @@ describe('TelegramChannel', () => {
 
       expect(raw('sendRichMessage')).toHaveBeenCalledTimes(1);
       expect(raw('sendMessage')).toHaveBeenCalledTimes(2);
+      expect(channel.maxMessageChars).toBe(4096);
     });
 
     it('sends classic Markdown as written when rich messages are off', async () => {
@@ -509,6 +532,104 @@ describe('TelegramChannel', () => {
       await channel.editButtons('1', '2', null);
       raw('editMessageReplyMarkup').mockRejectedValueOnce(apiError(429, 'Too Many Requests'));
       await expect(channel.editButtons('1', '2', null)).rejects.toThrow('Too Many Requests');
+    });
+
+    describe('a text over the classic limit', () => {
+      const words = (count: number, word = 'word') =>
+        Array.from({ length: count }, (_, i) => `${word}${i}`).join(' ');
+
+      async function longMessages() {
+        const { channel, raw } = await started({ richMessages: false });
+        const shown = new Map<number, string>();
+        let lastId = 10;
+        raw('sendMessage').mockImplementation(async ({ text }: { text: string }) => {
+          shown.set(++lastId, text);
+          return { message_id: lastId };
+        });
+        raw('editMessageText').mockImplementation(
+          async ({ message_id, text }: { message_id: number; text: string }) => {
+            shown.set(message_id, text);
+          }
+        );
+        raw('deleteMessage').mockImplementation(
+          async ({ message_id }: { message_id: number }) => void shown.delete(message_id)
+        );
+        return { channel, raw, shown: () => [...shown.values()] };
+      }
+
+      it('goes on in more messages of the topic as it grows, editing only what changed', async () => {
+        const { channel, raw, shown } = await longMessages();
+        const id = await channel.sendText('100', 'word0', { format: 'markdown' });
+        await channel.editText('100', id, words(1000), { topicId: '7' });
+        expect(raw('sendMessage')).toHaveBeenLastCalledWith(
+          expect.objectContaining({ message_thread_id: 7 })
+        );
+        raw('editMessageText').mockClear();
+        await channel.editText('100', id, words(1100), { topicId: '7' });
+        expect(raw('editMessageText')).toHaveBeenCalledTimes(1);
+        await channel.editText('100', id, words(2000), { topicId: '7' });
+
+        expect(shown().length).toBeGreaterThan(2);
+        for (const text of shown()) expect(text.length).toBeLessThanOrEqual(4096);
+        expect(shown().join(' ')).toBe(words(2000));
+      });
+
+      it('takes the messages it no longer needs away, and all of them when deleted', async () => {
+        const { channel, shown } = await longMessages();
+        const id = await channel.sendText('100', words(1500), { format: 'markdown' });
+        expect(shown().length).toBeGreaterThan(1);
+        await channel.editText('100', id, 'short');
+        expect(shown()).toEqual(['short']);
+
+        await channel.editText('100', id, words(1500));
+        await channel.deleteMessage('100', id);
+        expect(shown()).toEqual([]);
+      });
+
+      it('changes the buttons where they are, on its last message', async () => {
+        const { channel, raw } = await longMessages();
+        const id = await channel.sendText('100', words(1000), {
+          format: 'markdown',
+          buttons: [[{ text: 'Ok', data: 'ok' }]],
+        });
+        await channel.editButtons('100', id, null);
+        expect(raw('editMessageReplyMarkup')).toHaveBeenCalledWith(
+          expect.objectContaining({ message_id: Number(id) + 1 })
+        );
+      });
+
+      it('keeps the buttons on its last message when it is edited', async () => {
+        const { channel, raw } = await longMessages();
+        const id = await channel.sendText('100', words(1500), { format: 'markdown' });
+        const last = Number(id) + raw('sendMessage').mock.calls.length - 1;
+        await channel.editText('100', id, words(1501), {
+          buttons: [[{ text: 'Ok', data: 'ok' }]],
+        });
+        expect(raw('editMessageText').mock.calls.map(([sent]) => sent)).toEqual([
+          expect.objectContaining({ message_id: last, reply_markup: expect.anything() }),
+        ]);
+      });
+
+      it('takes a message somebody deleted already for gone, and reports other errors', async () => {
+        const { channel, raw } = await longMessages();
+        const id = await channel.sendText('100', words(1000), { format: 'markdown' });
+        raw('deleteMessage').mockRejectedValueOnce(apiError(429, 'Too Many Requests'));
+        await expect(channel.editText('100', id, 'short')).rejects.toThrow('Too Many Requests');
+        raw('deleteMessage').mockRejectedValueOnce(apiError(400, 'message to delete not found'));
+        await channel.editText('100', id, 'short');
+        await channel.editText('100', id, 'short');
+        expect(raw('deleteMessage')).toHaveBeenCalledTimes(2);
+      });
+
+      it('is one message again when Telegram takes it as a rich one', async () => {
+        const { channel, raw } = await started();
+        raw('editMessageText').mockRejectedValueOnce(apiError(400, 'Bad Request: RICH_INVALID'));
+        raw('sendMessage').mockResolvedValue({ message_id: 9 });
+        await channel.editText('100', '8', words(1000));
+        expect(raw('sendMessage')).toHaveBeenCalledTimes(1);
+        await channel.editText('100', '8', words(1001));
+        expect(raw('deleteMessage').mock.calls).toEqual([[{ chat_id: 100, message_id: 9 }]]);
+      });
     });
 
     it('replaces and removes buttons', async () => {
@@ -781,6 +902,56 @@ describe('TelegramChannel', () => {
     await expect(channel.sendText('1', 'x')).rejects.toThrow('not started');
   });
 
+  describe('polling that ends', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it('goes on after a conflict with another instance, waiting longer each time and dropping no messages', async () => {
+      const { channel, bot } = await started();
+      expect(bot.start).toHaveBeenLastCalledWith(
+        expect.objectContaining({ drop_pending_updates: true })
+      );
+      for (const [index, delay] of [1000, 2000, 4000].entries()) {
+        bot.failPolling(apiError(409, 'Conflict: terminated by other getUpdates request'));
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(bot.start).toHaveBeenCalledTimes(index + 1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(bot.start).toHaveBeenCalledTimes(index + 2);
+      }
+      expect(bot.start).toHaveBeenLastCalledWith(
+        expect.objectContaining({ drop_pending_updates: false })
+      );
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      bot.failPolling(apiError(409, 'Conflict'));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(bot.start).toHaveBeenCalledTimes(5);
+      await channel.stop();
+    });
+
+    it('says so and stays off when the token is refused, or the channel is stopped', async () => {
+      const refused = await started();
+      refused.bot.failPolling(apiError(401, 'Unauthorized'));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(refused.bot.start).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledTimes(1);
+
+      const { channel, bot } = await started();
+      bot.failPolling(apiError(409, 'Conflict'));
+      await vi.advanceTimersByTimeAsync(500);
+      await channel.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(bot.start).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('webhook', () => {
     async function listening() {
       const port = await freePort();
@@ -818,6 +989,19 @@ describe('TelegramChannel', () => {
         await channel.stop();
       }
       await expect(post('/tg/hook', 's3cret')).rejects.toThrow();
+    });
+
+    it('answers a request line that is no address, and goes on', async () => {
+      const port = await freePort();
+      const { channel } = await started({
+        webhook: { url: 'https://bot.example.com/tg/hook', port },
+      });
+      try {
+        expect(await statusOfRawRequest(port, 'POST //% HTTP/1.1')).toContain('400');
+        expect((await fetch(`http://127.0.0.1:${port}/other`)).status).toBe(404);
+      } finally {
+        await channel.stop();
+      }
     });
 
     it('answers 500 to an update it failed on, so Telegram sends it again', async () => {

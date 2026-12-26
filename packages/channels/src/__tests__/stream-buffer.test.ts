@@ -204,6 +204,21 @@ describe('StreamBuffer', () => {
     });
   });
 
+  it('checks for new text once per interval while there is nothing to send', async () => {
+    const buffer = new StreamBuffer(createChannel(), 'ch1', {
+      flushInterval: 100,
+      minChunkSize: 5,
+    });
+    buffer.start();
+    buffer.append('Hello');
+    await vi.advanceTimersByTimeAsync(100);
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(timers).toHaveBeenCalledTimes(10);
+    timers.mockRestore();
+    await buffer.finish();
+  });
+
   describe('failed deliveries', () => {
     it('sends the text again after a failed first message', async () => {
       const channel = createChannel();
@@ -232,6 +247,41 @@ describe('StreamBuffer', () => {
       await buffer.finish();
 
       expect(channel.shown()).toEqual(['Hello world']);
+    });
+
+    it('sends a full message again that failed, before the text after it', async () => {
+      const channel = createChannel();
+      channel.sendText.mockRejectedValueOnce(new Error('429'));
+      const buffer = new StreamBuffer(
+        channel,
+        'c',
+        { ...ONLY_ON_FINISH, maxMessageChars: 6 },
+        'orig'
+      );
+
+      buffer.append('aaaa bbbb cccc');
+      await buffer.finish();
+
+      expect(channel.shown()).toEqual(['aaaa', 'bbbb', 'cccc']);
+      expect(channel.sendText.mock.calls.map(([, , options]) => options?.replyTo)).toEqual([
+        'orig',
+        'orig',
+        undefined,
+        undefined,
+      ]);
+    });
+
+    it('throws from finish when a full message was never delivered, sending nothing after it', async () => {
+      const channel = createChannel();
+      channel.sendText.mockImplementation(async (_chat, text) => {
+        if (text === 'bbbb') throw new Error('network down');
+        return text;
+      });
+      const buffer = new StreamBuffer(channel, 'c', { ...ONLY_ON_FINISH, maxMessageChars: 6 });
+
+      buffer.append('aaaa bbbb cccc');
+      await expect(buffer.finish()).rejects.toThrow('network down');
+      expect(buffer.getMessageIds()).toEqual(['aaaa']);
     });
 
     it('throws from finish when the final text was not delivered', async () => {

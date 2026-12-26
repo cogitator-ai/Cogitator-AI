@@ -242,7 +242,7 @@ await telegram.call('sendPoll', {
 
 ## Webhook vs Polling
 
-By default, the channel uses **long polling** -- no public URL needed, works behind NAT, firewalls, localhost. This is the simplest way to get started.
+By default, the channel uses **long polling** -- no public URL needed, works behind NAT, firewalls, localhost. This is the simplest way to get started. When another instance polls with the same token (a rolling deploy, for example), Telegram ends the polling of one of them: the channel logs it and polls again after 1 s, then 2 s, up to a minute, without dropping messages. A refused token is logged and not tried again.
 
 For production deployments with a public URL, switch to **webhooks**:
 
@@ -265,7 +265,7 @@ On `start()` the channel initializes the bot, starts an HTTP server on `port` th
 
 **Voice messages** are downloaded as OGG audio and passed through the Gateway's `mediaProcessor` (Deepgram, Groq or OpenAI API, or local Whisper). The transcribed text is sent to the LLM as the user's message, followed by the caption if any. See [Media and Voice Messages](/docs/channels/gateway#media-and-voice-messages) for STT configuration.
 
-**Documents** are downloaded and attached to the message. Image documents (PNG, JPEG, etc.) are treated as image attachments; text-like files are inlined into the prompt and other files are announced to the model. Video notes and GIFs arrive as video attachments.
+**Documents** are downloaded and attached to the message. Image documents (PNG, JPEG, etc.) are treated as image attachments; text-like files are inlined into the prompt and other files are announced to the model. Video notes and GIFs arrive as video attachments. When a file cannot be downloaded (a bot can get files up to 20 MB), its caption still reaches the agent, without the attachment.
 
 ## Tips
 

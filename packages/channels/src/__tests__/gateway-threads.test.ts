@@ -332,6 +332,35 @@ describe('Gateway thread order', () => {
     expect(channel.redeliver.mock.calls.map(([msg]) => (msg as ChannelMessage).id)).toEqual(['m1']);
   });
 
+  it.each([
+    ['hands back a message whose streamed run wrote nothing before stop aborted it', [], ['m1']],
+    ['keeps what a streamed run wrote before stop aborted it', ['half an ans'], []],
+  ])('%s', async (_name, tokens, handedBack) => {
+    const channel = { ...createChannel(), redeliver: vi.fn().mockResolvedValue(undefined) };
+    for (const settle of ['reject', 'resolve'] as const) {
+      const run = vi.fn(
+        (_agent: unknown, options: RunOptions) =>
+          new Promise((resolve, reject) => {
+            for (const token of tokens) options.onToken?.(token);
+            options.signal?.addEventListener('abort', () =>
+              settle === 'reject' ? reject(new Error('aborted')) : resolve({ output: 'too late' })
+            );
+          })
+      );
+      const stream = { flushInterval: 10_000, minChunkSize: 1 };
+      const gateway = await startGateway(channel, { run }, { drainTimeout: 20, stream });
+      await channel.trigger(message({ id: 'm1', text: 'question' }));
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      await gateway.stop();
+    }
+
+    const twice = (list: string[]) => [...list, ...list];
+    expect(channel.sendText.mock.calls.map((call) => call[1])).toEqual(twice(tokens));
+    expect(channel.redeliver.mock.calls.map(([msg]) => (msg as ChannelMessage).id)).toEqual(
+      twice(handedBack)
+    );
+  });
+
   it('hands back only the message without an answer when stop finds two chats busy', async () => {
     const channel = { ...createChannel(), redeliver: vi.fn().mockResolvedValue(undefined) };
     channel.sendText.mockReturnValue(new Promise(() => {}));

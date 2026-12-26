@@ -91,7 +91,6 @@ export class WebChatChannel implements Channel {
         if (route) route(req, res);
         else res.writeHead(404).end();
       });
-      wss = new ws.WebSocketServer({ ...options, server: http });
       await new Promise<void>((resolve, reject) => {
         http.once('error', reject);
         http.listen(this.config.port, () => {
@@ -99,6 +98,7 @@ export class WebChatChannel implements Channel {
           resolve();
         });
       });
+      wss = new ws.WebSocketServer({ ...options, server: http });
       http.on('error', (err) => console.error('[webchat] Server error:', err.message));
       this.http = http;
     } else {

@@ -119,6 +119,31 @@ describe('chunkDiscordText', () => {
     expect(chunks.join('').replace(/```(js)?|\n/g, '')).toBe(code);
   });
 
+  it('moves a line that does not fit to the next message whole, in a code block too', () => {
+    const code = Array.from({ length: 40 }, (_, i) => `const x${i} = ${i};`);
+    const chunks = chunkDiscordText(['```js', ...code, '```'].join('\n'), { maxChars: 200 });
+    for (const chunk of chunks) expect(chunk.length).toBeLessThanOrEqual(200);
+    expect(contentLines(chunks)).toEqual(code);
+
+    expect(chunkDiscordText('aaaa bbbb\ncccccc', { maxChars: 12 })).toEqual([
+      'aaaa bbbb',
+      'cccccc',
+    ]);
+    const word = 'c'.repeat(20);
+    expect(chunkDiscordText(`aaaa bbbb\n${word}`, { maxChars: 12 })).toEqual([
+      'aaaa bbbb',
+      'c'.repeat(12),
+      'c'.repeat(8),
+    ]);
+  });
+
+  it('never cuts an emoji in half', () => {
+    expect(chunkDiscordText('😀'.repeat(5), { maxChars: 5 })).toEqual(['😀😀', '😀😀', '😀']);
+    const fenced = chunkDiscordText(`\`\`\`\n${'😀'.repeat(20)}\n\`\`\``, { maxChars: 21 });
+    expect(contentLines(fenced).join('')).toBe('😀'.repeat(20));
+    for (const line of contentLines(fenced)) expect(line.isWellFormed()).toBe(true);
+  });
+
   it('does not take a shorter or another fence inside a block for its end', () => {
     const block = ['````', '```', '~~~~~', 'inside', '````', 'after'];
     expect(chunkDiscordText(block.join('\n'), { maxLines: 5 })).toEqual([

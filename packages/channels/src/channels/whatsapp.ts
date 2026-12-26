@@ -135,6 +135,8 @@ export class WhatsAppChannel implements Channel {
   private readonly config: WhatsAppChannelConfig;
   private readonly recent = new Map<string, BaileysMessage>();
   private stopped = true;
+  /** Grows with every start and stop, so a connection begun before a stop is not opened after it */
+  private session = 0;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -145,6 +147,7 @@ export class WhatsAppChannel implements Channel {
   async start(): Promise<void> {
     if (this.sock) return;
     this.stopped = false;
+    this.session++;
 
     const baileys = await loadOptional<BaileysModule>('@whiskeysockets/baileys');
     if (!baileys) {
@@ -160,7 +163,9 @@ export class WhatsAppChannel implements Channel {
 
   private async connect(baileys: BaileysModule): Promise<void> {
     const sessionPath = this.config.sessionPath ?? '.cogitator/whatsapp-session';
+    const session = this.session;
     const { state, saveCreds } = await baileys.useMultiFileAuthState(sessionPath);
+    if (session !== this.session) return;
 
     const sock = baileys.default({ auth: state });
     this.sock = sock;
@@ -204,14 +209,19 @@ export class WhatsAppChannel implements Channel {
     const statusCode = update.lastDisconnect?.error?.output?.statusCode;
     const loggedOut = statusCode === baileys.DisconnectReason.loggedOut;
     if (this.stopped || loggedOut) return;
+    this.scheduleReconnect(baileys);
+  }
 
+  private scheduleReconnect(baileys: BaileysModule): void {
     const delay = Math.min(RECONNECT_BASE_MS * 2 ** this.reconnectAttempts, RECONNECT_MAX_MS);
     this.reconnectAttempts++;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.stopped) return;
+      const session = this.session;
       void this.connect(baileys).catch((err: unknown) => {
         console.error('[whatsapp] Reconnect failed:', err);
+        if (session === this.session) this.scheduleReconnect(baileys);
       });
     }, delay);
   }
@@ -314,6 +324,7 @@ export class WhatsAppChannel implements Channel {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.session++;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

@@ -180,6 +180,16 @@ describe('DmPolicyMiddleware store', () => {
     expect((await pass(restarted, { userId: 'owner' })).passed).toBe(false);
   });
 
+  it('takes access away from a user removed from the allowlist, approvals stay', async () => {
+    const mw = policy({ allowlist: ['telegram:ann'] });
+    await pair(mw, 'bob');
+    expect(mw.getApprovedUsers()).toEqual(['telegram:owner', 'telegram:ann', 'telegram:bob']);
+
+    const restarted = policy({ mode: 'allowlist' });
+    expect(restarted.isApproved('telegram', 'bob')).toBe(true);
+    expect(restarted.isApproved('telegram', 'ann')).toBe(false);
+  });
+
   it('expands ~ in storePath to the home directory', async () => {
     await pair(policy({ storePath: '~/store/dm-allowlist.json' }), 'bob');
 

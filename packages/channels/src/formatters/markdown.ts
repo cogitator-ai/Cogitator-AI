@@ -93,7 +93,7 @@ function findSplit(text: string, maxLength: number): ChunkSplit {
  * `at`, or one earlier when it falls between the two halves of a surrogate pair (an emoji), so a
  * hard cut never leaves half a character on either side. A pair at the very start moves past it.
  */
-function cutBetweenCharacters(text: string, at: number): number {
+export function cutBetweenCharacters(text: string, at: number): number {
   if (at <= 0 || at >= text.length) return at;
   const high = text.charCodeAt(at - 1);
   const low = text.charCodeAt(at);

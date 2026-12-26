@@ -1,3 +1,5 @@
+import { cutBetweenCharacters } from './markdown';
+
 export interface ChunkDiscordTextOpts {
   maxChars?: number;
   maxLines?: number;
@@ -53,8 +55,9 @@ function splitLongLine(line: string, maxChars: number, preserveWhitespace: boole
 
   while (remaining.length > limit) {
     if (preserveWhitespace) {
-      out.push(remaining.slice(0, limit));
-      remaining = remaining.slice(limit);
+      const cut = cutBetweenCharacters(remaining, limit);
+      out.push(remaining.slice(0, cut));
+      remaining = remaining.slice(cut);
       continue;
     }
 
@@ -66,7 +69,7 @@ function splitLongLine(line: string, maxChars: number, preserveWhitespace: boole
         break;
       }
     }
-    if (breakIdx <= 0) breakIdx = limit;
+    if (breakIdx <= 0) breakIdx = cutBetweenCharacters(remaining, limit);
 
     out.push(remaining.slice(0, breakIdx));
     remaining = remaining.slice(breakIdx);
@@ -158,8 +161,15 @@ export function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}):
     const charLimit = effectiveMaxChars > 0 ? effectiveMaxChars : maxChars;
     const lineLimit = effectiveMaxLines > 0 ? effectiveMaxLines : maxLines;
 
-    const prefixLen = current.length > 0 ? current.length + 1 : 0;
-    const segmentLimit = Math.max(1, charLimit - prefixLen);
+    const spaceLeft = () => Math.max(1, charLimit - (current.length > 0 ? current.length + 1 : 0));
+    const reopenedLen = openFence ? openFence.openLine.length + 1 : 0;
+    const hasContent = current.length > 0 && current !== openFence?.openLine;
+    if (hasContent && originalLine.length > spaceLeft()) {
+      const fitsNextChunk = originalLine.length <= charLimit - reopenedLen;
+      const cutsFirstWord = !/\s/.test(originalLine.slice(0, spaceLeft()));
+      if (fitsNextChunk || cutsFirstWord) flush();
+    }
+    const segmentLimit = spaceLeft();
     const wasInsideFence = openFence !== null;
     const segments = splitLongLine(originalLine, segmentLimit, wasInsideFence);
 
@@ -174,13 +184,12 @@ export function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}):
       const wouldExceedChars = nextLen > charLimit;
       const wouldExceedLines = nextLines > lineLimit;
 
-      if ((wouldExceedChars || wouldExceedLines) && current.length > 0) {
-        flush();
-      }
+      const startsChunk = (wouldExceedChars || wouldExceedLines) && current.length > 0;
+      if (startsChunk) flush();
 
       if (current.length > 0) {
-        current += addition;
-        if (!isLineContinuation) currentLines += 1;
+        current += startsChunk ? `\n${segment}` : addition;
+        if (startsChunk || !isLineContinuation) currentLines += 1;
       } else {
         current = segment;
         currentLines = 1;

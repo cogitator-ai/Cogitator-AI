@@ -1,4 +1,5 @@
 import type { Channel, StreamConfig } from '@cogitator-ai/types';
+import { cutBetweenCharacters } from './formatters/markdown';
 
 /** Where a streamed reply goes inside the chat, and whether its draft can be stopped. */
 export interface StreamTarget {
@@ -26,7 +27,7 @@ function findSplitPoint(text: string, limit: number): number {
   const space = text.lastIndexOf(' ', limit);
   if (space > 0) return space + 1;
   if (newline > 0) return newline + 1;
-  return limit;
+  return cutBetweenCharacters(text, limit);
 }
 
 export class StreamBuffer {
@@ -39,9 +40,9 @@ export class StreamBuffer {
   private readonly draftIdValue: number | null = null;
   private draftFailed = false;
   private replySent = false;
-  private lastFlushEnd = 0;
   private stopped = false;
-  private finalError: unknown = null;
+  /** Full messages not delivered yet, in order. Nothing after them is sent before they are. */
+  private readonly undelivered: { segment: Segment; text: string }[] = [];
 
   constructor(
     private readonly channel: Channel,
@@ -76,14 +77,14 @@ export class StreamBuffer {
       const head = this.buffer.slice(0, splitAt).trimEnd();
       this.buffer = this.buffer.slice(splitAt);
       if (!head) continue;
-      this.commit(this.segment, head, false);
+      this.commit(this.segment, head);
       this.segment = createSegment();
     }
   }
 
   forceNewMessage(): void {
     if (this.buffer) {
-      this.commit(this.segment, this.buffer, false);
+      this.commit(this.segment, this.buffer);
     }
     this.buffer = '';
     this.segment = createSegment();
@@ -102,16 +103,9 @@ export class StreamBuffer {
     this.stopTimer();
 
     if (this.buffer) {
-      this.commit(this.segment, this.buffer, true);
+      this.undelivered.push({ segment: this.segment, text: this.buffer });
     }
-
-    await this.ops;
-
-    if (this.finalError) {
-      const error = this.finalError;
-      this.finalError = null;
-      throw error;
-    }
+    await this.enqueue(() => this.deliver());
 
     return this.messageIds[this.messageIds.length - 1] ?? '';
   }
@@ -147,38 +141,41 @@ export class StreamBuffer {
     return this.draftIdValue !== null && !this.draftFailed;
   }
 
-  private nextReplyTo(): string | undefined {
-    if (this.replySent) return undefined;
-    this.replySent = true;
-    return this.replyTo;
-  }
-
   private async sendNew(segment: Segment, text: string): Promise<void> {
     const msgId = await this.channel.sendText(this.channelId, this.format(text), {
-      replyTo: this.nextReplyTo(),
+      replyTo: this.replySent ? undefined : this.replyTo,
       format: 'markdown',
       ...(this.target.topicId ? { topicId: this.target.topicId } : {}),
     });
+    this.replySent = true;
     segment.messageId = msgId;
     segment.lastSentText = text;
     this.trackMessageId(msgId);
   }
 
-  private commit(segment: Segment, text: string, final: boolean): void {
-    void this.enqueue(async () => {
-      try {
-        if (this.draftActive) {
-          await this.sendNew(segment, text);
-        } else if (!segment.messageId) {
-          await this.sendNew(segment, text);
-        } else if (text !== segment.lastSentText) {
-          await this.channel.editText(this.channelId, segment.messageId, this.format(text));
-          segment.lastSentText = text;
-        }
-      } catch (error) {
-        if (final) this.finalError = error;
-      }
-    });
+  private async edit(segment: Segment, messageId: string, text: string): Promise<void> {
+    await this.channel.editText(
+      this.channelId,
+      messageId,
+      this.format(text),
+      ...(this.target.topicId ? [{ topicId: this.target.topicId }] : [])
+    );
+    segment.lastSentText = text;
+  }
+
+  private commit(segment: Segment, text: string): void {
+    this.undelivered.push({ segment, text });
+    void this.enqueue(() => this.deliver()).catch(() => {});
+  }
+
+  /** Sends what is not delivered yet. What fails stays first in line for the next call. */
+  private async deliver(): Promise<void> {
+    for (let next = this.undelivered[0]; next; next = this.undelivered[0]) {
+      const { segment, text } = next;
+      if (this.draftActive || !segment.messageId) await this.sendNew(segment, text);
+      else if (text !== segment.lastSentText) await this.edit(segment, segment.messageId, text);
+      this.undelivered.shift();
+    }
   }
 
   private trackMessageId(id: string): void {
@@ -189,11 +186,9 @@ export class StreamBuffer {
 
   private scheduleNext(): void {
     if (this.stopped) return;
-    const elapsed = this.lastFlushEnd ? Date.now() - this.lastFlushEnd : 0;
-    const delay = Math.max(0, this.config.flushInterval - elapsed);
     this.timer = setTimeout(() => {
       void this.flush().then(() => this.scheduleNext());
-    }, delay);
+    }, this.config.flushInterval);
   }
 
   private async flush(): Promise<void> {
@@ -215,7 +210,6 @@ export class StreamBuffer {
       await this.enqueue(() => this.sendUpdate(segment, text));
     } finally {
       this.flushing = false;
-      this.lastFlushEnd = Date.now();
     }
   }
 
@@ -237,12 +231,9 @@ export class StreamBuffer {
     }
 
     try {
-      if (!segment.messageId) {
-        await this.sendNew(segment, text);
-      } else {
-        await this.channel.editText(this.channelId, segment.messageId, this.format(text));
-        segment.lastSentText = text;
-      }
+      await this.deliver();
+      if (!segment.messageId) await this.sendNew(segment, text);
+      else await this.edit(segment, segment.messageId, text);
     } catch {}
   }
 }

@@ -41,6 +41,8 @@ const DEFAULT_PAIRING_EXPIRES_MS = 300_000;
 export class DmPolicyMiddleware implements GatewayMiddleware {
   readonly name = 'dm-policy';
   private readonly mode: DmPolicyMode;
+  /** Owners and the allowlist of the config, which are never written to the store */
+  private readonly configured = new Set<string>();
   private readonly approved = new Set<string>();
   private readonly pending = new Map<string, PendingPairing>();
   private readonly storePath: string;
@@ -71,13 +73,13 @@ export class DmPolicyMiddleware implements GatewayMiddleware {
     if (config.ownerIds) {
       for (const [channelType, ownerId] of Object.entries(config.ownerIds)) {
         this.ownerKeys.add(`${channelType}:${ownerId}`);
-        this.approved.add(`${channelType}:${ownerId}`);
+        this.configured.add(`${channelType}:${ownerId}`);
       }
     }
 
     if (config.allowlist) {
       for (const userId of config.allowlist) {
-        this.approved.add(userId);
+        this.configured.add(userId);
       }
     }
 
@@ -140,11 +142,11 @@ export class DmPolicyMiddleware implements GatewayMiddleware {
   }
 
   getApprovedUsers(): readonly string[] {
-    return [...this.approved];
+    return [...new Set([...this.configured, ...this.approved])];
   }
 
   private isAllowed(userKey: string, userId: string): boolean {
-    return this.approved.has(userKey) || this.approved.has(userId);
+    return [this.configured, this.approved].some((keys) => keys.has(userKey) || keys.has(userId));
   }
 
   private checkGroupAccess(msg: ChannelMessage, isOwner: boolean): boolean {

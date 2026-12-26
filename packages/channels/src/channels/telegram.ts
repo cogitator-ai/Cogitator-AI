@@ -11,7 +11,7 @@ import type {
   DraftOptions,
   SendOptions,
 } from '@cogitator-ai/types';
-import { adaptMarkdown } from '../formatters/markdown';
+import { adaptMarkdown, cutBetweenCharacters } from '../formatters/markdown';
 
 export interface TelegramConfig {
   token: string;
@@ -153,6 +153,9 @@ const TEXT_LIMIT = 4096;
 const CAPTION_LIMIT = 1024;
 /** Telegram's limit for a rich message's text. */
 const RICH_LIMIT = 32768;
+const POLL_RETRY_BASE_MS = 1000;
+const POLL_RETRY_MAX_MS = 60_000;
+const MAX_TRACKED_MESSAGES = 1000;
 const CALLBACK_DATA_BYTES = 64;
 const COMMAND_RE = /^[a-z0-9_]{1,32}$/;
 
@@ -253,12 +256,24 @@ function chunk(text: string, limit: number): string[] {
     const window = rest.slice(0, limit);
     const newline = window.lastIndexOf('\n');
     const space = window.lastIndexOf(' ');
-    const at = newline >= limit / 2 ? newline + 1 : space > 0 ? space + 1 : limit;
+    const at =
+      newline >= limit / 2
+        ? newline + 1
+        : space > 0
+          ? space + 1
+          : cutBetweenCharacters(rest, limit);
     pieces.push(rest.slice(0, at).trimEnd());
     rest = rest.slice(at);
   }
   if (rest.trim() || pieces.length === 0) pieces.push(rest);
   return pieces;
+}
+
+/** One of the messages a text over the classic limit went out as. */
+interface MessagePart {
+  id: string;
+  /** What it shows, unknown for a message sent some other way */
+  text?: string;
 }
 
 function sentId(result: unknown): string {
@@ -283,6 +298,10 @@ export class TelegramChannel implements Channel {
   private server: Server | null = null;
   /** Set when the Bot API server does not know rich messages, so they are not tried again. */
   private richUnavailable = false;
+  /** The messages each text over the classic limit went out as, by chat and id of the first one */
+  private readonly parts = new Map<string, MessagePart[]>();
+  private pollRetries = 0;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly config: TelegramConfig) {}
 
@@ -295,7 +314,7 @@ export class TelegramChannel implements Channel {
   }
 
   get maxMessageChars(): number {
-    return this.nativeMarkdown ? RICH_LIMIT : TEXT_LIMIT;
+    return this.useRich ? RICH_LIMIT : TEXT_LIMIT;
   }
 
   /** Text for a classic message: Markdown written for rich messages is adapted first. */
@@ -360,12 +379,19 @@ export class TelegramChannel implements Channel {
     attachment: Omit<Attachment, 'buffer'>
   ): Promise<void> {
     if (!this.handler) return;
+    const text = ctx.message.caption ?? '';
+    let attachments: Attachment[] | undefined;
     try {
-      const buffer = await this.downloadFile(file.file_id);
+      attachments = [{ ...attachment, buffer: await this.downloadFile(file.file_id) }];
+    } catch (err) {
+      console.error(`[telegram] Failed to download ${attachment.type}:`, errorMessage(err));
+      if (!text) return;
+    }
+    try {
       await this.handler({
         ...this.buildBaseMessage(ctx),
-        text: ctx.message.caption ?? '',
-        attachments: [{ ...attachment, buffer }],
+        text,
+        ...(attachments && { attachments }),
         raw: ctx,
       });
     } catch (err) {
@@ -515,23 +541,60 @@ export class TelegramChannel implements Channel {
       if (this.config.webhook) {
         await this.startWebhook(bot, grammy, this.config.webhook);
       } else {
-        await new Promise<void>((resolve, reject) => {
-          bot
-            .start({
-              drop_pending_updates: true,
-              ...(this.config.allowedUpdates
-                ? { allowed_updates: this.config.allowedUpdates }
-                : {}),
-              onStart: () => resolve(),
-            })
-            .catch(reject);
-        });
+        this.pollRetries = 0;
+        await this.poll(bot, true);
       }
     } catch (err) {
       this.bot = null;
       await this.closeServer();
       throw err;
     }
+  }
+
+  /** Resolves once polling runs, and polls again when it ends with an error after that. */
+  private poll(bot: TelegramBot, dropPending: boolean): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let startedAt: number | undefined;
+      bot
+        .start({
+          drop_pending_updates: dropPending,
+          ...(this.config.allowedUpdates ? { allowed_updates: this.config.allowedUpdates } : {}),
+          onStart: () => {
+            startedAt = Date.now();
+            resolve();
+          },
+        })
+        .catch((err: unknown) => {
+          if (startedAt === undefined) {
+            reject(err instanceof Error ? err : new Error(String(err)));
+            return;
+          }
+          if (Date.now() - startedAt >= POLL_RETRY_MAX_MS) this.pollRetries = 0;
+          this.pollAgain(bot, err);
+        });
+    });
+  }
+
+  /**
+   * grammY retries network errors itself and gives up on two: a refused token, which stays
+   * refused, and a conflict with another instance, which passes once that one is gone (as in a
+   * rolling deploy).
+   */
+  private pollAgain(bot: TelegramBot, err: unknown): void {
+    if (this.bot !== bot) return;
+    if (errorCode(err) === 401) {
+      console.error(
+        '[telegram] Telegram refused the bot token, no more messages come in:',
+        errorMessage(err)
+      );
+      return;
+    }
+    const delay = Math.min(POLL_RETRY_BASE_MS * 2 ** this.pollRetries++, POLL_RETRY_MAX_MS);
+    console.error(`[telegram] Polling ended, trying again in ${delay} ms:`, errorMessage(err));
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      this.poll(bot, false).catch((error: unknown) => this.pollAgain(bot, error));
+    }, delay);
   }
 
   private async startWebhook(
@@ -547,7 +610,13 @@ export class TelegramChannel implements Channel {
     const path = webhook.path ?? (new URL(webhook.url).pathname || '/');
 
     const server = createServer((req, res) => {
-      const reqPath = new URL(req.url ?? '/', 'http://localhost').pathname;
+      let reqPath: string;
+      try {
+        reqPath = new URL(req.url ?? '/', 'http://localhost').pathname;
+      } catch {
+        res.writeHead(400).end();
+        return;
+      }
       if (req.method !== 'POST' || reqPath !== path) {
         res.statusCode = 404;
         res.end();
@@ -588,6 +657,11 @@ export class TelegramChannel implements Channel {
     const bot = this.bot;
     if (!bot) return;
     this.bot = null;
+    this.parts.clear();
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
 
     if (this.config.webhook) {
       await this.closeServer();
@@ -657,40 +731,88 @@ export class TelegramChannel implements Channel {
     text: string,
     options: SendOptions
   ): Promise<string> {
-    const parseMode =
-      options.format === 'html' ? 'HTML' : options.format === 'markdown' ? 'Markdown' : undefined;
     const pieces = chunk(text, TEXT_LIMIT);
-    const preview = linkPreviewOptions(options.linkPreview);
-    let first = '';
-    for (let i = 0; i < pieces.length; i++) {
-      const piece = pieces[i] ?? '';
-      const envelope = this.envelope({
-        ...options,
-        ...(i > 0 ? { replyTo: undefined } : {}),
-        ...(i < pieces.length - 1 ? { buttons: undefined } : {}),
-      });
-      const args = {
-        chat_id: chatId,
-        text: piece,
-        ...envelope,
-        ...(preview ? { link_preview_options: preview } : {}),
-      };
-      let sent: unknown;
-      if (parseMode) {
-        try {
-          sent = await this.call('sendMessage', { ...args, parse_mode: parseMode });
-        } catch (err) {
-          if (!isEntityParseError(err)) throw err;
-          sent = await this.call('sendMessage', args);
-        }
-      } else {
-        sent = await this.call('sendMessage', args);
+    const parts: MessagePart[] = [];
+    try {
+      for (const [i, piece] of pieces.entries()) {
+        const id = await this.sendPiece(chatId, piece, {
+          ...options,
+          ...(i > 0 ? { replyTo: undefined } : {}),
+          ...(i < pieces.length - 1 ? { buttons: undefined } : {}),
+        });
+        parts.push({ id, text: piece });
       }
-      if (i === 0) first = sentId(sent);
+    } finally {
+      this.rememberParts(chatId, parts);
     }
-    return first;
+    return parts[0]?.id ?? '';
   }
 
+  /** One classic message, sent again as plain text when Telegram cannot parse it. */
+  private async sendPiece(
+    chatId: number | string,
+    text: string,
+    options: SendOptions
+  ): Promise<string> {
+    const preview = linkPreviewOptions(options.linkPreview);
+    return sentId(
+      await this.callClassic('sendMessage', options.format, {
+        chat_id: chatId,
+        text,
+        ...this.envelope(options),
+        ...(preview ? { link_preview_options: preview } : {}),
+      })
+    );
+  }
+
+  private async callClassic(
+    method: string,
+    format: SendOptions['format'],
+    args: Record<string, unknown>
+  ): Promise<unknown> {
+    const parseMode = format === 'html' ? 'HTML' : format === 'markdown' ? 'Markdown' : undefined;
+    if (!parseMode) return this.call(method, args);
+    try {
+      return await this.call(method, { ...args, parse_mode: parseMode });
+    } catch (err) {
+      if (!isEntityParseError(err)) throw err;
+      return this.call(method, args);
+    }
+  }
+
+  private partsOf(chatId: number | string, messageId: string): MessagePart[] {
+    return this.parts.get(`${chatId}:${messageId}`) ?? [];
+  }
+
+  private rememberParts(chatId: number | string, parts: MessagePart[]): void {
+    const first = parts[0];
+    if (!first) return;
+    const key = `${chatId}:${first.id}`;
+    this.parts.delete(key);
+    if (parts.length === 1) return;
+    this.parts.set(key, parts);
+    if (this.parts.size > MAX_TRACKED_MESSAGES) {
+      const oldest = this.parts.keys().next().value;
+      if (oldest !== undefined) this.parts.delete(oldest);
+    }
+  }
+
+  /** Deletes the messages an edited text does not need any more, those already gone included. */
+  private async dropParts(chatId: number | string, parts: MessagePart[]): Promise<void> {
+    for (const { id } of parts) {
+      try {
+        await this.call('deleteMessage', { chat_id: chatId, message_id: Number(id) });
+      } catch (err) {
+        if (!isRefused(err)) throw err;
+      }
+    }
+  }
+
+  /**
+   * Replaces the text of a message. In classic formatting a text over the limit goes on in more
+   * messages after it, which the next edit changes, adds to or deletes, and the buttons are on
+   * the last one.
+   */
   async editText(
     channelId: string,
     messageId: string,
@@ -699,15 +821,20 @@ export class TelegramChannel implements Channel {
   ): Promise<void> {
     const chatId = telegramChatId(channelId);
     const format = options.format ?? 'markdown';
-    const target = {
-      chat_id: chatId,
-      message_id: Number(messageId),
-      ...(options.buttons ? { reply_markup: telegramKeyboard(options.buttons) } : {}),
-    };
+    const target = { chat_id: chatId, message_id: Number(messageId) };
+    const markup = options.buttons ? { reply_markup: telegramKeyboard(options.buttons) } : {};
+    const previous = this.partsOf(chatId, messageId);
 
     if (format === 'markdown' && this.useRich) {
       try {
-        await this.call('editMessageText', { ...target, rich_message: { markdown: text } });
+        await this.call('editMessageText', {
+          ...target,
+          ...markup,
+          rich_message: { markdown: text },
+        });
+        this.rememberParts(chatId, [{ id: messageId }, ...previous.slice(1)]);
+        await this.dropParts(chatId, previous.slice(1));
+        this.rememberParts(chatId, [{ id: messageId }]);
         return;
       } catch (err) {
         if (isNotModifiedError(err)) return;
@@ -716,27 +843,40 @@ export class TelegramChannel implements Channel {
       }
     }
 
-    const classicText = this.classic(text, format);
-    const clipped =
-      classicText.length > TEXT_LIMIT ? classicText.slice(0, TEXT_LIMIT) : classicText;
-    const parseMode = format === 'html' ? 'HTML' : format === 'markdown' ? 'Markdown' : undefined;
+    const pieces = chunk(this.classic(text, format), TEXT_LIMIT);
+    const parts: MessagePart[] = [];
     try {
-      await this.call('editMessageText', {
-        ...target,
-        text: clipped,
-        ...(parseMode ? { parse_mode: parseMode } : {}),
-      });
-      return;
+      for (const [i, piece] of pieces.entries()) {
+        const buttons = i === pieces.length - 1 ? options.buttons : undefined;
+        const shown = i === 0 ? { id: messageId, text: previous[0]?.text } : previous[i];
+        if (!shown) {
+          const id = await this.sendPiece(chatId, piece, {
+            ...options,
+            format,
+            buttons,
+            replyTo: undefined,
+          });
+          parts.push({ id, text: piece });
+          continue;
+        }
+        if (shown.text !== piece || buttons) {
+          await this.callClassic('editMessageText', format, {
+            chat_id: chatId,
+            message_id: Number(shown.id),
+            ...(buttons ? markup : {}),
+            text: piece,
+          }).catch((err: unknown) => {
+            if (!isNotModifiedError(err)) throw err;
+          });
+        }
+        parts.push({ id: shown.id, text: piece });
+      }
+      await this.dropParts(chatId, previous.slice(pieces.length));
     } catch (err) {
-      if (isNotModifiedError(err)) return;
-      if (!parseMode || !isEntityParseError(err)) throw err;
+      this.rememberParts(chatId, [...parts, ...previous.slice(parts.length)]);
+      throw err;
     }
-
-    try {
-      await this.call('editMessageText', { ...target, text: clipped });
-    } catch (err) {
-      if (!isNotModifiedError(err)) throw err;
-    }
+    this.rememberParts(chatId, parts);
   }
 
   private source(file: Attachment): string | InputFileLike {
@@ -919,24 +1059,18 @@ export class TelegramChannel implements Channel {
     }
 
     const classic = this.classic(text, options.format);
-    const clipped = classic.length > TEXT_LIMIT ? classic.slice(0, TEXT_LIMIT) : classic;
-    try {
-      await this.call('sendMessageDraft', {
-        ...base,
-        text: clipped,
-        ...(options.format === 'markdown' ? { parse_mode: 'Markdown' } : {}),
-      });
-    } catch (err) {
-      if (options.format !== 'markdown' || !isEntityParseError(err)) throw err;
-      await this.call('sendMessageDraft', { ...base, text: clipped });
-    }
+    await this.callClassic('sendMessageDraft', options.format, {
+      ...base,
+      text: classic.slice(0, cutBetweenCharacters(classic, TEXT_LIMIT)),
+    });
   }
 
   async deleteMessage(channelId: string, messageId: string): Promise<void> {
-    await this.call('deleteMessage', {
-      chat_id: telegramChatId(channelId),
-      message_id: Number(messageId),
-    });
+    const chatId = telegramChatId(channelId);
+    const rest = this.partsOf(chatId, messageId).slice(1);
+    this.parts.delete(`${chatId}:${messageId}`);
+    await this.call('deleteMessage', { chat_id: chatId, message_id: Number(messageId) });
+    await this.dropParts(chatId, rest);
   }
 
   async setReaction(channelId: string, messageId: string, emoji: string): Promise<void> {
@@ -964,10 +1098,12 @@ export class TelegramChannel implements Channel {
     messageId: string,
     buttons: ChannelButton[][] | null
   ): Promise<void> {
+    const chatId = telegramChatId(channelId);
+    const last = this.partsOf(chatId, messageId).at(-1)?.id ?? messageId;
     try {
       await this.call('editMessageReplyMarkup', {
-        chat_id: telegramChatId(channelId),
-        message_id: Number(messageId),
+        chat_id: chatId,
+        message_id: Number(last),
         reply_markup: buttons ? telegramKeyboard(buttons) : { inline_keyboard: [] },
       });
     } catch (err) {

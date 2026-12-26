@@ -429,7 +429,13 @@ export class ThreadsChannel implements Channel {
 
   private listen(port: number, path: string, host?: string): Promise<void> {
     const server = createServer((req, res) => {
-      const url = new URL(req.url ?? '/', 'http://localhost');
+      let url: URL;
+      try {
+        url = new URL(req.url ?? '/', 'http://localhost');
+      } catch {
+        res.writeHead(400).end();
+        return;
+      }
       if (url.pathname !== path) {
         res.writeHead(404).end();
         return;
