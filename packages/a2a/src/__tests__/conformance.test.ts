@@ -1,13 +1,11 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { readFileSync } from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import express from 'express';
 import { Ajv, type ValidateFunction } from 'ajv';
-import type { Agent, AgentConfig } from '@cogitator-ai/types';
 import { A2AServer } from '../server';
 import { a2aExpress } from '../adapters/express';
-import type { AgentRunResult, CogitatorLike } from '../types';
+import type { CogitatorLike } from '../types';
+import { listen, mockAgent, runResult, type Listening } from './v1-helpers';
 
 /**
  * Wire conformance with A2A protocol v0.3.0. Every response is validated against the official JSON
@@ -34,36 +32,6 @@ function expectValid(definition: string, value: unknown): void {
   ).toBe(true);
 }
 
-function mockAgent(name: string): Agent {
-  const config: AgentConfig = {
-    name,
-    model: 'test',
-    instructions: 'private instructions',
-    description: `${name} agent`,
-  };
-  return {
-    id: `agent_${name}`,
-    name,
-    config,
-    model: config.model,
-    instructions: config.instructions,
-    tools: [],
-    clone: vi.fn() as Agent['clone'],
-    serialize: vi.fn() as Agent['serialize'],
-  };
-}
-
-function runResult(output: string): AgentRunResult {
-  return {
-    output,
-    runId: 'run_1',
-    agentId: 'agent_1',
-    threadId: 'thread_1',
-    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3, cost: 0, duration: 1 },
-    toolCalls: [],
-  };
-}
-
 const releaseSlowRuns = new Set<() => void>();
 
 const cogitator: CogitatorLike = {
@@ -80,24 +48,16 @@ const cogitator: CogitatorLike = {
   },
 };
 
-interface Served {
-  url: string;
-  close(): Promise<void>;
-}
-
-async function serve(server: A2AServer): Promise<Served> {
+async function serve(server: A2AServer): Promise<Listening> {
   const app = express();
   app.use(a2aExpress(server));
-  const httpServer = http.createServer(app);
-  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const listening = await listen(app);
   return {
-    url: `http://127.0.0.1:${(httpServer.address() as AddressInfo).port}`,
-    close: () =>
-      new Promise<void>((resolve) => {
-        for (const release of releaseSlowRuns) release();
-        httpServer.closeAllConnections();
-        httpServer.close(() => resolve());
-      }),
+    url: listening.url,
+    close: () => {
+      for (const release of releaseSlowRuns) release();
+      return listening.close();
+    },
   };
 }
 
@@ -152,7 +112,7 @@ function specMessage(text: string, extra: Record<string, unknown> = {}): Record<
 }
 
 describe('A2A v0.3.0 conformance', () => {
-  let served: Served;
+  let served: Listening;
   let rpcUrl: string;
 
   beforeAll(async () => {

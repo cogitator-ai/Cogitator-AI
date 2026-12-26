@@ -1,186 +1,142 @@
-/**
- * Tests for SwarmEventEmitterImpl
- */
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import type { SwarmEvent } from '@cogitator-ai/types';
+import {
+  SwarmEventEmitterImpl,
+  type QueryableSwarmEventEmitter,
+} from '../communication/event-emitter';
+import { RedisSwarmEventEmitter } from '../communication/redis-event-emitter';
+import { asRedis, FakeRedisServer } from './distributed/__mocks__/fake-redis';
 
-import { describe, it, expect, beforeEach } from 'vitest';
-import { SwarmEventEmitterImpl } from '../communication/event-emitter';
+type EmitterFactory = (maxEvents?: number) => QueryableSwarmEventEmitter;
 
-describe('SwarmEventEmitterImpl', () => {
-  let emitter: SwarmEventEmitterImpl;
-
-  beforeEach(() => {
-    emitter = new SwarmEventEmitterImpl();
+const inMemory: EmitterFactory = (maxEvents) => new SwarmEventEmitterImpl(maxEvents);
+const redis: EmitterFactory = (maxEvents) =>
+  new RedisSwarmEventEmitter({
+    redis: asRedis(new FakeRedisServer().client()),
+    swarmId: 's',
+    maxEvents,
   });
 
-  describe('on', () => {
-    it('should register handler and receive events', () => {
-      const events: string[] = [];
-
-      emitter.on('swarm:start', (e) => {
-        events.push(e.type);
-      });
-
-      emitter.emit('swarm:start', { name: 'test' });
-
-      expect(events).toContain('swarm:start');
-    });
-
-    it('should support multiple handlers', () => {
-      let count = 0;
-
-      emitter.on('agent:start', () => {
-        count++;
-      });
-      emitter.on('agent:start', () => {
-        count++;
-      });
-      emitter.on('agent:start', () => {
-        count++;
-      });
-
-      emitter.emit('agent:start');
-
-      expect(count).toBe(3);
-    });
-
-    it('should return unsubscribe function', () => {
-      let count = 0;
-
-      const unsub = emitter.on('swarm:paused', () => {
-        count++;
-      });
-
-      emitter.emit('swarm:paused');
-      unsub();
-      emitter.emit('swarm:paused');
-
-      expect(count).toBe(1);
-    });
+describe.each([
+  ['SwarmEventEmitterImpl', inMemory],
+  ['RedisSwarmEventEmitter', redis],
+])('%s', (_name, createEmitter) => {
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  describe('once', () => {
-    it('should only fire once', () => {
-      let count = 0;
+  function recorder() {
+    const events: SwarmEvent[] = [];
+    return { events, handler: (event: SwarmEvent) => void events.push(event) };
+  }
 
-      emitter.once('swarm:reset', () => {
-        count++;
-      });
+  const types = (events: SwarmEvent[]) => events.map((e) => e.type);
 
-      emitter.emit('swarm:reset');
-      emitter.emit('swarm:reset');
-      emitter.emit('swarm:reset');
+  it('calls the handlers of an event at once, with its data, agent and time', () => {
+    const emitter = createEmitter();
+    const { events, handler } = recorder();
+    const before = Date.now();
+    emitter.on('agent:start', handler);
 
-      expect(count).toBe(1);
-    });
+    emitter.emit('agent:start', { input: 'x' }, 'writer');
+    emitter.emit('agent:complete');
+
+    expect(events).toEqual([
+      {
+        type: 'agent:start',
+        data: { input: 'x' },
+        agentName: 'writer',
+        timestamp: expect.any(Number),
+      },
+    ]);
+    expect(events[0].timestamp).toBeGreaterThanOrEqual(before);
   });
 
-  describe('wildcard', () => {
-    it('should receive all events with *', () => {
-      const events: string[] = [];
+  it('gives a wildcard handler every event', () => {
+    const emitter = createEmitter();
+    const { events, handler } = recorder();
+    emitter.on('*', handler);
 
-      emitter.on('*', (e) => {
-        events.push(e.type);
-      });
+    emitter.emit('swarm:start');
+    emitter.emit('debate:turn');
 
-      emitter.emit('swarm:start');
-      emitter.emit('agent:complete');
-      emitter.emit('debate:turn');
-
-      expect(events).toHaveLength(3);
-    });
+    expect(types(events)).toEqual(['swarm:start', 'debate:turn']);
   });
 
-  describe('off', () => {
-    it('should remove specific handler', () => {
-      let count = 0;
-      const handler = () => {
-        count++;
-      };
+  it('removes a handler with off, with what on returned, and after once', () => {
+    const emitter = createEmitter();
+    const { events, handler } = recorder();
+    const kept = vi.fn();
+    emitter.on('swarm:paused', kept);
+    emitter.once('swarm:paused', handler);
+    emitter.on('swarm:resumed', handler);
+    const stop = emitter.on('swarm:reset', handler);
 
-      emitter.on('swarm:paused', handler);
-      emitter.emit('swarm:paused');
-
-      emitter.off('swarm:paused', handler);
-      emitter.emit('swarm:paused');
-
-      expect(count).toBe(1);
-    });
-  });
-
-  describe('removeAllListeners', () => {
-    it('should remove all handlers for event', () => {
-      let count = 0;
-
-      emitter.on('swarm:paused', () => {
-        count++;
-      });
-      emitter.on('swarm:paused', () => {
-        count++;
-      });
-      emitter.on('swarm:resumed', () => {
-        count++;
-      });
-
-      emitter.removeAllListeners('swarm:paused');
-
+    for (let i = 0; i < 2; i++) {
       emitter.emit('swarm:paused');
       emitter.emit('swarm:resumed');
+      emitter.emit('swarm:reset');
+      emitter.off('swarm:resumed', handler);
+      stop();
+    }
 
-      expect(count).toBe(1);
-    });
-
-    it('should remove all handlers when no event specified', () => {
-      let count = 0;
-
-      emitter.on('auction:start', () => {
-        count++;
-      });
-      emitter.on('auction:bid', () => {
-        count++;
-      });
-      emitter.on('auction:winner', () => {
-        count++;
-      });
-
-      emitter.removeAllListeners();
-
-      emitter.emit('auction:start');
-      emitter.emit('auction:bid');
-      emitter.emit('auction:winner');
-
-      expect(count).toBe(0);
-    });
+    expect(types(events)).toEqual(['swarm:paused', 'swarm:resumed', 'swarm:reset']);
+    expect(kept).toHaveBeenCalledTimes(2);
   });
 
-  describe('getEvents', () => {
-    it('should return event history', () => {
-      emitter.emit('consensus:round', { data: 1 });
-      emitter.emit('consensus:vote', { data: 2 });
-      emitter.emit('consensus:reached', { data: 3 });
+  it('removes all handlers of one event, or of every event', () => {
+    const emitter = createEmitter();
+    const { events, handler } = recorder();
+    emitter.on('swarm:paused', handler);
+    emitter.on('swarm:resumed', handler);
+    emitter.on('*', handler);
 
-      const events = emitter.getEvents();
+    emitter.removeAllListeners('swarm:paused');
+    emitter.emit('swarm:paused');
+    emitter.emit('swarm:resumed');
+    expect(types(events)).toEqual(['swarm:paused', 'swarm:resumed', 'swarm:resumed']);
 
-      expect(events).toHaveLength(3);
-      expect(events[0].type).toBe('consensus:round');
-      expect(events[2].type).toBe('consensus:reached');
-    });
-
-    it('should include agent name in event', () => {
-      emitter.emit('agent:start', { input: 'test' }, 'agent1');
-
-      const events = emitter.getEvents();
-      expect(events[0].agentName).toBe('agent1');
-    });
+    emitter.removeAllListeners();
+    emitter.emit('swarm:resumed');
+    expect(events).toHaveLength(3);
   });
 
-  describe('clearEvents', () => {
-    it('should clear event history', () => {
-      emitter.emit('consensus:round');
-      emitter.emit('consensus:vote');
+  it('goes on to the next handler after one throws or rejects', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const emitter = createEmitter();
+    const after = vi.fn();
+    const fail = () => {
+      throw new Error('bad handler');
+    };
+    emitter.on('swarm:start', fail);
+    emitter.once('swarm:start', fail);
+    emitter.on('swarm:start', async () => fail());
+    emitter.on('swarm:start', after);
+    emitter.on('*', fail);
+    emitter.on('*', after);
 
-      emitter.clearEvents();
+    emitter.emit('swarm:start');
+    await new Promise((resolve) => setImmediate(resolve));
 
-      expect(emitter.getEvents()).toHaveLength(0);
-    });
+    expect(after).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps the latest maxEvents events, to read by type and by agent', () => {
+    const emitter = createEmitter(3);
+    emitter.emit('swarm:start');
+    emitter.emit('agent:start', {}, 'a');
+    emitter.emit('agent:start', {}, 'b');
+    emitter.emit('agent:complete', {}, 'a');
+
+    expect(types(emitter.getEvents())).toEqual(['agent:start', 'agent:start', 'agent:complete']);
+    expect(emitter.getEventsByType('agent:start').map((e) => e.agentName)).toEqual(['a', 'b']);
+    expect(types(emitter.getEventsByAgent('a'))).toEqual(['agent:start', 'agent:complete']);
+
+    emitter.getEvents().pop();
+    expect(emitter.getEvents()).toHaveLength(3);
+
+    emitter.clearEvents();
+    expect(emitter.getEvents()).toEqual([]);
   });
 });

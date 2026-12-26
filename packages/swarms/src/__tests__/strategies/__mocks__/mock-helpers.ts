@@ -1,5 +1,13 @@
 import { nanoid } from 'nanoid';
-import type { RunResult, Agent, SwarmAgent, SwarmAgentMetadata } from '@cogitator-ai/types';
+import { vi } from 'vitest';
+import type { Cogitator } from '@cogitator-ai/core';
+import type {
+  RunOptions,
+  RunResult,
+  Agent,
+  SwarmAgent,
+  SwarmAgentMetadata,
+} from '@cogitator-ai/types';
 
 export function createMockRunResult(output: string, options?: Partial<RunResult>): RunResult {
   return {
@@ -98,18 +106,28 @@ export type ResponseGenerator = (
   context?: Record<string, unknown>
 ) => string | RunResult | Promise<string | RunResult>;
 
-export function createVoteResponse(vote: string, reasoning?: string): string {
-  return `${reasoning ?? 'After careful consideration'}\n\nVOTE: ${vote}`;
+/** A runtime whose agent runs are answered by `answer`, by default at once with `<name> done` */
+export function createMockCogitator(
+  answer: (
+    agent: Agent,
+    options: RunOptions
+  ) => string | RunResult | Promise<string | RunResult> = (agent) => `${agent.name} done`
+) {
+  const run = vi.fn(async (agent: Agent, options: RunOptions): Promise<RunResult> => {
+    const result = await answer(agent, options);
+    return typeof result === 'string' ? createMockRunResult(result) : result;
+  });
+  const resolveModel = (agent: Agent) => agent.model;
+  return { cogitator: { run, resolveModel } as unknown as Cogitator, run };
 }
 
-export function createBidResponse(
-  score: number,
-  capabilities?: string,
-  reasoning?: string
-): string {
-  return `${reasoning ?? 'Based on my expertise'}\n\nSCORE: ${score}\nCAPABILITIES: ${capabilities ?? 'general'}\nREASONING: ${reasoning ?? 'I can handle this task'}`;
+/** An answer that never comes: the run fails once its signal aborts */
+export function untilAborted(_agent: Agent, options: RunOptions): Promise<RunResult> {
+  return new Promise((_resolve, reject) => {
+    options.signal?.addEventListener('abort', () => reject(new Error('run cancelled')));
+  });
 }
 
-export function createDebateResponse(position: string): string {
-  return `My position: ${position}`;
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

@@ -29,7 +29,7 @@ export function mockAgent(name: string, config: Partial<AgentConfig> = {}): Agen
   };
 }
 
-export function runResult(output: string): AgentRunResult {
+export function runResult(output: string, extra: Partial<AgentRunResult> = {}): AgentRunResult {
   return {
     output,
     runId: 'run_1',
@@ -37,6 +37,7 @@ export function runResult(output: string): AgentRunResult {
     threadId: 'thread_1',
     usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3, cost: 0, duration: 1 },
     toolCalls: [],
+    ...extra,
   };
 }
 
@@ -74,16 +75,16 @@ export function echoCogitator(): CogitatorLike & {
   };
 }
 
-export interface Served {
+export interface Listening {
   url: string;
-  server: A2AServer;
   close(): Promise<void>;
 }
 
-export async function listen(handler: http.RequestListener): Promise<{
-  url: string;
-  close(): Promise<void>;
-}> {
+export interface Served extends Listening {
+  server: A2AServer;
+}
+
+export async function listen(handler: http.RequestListener): Promise<Listening> {
   const httpServer = http.createServer(handler);
   await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
   return {

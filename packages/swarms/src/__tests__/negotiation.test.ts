@@ -1,170 +1,126 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { TurnManager } from '../strategies/negotiation/turn-manager';
-import { ConvergenceCalculator } from '../strategies/negotiation/convergence';
-import { ApprovalIntegration } from '../strategies/negotiation/approval';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type {
+  NegotiationAgreement,
+  NegotiationApprovalGate,
+  NegotiationApprovalRequest,
+  NegotiationApprovalResponse,
   NegotiationOffer,
   NegotiationState,
   NegotiationTerm,
-  SwarmEventEmitter,
+  SwarmEvent,
 } from '@cogitator-ai/types';
+import { InMemoryApprovalStore } from '@cogitator-ai/workflows';
+import { SwarmEventEmitterImpl } from '../communication';
+import { TurnManager, ConvergenceCalculator, ApprovalIntegration } from '../strategies/negotiation';
+
+const term = (
+  termId: string,
+  value: NegotiationTerm['value'],
+  over: Partial<NegotiationTerm> = {}
+): NegotiationTerm => ({ termId, label: termId, value, negotiable: true, priority: 1, ...over });
+
+const offer = (
+  from: string,
+  terms: NegotiationTerm[] = [],
+  over: Partial<NegotiationOffer> = {}
+): NegotiationOffer => ({
+  id: `${from}-offer`,
+  from,
+  to: 'other',
+  terms,
+  reasoning: '',
+  timestamp: 0,
+  status: 'pending',
+  round: 1,
+  phase: 'proposal',
+  ...over,
+});
 
 describe('TurnManager', () => {
-  describe('round-robin mode', () => {
-    it('should cycle through agents in order', () => {
-      const manager = new TurnManager({
-        agents: ['alice', 'bob', 'charlie'],
-        turnOrder: 'round-robin',
-      });
-
-      expect(manager.getCurrentAgent()).toBe('alice');
-      expect(manager.advance()).toBe('bob');
-      expect(manager.getCurrentAgent()).toBe('bob');
-      expect(manager.advance()).toBe('charlie');
-      expect(manager.advance()).toBe('alice');
-    });
-
-    it('should increment round after all agents have had a turn', () => {
-      const manager = new TurnManager({
-        agents: ['alice', 'bob'],
-        turnOrder: 'round-robin',
-      });
-
-      expect(manager.getCurrentRound()).toBe(1);
+  const lap = (manager: TurnManager, turns: number) =>
+    Array.from({ length: turns }, () => {
+      const agent = manager.getCurrentAgent();
       manager.advance();
-      expect(manager.getCurrentRound()).toBe(1);
-      manager.advance();
-      expect(manager.getCurrentRound()).toBe(2);
+      return agent;
     });
 
-    it('should handle empty agents list', () => {
-      const manager = new TurnManager({
-        agents: [],
-        turnOrder: 'round-robin',
-      });
+  it('should give turns in order and count rounds', () => {
+    const manager = new TurnManager({ agents: ['a', 'b'], turnOrder: 'round-robin' });
 
-      expect(manager.getCurrentAgent()).toBeNull();
-      expect(manager.advance()).toBeNull();
-    });
+    expect(manager.getCurrentRound()).toBe(1);
+    expect(lap(manager, 3)).toEqual(['a', 'b', 'a']);
+    expect(manager.getCurrentRound()).toBe(2);
+    expect([manager.getAgentTurnCount('a'), manager.getAgentTurnCount('b')]).toEqual([2, 1]);
+
+    manager.reset();
+    expect(manager.getCurrentAgent()).toBe('a');
+    expect(manager.getCurrentRound()).toBe(1);
+    expect(manager.getTurnHistory()).toEqual([]);
   });
 
-  describe('priority mode', () => {
-    it('should order agents by weight (descending)', () => {
-      const manager = new TurnManager({
-        agents: ['alice', 'bob', 'charlie'],
-        turnOrder: 'priority',
-        weights: { alice: 1, bob: 3, charlie: 2 },
-      });
+  it('should have no turns without agents', () => {
+    const manager = new TurnManager({ agents: [], turnOrder: 'round-robin' });
 
-      expect(manager.getCurrentAgent()).toBe('bob');
-      expect(manager.advance()).toBe('charlie');
-      expect(manager.advance()).toBe('alice');
-    });
-
-    it('should use default weight of 1 for unspecified agents', () => {
-      const manager = new TurnManager({
-        agents: ['alice', 'bob'],
-        turnOrder: 'priority',
-        weights: { bob: 5 },
-      });
-
-      expect(manager.getCurrentAgent()).toBe('bob');
-    });
+    expect(manager.getCurrentAgent()).toBeNull();
+    expect(manager.advance()).toBeNull();
   });
 
-  describe('dynamic reordering', () => {
-    it('should reorder agents array based on pending offer count', () => {
-      const manager = new TurnManager({
-        agents: ['alice', 'bob', 'charlie'],
-        turnOrder: 'dynamic',
-      });
-
-      manager.advance();
-
-      const pendingOffers: NegotiationOffer[] = [
-        createOffer('o1', 'alice', 'charlie'),
-        createOffer('o2', 'bob', 'charlie'),
-        createOffer('o3', 'alice', 'bob'),
-      ];
-
-      manager.reorderDynamic(pendingOffers);
-
-      expect(manager.getCurrentAgent()).toBe('bob');
+  it('should order agents by weight in priority mode, 1 being the default', () => {
+    const manager = new TurnManager({
+      agents: ['light', 'plain', 'heavy'],
+      turnOrder: 'priority',
+      weights: { light: 0.5, heavy: 3 },
     });
 
-    it('should not reorder if turn order is not dynamic', () => {
-      const manager = new TurnManager({
-        agents: ['alice', 'bob', 'charlie'],
-        turnOrder: 'round-robin',
-      });
-
-      const original = manager.getCurrentAgent();
-      manager.reorderDynamic([createOffer('o1', 'alice', 'charlie')]);
-      expect(manager.getCurrentAgent()).toBe(original);
-    });
+    expect(lap(manager, 3)).toEqual(['heavy', 'plain', 'light']);
   });
 
-  describe('turn timeout', () => {
-    it('should detect expired turn', () => {
+  it('should put agents with the most pending offers first in dynamic mode only', () => {
+    const pending = [offer('a', [], { to: 'c' }), offer('b', [], { to: ['c', 'b'] })];
+    const order = (turnOrder: 'dynamic' | 'round-robin') => {
+      const manager = new TurnManager({ agents: ['a', 'b', 'c'], turnOrder });
+      manager.reorderDynamic(pending);
+      const current = manager.getCurrentAgent();
+      manager.reset();
+      return [current, lap(manager, 3)];
+    };
+
+    expect(order('dynamic')).toEqual(['a', ['c', 'b', 'a']]);
+    expect(order('round-robin')).toEqual(['a', ['a', 'b', 'c']]);
+  });
+
+  it('should keep the turn with the agent that has it when dynamic mode reorders', () => {
+    const manager = new TurnManager({ agents: ['a', 'b', 'c'], turnOrder: 'dynamic' });
+
+    manager.reorderDynamic([offer('a', [], { to: 'b' })]);
+
+    expect(lap(manager, 3)).toEqual(['a', 'c', 'b']);
+  });
+
+  it('should tell how long a turn has left, and record a skipped one', () => {
+    vi.useFakeTimers();
+    try {
       const manager = new TurnManager({
-        agents: ['alice', 'bob'],
+        agents: ['a', 'b'],
         turnOrder: 'round-robin',
         turnTimeout: 100,
       });
+      expect(manager.isTurnExpired()).toBe(false);
+      expect(manager.getRemainingTurnTime()).toBe(100);
 
       manager.startTurn();
+      vi.advanceTimersByTime(100);
       expect(manager.isTurnExpired()).toBe(false);
-
-      vi.useFakeTimers();
-      vi.advanceTimersByTime(150);
+      vi.advanceTimersByTime(20);
       expect(manager.isTurnExpired()).toBe(true);
+      expect(manager.getRemainingTurnTime()).toBe(0);
+
+      expect(manager.skipCurrentAgent()).toBe('b');
+      expect(manager.getTurnHistory()[0]).toMatchObject({ agent: 'a', action: 'turn_skipped' });
+      expect(manager.getRemainingTurnTime()).toBe(100);
+    } finally {
       vi.useRealTimers();
-    });
-
-    it('should skip current agent and record in history', () => {
-      const manager = new TurnManager({
-        agents: ['alice', 'bob', 'charlie'],
-        turnOrder: 'round-robin',
-      });
-
-      manager.skipCurrentAgent();
-      const history = manager.getTurnHistory();
-
-      expect(history).toHaveLength(2);
-      expect(history[0].action).toBe('turn_skipped');
-      expect(history[0].agent).toBe('alice');
-    });
-  });
-
-  describe('turn history', () => {
-    it('should track turn completions', () => {
-      const manager = new TurnManager({
-        agents: ['alice', 'bob'],
-        turnOrder: 'round-robin',
-      });
-
-      manager.advance();
-      manager.advance();
-      manager.advance();
-
-      expect(manager.getAgentTurnCount('alice')).toBe(2);
-      expect(manager.getAgentTurnCount('bob')).toBe(1);
-    });
-
-    it('should reset properly', () => {
-      const manager = new TurnManager({
-        agents: ['alice', 'bob'],
-        turnOrder: 'round-robin',
-      });
-
-      manager.advance();
-      manager.advance();
-      manager.reset();
-
-      expect(manager.getCurrentAgent()).toBe('alice');
-      expect(manager.getCurrentRound()).toBe(1);
-      expect(manager.getTurnHistory()).toHaveLength(0);
-    });
+    }
   });
 });
 
@@ -174,465 +130,400 @@ describe('ConvergenceCalculator', () => {
   beforeEach(() => {
     calculator = new ConvergenceCalculator({
       stagnationThreshold: 0.05,
-      maxRoundsWithoutProgress: 3,
+      maxRoundsWithoutProgress: 2,
     });
   });
 
-  describe('calculateTermConvergence', () => {
-    it('should return 1 for identical numeric values', () => {
-      const offers: NegotiationOffer[] = [
-        createOfferWithTerms('o1', 'alice', [{ termId: 'price', value: 100 }]),
-        createOfferWithTerms('o2', 'bob', [{ termId: 'price', value: 100 }]),
-      ];
+  it.each<[string, NegotiationTerm['value'][], number]>([
+    ['equal numbers', [100, 100], 1],
+    ['two different numbers', [80, 120], 0],
+    ['numbers with some in the middle', [90, 95, 100], 1 - 2 * Math.sqrt(1 / 6)],
+    ['equal words', ['wire', 'wire'], 1],
+    ['three different words', ['wire', 'check', 'cash'], 1 / 3],
+    ['a single position', [100], 0],
+  ])('should measure the agreement on %s', (_name, values, expected) => {
+    const offers = values.map((value, i) => offer(`p${i}`, [term('price', value)]));
 
-      expect(calculator.calculateTermConvergence(offers, 'price')).toBe(1);
-    });
+    expect(calculator.calculateTermConvergence(offers, 'price')).toBeCloseTo(expected, 10);
+  });
 
-    it('should return value between 0 and 1 for partially divergent values', () => {
-      const offers: NegotiationOffer[] = [
-        createOfferWithTerms('o1', 'alice', [{ termId: 'price', value: 90 }]),
-        createOfferWithTerms('o2', 'bob', [{ termId: 'price', value: 100 }]),
-        createOfferWithTerms('o3', 'charlie', [{ termId: 'price', value: 95 }]),
-      ];
+  it('should average the terms of open offers of this round and the one before', () => {
+    const terms = [term('price', 100), term('method', 'wire')];
+    const metrics = calculator.calculateOverallConvergence(
+      [
+        offer('a', terms, { round: 2 }),
+        offer('b', [term('price', 100), term('method', 'cash')], { round: 3, status: 'accepted' }),
+        offer('a', [term('price', 1)], { round: 1 }),
+        offer('b', [term('price', 2)], { round: 3, status: 'rejected' }),
+      ],
+      3
+    );
 
-      const convergence = calculator.calculateTermConvergence(offers, 'price');
-      expect(convergence).toBeGreaterThan(0);
-      expect(convergence).toBeLessThan(1);
-    });
-
-    it('should handle non-numeric terms', () => {
-      const offers: NegotiationOffer[] = [
-        createOfferWithTerms('o1', 'alice', [{ termId: 'method', value: 'wire' }]),
-        createOfferWithTerms('o2', 'bob', [{ termId: 'method', value: 'wire' }]),
-      ];
-
-      expect(calculator.calculateTermConvergence(offers, 'method')).toBe(1);
-    });
-
-    it('should return 1/n for n different categorical values', () => {
-      const offers: NegotiationOffer[] = [
-        createOfferWithTerms('o1', 'alice', [{ termId: 'method', value: 'wire' }]),
-        createOfferWithTerms('o2', 'bob', [{ termId: 'method', value: 'check' }]),
-        createOfferWithTerms('o3', 'charlie', [{ termId: 'method', value: 'cash' }]),
-      ];
-
-      expect(calculator.calculateTermConvergence(offers, 'method')).toBeCloseTo(1 / 3, 5);
+    expect(metrics).toMatchObject({
+      round: 3,
+      termConvergence: { price: 1, method: 0.5 },
+      overallConvergence: 0.75,
+      acceptanceRate: 0.5,
     });
   });
 
-  describe('calculateOverallConvergence', () => {
-    it('should aggregate term convergences', () => {
-      const offers: NegotiationOffer[] = [
-        createOfferWithTerms('o1', 'alice', [
-          { termId: 'price', value: 100 },
-          { termId: 'qty', value: 10 },
-        ]),
-        createOfferWithTerms('o2', 'bob', [
-          { termId: 'price', value: 100 },
-          { termId: 'qty', value: 10 },
-        ]),
-      ];
-
-      const metrics = calculator.calculateOverallConvergence(offers, 1);
-
-      expect(metrics.overallConvergence).toBe(1);
-      expect(metrics.termConvergence.price).toBe(1);
-      expect(metrics.termConvergence.qty).toBe(1);
-    });
-
-    it('should track convergence trend', () => {
-      calculator.calculateOverallConvergence(
-        [createOfferWithTerms('o1', 'alice', [{ termId: 'price', value: 50 }])],
-        1
-      );
-      calculator.calculateOverallConvergence(
-        [createOfferWithTerms('o2', 'alice', [{ termId: 'price', value: 60 }])],
+  it('should measure how far positions moved since the round before', () => {
+    const drift = (before: NegotiationTerm[], after: NegotiationTerm[]) =>
+      new ConvergenceCalculator({
+        stagnationThreshold: 0.05,
+        maxRoundsWithoutProgress: 2,
+      }).calculateOverallConvergence(
+        [offer('a', before, { round: 1 }), offer('a', after, { round: 2 })],
         2
-      );
+      ).positionDrift;
 
-      const metrics = calculator.calculateOverallConvergence(
-        [createOfferWithTerms('o3', 'alice', [{ termId: 'price', value: 100 }])],
-        3
-      );
-
-      expect(['improving', 'stable', 'declining']).toContain(metrics.convergenceTrend);
-    });
+    expect(drift([term('price', 50)], [term('price', 70)])).toBeCloseTo(0.2);
+    const range = { min: 0, max: 40 };
+    expect(drift([term('price', 50, { range })], [term('price', 70)])).toBeCloseTo(0.5);
+    expect(drift([term('price', 0)], [term('price', 900)])).toBe(1);
+    expect(drift([term('x', 'red'), term('y', 1)], [term('x', 'blue'), term('y', 1)])).toBe(0.5);
+    expect(drift([term('x', 1)], [term('x', 1), term('y', 1)])).toBe(0.5);
   });
 
-  describe('isStagnant', () => {
-    it('should detect stagnation after configured rounds without progress', () => {
-      for (let i = 0; i < 5; i++) {
-        const round = i + 1;
-        calculator.calculateOverallConvergence(
-          [
-            createOfferWithTerms(`o${i}a`, 'alice', [{ termId: 'price', value: 50 }], round),
-            createOfferWithTerms(`o${i}b`, 'bob', [{ termId: 'price', value: 50 }], round),
-          ],
+  describe('trend', () => {
+    /** Plays rounds in which two parties agree on the given share of ten terms */
+    const rounds = (...shares: number[]) =>
+      shares.map((share, i) => {
+        const position = (side: number) =>
+          Array.from({ length: 10 }, (_, n) => term(`t${n}`, n < share * 10 ? 0 : side));
+        const round = 2 * i;
+        return calculator.calculateOverallConvergence(
+          [offer('a', position(1), { round }), offer('b', position(2), { round })],
           round
         );
-      }
+      });
 
-      expect(calculator.isStagnant()).toBe(true);
+    it('should see the parties get closer and estimate the rounds left', () => {
+      expect(rounds(0.1, 0.3, 0.5).at(-1)).toMatchObject({
+        overallConvergence: 0.5,
+        convergenceTrend: 'improving',
+        roundsWithoutProgress: 0,
+        estimatedRoundsToConvergence: 3,
+      });
+      expect(calculator.isStagnant()).toBe(false);
     });
 
-    it('should not report stagnation with progress', () => {
-      calculator.calculateOverallConvergence(
-        [
-          createOfferWithTerms('o1', 'alice', [{ termId: 'price', value: 30 }]),
-          createOfferWithTerms('o2', 'bob', [{ termId: 'price', value: 100 }]),
-        ],
-        1
-      );
+    it('should see the parties drift apart', () => {
+      const last = rounds(0.8, 0.8, 0.2).at(-1);
 
-      calculator.calculateOverallConvergence(
-        [
-          createOfferWithTerms('o3', 'alice', [{ termId: 'price', value: 60 }]),
-          createOfferWithTerms('o4', 'bob', [{ termId: 'price', value: 70 }]),
-        ],
-        2
-      );
+      expect(last?.convergenceTrend).toBe('declining');
+      expect(last?.estimatedRoundsToConvergence).toBeUndefined();
+    });
 
+    it('should see no progress after the configured rounds', () => {
+      expect(rounds(0.3, 0.5, 0.5).at(-1)?.roundsWithoutProgress).toBe(1);
       expect(calculator.isStagnant()).toBe(false);
+      expect(rounds(0.5).at(-1)).toMatchObject({
+        convergenceTrend: 'improving',
+        roundsWithoutProgress: 2,
+      });
+      expect(calculator.isStagnant()).toBe(true);
+
+      calculator.reset();
+      expect(calculator.isStagnant()).toBe(false);
+      expect(calculator.getHistory()).toEqual([]);
+    });
+
+    it('should expect no more rounds once the parties agree', () => {
+      expect(rounds(1)[0].estimatedRoundsToConvergence).toBe(0);
     });
   });
 
   describe('suggestCompromise', () => {
-    it('should suggest weighted average for numeric terms', () => {
-      const offers: NegotiationOffer[] = [
-        createOfferWithTerms('o1', 'alice', [
-          { termId: 'price', value: 80, priority: 1, negotiable: true },
-        ]),
-        createOfferWithTerms('o2', 'bob', [
-          { termId: 'price', value: 120, priority: 1, negotiable: true },
-        ]),
-      ];
+    it('should average numeric terms by priority and tell who gives up how much', () => {
+      const suggestion = calculator.suggestCompromise([
+        offer('a', [term('price', 100, { priority: 3 })]),
+        offer('b', [term('price', 200, { priority: 1 })]),
+      ]);
 
-      const suggestion = calculator.suggestCompromise(offers);
-
-      expect(suggestion).not.toBeNull();
-      expect(suggestion!.type).toBe('split_difference');
-      expect(suggestion!.suggestedTerms).toHaveLength(1);
-      expect(suggestion!.suggestedTerms[0].value).toBe(100);
+      expect(suggestion).toMatchObject({
+        type: 'split_difference',
+        suggestedTerms: [{ termId: 'price', value: 125 }],
+        expectedImpact: [
+          { agent: 'a', gain: 0.75, sacrifice: 0 },
+          { agent: 'b', gain: 0, sacrifice: 0.75 },
+        ],
+      });
     });
 
-    it('should return null for fewer than 2 pending offers', () => {
-      const offers: NegotiationOffer[] = [
-        createOfferWithTerms('o1', 'alice', [{ termId: 'price', value: 100 }]),
-      ];
-
+    it.each<[string, NegotiationOffer[]]>([
+      [
+        'one open offer',
+        [offer('a', [term('x', 1)]), offer('b', [term('x', 2)], { status: 'rejected' })],
+      ],
+      ['no term both name', [offer('a', [term('x', 1)]), offer('b', [term('y', 2)])]],
+      ['no numbers', [offer('a', [term('x', 'red')]), offer('b', [term('x', 'blue')])]],
+      [
+        'nothing negotiable',
+        [
+          offer('a', [term('x', 1, { negotiable: false })]),
+          offer('b', [term('x', 2, { negotiable: false })]),
+        ],
+      ],
+    ])('should have nothing to suggest with %s', (_name, offers) => {
       expect(calculator.suggestCompromise(offers)).toBeNull();
-    });
-
-    it('should respect priority weights in compromise', () => {
-      const offers: NegotiationOffer[] = [
-        createOfferWithTerms('o1', 'alice', [
-          { termId: 'price', value: 100, priority: 3, negotiable: true },
-        ]),
-        createOfferWithTerms('o2', 'bob', [
-          { termId: 'price', value: 200, priority: 1, negotiable: true },
-        ]),
-      ];
-
-      const suggestion = calculator.suggestCompromise(offers);
-
-      expect(suggestion!.suggestedTerms[0].value).toBe(125);
     });
   });
 });
 
 describe('ApprovalIntegration', () => {
-  let integration: ApprovalIntegration;
-  let mockEvents: SwarmEventEmitter;
+  let events: SwarmEventEmitterImpl;
+  let emitted: SwarmEvent[];
 
   beforeEach(() => {
-    mockEvents = {
-      emit: vi.fn(),
-      on: vi.fn(),
-      off: vi.fn(),
-      once: vi.fn(),
-      removeAllListeners: vi.fn(),
-      listeners: vi.fn(),
-    } as unknown as SwarmEventEmitter;
-
-    integration = new ApprovalIntegration({
-      gates: [
-        { trigger: 'agreement-reached' },
-        { trigger: 'high-value-term', condition: 'term:price>1000' },
-        { trigger: 'deadlock', timeout: 100, timeoutAction: 'approve' },
-      ],
-      negotiationId: 'neg_123',
+    vi.useFakeTimers();
+    events = new SwarmEventEmitterImpl();
+    emitted = [];
+    events.on('*', (e) => {
+      emitted.push(e);
     });
   });
 
-  describe('shouldTriggerApproval', () => {
-    it('should match trigger without condition', () => {
-      const state = createState();
-      const gate = integration.shouldTriggerApproval('agreement-reached', state);
-
-      expect(gate).not.toBeNull();
-      expect(gate!.trigger).toBe('agreement-reached');
-    });
-
-    it('should evaluate term condition', () => {
-      const state = createState();
-      const offer: NegotiationOffer = createOfferWithTerms('o1', 'alice', [
-        { termId: 'price', value: 1500 },
-      ]);
-
-      const gate = integration.shouldTriggerApproval('high-value-term', state, { offer });
-
-      expect(gate).not.toBeNull();
-    });
-
-    it('should not trigger when condition fails', () => {
-      const state = createState();
-      const offer: NegotiationOffer = createOfferWithTerms('o1', 'alice', [
-        { termId: 'price', value: 500 },
-      ]);
-
-      const gate = integration.shouldTriggerApproval('high-value-term', state, { offer });
-
-      expect(gate).toBeNull();
-    });
-
-    it('should return null for unmatched trigger', () => {
-      const state = createState();
-      const gate = integration.shouldTriggerApproval('coalition-formed', state);
-
-      expect(gate).toBeNull();
-    });
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  describe('requestApproval', () => {
-    it('should emit approval-required event', () => {
-      const state = createState();
-      const gate = {
-        trigger: 'agreement-reached' as const,
-        timeout: 50,
-        timeoutAction: 'approve' as const,
-      };
-
-      void integration.requestApproval(gate, state, mockEvents);
-
-      expect(mockEvents.emit).toHaveBeenCalledWith(
-        'negotiation:approval-required',
-        expect.objectContaining({ gate }),
-        'system'
-      );
-    });
-
-    it('should handle timeout with approve action', async () => {
-      vi.useFakeTimers();
-
-      const state = createState();
-      const gate = {
-        trigger: 'deadlock' as const,
-        timeout: 100,
-        timeoutAction: 'approve' as const,
-      };
-
-      const promise = integration.requestApproval(gate, state, mockEvents);
-
-      vi.advanceTimersByTime(150);
-
-      const response = await promise;
-      expect(response.approved).toBe(true);
-      expect(response.decision).toBe('approved');
-
-      vi.useRealTimers();
-    });
-
-    it('should handle timeout with reject action', async () => {
-      vi.useFakeTimers();
-
-      const rejectIntegration = new ApprovalIntegration({
-        gates: [{ trigger: 'deadlock', timeout: 100, timeoutAction: 'reject' }],
-        negotiationId: 'neg_456',
-      });
-
-      const state = createState();
-      const gate = { trigger: 'deadlock' as const, timeout: 100, timeoutAction: 'reject' as const };
-
-      const promise = rejectIntegration.requestApproval(gate, state, mockEvents);
-
-      vi.advanceTimersByTime(150);
-
-      const response = await promise;
-      expect(response.approved).toBe(false);
-      expect(response.decision).toBe('rejected');
-
-      vi.useRealTimers();
-    });
-
-    it('should handle timeout with escalate action', async () => {
-      vi.useFakeTimers();
-
-      const escalateIntegration = new ApprovalIntegration({
-        gates: [{ trigger: 'deadlock', timeout: 100, timeoutAction: 'escalate' }],
-        negotiationId: 'neg_789',
-      });
-
-      const state = createState();
-      const gate = {
-        trigger: 'deadlock' as const,
-        timeout: 100,
-        timeoutAction: 'escalate' as const,
-      };
-
-      const promise = escalateIntegration.requestApproval(gate, state, mockEvents);
-
-      vi.advanceTimersByTime(150);
-
-      await promise;
-
-      expect(mockEvents.emit).toHaveBeenCalledWith(
-        'negotiation:escalation',
-        expect.objectContaining({ reason: 'approval_timeout' }),
-        'system'
-      );
-
-      vi.useRealTimers();
-    });
-  });
-
-  describe('pending approvals management', () => {
-    it('should track pending count', async () => {
-      vi.useFakeTimers();
-
-      const state = createState();
-      const gate = { trigger: 'deadlock' as const, timeout: 1000 };
-
-      void integration.requestApproval(gate, state, mockEvents);
-
-      expect(integration.getPendingCount()).toBe(1);
-
-      vi.advanceTimersByTime(1100);
-      await Promise.resolve();
-
-      expect(integration.getPendingCount()).toBe(0);
-
-      vi.useRealTimers();
-    });
-
-    it('should cancel all pending approvals', () => {
-      const state = createState();
-      const gate = { trigger: 'deadlock' as const, timeout: 10000 };
-
-      void integration.requestApproval(gate, state, mockEvents);
-      void integration.requestApproval(gate, state, mockEvents);
-
-      expect(integration.getPendingCount()).toBe(2);
-
-      integration.cancelAll();
-
-      expect(integration.getPendingCount()).toBe(0);
-    });
-
-    it('should wait for an answer when the gate has neither timeout nor store', async () => {
-      const state = createState();
-      const gate = { trigger: 'agreement-reached' as const };
-
-      const promise = integration.requestApproval(gate, state, mockEvents);
-      const requested = vi
-        .mocked(mockEvents.emit)
-        .mock.calls.find(([type]) => type === 'negotiation:approval-required');
-      const { request } = requested?.[1] as { request: { id: string } };
-      await Promise.resolve();
-      expect(integration.getPendingCount()).toBe(1);
-
-      const answer = {
-        requestId: request.id,
-        decision: 'approved',
-        approved: true,
-        respondedBy: 'cfo',
-        respondedAt: Date.now(),
-        continueNegotiation: false,
-      };
-      integration.submitResponse(request.id, answer);
-
-      await expect(promise).resolves.toEqual(answer);
-      expect(mockEvents.emit).toHaveBeenCalledWith(
-        'negotiation:approval-received',
-        { requestId: request.id, response: answer },
-        'cfo'
-      );
-      expect(integration.getPendingCount()).toBe(0);
-    });
-
-    it('should fail pending approvals on abortAll', async () => {
-      const state = createState();
-      const promise = integration.requestApproval(
-        { trigger: 'agreement-reached' as const },
-        state,
-        mockEvents
-      );
-
-      integration.abortAll(new Error('Swarm execution aborted'));
-
-      await expect(promise).rejects.toThrow('Swarm execution aborted');
-      expect(integration.getPendingCount()).toBe(0);
-    });
-  });
-});
-
-function createOffer(id: string, from: string, to: string | string[]): NegotiationOffer {
-  return {
-    id,
-    from,
-    to,
-    terms: [],
-    reasoning: 'Test offer',
-    timestamp: Date.now(),
-    status: 'pending',
-    round: 1,
+  const state = (over: Partial<NegotiationState> = {}): NegotiationState => ({
+    negotiationId: 'n-1',
     phase: 'proposal',
-  };
-}
-
-function createOfferWithTerms(
-  id: string,
-  from: string,
-  terms: Array<{
-    termId: string;
-    value: NegotiationTerm['value'];
-    priority?: number;
-    negotiable?: boolean;
-  }>,
-  round = 1
-): NegotiationOffer {
-  return {
-    id,
-    from,
-    to: 'other',
-    terms: terms.map((t) => ({
-      termId: t.termId,
-      label: t.termId,
-      value: t.value,
-      negotiable: t.negotiable ?? false,
-      priority: t.priority ?? 1,
-    })),
-    reasoning: 'Test offer',
-    timestamp: Date.now(),
-    status: 'pending',
-    round,
-    phase: 'proposal',
-  };
-}
-
-function createState(): NegotiationState {
-  return {
-    negotiationId: 'neg_test',
-    phase: 'proposal',
-    round: 1,
+    round: 3,
     maxRounds: 10,
     offers: [],
     coalitions: [],
-    interests: {},
-    currentTurn: 'alice',
+    interests: { a: { declared: [], redlines: [] } },
+    currentTurn: null,
     turnHistory: [],
     pendingApprovals: [],
-    convergenceHistory: [],
-    startedAt: Date.now(),
-    lastActivityAt: Date.now(),
-  };
-}
+    convergenceHistory: [
+      {
+        round: 3,
+        overallConvergence: 0.6,
+        termConvergence: {},
+        positionDrift: 0,
+        acceptanceRate: 0,
+        roundsWithoutProgress: 0,
+        convergenceTrend: 'stable',
+        timestamp: 0,
+      },
+    ],
+    startedAt: 0,
+    lastActivityAt: 0,
+    ...over,
+  });
+
+  const integration = (gates: NegotiationApprovalGate[] = [], store?: InMemoryApprovalStore) =>
+    new ApprovalIntegration({ gates, store, negotiationId: 'n-1' });
+
+  const requestIn = (event = emitted.find((e) => e.type === 'negotiation:approval-required')) =>
+    (event?.data as { request: NegotiationApprovalRequest }).request;
+
+  const yes = (requestId: string): NegotiationApprovalResponse => ({
+    requestId,
+    decision: 'approved',
+    approved: true,
+    respondedBy: 'cfo',
+    respondedAt: 1,
+    continueNegotiation: false,
+  });
+
+  describe('gates', () => {
+    const details = { offer: offer('a', [term('price', 1000)], { to: ['b', 'c'] }) };
+
+    it.each([
+      [undefined, true],
+      ['always', true],
+      ['term:price>999.5', true],
+      ['term:price>1000', false],
+      ['term:price>=1000', true],
+      ['term:price>=1001', false],
+      ['term:price<1001', true],
+      ['term:price<1000', false],
+      ['term:price<=1000', true],
+      ['term:price<=999', false],
+      ['term:price==1000', true],
+      ['term:price==999', false],
+      ['term:price>-5', true],
+      ['term:other>1', false],
+      ['term:price~1', false],
+      ['round>2', true],
+      ['round>3', false],
+      ['parties>2', true],
+      ['parties>3', false],
+      ['convergence>0.5', true],
+      ['convergence>0.6', false],
+    ])('should with the condition %s ask: %s', (condition, asks) => {
+      const gate = { trigger: 'high-value-term', condition } as const;
+
+      expect(
+        integration([gate]).shouldTriggerApproval('high-value-term', state(), details)
+      ).toEqual(asks ? gate : null);
+    });
+
+    it('should take the first gate of the trigger whose condition holds', () => {
+      const gates: NegotiationApprovalGate[] = [
+        { trigger: 'deadlock', assignee: 'other trigger' },
+        { trigger: 'agreement-reached', condition: 'parties>5', assignee: 'board' },
+        { trigger: 'agreement-reached', condition: 'parties>1', assignee: 'cfo' },
+        { trigger: 'agreement-reached', assignee: 'late' },
+      ];
+      const agreement: NegotiationAgreement = {
+        id: 'x',
+        parties: ['a', 'b'],
+        terms: [],
+        reachedVia: 'consensus',
+        timestamp: 0,
+        sourceOffers: [],
+        requiresApproval: true,
+      };
+      const approval = integration(gates);
+
+      expect(
+        approval.shouldTriggerApproval('agreement-reached', state(), { agreement })?.assignee
+      ).toBe('cfo');
+      expect(approval.shouldTriggerApproval('coalition-formed', state())).toBeNull();
+    });
+  });
+
+  it('should describe what has to be approved', () => {
+    const made = offer('a', [term('price', 1)], { to: ['b', 'c'] });
+    const gate = { trigger: 'high-value-term', assignee: 'cfo' } as const;
+    void integration().requestApproval(gate, state(), events, { offer: made });
+    void integration().requestApproval({ trigger: 'deadlock' }, state(), events);
+
+    expect(emitted.map((e) => requestIn(e))).toMatchObject([
+      {
+        workflowId: 'n-1',
+        type: 'approve-reject',
+        assignee: 'cfo',
+        triggeredBy: 'high-value-term',
+        proposalSnapshot: made,
+        partiesInvolved: ['a', 'b', 'c'],
+        convergenceAtRequest: 0.6,
+        description: expect.stringContaining('offer from a'),
+      },
+      { partiesInvolved: ['a'], description: expect.stringContaining('after 3 rounds') },
+    ]);
+  });
+
+  it('should wait for an answer, taking the first one', async () => {
+    const approval = integration();
+    const answer = approval.requestApproval({ trigger: 'deadlock' }, state(), events);
+    const { id } = requestIn();
+    expect(approval.getPendingCount()).toBe(1);
+
+    approval.submitResponse('another', yes('another'));
+    approval.submitResponse(id, yes(id));
+    approval.submitResponse(id, { ...yes(id), decision: 'rejected', approved: false });
+
+    await expect(answer).resolves.toEqual(yes(id));
+    expect(approval.getPendingCount()).toBe(0);
+    expect(emitted.slice(1)).toMatchObject([
+      { type: 'negotiation:approval-received', data: { requestId: id, response: yes(id) } },
+    ]);
+  });
+
+  it.each([
+    ['approve', true, true, []],
+    ['reject', false, false, []],
+    ['escalate', false, true, ['negotiation:escalation']],
+  ] as const)(
+    'should on a timeout with %s answer %s',
+    async (timeoutAction, approved, continueNegotiation, more) => {
+      const approval = integration();
+      const answer = approval.requestApproval(
+        { trigger: 'deadlock', timeout: 100, timeoutAction },
+        state(),
+        events
+      );
+
+      await vi.advanceTimersByTimeAsync(99);
+      expect(approval.getPendingCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(await answer).toMatchObject({
+        approved,
+        decision: approved ? 'approved' : 'rejected',
+        respondedBy: 'system',
+        continueNegotiation,
+      });
+      expect(emitted.slice(1).map((e) => e.type)).toEqual(more);
+    }
+  );
+
+  it('should not time out a request that was answered', async () => {
+    const approval = integration();
+    const answer = approval.requestApproval(
+      { trigger: 'deadlock', timeout: 100, timeoutAction: 'escalate' },
+      state(),
+      events
+    );
+    approval.submitResponse(requestIn().id, yes(requestIn().id));
+    await answer;
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  describe('with a store', () => {
+    it.each([
+      ['approved', true, false],
+      [true, true, false],
+      ['rejected', false, true],
+    ])('should take the decision %s given through the store', async (decision, approved, goOn) => {
+      const store = new InMemoryApprovalStore();
+      const answer = integration([], store).requestApproval(
+        { trigger: 'deadlock' },
+        state(),
+        events
+      );
+      const [request] = await store.getPendingRequests('n-1');
+
+      await store.submitResponse({
+        ...yes(request.id),
+        decision,
+        suggestedModifications: [term('price', 2)],
+      } as NegotiationApprovalResponse);
+
+      expect(await answer).toMatchObject({
+        approved,
+        continueNegotiation: goOn,
+        respondedBy: 'cfo',
+        suggestedModifications: [term('price', 2)],
+      });
+    });
+
+    it('should record an answer given here in the store', async () => {
+      const store = new InMemoryApprovalStore();
+      const approval = integration([], store);
+      const answer = approval.requestApproval({ trigger: 'deadlock' }, state(), events);
+      await vi.advanceTimersByTimeAsync(0);
+      const { id } = requestIn();
+
+      approval.submitResponse(id, yes(id));
+      await answer;
+
+      expect(await store.getResponse(id)).toMatchObject({ respondedBy: 'cfo' });
+    });
+  });
+
+  it('should settle everything pending as rejected on cancel, and fail it on abort', async () => {
+    const approval = integration();
+    const ask = () => approval.requestApproval({ trigger: 'deadlock' }, state(), events);
+    const cancelled = [ask(), ask()];
+    approval.cancelAll();
+
+    expect(await Promise.all(cancelled)).toMatchObject([
+      { approved: false, continueNegotiation: false },
+      { approved: false, continueNegotiation: false },
+    ]);
+
+    const aborted = ask();
+    approval.abortAll(new Error('stopped'));
+    await expect(aborted).rejects.toThrow('stopped');
+    expect(approval.getPendingCount()).toBe(0);
+  });
+});

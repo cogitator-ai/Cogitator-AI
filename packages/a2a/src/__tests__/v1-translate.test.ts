@@ -247,6 +247,32 @@ describe('translation between the internal model and A2A 1.0', () => {
     expect(securitySchemeFromV1(v1!)).toEqual(scheme);
   });
 
+  it.each([
+    [
+      'authorizationCode',
+      {
+        authorizationUrl: 'https://a.example/a',
+        tokenUrl: 'https://a.example/t',
+        pkceRequired: true,
+      },
+    ],
+    ['clientCredentials', { tokenUrl: 'https://a.example/t' }],
+    [
+      'deviceCode',
+      { deviceAuthorizationUrl: 'https://a.example/d', tokenUrl: 'https://a.example/t' },
+    ],
+    ['implicit', { authorizationUrl: 'https://a.example/a' }],
+    ['password', { tokenUrl: 'https://a.example/t' }],
+  ])('round-trips the OAuth flow %s with its urls, refresh url and scopes', (name, urls) => {
+    for (const refresh of [{}, { refreshUrl: 'https://a.example/r' }]) {
+      const flow = { ...urls, ...refresh, scopes: { read: 'Read things' } };
+      const v1 = securitySchemeToV1({ type: 'oauth2', flows: { [name]: flow } });
+
+      expect(v1).toEqual({ oauth2SecurityScheme: { flows: { [name]: flow } } });
+      expect(securitySchemeFromV1(v1!)).toEqual({ type: 'oauth2', flows: { [name]: flow } });
+    }
+  });
+
   it('keeps one OAuth flow in 1.0, the first by priority', () => {
     const v1 = securitySchemeToV1({
       type: 'oauth2',
@@ -277,7 +303,10 @@ describe('Agent Card model', () => {
       streaming: true,
       pushNotifications: false,
       stateTransitionHistory: false,
-      extensions: [{ uri: 'https://ext/v1', required: true }],
+      extensions: [
+        { uri: 'https://ext/v1', required: true },
+        { uri: 'https://ext/v2', description: 'More', params: { level: 2 } },
+      ],
       extendedAgentCard: true,
     },
     securitySchemes: { bearer: { type: 'http', scheme: 'bearer' } },
@@ -286,6 +315,15 @@ describe('Agent Card model', () => {
     defaultOutputModes: ['text/plain'],
     skills: [
       { id: 's', name: 'S', description: 'Skill', tags: ['t'], security: [{ bearer: ['x'] }] },
+      {
+        id: 'draw',
+        name: 'Draw',
+        description: 'Draws',
+        tags: [],
+        examples: ['Draw a cat'],
+        inputModes: ['text/plain'],
+        outputModes: ['image/png'],
+      },
     ],
     interfaces: [
       {

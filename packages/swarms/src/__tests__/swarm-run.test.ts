@@ -1,16 +1,13 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Cogitator } from '@cogitator-ai/core';
-import type { Agent, RunOptions, RunResult } from '@cogitator-ai/types';
+import type { SwarmEvent } from '@cogitator-ai/types';
 import { Swarm, SwarmTimeoutError } from '../swarm';
-import { createMockAgent, createMockRunResult } from './strategies/__mocks__/mock-helpers';
-
-function mockCogitator(handler: (agent: Agent, options: RunOptions) => Promise<RunResult>) {
-  const run = vi.fn(handler);
-  const resolveModel = (agent: Agent) => agent.model ?? 'ollama/test';
-  return { cogitator: { run, resolveModel } as unknown as Cogitator, run };
-}
-
-const instant = () => mockCogitator(async (agent) => createMockRunResult(`${agent.name} done`));
+import {
+  createMockAgent,
+  createMockCogitator,
+  createMockRunResult,
+  sleep,
+} from './strategies/__mocks__/mock-helpers';
 
 function roundRobin(cogitator: Cogitator, names = ['a']) {
   return new Swarm(cogitator, {
@@ -21,53 +18,21 @@ function roundRobin(cogitator: Cogitator, names = ['a']) {
 }
 
 describe('Swarm.run', () => {
-  it('rejects with SwarmTimeoutError when the run exceeds its timeout and can run again', async () => {
-    const { cogitator } = mockCogitator(
-      (_agent, options) =>
-        new Promise<RunResult>((resolve, reject) => {
-          if (options.input === 'quick') {
-            resolve(createMockRunResult('quick'));
-            return;
-          }
-          options.signal?.addEventListener('abort', () => reject(new Error('aborted')));
-        })
-    );
-    const swarm = roundRobin(cogitator);
-
-    await expect(swarm.run({ input: 'slow', timeout: 20 })).rejects.toBeInstanceOf(
-      SwarmTimeoutError
-    );
-    expect(swarm.isAborted()).toBe(false);
-
-    const result = await swarm.run({ input: 'quick' });
-    expect(result.output).toBe('quick');
-  });
-
-  it('does not abort at once when the timeout is beyond what a timer can hold', async () => {
-    const { cogitator } = mockCogitator(
-      () => new Promise((resolve) => setTimeout(() => resolve(createMockRunResult('ok')), 10))
-    );
-    const swarm = roundRobin(cogitator);
-
-    const result = await swarm.run({ input: 'go', timeout: 3_000_000_000 });
-
-    expect(result.output).toBe('ok');
-  });
-
-  it('refuses concurrent runs on the same instance', async () => {
-    const { cogitator } = mockCogitator(
-      () => new Promise((resolve) => setTimeout(() => resolve(createMockRunResult('ok')), 10))
-    );
+  it('should refuse a second run while one is going on', async () => {
+    const { cogitator } = createMockCogitator(async () => {
+      await sleep(1);
+      return 'ok';
+    });
     const swarm = roundRobin(cogitator);
 
     const first = swarm.run({ input: 'one' });
     await expect(swarm.run({ input: 'two' })).rejects.toThrow('is already running');
-    await expect(first).resolves.toBeDefined();
+    await first;
+    await expect(swarm.run({ input: 'three' })).resolves.toBeDefined();
   });
 
-  it('invokes run callbacks for agent lifecycle, events and messages', async () => {
-    let swarm!: Swarm;
-    const { cogitator } = mockCogitator(async (agent) => {
+  it('should call back for agents, events and messages of this run only', async () => {
+    const { cogitator } = createMockCogitator(async (agent) => {
       await swarm.messageBus.send({
         swarmId: swarm.id,
         from: agent.name,
@@ -75,144 +40,69 @@ describe('Swarm.run', () => {
         type: 'notification',
         content: 'hello team',
       });
-      return createMockRunResult('done');
+      return 'done';
     });
-    swarm = roundRobin(cogitator, ['a', 'b']);
+    const swarm = roundRobin(cogitator, ['a', 'b']);
+    const calls: unknown[] = [];
 
-    const onAgentStart = vi.fn();
-    const onAgentComplete = vi.fn();
-    const onEvent = vi.fn();
-    const onMessage = vi.fn();
+    await swarm.run({
+      input: 'x'.repeat(200),
+      onAgentStart: (name) => calls.push(['start', name]),
+      onMessage: (message) => calls.push(['message', message.content]),
+      onAgentComplete: (name, result) => calls.push(['complete', name, result.output]),
+      onEvent: (event: SwarmEvent) => {
+        if (event.type.startsWith('swarm:')) calls.push([event.type, event.data]);
+      },
+    });
 
-    await swarm.run({ input: 'go', onAgentStart, onAgentComplete, onEvent, onMessage });
-
-    expect(onAgentStart).toHaveBeenCalledWith('a');
-    expect(onAgentComplete).toHaveBeenCalledWith('a', expect.objectContaining({ output: 'done' }));
-    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'swarm:start' }));
-    expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'hello team' }));
-
-    onEvent.mockClear();
+    const expected = [
+      ['swarm:start', { swarmId: swarm.id, strategy: 'round-robin', input: 'x'.repeat(100) }],
+      ['start', 'a'],
+      ['message', 'hello team'],
+      ['complete', 'a', 'done'],
+      ['swarm:complete', { swarmId: swarm.id, outputLength: 4, agentCount: 1 }],
+    ];
+    expect(calls).toEqual(expected);
     await swarm.run({ input: 'again' });
-    expect(onEvent).not.toHaveBeenCalled();
+    expect(calls).toEqual(expected);
   });
 
-  it('reports agent errors through onAgentError', async () => {
-    const { cogitator } = mockCogitator(async () => {
-      throw new Error('model offline');
+  it('should report the error of an agent and of the run', async () => {
+    const { cogitator } = createMockCogitator(() => Promise.reject(new Error('model offline')));
+    const swarm = roundRobin(cogitator);
+    const errors: unknown[] = [];
+    swarm.on('swarm:error', (e) => {
+      errors.push(e.data);
     });
-    const swarm = roundRobin(cogitator);
-    const onAgentError = vi.fn();
 
-    await expect(swarm.run({ input: 'go', onAgentError })).rejects.toThrow('model offline');
-    expect(onAgentError).toHaveBeenCalledWith(
-      'a',
-      expect.objectContaining({ message: 'model offline' })
-    );
+    await expect(
+      swarm.run({ input: 'go', onAgentError: (name, error) => errors.push([name, error]) })
+    ).rejects.toThrow('model offline');
+
+    expect(errors).toEqual([
+      ['a', new Error('model offline')],
+      { swarmId: swarm.id, error: 'model offline' },
+    ]);
   });
 
-  it('passes threadId through to agent runs', async () => {
-    const { cogitator, run } = instant();
+  it('should run every agent in the thread and for the user of the run', async () => {
+    const { cogitator, run } = createMockCogitator();
     const swarm = roundRobin(cogitator);
 
-    await swarm.run({ input: 'go', threadId: 'conversation-7' });
+    await swarm.run({ input: 'go', threadId: 't-7', userId: 'alice', saveHistory: false });
+    await swarm.run({ input: 'go', threadId: 't-8' });
 
-    expect(run.mock.calls[0][1].threadId).toBe('conversation-7:a');
-  });
-
-  it('runs every agent for the user the swarm acts for', async () => {
-    const { cogitator, run } = instant();
-    const swarm = roundRobin(cogitator);
-
-    await swarm.run({ input: 'go', threadId: 'conversation-7', userId: 'alice' });
-    await swarm.run({ input: 'go', threadId: 'conversation-8' });
-
-    expect(run.mock.calls[0][1]).toMatchObject({ threadId: 'conversation-7:a', userId: 'alice' });
+    expect(run.mock.calls[0][1]).toMatchObject({
+      threadId: 't-7:a',
+      userId: 'alice',
+      saveHistory: false,
+    });
+    expect(run.mock.calls[1][1].threadId).toBe('t-8:a');
     expect(run.mock.calls[1][1]).not.toHaveProperty('userId');
   });
-});
 
-describe('Swarm subscriptions', () => {
-  it('stops delivering events after unsubscribe', async () => {
-    const { cogitator } = instant();
-    const swarm = roundRobin(cogitator);
-    const handler = vi.fn();
-
-    const unsubscribe = swarm.on('swarm:complete', handler);
-    await swarm.run({ input: 'one' });
-    unsubscribe();
-    await swarm.run({ input: 'two' });
-
-    expect(handler).toHaveBeenCalledTimes(1);
-  });
-
-  it('delivers once-handlers a single time', async () => {
-    const { cogitator } = instant();
-    const swarm = roundRobin(cogitator);
-    const handler = vi.fn();
-
-    swarm.once('swarm:complete', handler);
-    await swarm.run({ input: 'one' });
-    await swarm.run({ input: 'two' });
-
-    expect(handler).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps subscriptions when the coordinator is rebuilt after assessment', async () => {
-    const { cogitator } = instant();
-    const swarm = new Swarm(
-      cogitator,
-      { name: 'assessed', strategy: 'round-robin', agents: [createMockAgent('a')] },
-      { enabledProviders: [], preferLocal: false }
-    );
-    const complete = vi.fn();
-    const once = vi.fn();
-    swarm.on('swarm:complete', complete);
-    swarm.once('swarm:start', once);
-
-    await swarm.run({ input: 'one' });
-    await swarm.run({ input: 'two' });
-
-    expect(complete).toHaveBeenCalledTimes(2);
-    expect(once).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('Swarm pipeline stages', () => {
-  it('runs a pipeline configured with the top-level stages field', async () => {
-    const { cogitator, run } = instant();
-    const swarm = new Swarm(cogitator, {
-      name: 'stages-swarm',
-      strategy: 'pipeline',
-      stages: [
-        { name: 'draft', agent: createMockAgent('writer') },
-        { name: 'review', agent: createMockAgent('editor') },
-      ],
-    });
-
-    const result = await swarm.run({ input: 'write a haiku' });
-
-    expect(run.mock.calls.map(([agent]) => agent.name)).toEqual(['writer', 'editor']);
-    expect(result.output).toBe('editor done');
-  });
-
-  it('rejects different stages in both stages and pipeline.stages', () => {
-    const { cogitator } = instant();
-
-    expect(
-      () =>
-        new Swarm(cogitator, {
-          name: 'twice',
-          strategy: 'pipeline',
-          stages: [{ name: 'draft', agent: createMockAgent('writer') }],
-          pipeline: { stages: [{ name: 'review', agent: createMockAgent('editor') }] },
-        })
-    ).toThrow('configured twice');
-  });
-});
-
-describe('Swarm communication typing', () => {
-  it('exposes the event history queries and read tracking of its communication', async () => {
-    const { cogitator } = instant();
+  it('should keep the history of events and messages for queries', async () => {
+    const { cogitator } = createMockCogitator();
     const swarm = roundRobin(cogitator, ['a', 'b']);
 
     await swarm.run({ input: 'go' });
@@ -228,85 +118,57 @@ describe('Swarm communication typing', () => {
     expect(swarm.events.getEventsByType('swarm:complete')).toHaveLength(1);
     expect(swarm.events.getEventsByAgent('a').map((e) => e.type)).toContain('agent:complete');
     expect(swarm.messageBus.getUnreadMessages('b')).toEqual([]);
+    expect(swarm.getResourceUsage().totalTokens).toBe(150);
   });
 });
 
-describe('Swarm negotiation approvals', () => {
-  const negotiation = (cogitator: Cogitator) =>
-    new Swarm(cogitator, {
-      name: 'deal',
-      strategy: 'negotiation',
-      agents: [createMockAgent('buyer'), createMockAgent('seller')],
-      negotiation: {
-        maxRounds: 1,
-        onDeadlock: 'escalate',
-        approvalGates: [{ trigger: 'deadlock' }],
-      },
-    });
+describe('Swarm subscriptions', () => {
+  it('should deliver until unsubscribed, and once-handlers a single time', async () => {
+    const swarm = roundRobin(createMockCogitator().cogitator);
+    const handler = vi.fn();
+    const once = vi.fn();
+    const never = vi.fn();
 
-  it('waits for an approval without timeout until it is answered through the swarm', async () => {
-    const { cogitator } = instant();
-    const swarm = negotiation(cogitator);
-    const escalations: unknown[] = [];
-    swarm.on('negotiation:escalation', (event) => {
-      escalations.push(event.data);
-    });
-    swarm.on('negotiation:approval-required', (event) => {
-      const { request } = event.data as { request: { id: string } };
-      setTimeout(() => {
-        swarm.respondToApproval(request.id, {
-          requestId: request.id,
-          decision: 'approved',
-          approved: true,
-          respondedBy: 'cfo',
-          respondedAt: Date.now(),
-          continueNegotiation: false,
-          suggestedModifications: [
-            { termId: 'price', label: 'Price', value: 100, negotiable: true, priority: 1 },
-          ],
-        });
-      }, 5);
-    });
-    const received = vi.fn();
-    swarm.on('negotiation:approval-received', received);
+    const unsubscribe = swarm.on('swarm:complete', handler);
+    swarm.once('swarm:complete', once);
+    swarm.once('swarm:complete', never)();
+    await swarm.run({ input: 'one' });
+    unsubscribe();
+    await swarm.run({ input: 'two' });
 
-    const result = await swarm.run({ input: 'agree on a price' });
-
-    expect(result.negotiationResult?.outcome).toBe('escalated');
-    expect(received).toHaveBeenCalledWith(expect.objectContaining({ agentName: 'cfo' }));
-    expect(escalations).toContainEqual(
-      expect.objectContaining({ reason: 'authority_modifications', respondedBy: 'cfo' })
-    );
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(once).toHaveBeenCalledTimes(1);
+    expect(never).not.toHaveBeenCalled();
   });
 
-  it('stops waiting for approvals when the run times out', async () => {
-    const { cogitator } = instant();
-    const swarm = negotiation(cogitator);
-
-    await expect(swarm.run({ input: 'agree on a price', timeout: 50 })).rejects.toBeInstanceOf(
-      SwarmTimeoutError
+  it('should outlive the assessment, which happens once before the first run', async () => {
+    const swarm = new Swarm(
+      createMockCogitator().cogitator,
+      { name: 'assessed', strategy: 'round-robin', agents: [createMockAgent('a')] },
+      { enabledProviders: [], preferLocal: false }
     );
-  });
+    const complete = vi.fn();
+    const once = vi.fn();
+    const removed = vi.fn();
+    const assessed = vi.fn();
+    swarm.on('swarm:complete', complete);
+    swarm.once('swarm:start', once);
+    swarm.on('swarm:start', removed)();
+    swarm.on('assessor:complete', assessed);
 
-  it('refuses approval answers for swarms without negotiation', () => {
-    const { cogitator } = instant();
-    const swarm = roundRobin(cogitator);
+    await swarm.run({ input: 'one' });
+    await swarm.run({ input: 'two' });
 
-    expect(() =>
-      swarm.respondToApproval('approval_x', {
-        requestId: 'approval_x',
-        decision: 'approved',
-        approved: true,
-        respondedBy: 'cfo',
-        respondedAt: Date.now(),
-        continueNegotiation: false,
-      })
-    ).toThrow('has no approvals');
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(once).toHaveBeenCalledTimes(1);
+    expect(removed).not.toHaveBeenCalled();
+    expect(assessed).toHaveBeenCalledTimes(1);
+    expect(swarm.getLastAssessment()?.assignments.map((a) => a.agentName)).toEqual(['a']);
   });
 });
 
-describe('Swarm assessment', () => {
-  it('only offers cloud models the Cogitator has a configured provider for', async () => {
+describe('Swarm.dryRun', () => {
+  it('should offer only cloud models the runtime has a configured provider for', async () => {
     const run = vi.fn(async () => createMockRunResult('ok'));
     const route = (model: string) => {
       if (!model.startsWith('google/')) throw new Error('API key is required');
@@ -323,5 +185,85 @@ describe('Swarm assessment', () => {
 
     expect(assessment.discoveredModels.length).toBeGreaterThan(0);
     expect(assessment.discoveredModels.every((m) => m.provider === 'google')).toBe(true);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('should need an assessor', async () => {
+    await expect(
+      roundRobin(createMockCogitator().cogitator).dryRun({ input: 'x' })
+    ).rejects.toThrow('Assessor not configured');
+  });
+});
+
+describe('Swarm approvals', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const negotiation = () =>
+    new Swarm(createMockCogitator().cogitator, {
+      name: 'deal',
+      strategy: 'negotiation',
+      agents: [createMockAgent('buyer'), createMockAgent('seller')],
+      negotiation: {
+        maxRounds: 1,
+        onDeadlock: 'escalate',
+        approvalGates: [{ trigger: 'deadlock' }],
+      },
+    });
+
+  const answer = (requestId: string) => ({
+    requestId,
+    decision: 'approved',
+    approved: true,
+    respondedBy: 'cfo',
+    respondedAt: 0,
+    continueNegotiation: false,
+  });
+
+  it('should wait for an approval until it is answered through the swarm', async () => {
+    const swarm = negotiation();
+    let requestId = '';
+    swarm.on('negotiation:approval-required', (event) => {
+      requestId = (event.data as { request: { id: string } }).request.id;
+    });
+    const received = vi.fn();
+    swarm.on('negotiation:approval-received', received);
+
+    const pending = swarm.run({ input: 'agree on a price' });
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(received).not.toHaveBeenCalled();
+    swarm.respondToApproval(requestId, answer(requestId));
+
+    expect((await pending).negotiationResult?.outcome).toBe('escalated');
+    expect(received).toHaveBeenCalledWith(expect.objectContaining({ agentName: 'cfo' }));
+  });
+
+  it('should stop waiting when the run times out or the swarm is aborted', async () => {
+    const swarm = negotiation();
+    const timedOut = expect(
+      swarm.run({ input: 'agree on a price', timeout: 50 })
+    ).rejects.toBeInstanceOf(SwarmTimeoutError);
+    await vi.advanceTimersByTimeAsync(50);
+    await timedOut;
+
+    const aborted = expect(swarm.run({ input: 'agree on a price' })).rejects.toThrow(
+      'Swarm execution aborted'
+    );
+    await vi.advanceTimersByTimeAsync(50);
+    swarm.abort();
+    await aborted;
+  });
+
+  it('should refuse answers for a swarm that does not negotiate', () => {
+    const swarm = roundRobin(createMockCogitator().cogitator);
+
+    expect(() => swarm.respondToApproval('approval_x', answer('approval_x'))).toThrow(
+      'has no approvals'
+    );
   });
 });

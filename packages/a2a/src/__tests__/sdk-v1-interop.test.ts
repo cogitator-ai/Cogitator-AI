@@ -1,6 +1,4 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import express from 'express';
 import {
@@ -29,59 +27,17 @@ import {
   UserBuilder,
 } from '@a2a-js/sdk-v1/server/express';
 import { ClientFactory, ClientFactoryOptions } from '@a2a-js/sdk-v1/client';
-import type { Agent, AgentConfig } from '@cogitator-ai/types';
+import type { Agent } from '@cogitator-ai/types';
 import { A2AServer } from '../server';
 import { A2AClient } from '../client';
 import { a2aExpress } from '../adapters/express';
-import type { A2AStreamEvent, AgentRunResult, CogitatorLike } from '../types';
+import type { A2AStreamEvent, CogitatorLike } from '../types';
+import { listen, mockAgent, runResult, type Listening } from './v1-helpers';
 
 /**
  * Interoperability with the official A2A JavaScript SDK 1.3 (protocol 1.0): its clients talk to
  * an A2AServer over JSON-RPC and HTTP+JSON, and A2AClient talks to a server built with the SDK.
  */
-
-interface Served {
-  url: string;
-  close(): Promise<void>;
-}
-
-async function listen(app: express.Express): Promise<Served> {
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return {
-    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
-      }),
-  };
-}
-
-function mockAgent(name: string): Agent {
-  const config: AgentConfig = { name, model: 'test', instructions: 'test', description: name };
-  return {
-    id: `agent_${name}`,
-    name,
-    config,
-    model: config.model,
-    instructions: config.instructions,
-    tools: [],
-    clone: vi.fn() as Agent['clone'],
-    serialize: vi.fn() as Agent['serialize'],
-  };
-}
-
-function runResult(output: string): AgentRunResult {
-  return {
-    output,
-    runId: 'run_1',
-    agentId: 'agent_1',
-    threadId: 'thread_1',
-    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3, cost: 0, duration: 1 },
-    toolCalls: [],
-  };
-}
 
 const cogitator: CogitatorLike = {
   run: async (agent, options) => {
@@ -116,7 +72,7 @@ const transports = [
 ] as const;
 
 describe('official A2A SDK 1.3 client against A2AServer', () => {
-  let served: Served;
+  let served: Listening;
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
 
   beforeAll(async () => {
@@ -233,7 +189,7 @@ describe('official A2A SDK 1.3 client against A2AServer', () => {
 });
 
 describe('A2AClient against a server built with the official A2A SDK 1.3', () => {
-  let served: Served;
+  let served: Listening;
   const card = SdkAgentCard.fromJSON({
     name: 'sdk-echo',
     description: 'Echoes what it hears',

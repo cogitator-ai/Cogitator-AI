@@ -1,196 +1,191 @@
-/**
- * Tests for InMemoryMessageBus
- */
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import type { MessageBusConfig, SwarmMessage } from '@cogitator-ai/types';
+import { InMemoryMessageBus, type ReadTrackingMessageBus } from '../communication/message-bus';
+import { RedisMessageBus } from '../communication/redis-message-bus';
+import { asRedis, FakeRedisServer } from './distributed/__mocks__/fake-redis';
 
-import { describe, it, expect, beforeEach } from 'vitest';
-import { InMemoryMessageBus } from '../communication/message-bus';
+type BusFactory = (config?: Partial<MessageBusConfig>) => ReadTrackingMessageBus;
 
-describe('InMemoryMessageBus', () => {
-  let bus: InMemoryMessageBus;
+const inMemory: BusFactory = (config) => new InMemoryMessageBus({ enabled: true, ...config });
+const redis: BusFactory = (config) =>
+  new RedisMessageBus(
+    { enabled: true, ...config },
+    { redis: asRedis(new FakeRedisServer().client()), swarmId: 's' }
+  );
 
-  beforeEach(() => {
-    bus = new InMemoryMessageBus({
-      enabled: true,
-      protocol: 'direct',
+describe.each([
+  ['InMemoryMessageBus', inMemory],
+  ['RedisMessageBus', redis],
+])('%s', (_name, createBus) => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const post = (bus: ReadTrackingMessageBus, from: string, to: string, content = 'hi') =>
+    bus.send({ swarmId: 's', from, to, type: 'request', content });
+
+  const contents = (messages: SwarmMessage[]) => messages.map((m) => m.content);
+
+  it('gives every message its own id and the time it was sent', async () => {
+    const bus = createBus();
+    const before = Date.now();
+
+    const first = await post(bus, 'a', 'b', 'one');
+    const second = await post(bus, 'a', 'b', 'two');
+
+    expect(first).toMatchObject({ swarmId: 's', from: 'a', to: 'b', content: 'one' });
+    expect(first.id).toMatch(/^msg_/);
+    expect(second.id).not.toBe(first.id);
+    expect(first.timestamp).toBeGreaterThanOrEqual(before);
+    expect(bus.getAllMessages()).toEqual([first, second]);
+  });
+
+  it('lists what an agent sent, received or heard, the latest ones with a limit', async () => {
+    const bus = createBus();
+    await post(bus, 'a', 'b', 'received');
+    await post(bus, 'c', 'a', 'of others');
+    await bus.broadcast('c', 'heard', 'general');
+    await post(bus, 'b', 'c', 'sent');
+
+    expect(contents(bus.getMessages('b'))).toEqual(['received', 'heard', 'sent']);
+    expect(contents(bus.getMessages('b', 2))).toEqual(['heard', 'sent']);
+    expect(bus.getAllMessages()[2]).toMatchObject({
+      to: 'broadcast',
+      type: 'notification',
+      channel: 'general',
     });
   });
 
-  describe('send', () => {
-    it('should send a message and return it with id', async () => {
-      const msg = await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent1',
-        to: 'agent2',
-        type: 'request',
-        content: 'Hello',
-      });
+  it('lists the conversation of two agents without the messages of others', async () => {
+    const bus = createBus();
+    await post(bus, 'a', 'b', 'question');
+    await post(bus, 'c', 'b', 'aside');
+    await post(bus, 'a', 'c', 'elsewhere');
+    await post(bus, 'b', 'a', 'answer');
 
-      expect(msg.id).toBeDefined();
-      expect(msg.from).toBe('agent1');
-      expect(msg.to).toBe('agent2');
-      expect(msg.content).toBe('Hello');
-      expect(msg.timestamp).toBeGreaterThan(0);
-    });
-
-    it('should throw when disabled', async () => {
-      const disabled = new InMemoryMessageBus({
-        enabled: false,
-        protocol: 'direct',
-      });
-
-      await expect(
-        disabled.send({
-          swarmId: 'swarm1',
-          from: 'agent1',
-          to: 'agent2',
-          type: 'request',
-          content: 'Hello',
-        })
-      ).rejects.toThrow('Message bus is not enabled');
-    });
+    expect(contents(bus.getConversation('a', 'b'))).toEqual(['question', 'answer']);
   });
 
-  describe('getMessages', () => {
-    it('should return messages for agent', async () => {
-      await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent1',
-        to: 'agent2',
-        type: 'request',
-        content: 'Message 1',
-      });
-
-      await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent1',
-        to: 'agent2',
-        type: 'request',
-        content: 'Message 2',
-      });
-
-      const messages = bus.getMessages('agent2');
-      expect(messages).toHaveLength(2);
+  it('delivers a message to its recipient until it unsubscribes', async () => {
+    const bus = createBus();
+    const b: string[] = [];
+    const c: string[] = [];
+    const stop = bus.subscribe('b', (m) => {
+      b.push(m.content);
+    });
+    bus.subscribe('c', (m) => {
+      c.push(m.content);
     });
 
-    it('should limit messages returned', async () => {
-      for (let i = 0; i < 10; i++) {
-        await bus.send({
-          swarmId: 'swarm1',
-          from: 'agent1',
-          to: 'agent2',
-          type: 'request',
-          content: `Message ${i}`,
-        });
-      }
+    await post(bus, 'a', 'b', 'first');
+    stop();
+    await post(bus, 'a', 'b', 'second');
 
-      const messages = bus.getMessages('agent2', 5);
-      expect(messages).toHaveLength(5);
-    });
+    expect(b).toEqual(['first']);
+    expect(c).toEqual([]);
   });
 
-  describe('broadcast', () => {
-    it('should create broadcast message', async () => {
-      await bus.broadcast('agent1', 'Hello everyone', 'general');
+  it('delivers a broadcast to everyone but its sender', async () => {
+    const bus = createBus();
+    const heard: string[] = [];
+    for (const name of ['a', 'b', 'c']) bus.subscribe(name, () => void heard.push(name));
 
-      const all = bus.getAllMessages();
-      expect(all).toHaveLength(1);
-      expect(all[0].to).toBe('broadcast');
-      expect(all[0].channel).toBe('general');
-    });
+    await bus.broadcast('a', 'all');
+
+    expect(heard).toEqual(['b', 'c']);
   });
 
-  describe('getConversation', () => {
-    it('should return messages between two agents', async () => {
-      await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent1',
-        to: 'agent2',
-        type: 'request',
-        content: 'Hi',
-      });
-
-      await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent2',
-        to: 'agent1',
-        type: 'response',
-        content: 'Hello',
-      });
-
-      await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent3',
-        to: 'agent2',
-        type: 'request',
-        content: 'Other',
-      });
-
-      const conversation = bus.getConversation('agent1', 'agent2');
-      expect(conversation).toHaveLength(2);
+  it('tells bus-wide listeners about every message', async () => {
+    const bus = createBus();
+    const seen: string[] = [];
+    const stop = bus.onMessage((m) => {
+      seen.push(m.content);
     });
+
+    await post(bus, 'a', 'b', 'direct');
+    await bus.broadcast('a', 'all');
+    stop();
+    await post(bus, 'a', 'b', 'late');
+
+    expect(seen).toEqual(['direct', 'all']);
   });
 
-  describe('subscribe', () => {
-    it('should notify on new message', async () => {
-      const received: string[] = [];
-
-      bus.subscribe('agent2', (msg) => {
-        received.push(msg.content);
-      });
-
-      await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent1',
-        to: 'agent2',
-        type: 'request',
-        content: 'Hello',
-      });
-
-      expect(received).toContain('Hello');
+  it('sends a message even when a subscriber or a listener throws or rejects', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const bus = createBus();
+    const reached = vi.fn();
+    bus.subscribe('b', () => {
+      throw new Error('thrown');
+    });
+    bus.subscribe('b', (async () => {
+      throw new Error('rejected');
+    }) as () => void);
+    bus.subscribe('b', reached);
+    bus.onMessage(() => {
+      throw new Error('listener');
     });
 
-    it('should allow unsubscription', async () => {
-      const received: string[] = [];
+    await expect(post(bus, 'a', 'b')).resolves.toMatchObject({ content: 'hi' });
+    await new Promise((resolve) => setImmediate(resolve));
 
-      const unsub = bus.subscribe('agent2', (msg) => {
-        received.push(msg.content);
-      });
-
-      await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent1',
-        to: 'agent2',
-        type: 'request',
-        content: 'First',
-      });
-
-      unsub();
-
-      await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent1',
-        to: 'agent2',
-        type: 'request',
-        content: 'Second',
-      });
-
-      expect(received).toHaveLength(1);
-    });
+    expect(reached).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(3);
   });
 
-  describe('clear', () => {
-    it('should remove all messages', async () => {
-      await bus.send({
-        swarmId: 'swarm1',
-        from: 'agent1',
-        to: 'agent2',
-        type: 'request',
-        content: 'Hello',
-      });
+  it('tracks unread messages per agent', async () => {
+    const bus = createBus();
+    const direct = await post(bus, 'a', 'b', 'direct');
+    await bus.broadcast('a', 'everyone');
 
-      bus.clear();
+    expect(contents(bus.getUnreadMessages('b'))).toEqual(['direct', 'everyone']);
+    expect(contents(bus.getUnreadMessages('c'))).toEqual(['everyone']);
+    expect(bus.getUnreadMessages('a')).toEqual([]);
 
-      expect(bus.getAllMessages()).toHaveLength(0);
-    });
+    bus.markAsRead('b', [direct.id]);
+
+    expect(contents(bus.getUnreadMessages('b'))).toEqual(['everyone']);
+    expect(contents(bus.getUnreadMessages('c'))).toEqual(['everyone']);
+  });
+
+  it('refuses to send when it is disabled', async () => {
+    const bus = createBus({ enabled: false });
+
+    await expect(post(bus, 'a', 'b')).rejects.toThrow('Message bus is not enabled');
+    expect(bus.getAllMessages()).toEqual([]);
+  });
+
+  it('refuses a message over maxMessageLength and takes one of that length', async () => {
+    const bus = createBus({ maxMessageLength: 5 });
+
+    await expect(post(bus, 'a', 'b', '123456')).rejects.toThrow(
+      'Message exceeds max length of 5 characters'
+    );
+    await post(bus, 'a', 'b', '12345');
+
+    expect(contents(bus.getAllMessages())).toEqual(['12345']);
+  });
+
+  it('refuses messages past maxTotalMessages, without using up a turn quota', async () => {
+    const bus = createBus({ maxMessagesPerTurn: 1, maxTotalMessages: 1 });
+
+    await post(bus, 'x', 'y', '1');
+    await expect(post(bus, 'z', 'y', '2')).rejects.toThrow('Max total messages (1) reached');
+
+    bus.clear();
+    expect(bus.getAllMessages()).toEqual([]);
+    await post(bus, 'z', 'y', '3');
+  });
+
+  it('counts the messages of a turn per agent and resets one agent or all of them', async () => {
+    const bus = createBus({ maxMessagesPerTurn: 2 });
+    for (const from of ['a', 'a', 'c', 'c']) await post(bus, from, 'b');
+    await expect(post(bus, 'a', 'b')).rejects.toThrow('Agent a exceeded max messages per turn (2)');
+
+    bus.resetTurnCounts('a');
+    await post(bus, 'a', 'b');
+    await expect(post(bus, 'c', 'b')).rejects.toThrow('exceeded max messages per turn');
+
+    bus.resetTurnCounts();
+    await post(bus, 'c', 'b');
   });
 });

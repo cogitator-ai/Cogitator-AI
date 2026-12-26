@@ -101,6 +101,8 @@ describe('Agent Card versions', () => {
 
     const weak = await fetch(url, { headers: { 'If-None-Match': `W/${etag}, "other"` } });
     expect(weak.status).toBe(304);
+    expect((await fetch(url, { headers: { 'If-None-Match': '*' } })).status).toBe(304);
+    expect((await fetch(url, { headers: { 'If-None-Match': '"other"' } })).status).toBe(200);
 
     const v1 = await fetch(url, { headers: { 'A2A-Version': '1.0', 'If-None-Match': etag! } });
     expect(v1.status).toBe(200);

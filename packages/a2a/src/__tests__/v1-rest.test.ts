@@ -237,6 +237,39 @@ describe.each(Object.keys(adapters))('A2A 1.0 HTTP+JSON binding on %s', (adapter
     expect('statusUpdate' in last && last.statusUpdate.status.state).toBe('TASK_STATE_COMPLETED');
   });
 
+  it('cancels the run of a stream whose client goes away', async () => {
+    const controller = new AbortController();
+    const response = await mounted.request('/a2a/rest/message:stream', {
+      method: 'POST',
+      headers: V1_HEADERS,
+      body: JSON.stringify({ message: v1UserMessage('slow') }),
+      signal: controller.signal,
+    });
+    const reader = response.body!.getReader();
+    const [first] = new TextDecoder().decode((await reader.read()).value).split('\n\n');
+    const { id } = (JSON.parse(first.slice('data: '.length)) as { task: V1Task }).task;
+
+    controller.abort();
+    await reader.cancel().catch(() => {});
+
+    await vi.waitFor(async () => {
+      const task = await mounted.request(`/a2a/rest/tasks/${id}`, {
+        headers: { 'A2A-Version': '1.0' },
+      });
+      expect(((await task.json()) as V1Task).status.state).toBe('TASK_STATE_CANCELED');
+    });
+  });
+
+  it('lists the agents at agent.json and leaves other paths to the app', async () => {
+    const cards = await mounted.request('/.well-known/agent.json');
+    expect(((await cards.json()) as { name: string }[]).map((card) => card.name)).toEqual([
+      'helper',
+      'writer',
+    ]);
+    expect((await mounted.request('/.well-known/jwks.json')).status).toBe(404);
+    expect((await mounted.request('/a2a/ghost/.well-known/agent-card.json')).status).toBe(404);
+  });
+
   it('refuses :subscribe on an ended task with a JSON error', async () => {
     const task = await sendMessage('ended');
     const response = await mounted.request(`/a2a/rest/tasks/${task.id}:subscribe`, {
@@ -317,14 +350,102 @@ describe('REST routes from the proto http bindings', () => {
     ['DELETE', '/tasks/t1'],
     ['POST', '/tasks/t1'],
     ['GET', '/tasks/t1:cancel'],
+    ['PUT', '/tasks/t1:subscribe'],
+    ['POST', '/tasks/:cancel'],
+    ['GET', '/tasks/%zz'],
+    ['POST', '/tasks/%zz:cancel'],
+    ['GET', '/tasks/t1/other'],
+    ['PUT', '/tasks/t1/pushNotificationConfigs'],
+    ['PUT', '/tasks/t1/pushNotificationConfigs/c1'],
+    ['GET', '/tasks/%zz/pushNotificationConfigs'],
+    ['GET', '/tasks/t1/pushNotificationConfigs/%zz'],
+    ['GET', '/tasks/t1/pushNotificationConfigs/c1/more'],
+    ['GET', '/%zz/tasks'],
+    ['GET', '/tasks/'],
     ['GET', '//tasks'],
     ['GET', '/a/b/tasks'],
+    ['GET', ''],
   ])('%s %s names no method', (method, path) => {
     expect(matchRestRoute(method, path)).toBeNull();
   });
 });
 
+describe('a REST request', () => {
+  it('without credentials is answered with 401 and the challenge', async () => {
+    const server = new A2AServer({
+      agents: { helper: mockAgent('helper') },
+      cogitator: echoCogitator(),
+      auth: { type: 'bearer', validate: async (token) => token === 'good' },
+    });
+    const list = (headers: Record<string, string>) =>
+      a2aHono(server).request('/a2a/rest/tasks', { headers: { 'A2A-Version': '1.0', ...headers } });
+
+    const refused = await list({});
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get('www-authenticate')).toBe('Bearer realm="a2a"');
+    const answered = await list({ Authorization: 'Bearer good' });
+    expect(answered.status).toBe(200);
+    expect(answered.headers.get('www-authenticate')).toBeNull();
+  });
+
+  const post = (body: string) =>
+    a2aHono(newServer()).request('/a2a/rest/writer/message:send', {
+      method: 'POST',
+      headers: V1_HEADERS,
+      body,
+    });
+
+  it('needs a JSON object as its body', async () => {
+    const refused = await post('[1]');
+
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as V1RestErrorBody).error).toMatchObject({
+      status: 'INVALID_ARGUMENT',
+      message: expect.stringContaining('must be a JSON object'),
+    });
+  });
+
+  it('cannot name another tenant than its path', async () => {
+    const message = v1UserMessage('hi');
+
+    const refused = await post(JSON.stringify({ tenant: 'helper', message }));
+    expect(refused.status).toBe(400);
+    expect(JSON.stringify(await refused.json())).toContain('"field":"tenant"');
+
+    expect((await post(JSON.stringify({ tenant: 'writer', message }))).status).toBe(200);
+    expect((await post(JSON.stringify({ tenant: '', message }))).status).toBe(200);
+  });
+});
+
 describe('restPath', () => {
+  it.each(['v1', '/', '/a2a', '/a2a/'])('cannot be %j', (restPath) => {
+    expect(
+      () =>
+        new A2AServer({
+          agents: { helper: mockAgent('helper') },
+          cogitator: echoCogitator(),
+          restPath,
+        })
+    ).toThrow(/A2AServer restPath must/);
+  });
+
+  it.each([
+    ['https://agents.example.com/public', undefined, 'https://agents.example.com/public/rest'],
+    ['https://agents.example.com/public', '/v1', 'https://agents.example.com/v1'],
+  ])('with cardUrl %s and restPath %s is announced as %s', (cardUrl, restPath, url) => {
+    const server = new A2AServer({
+      agents: { helper: mockAgent('helper') },
+      cogitator: echoCogitator(),
+      cardUrl,
+      ...(restPath && { restPath }),
+    });
+    const rest = server
+      .getV1AgentCard()
+      .supportedInterfaces.find((entry) => entry.protocolBinding === 'HTTP+JSON');
+
+    expect(rest?.url).toBe(url);
+  });
+
   it('can move and be turned off', async () => {
     const moved = new A2AServer({
       agents: { helper: mockAgent('helper') },

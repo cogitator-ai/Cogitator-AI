@@ -1,7 +1,9 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import http from 'node:http';
 import { A2AClient } from '../client';
 import { A2AError } from '../errors';
+import { InMemoryPushNotificationStore } from '../push-notifications';
+import { InMemoryTaskStore } from '../task-store';
 import type { AgentCard } from '../types';
 import type { V1AgentCard } from '../v1/types';
 import { echoCogitator, listen, mockAgent, serveExpress, type Served } from './v1-helpers';
@@ -276,35 +278,174 @@ describe('A2AClient protocol versions', () => {
   });
 });
 
-describe('A2AClient push config pages', () => {
-  it('lists every config across pages, over JSON-RPC and REST', async () => {
+describe('A2AClient over 0.3 against a server', () => {
+  it('manages push configs, follows a task and fetches the extended card', async () => {
     const served = await serveExpress({
       agents: { helper: mockAgent('helper') },
       cogitator: echoCogitator(),
+      extendedCardGenerator: () => ({ ...legacyCard('https://x.example'), description: 'more' }),
+    });
+    try {
+      const client = new A2AClient(served.url, { protocolVersion: '0.3' });
+      const task = await client.sendMessage({
+        role: 'user',
+        parts: [{ kind: 'text', text: 'please ask' }],
+      });
+      if (task.kind !== 'task') throw new Error('expected a task');
+      const hook = { url: 'https://hooks.example.com/x' };
+      const first = await client.setPushNotificationConfig(task.id, { id: 'c1', ...hook });
+      await client.setPushNotificationConfig(task.id, { id: 'c2', ...hook });
+
+      expect(first).toEqual({ taskId: task.id, pushNotificationConfig: { id: 'c1', ...hook } });
+      expect(await client.getPushNotificationConfig(task.id)).toEqual(first);
+      expect(
+        (await client.getPushNotificationConfig(task.id, 'c2')).pushNotificationConfig.id
+      ).toBe('c2');
+      await client.deletePushNotificationConfig(task.id, 'c1');
+      expect(
+        (await client.listPushNotificationConfigs(task.id)).map((c) => c.pushNotificationConfig.id)
+      ).toEqual(['c2']);
+
+      const events = [];
+      for await (const event of client.resubscribeTask(task.id)) events.push(event);
+      expect(events).toMatchObject([{ kind: 'task', id: task.id }]);
+      expect((await client.extendedAgentCard()).description).toBe('more');
+    } finally {
+      await served.close();
+    }
+  });
+});
+
+describe('A2AClient lists over 1.0', () => {
+  it('sends its filters and stops asking once it has enough', async () => {
+    const taskStore = new InMemoryTaskStore();
+    for (let i = 0; i < 250; i++) {
+      await taskStore.create({
+        kind: 'task',
+        id: `t${String(i).padStart(3, '0')}`,
+        contextId: i % 2 ? 'odd' : 'even',
+        status: {
+          state: i < 10 ? 'failed' : 'completed',
+          timestamp: new Date(1_700_000_000_000 + i * 1000).toISOString(),
+        },
+      });
+    }
+    const served = await serveExpress({
+      agents: { helper: mockAgent('helper') },
+      cogitator: echoCogitator(),
+      taskStore,
+    });
+    const listed = vi.spyOn(taskStore, 'list');
+    try {
+      const client = new A2AClient(served.url);
+      const ids = async (filter: Parameters<A2AClient['listTasks']>[0]) =>
+        (await client.listTasks(filter)).map((task) => task.id);
+
+      expect(await ids({ contextId: 'odd', state: 'failed' })).toEqual([
+        't009',
+        't007',
+        't005',
+        't003',
+        't001',
+      ]);
+      listed.mockClear();
+      expect(await ids({ offset: 99, limit: 2 })).toEqual(['t150', 't149']);
+      const calls = listed.mock.calls.length;
+      expect(await ids({})).toHaveLength(250);
+      expect(listed.mock.calls.length - calls).toBeGreaterThan(calls);
+
+      const page = await client.listTasksPage({
+        state: 'completed',
+        contextId: 'even',
+        statusTimestampAfter: new Date(1_700_000_000_000 + 246_000).toISOString(),
+        historyLength: 0,
+      });
+      expect(page.tasks.map((task) => task.id)).toEqual(['t248']);
+    } finally {
+      listed.mockRestore();
+      await served.close();
+    }
+  });
+});
+
+describe('A2AClient against answers that are not A2A 1.0', () => {
+  async function against(answer: { type?: string; status?: number; body: string }) {
+    const listening = await listen((req, res) => {
+      if (req.url === '/.well-known/agent-card.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(v1Card(`http://${req.headers.host}`)));
+        return;
+      }
+      res.writeHead(answer.status ?? 200, { 'Content-Type': answer.type ?? 'application/json' });
+      res.end(answer.body);
+    });
+    return { client: new A2AClient(listening.url), close: listening.close };
+  }
+  const message = { role: 'user' as const, parts: [{ kind: 'text' as const, text: 'hi' }] };
+  const update = {
+    statusUpdate: { taskId: 't', contextId: 'c', status: { state: 'TASK_STATE_WORKING' } },
+  };
+
+  it.each([
+    [{ taskId: 't' }, 'none of task, message'],
+    [update, 'neither a task nor a message'],
+    [{ task: { id: 5 } }, 'Invalid A2A 1.0 stream response'],
+  ])('refuses %j as the answer to a message', async (body, reason) => {
+    const { client, close } = await against({ body: JSON.stringify(body) });
+    try {
+      await expect(client.sendMessage(message)).rejects.toThrow(reason);
+    } finally {
+      await close();
+    }
+  });
+
+  it('throws the error a REST stream breaks off with', async () => {
+    const error = { error: { code: 500, status: 'INTERNAL', message: 'gone', details: [] } };
+    const frames = [update, error].map((frame) => `data: ${JSON.stringify(frame)}\n\n`);
+    const { client, close } = await against({ type: 'text/event-stream', body: frames.join('') });
+    try {
+      const events = client.sendMessageStream(message);
+      expect((await events.next()).value).toMatchObject({ kind: 'status-update' });
+      await expect(events.next()).rejects.toMatchObject({ code: -32603, message: 'gone' });
+    } finally {
+      await close();
+    }
+  });
+});
+
+describe('A2AClient push config pages', () => {
+  it('lists every config across pages, over JSON-RPC and REST', async () => {
+    const pushNotificationStore = new InMemoryPushNotificationStore();
+    const taskStore = new InMemoryTaskStore();
+    await taskStore.create({
+      kind: 'task',
+      id: 't1',
+      contextId: 'c',
+      status: { state: 'completed' },
+    });
+    const ids = Array.from({ length: 105 }, (_, i) => `c${String(i).padStart(3, '0')}`);
+    for (const id of ids) {
+      await pushNotificationStore.create('t1', { id, url: 'https://hooks.example.com/x' });
+    }
+    const served = await serveExpress({
+      agents: { helper: mockAgent('helper') },
+      cogitator: echoCogitator(),
+      pushNotificationStore,
+      taskStore,
     });
     try {
       for (const transport of ['JSONRPC', 'HTTP+JSON'] as const) {
         const client = new A2AClient(served.url, { transport });
-        const task = await client.sendMessage({
-          role: 'user',
-          parts: [{ kind: 'text', text: 'p' }],
-        });
-        if (task.kind !== 'task') throw new Error('expected a task');
-        for (let i = 0; i < 105; i++) {
-          await client.setPushNotificationConfig(task.id, {
-            id: `c${String(i).padStart(3, '0')}`,
-            url: 'https://hooks.example.com/x',
-          });
-        }
-        expect(await client.listPushNotificationConfigs(task.id)).toHaveLength(105);
-        const rest = await fetch(
-          `${served.url}/a2a/rest/helper/tasks/${task.id}/pushNotificationConfigs?pageSize=100`,
-          { headers: { 'A2A-Version': '1.0' } }
-        );
-        const page = (await rest.json()) as { configs: unknown[]; nextPageToken?: string };
-        expect(page.configs).toHaveLength(100);
-        expect(page.nextPageToken).toBeTruthy();
+        const configs = await client.listPushNotificationConfigs('t1');
+        expect(configs.map((entry) => entry.pushNotificationConfig.id)).toEqual(ids);
       }
+      const rest = await fetch(
+        `${served.url}/a2a/rest/helper/tasks/t1/pushNotificationConfigs?pageSize=100`,
+        { headers: { 'A2A-Version': '1.0' } }
+      );
+      const page = (await rest.json()) as { configs: unknown[]; nextPageToken?: string };
+      expect(page.configs).toHaveLength(100);
+      expect(page.nextPageToken).toBeTruthy();
     } finally {
       await served.close();
     }

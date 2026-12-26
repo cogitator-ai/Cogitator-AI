@@ -1,51 +1,16 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { Agent, AgentConfig } from '@cogitator-ai/types';
 import { A2AServer } from '../server';
 import { InMemoryPushNotificationStore } from '../push-notifications';
-import type { A2AMessage, A2ATask, AgentRunResult, CogitatorLike } from '../types';
-import { expectResponse } from './helpers';
+import type { A2AMessage, A2ATask, CogitatorLike } from '../types';
+import { expectResponse, userMessage } from './helpers';
+import { mockAgent, runResult } from './v1-helpers';
 
 const TOKENS: Record<string, string> = { 'token-ada': 'ada', 'token-bob': 'bob' };
 
-function message(text: string, extra: Partial<A2AMessage> = {}): A2AMessage {
-  return {
-    kind: 'message',
-    messageId: crypto.randomUUID(),
-    role: 'user',
-    parts: [{ kind: 'text', text }],
-    ...extra,
-  };
-}
-
-function runResult(): AgentRunResult {
-  return {
-    output: 'done',
-    runId: 'run_1',
-    agentId: 'agent_helper',
-    threadId: 'thread_1',
-    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cost: 0, duration: 1 },
-    toolCalls: [],
-  };
-}
-
-function agent(): Agent {
-  const config: AgentConfig = { name: 'helper', model: 'test-model', instructions: 'help' };
-  return {
-    id: 'agent_helper',
-    name: 'helper',
-    config,
-    model: config.model,
-    instructions: config.instructions,
-    tools: [],
-    clone: vi.fn() as Agent['clone'],
-    serialize: vi.fn() as Agent['serialize'],
-  };
-}
-
 function setup(validate: (token: string) => Promise<boolean | { userId: string }>) {
-  const run = vi.fn<CogitatorLike['run']>().mockResolvedValue(runResult());
+  const run = vi.fn<CogitatorLike['run']>().mockResolvedValue(runResult('done'));
   const server = new A2AServer({
-    agents: { helper: agent() },
+    agents: { helper: mockAgent('helper') },
     cogitator: { run },
     auth: { type: 'bearer', validate },
     pushNotificationStore: new InMemoryPushNotificationStore(),
@@ -66,7 +31,7 @@ async function sendAs(
   token: string,
   extra: Partial<A2AMessage> = {}
 ): Promise<A2ATask> {
-  const response = await call(token, 'message/send', { message: message('hello', extra) });
+  const response = await call(token, 'message/send', { message: userMessage('hello', extra) });
   if (response.error) throw new Error(response.error.message);
   return response.result as A2ATask;
 }
@@ -104,10 +69,10 @@ describe('A2A callers', () => {
     const task = await sendAs(call, 'token-ada');
 
     const continued = await call('token-bob', 'message/send', {
-      message: message('mine now', { taskId: task.id }),
+      message: userMessage('mine now', { taskId: task.id }),
     });
     const joined = await call('token-bob', 'message/send', {
-      message: message('hi', { contextId: task.contextId }),
+      message: userMessage('hi', { contextId: task.contextId }),
     });
 
     expect(continued.error?.code).toBe(-32001);
@@ -142,7 +107,7 @@ describe('A2A callers', () => {
       {
         jsonrpc: '2.0',
         method: 'message/stream',
-        params: { message: message('again', { taskId: task.id }) },
+        params: { message: userMessage('again', { taskId: task.id }) },
         id: 9,
       },
       'token-bob'

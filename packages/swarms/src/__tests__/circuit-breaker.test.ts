@@ -1,164 +1,102 @@
-/**
- * Tests for CircuitBreaker
- */
-
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { CircuitBreaker } from '../resources/circuit-breaker';
 
 describe('CircuitBreaker', () => {
   let breaker: CircuitBreaker;
+  let states: string[];
 
   beforeEach(() => {
-    breaker = new CircuitBreaker({
-      threshold: 3,
-      resetTimeout: 1000,
-      successThreshold: 2,
+    vi.useFakeTimers();
+    breaker = new CircuitBreaker({ threshold: 3, resetTimeout: 1000, successThreshold: 2 });
+    states = [];
+    breaker.onStateChange((state) => {
+      states.push(state);
     });
   });
 
-  describe('initial state', () => {
-    it('should start closed', () => {
-      expect(breaker.getState()).toBe('closed');
-    });
-
-    it('should allow execution when closed', () => {
-      expect(breaker.canExecute()).toBe(true);
-    });
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  describe('failure tracking', () => {
-    it('should open after threshold failures', () => {
-      breaker.recordFailure();
-      expect(breaker.getState()).toBe('closed');
+  const fail = (times: number) => {
+    for (let i = 0; i < times; i++) breaker.recordFailure();
+  };
 
-      breaker.recordFailure();
-      expect(breaker.getState()).toBe('closed');
+  it('should open after threshold failures in a row', () => {
+    fail(2);
+    breaker.recordSuccess();
+    fail(2);
+    expect(breaker.getState()).toBe('closed');
+    expect(breaker.canExecute()).toBe(true);
 
-      breaker.recordFailure();
-      expect(breaker.getState()).toBe('open');
-    });
-
-    it('should not allow execution when open', () => {
-      breaker.recordFailure();
-      breaker.recordFailure();
-      breaker.recordFailure();
-
-      expect(breaker.canExecute()).toBe(false);
-    });
-
-    it('should reset failure count on success', () => {
-      breaker.recordFailure();
-      breaker.recordFailure();
-      breaker.recordSuccess();
-
-      expect(breaker.getState()).toBe('closed');
-
-      breaker.recordFailure();
-      expect(breaker.getState()).toBe('closed');
-    });
+    fail(1);
+    expect(breaker.getState()).toBe('open');
+    expect(breaker.canExecute()).toBe(false);
   });
 
-  describe('half-open state', () => {
-    it('should transition to half-open after timeout', async () => {
-      vi.useFakeTimers();
+  it('should try again after resetTimeout and close after enough successes', () => {
+    fail(3);
+    vi.advanceTimersByTime(999);
+    expect(breaker.canExecute()).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(breaker.canExecute()).toBe(true);
 
-      breaker.recordFailure();
-      breaker.recordFailure();
-      breaker.recordFailure();
+    breaker.recordSuccess();
+    expect(breaker.getState()).toBe('half-open');
+    breaker.recordSuccess();
 
-      expect(breaker.getState()).toBe('open');
-
-      vi.advanceTimersByTime(1100);
-
-      expect(breaker.canExecute()).toBe(true);
-      expect(breaker.getState()).toBe('half-open');
-
-      vi.useRealTimers();
-    });
-
-    it('should close after success threshold in half-open', async () => {
-      vi.useFakeTimers();
-
-      breaker.recordFailure();
-      breaker.recordFailure();
-      breaker.recordFailure();
-
-      vi.advanceTimersByTime(1100);
-      breaker.canExecute();
-      expect(breaker.getState()).toBe('half-open');
-
-      breaker.recordSuccess();
-      expect(breaker.getState()).toBe('half-open');
-
-      breaker.recordSuccess();
-      expect(breaker.getState()).toBe('closed');
-
-      vi.useRealTimers();
-    });
-
-    it('should reopen on failure in half-open', async () => {
-      vi.useFakeTimers();
-
-      breaker.recordFailure();
-      breaker.recordFailure();
-      breaker.recordFailure();
-
-      vi.advanceTimersByTime(1100);
-      breaker.canExecute();
-      expect(breaker.getState()).toBe('half-open');
-
-      breaker.recordFailure();
-      expect(breaker.getState()).toBe('open');
-
-      vi.useRealTimers();
-    });
+    expect(states).toEqual(['open', 'half-open', 'closed']);
+    fail(2);
+    expect(breaker.getState()).toBe('closed');
   });
 
-  describe('reset', () => {
-    it('should reset to closed state', () => {
-      breaker.recordFailure();
-      breaker.recordFailure();
-      breaker.recordFailure();
+  it('should open again on a failure while trying, for another resetTimeout', () => {
+    fail(3);
+    vi.advanceTimersByTime(1000);
+    breaker.recordSuccess();
+    fail(1);
 
-      expect(breaker.getState()).toBe('open');
-
-      breaker.reset();
-
-      expect(breaker.getState()).toBe('closed');
-      expect(breaker.canExecute()).toBe(true);
-    });
+    expect(breaker.getState()).toBe('open');
+    vi.advanceTimersByTime(999);
+    expect(breaker.canExecute()).toBe(false);
+    vi.advanceTimersByTime(1);
+    breaker.recordSuccess();
+    expect(breaker.getState()).toBe('half-open');
   });
 
-  describe('state change listeners', () => {
-    it('should notify on state change', () => {
-      const states: string[] = [];
+  it('should close after a single success by default', () => {
+    breaker = new CircuitBreaker({ threshold: 1, resetTimeout: 0 });
+    fail(1);
+    breaker.recordSuccess();
 
-      breaker.onStateChange((state) => {
-        states.push(state);
-      });
+    expect(breaker.getState()).toBe('closed');
+  });
 
-      breaker.recordFailure();
-      breaker.recordFailure();
-      breaker.recordFailure();
+  it('should close on reset', () => {
+    fail(3);
+    breaker.reset();
 
-      expect(states).toContain('open');
+    expect(breaker.canExecute()).toBe(true);
+    fail(2);
+    expect(breaker.getState()).toBe('closed');
+  });
+
+  it('should notify the other listeners when one throws or unsubscribes', () => {
+    const late: string[] = [];
+    breaker = new CircuitBreaker({ threshold: 1, resetTimeout: 1000 });
+    const unsubscribe = breaker.onStateChange(() => {
+      late.push('first');
+      throw new Error('listener bug');
+    });
+    breaker.onStateChange((state) => {
+      late.push(state);
     });
 
-    it('should allow unsubscription', () => {
-      const states: string[] = [];
+    fail(1);
+    unsubscribe();
+    unsubscribe();
+    breaker.reset();
 
-      const unsub = breaker.onStateChange((state) => {
-        states.push(state);
-      });
-
-      breaker.recordFailure();
-      breaker.recordFailure();
-
-      unsub();
-
-      breaker.recordFailure();
-
-      expect(states).toHaveLength(0);
-    });
+    expect(late).toEqual(['first', 'open', 'closed']);
   });
 });

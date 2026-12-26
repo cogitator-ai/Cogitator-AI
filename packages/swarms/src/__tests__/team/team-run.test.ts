@@ -9,9 +9,12 @@ import type {
   SwarmEvent,
   TeamEventMap,
   TeamEventType,
+  TeamTask,
 } from '@cogitator-ai/types';
 import { Swarm, swarm } from '../../swarm';
-import { renderResults } from '../../strategies/team';
+import { InMemoryBlackboard } from '../../communication';
+import { renderBoard, renderResults } from '../../strategies/team';
+import { TeamTaskBoard } from '../../team/board';
 import { TEAM_MESSAGE_NOTICE } from '../../team/mailbox';
 
 type Step =
@@ -230,6 +233,32 @@ describe('team strategy', () => {
     expect(synthesis).toContain('the article');
   });
 
+  it('keeps unassigned tasks from members while the lead may still assign them', async () => {
+    const { swarm, ofType } = team({
+      lead: (input) =>
+        input.includes('The team finished')
+          ? [{ text: 'final' }]
+          : [
+              call('create_task', { title: 'For bob' }),
+              call('list_tasks', {}),
+              call('assign_task', { taskId: 'task-1', member: 'bob' }),
+              { text: 'planned' },
+            ],
+      alice: () => [call('update_task', { taskId: 'task-1', status: 'completed' })],
+      bob: () => [call('update_task', { taskId: 'task-1', status: 'completed' })],
+    });
+
+    const result = await swarm.run({ input: 'Go' });
+
+    expect(ofType('team:task-claimed').map((data) => data.member)).toEqual(['bob']);
+    expect(result.teamResult?.members).toMatchObject([
+      { name: 'lead', turns: 2 },
+      { name: 'alice', turns: 0 },
+      { name: 'bob', turns: 1, status: 'idle' },
+    ]);
+    expect(result.teamResult?.members[2]).not.toHaveProperty('currentTask');
+  });
+
   it('answers directly when the lead creates no tasks', async () => {
     const { swarm, recorded, ofType } = team({ lead: () => [{ text: 'just the answer' }] });
 
@@ -367,6 +396,13 @@ describe('team strategy', () => {
       note: 'alice used all its 2 turns',
     });
     expect(result.teamResult?.tasks[0].owner).toBeUndefined();
+    expect(ofType('team:complete')).toMatchObject([
+      {
+        stopReason: 'turn-limit',
+        tasks: { total: 1, completed: 0, inProgress: 0, pending: 1 },
+        memberTurns: 2,
+      },
+    ]);
     expect(ofType('team:member-started').map((data) => `${data.member}:${data.reason}`)).toEqual([
       'lead:start',
       'alice:task',
@@ -398,6 +434,87 @@ describe('team strategy', () => {
       'bob:task',
       'lead:synthesis',
     ]);
+  });
+
+  it('tells the lead why each task left cannot go on', async () => {
+    const { swarm, recorded } = team(
+      {
+        lead: () => [],
+        alice: () => [{ fail: 'model offline' }],
+        bob: () => [
+          call('update_task', { taskId: 'last', status: 'pending', note: 'needs the logs' }),
+        ],
+      },
+      {
+        team: {
+          selfClaim: false,
+          maxTurnsPerMember: 1,
+          tasks: [
+            { id: 'first', title: 'First' },
+            { id: 'second', title: 'Second', dependsOn: ['first'] },
+            { id: 'broken', title: 'Broken', assignee: 'alice' },
+            { id: 'also', title: 'Also', assignee: 'alice' },
+            { id: 'last', title: 'Last', assignee: 'bob' },
+          ],
+        },
+        errorHandling: { onAgentFailure: 'skip' },
+      }
+    );
+
+    const result = await swarm.run({ input: 'Go' });
+
+    const stalled = inputsOf(recorded, 'lead').find((input) => input.includes('cannot go on'))!;
+    expect(stalled).toContain(
+      'first is unassigned, and members only work on the tasks you assign. second waits for first.'
+    );
+    expect(result.teamResult?.tasks.find((task) => task.id === 'last')?.note).toBe(
+      'needs the logs'
+    );
+    expect(inputsOf(recorded, 'alice')).toHaveLength(1);
+    expect(inputsOf(recorded, 'bob')).toHaveLength(1);
+  });
+
+  it('reminds a member of the task it left open, with its note', async () => {
+    const { swarm, recorded } = team(
+      {
+        alice: (_input, turn) =>
+          turn === 0
+            ? [call('update_task', { taskId: 'task-1', status: 'in_progress', note: 'half done' })]
+            : [call('update_task', { taskId: 'task-1', status: 'completed' })],
+      },
+      { team: { tasks: [{ title: 'Long', description: 'Take care', assignee: 'alice' }] } }
+    );
+
+    await swarm.run({ input: 'Go' });
+
+    const [first, second] = inputsOf(recorded, 'alice');
+    expect(first).toContain('Your task is task-1: Long\nTake care\n');
+    expect(second).toContain(
+      'Your task is task-1: Long\nYou worked on it in an earlier turn and have not completed it yet.\nTake care\nNote: half done'
+    );
+  });
+
+  it('gives the lead no turns past maxLeadTurns but the one for the final answer', async () => {
+    const { swarm, ofType } = team(
+      {
+        lead: (input) => [{ text: input.includes('The team finished') ? 'final' : 'ok' }],
+        alice: (_input, turn) => [
+          call('send_message', { to: 'lead', message: `question ${turn}` }),
+          ...(turn === 2 ? [call('update_task', { taskId: 'task-1', status: 'completed' })] : []),
+        ],
+      },
+      { team: { maxLeadTurns: 2, tasks: [{ title: 'Chatty', assignee: 'alice' }] } },
+      ['alice']
+    );
+
+    const result = await swarm.run({ input: 'Go' });
+
+    expect(result.output).toBe('final');
+    expect(
+      ofType('team:member-started')
+        .filter((data) => data.role === 'lead')
+        .map((data) => data.reason)
+    ).toEqual(['start', 'message', 'synthesis']);
   });
 
   it('ends a run whose lead makes no progress after one stalled turn', async () => {
@@ -522,38 +639,70 @@ describe('team strategy', () => {
   });
 });
 
+describe('the task list as agents read it', () => {
+  const task = (id: string, over: Partial<TeamTask> = {}): TeamTask => ({
+    id,
+    title: `Do ${id}`,
+    status: 'pending',
+    dependsOn: [],
+    createdBy: 'lead',
+    createdAt: 0,
+    updatedAt: 0,
+    ...over,
+  });
+
+  it('marks the state, owner, blockers and a preview of the result of every task', () => {
+    const blackboard = new InMemoryBlackboard({ enabled: true, sections: {} });
+    const board = TeamTaskBoard.initialize(blackboard, undefined, {
+      lead: 'lead',
+      members: ['ann', 'bob'],
+      tasks: [
+        { id: 'a', title: 'Do a' },
+        { id: 'b', title: 'Do b', dependsOn: ['a'] },
+        { id: 'c', title: 'Do c' },
+        { id: 'd', title: 'Do d', assignee: 'bob' },
+      ],
+    });
+    board.claimTask('ann', 'c');
+    board.updateTask('c', { status: 'completed', result: `two\n lines ${'x'.repeat(300)}` }, 'ann');
+    board.claimTask('ann', 'a');
+
+    expect(renderBoard(board.listTasks(), board)).toBe(
+      [
+        'Task list (1 of 4 completed):',
+        '[>] a: Do a (ann)',
+        '[ ] b: Do b (unassigned), waits for a',
+        `[x] c: Do c (ann) - two lines ${'x'.repeat(290)}...`,
+        '[ ] d: Do d (bob)',
+      ].join('\n')
+    );
+    expect(renderBoard([])).toBe('Task list: empty.');
+  });
+
+  it('gives the full result of every task, or why there is none', () => {
+    expect(
+      renderResults([
+        task('a', { status: 'completed', owner: 'ann', result: 'line 1\nline 2', note: 'n' }),
+        task('b', { status: 'in_progress', owner: 'bob', note: 'halfway' }),
+        task('c'),
+      ])
+    ).toBe(
+      '## a: Do a (completed, by ann)\nline 1\nline 2\n\n' +
+        '## b: Do b (in progress, by bob)\nhalfway\n\n' +
+        '## c: Do c (not done)\nno result'
+    );
+    expect(renderResults([])).toBe('The team had no tasks.');
+  });
+});
+
 describe('team swarm configuration', () => {
-  const cogitator = {} as Cogitator;
-
-  it('requires a lead and members', () => {
-    expect(
-      () => new Swarm(cogitator, { name: 't', strategy: 'team', workers: [agent('a')] })
-    ).toThrow('Team strategy requires a lead');
-    expect(
-      () => new Swarm(cogitator, { name: 't', strategy: 'team', supervisor: agent('l') })
-    ).toThrow('Team strategy requires at least one member');
-  });
-
-  it('cannot run distributed', () => {
-    expect(
-      () =>
-        new Swarm(cogitator, {
-          name: 't',
-          strategy: 'team',
-          supervisor: agent('l'),
-          workers: [agent('a')],
-          distributed: { enabled: true },
-        })
-    ).toThrow('The team strategy cannot run distributed');
-  });
-
   it('builds a team with the lead and members of the builder', () => {
     const built = swarm('builder-team')
       .strategy('team')
       .lead(agent('l'))
       .members([agent('a'), agent('b')])
       .team({ maxTurnsPerMember: 3 })
-      .build(cogitator);
+      .build({} as Cogitator);
 
     expect(built.strategyType).toBe('team');
     expect(built.getAgents().map((entry) => [entry.agent.name, entry.metadata.role])).toEqual([

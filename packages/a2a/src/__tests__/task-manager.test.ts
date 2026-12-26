@@ -1,189 +1,159 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
-import { TaskManager } from '../task-manager';
-import type { CogitatorLike, AgentRunResult } from '../types';
-import { A2AError } from '../errors';
-import type { A2AMessage } from '../types';
-import type { TaskEvent } from '../task-manager';
+import { TaskManager, type TaskEvent } from '../task-manager';
+import type { A2ATask, AgentRunResult } from '../types';
 import { messageText } from '../protocol';
-
-function createUserMessage(text: string): A2AMessage {
-  return {
-    kind: 'message',
-    messageId: crypto.randomUUID(),
-    role: 'user',
-    parts: [{ kind: 'text', text }],
-  };
-}
-
-function createMockRunResult(output: string, structured?: unknown): AgentRunResult {
-  return {
-    output,
-    structured,
-    runId: 'run_1',
-    agentId: 'agent_1',
-    threadId: 'thread_1',
-    usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30, cost: 0.001, duration: 100 },
-    toolCalls: [],
-  };
-}
-
-function createMockCogitator(result: AgentRunResult): CogitatorLike {
-  return { run: vi.fn().mockResolvedValue(result) };
-}
+import { userMessage } from './helpers';
+import { runResult } from './v1-helpers';
 
 describe('TaskManager', () => {
   let manager: TaskManager;
+  let events: TaskEvent[];
 
   beforeEach(() => {
     manager = new TaskManager();
+    events = [];
+    manager.on('event', (event: TaskEvent) => events.push(event));
   });
 
-  describe('createTask', () => {
-    it('should create a submitted task', async () => {
-      const msg = createUserMessage('Hello');
-      const task = await manager.createTask(msg);
-      expect(task.id).toMatch(/^task_/);
-      expect(task.contextId).toMatch(/^ctx_/);
-      expect(task.status.state).toBe('submitted');
-      expect(task.kind).toBe('task');
-      expect(task.history).toHaveLength(1);
-      expect(task.history![0]).toEqual({ ...msg, taskId: task.id, contextId: task.contextId });
-    });
+  const states = () =>
+    events.map((e) => (e.kind === 'status-update' ? [e.status.state, e.final] : e.kind));
 
-    it('should use provided contextId', async () => {
-      const task = await manager.createTask(createUserMessage('Hi'), 'my_ctx');
-      expect(task.contextId).toBe('my_ctx');
-    });
+  async function run(result: () => Promise<AgentRunResult>, text = 'Go'): Promise<A2ATask> {
+    const message = userMessage(text);
+    return manager.executeTask(await manager.createTask(message), { run: result }, {}, message);
+  }
 
-    it('should emit status-update event on create', async () => {
-      const events: TaskEvent[] = [];
-      manager.on('event', (e) => events.push(e));
-      await manager.createTask(createUserMessage('Hi'));
-      expect(events).toHaveLength(1);
-      expect(events[0].kind).toBe('status-update');
+  it('creates a submitted task that holds the message under the ids of the task', async () => {
+    const message = userMessage('Hello');
+    const task = await manager.createTask(message);
+
+    expect(task).toMatchObject({
+      kind: 'task',
+      id: expect.stringMatching(/^task_/),
+      contextId: expect.stringMatching(/^ctx_/),
+      status: { state: 'submitted' },
+      history: [{ ...message, taskId: task.id, contextId: task.contextId }],
     });
+    expect((await manager.createTask(message, 'my_ctx')).contextId).toBe('my_ctx');
+    expect(await manager.getTask(task.id)).toEqual(task);
   });
 
-  describe('executeTask', () => {
-    it('should complete task on successful run', async () => {
-      const msg = createUserMessage('Research AI');
-      const task = await manager.createTask(msg);
-      const result = createMockRunResult('AI is interesting');
-      const cogitator = createMockCogitator(result);
+  it('runs the agent on the message in the thread of the context', async () => {
+    const cogitator = { run: vi.fn(async () => runResult('Done')) };
+    const message = userMessage('Do something');
+    const task = await manager.createTask(message);
 
-      const completed = await manager.executeTask(task, cogitator, {}, msg);
-      expect(completed.status.state).toBe('completed');
-      expect(completed.artifacts!.length).toBeGreaterThan(0);
+    await manager.executeTask(task, cogitator, { name: 'test' }, message, {
+      userId: 'ada',
+      timeout: 500,
     });
 
-    it('should call cogitator.run with correct input', async () => {
-      const msg = createUserMessage('Do something');
-      const task = await manager.createTask(msg);
-      const result = createMockRunResult('Done');
-      const cogitator = createMockCogitator(result);
-
-      await manager.executeTask(task, cogitator, { name: 'test' }, msg);
-      expect(cogitator.run).toHaveBeenCalledWith(
-        { name: 'test' },
-        expect.objectContaining({ input: 'Do something' })
-      );
-    });
-
-    it('should fail task with the message of a CogitatorError', async () => {
-      const msg = createUserMessage('Crash');
-      const task = await manager.createTask(msg);
-      const cogitator: CogitatorLike = {
-        run: vi
-          .fn()
-          .mockRejectedValue(
-            new CogitatorError({ message: 'LLM failure', code: ErrorCode.LLM_UNAVAILABLE })
-          ),
-      };
-
-      const failed = await manager.executeTask(task, cogitator, {}, msg);
-      expect(failed.status.state).toBe('failed');
-      expect(messageText(failed.status.message)).toBe('LLM failure');
-    });
-
-    it('should fail task without the text of an internal error, logging it instead', async () => {
-      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const msg = createUserMessage('Crash');
-      const task = await manager.createTask(msg);
-      const internal = new Error('connect ECONNREFUSED 10.0.0.5:6379');
-      const cogitator: CogitatorLike = { run: vi.fn().mockRejectedValue(internal) };
-
-      const failed = await manager.executeTask(task, cogitator, {}, msg);
-      expect(failed.status.state).toBe('failed');
-      expect(messageText(failed.status.message)).toBe('Internal error');
-      expect(consoleError).toHaveBeenCalledWith('[a2a] %s:', `Task ${task.id} failed`, internal);
-      consoleError.mockRestore();
-    });
-
-    it('should include structured data as artifact', async () => {
-      const msg = createUserMessage('Get data');
-      const task = await manager.createTask(msg);
-      const result = createMockRunResult('Here is data', { total: 42, items: [] });
-      const cogitator = createMockCogitator(result);
-
-      const completed = await manager.executeTask(task, cogitator, {}, msg);
-      const jsonArtifact = completed.artifacts!.find((a) => a.parts.some((p) => p.kind === 'data'));
-      expect(jsonArtifact).toBeDefined();
-    });
+    expect(cogitator.run).toHaveBeenCalledWith(
+      { name: 'test' },
+      {
+        input: 'Do something',
+        threadId: task.contextId,
+        userId: 'ada',
+        timeout: 500,
+        stream: false,
+        onToken: undefined,
+        signal: expect.any(AbortSignal),
+      }
+    );
   });
 
-  describe('cancelTask', () => {
-    it('should cancel a working task', async () => {
-      const msg = createUserMessage('Long task');
-      const task = await manager.createTask(msg);
+  it('completes the task with the reply and the structured output', async () => {
+    const done = await run(async () => runResult('Here is data', { structured: { total: 42 } }));
+    const parts = [
+      { kind: 'text', text: 'Here is data' },
+      { kind: 'data', data: { total: 42 } },
+    ];
 
-      const canceled = await manager.cancelTask(task.id);
-      expect(canceled.status.state).toBe('canceled');
-    });
-
-    it('should throw on canceling a completed task', async () => {
-      const msg = createUserMessage('Quick');
-      const task = await manager.createTask(msg);
-      const cogitator = createMockCogitator(createMockRunResult('Done'));
-      await manager.executeTask(task, cogitator, {}, msg);
-
-      await expect(manager.cancelTask(task.id)).rejects.toThrow(A2AError);
-    });
-
-    it('should throw taskNotFound for unknown task', async () => {
-      await expect(manager.cancelTask('nonexistent')).rejects.toThrow(A2AError);
-    });
+    expect(done.status).toMatchObject({ state: 'completed', message: { role: 'agent', parts } });
+    expect(done.history?.at(-1)).toEqual(done.status.message);
+    expect(done.artifacts?.map((artifact) => artifact.parts)).toEqual(parts.map((part) => [part]));
+    expect(states()).toEqual([
+      ['submitted', false],
+      ['working', false],
+      'artifact-update',
+      'artifact-update',
+      ['completed', true],
+    ]);
   });
 
-  describe('getTask', () => {
-    it('should return task by id', async () => {
-      const msg = createUserMessage('Hi');
-      const task = await manager.createTask(msg);
-      const retrieved = await manager.getTask(task.id);
-      expect(retrieved.id).toBe(task.id);
+  it.each([[[1, 2]], ['text'], [null]])(
+    'leaves out structured output a data part cannot hold: %j',
+    async (structured) => {
+      const done = await run(async () => runResult('Here', { structured }));
+
+      expect(done.status.message?.parts).toEqual([{ kind: 'text', text: 'Here' }]);
+      expect(done.artifacts).toHaveLength(1);
+    }
+  );
+
+  it('fails the task with the message of a CogitatorError', async () => {
+    const failed = await run(async () => {
+      throw new CogitatorError({ message: 'LLM failure', code: ErrorCode.LLM_UNAVAILABLE });
     });
 
-    it('should throw for unknown task', async () => {
-      await expect(manager.getTask('nonexistent')).rejects.toThrow(A2AError);
-    });
+    expect(failed.status.state).toBe('failed');
+    expect(messageText(failed.status.message)).toBe('LLM failure');
   });
 
-  describe('events', () => {
-    it('should emit events during task lifecycle', async () => {
-      const events: TaskEvent[] = [];
-      manager.on('event', (e) => events.push(e));
+  it('fails the task without the text of an internal error, logging it instead', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const internal = new Error('connect ECONNREFUSED 10.0.0.5:6379');
 
-      const msg = createUserMessage('Work');
-      const task = await manager.createTask(msg);
-      const cogitator = createMockCogitator(createMockRunResult('Result'));
-      await manager.executeTask(task, cogitator, {}, msg);
-
-      expect(events.length).toBeGreaterThanOrEqual(2);
-      expect(events[0].kind).toBe('status-update');
-      const statusEvents = events.filter((e) => e.kind === 'status-update');
-      expect(statusEvents[0]).toHaveProperty('status.state', 'submitted');
-      expect(statusEvents[1]).toHaveProperty('status.state', 'working');
-      expect(statusEvents.at(-1)).toMatchObject({ final: true, status: { state: 'completed' } });
+    const failed = await run(async () => {
+      throw internal;
     });
+
+    expect(failed.status.state).toBe('failed');
+    expect(messageText(failed.status.message)).toBe('Internal error');
+    expect(consoleError).toHaveBeenCalledWith('[a2a] %s:', `Task ${failed.id} failed`, internal);
+    consoleError.mockRestore();
+  });
+
+  it('cancels a running task: its run is aborted and its answer is not taken', async () => {
+    let signal: AbortSignal | undefined;
+    const message = userMessage('Long');
+    const task = await manager.createTask(message);
+    const running = manager.executeTask(
+      task,
+      {
+        run: (_agent, options) =>
+          new Promise((_resolve, reject) => {
+            signal = options.signal;
+            signal?.addEventListener('abort', () => reject(new Error('stopped')));
+          }),
+      },
+      {},
+      message
+    );
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    expect(manager.isExecuting(task.id)).toBe(true);
+
+    const canceled = await manager.cancelTask(task.id);
+
+    expect(canceled.status.state).toBe('canceled');
+    expect(signal?.aborted).toBe(true);
+    await Promise.allSettled([running]);
+    expect((await manager.getTask(task.id)).status.state).toBe('canceled');
+    expect(manager.isExecuting(task.id)).toBe(false);
+    expect(states().filter(([, final]) => final === true)).toEqual([['canceled', true]]);
+  });
+
+  it('cancels only a known task that has not ended', async () => {
+    const waiting = await manager.createTask(userMessage('Not started'));
+    expect((await manager.cancelTask(waiting.id)).status.state).toBe('canceled');
+    await expect(manager.cancelTask(waiting.id)).rejects.toMatchObject({ code: -32002 });
+
+    const done = await run(async () => runResult('Done'));
+    await expect(manager.cancelTask(done.id)).rejects.toMatchObject({ code: -32002 });
+    expect((await manager.getTask(done.id)).status.state).toBe('completed');
+
+    await expect(manager.cancelTask('nope')).rejects.toMatchObject({ code: -32001 });
+    await expect(manager.getTask('nope')).rejects.toMatchObject({ code: -32001 });
   });
 });

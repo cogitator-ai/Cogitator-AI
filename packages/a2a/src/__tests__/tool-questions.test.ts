@@ -480,6 +480,109 @@ describe('TaskManager and the paused run a task waits on', () => {
     expect(messageText(failed.status.message)).toContain('The question "Go ahead?" expired');
     expect(cancelPause).toHaveBeenCalledWith('ctx', { reason: 'the question expired' });
   });
+
+  it('a new run closes the waiting tasks of its own user and context, and no others', async () => {
+    const host: CogitatorLike = { run: vi.fn(async () => pausedOn('run_t1')) };
+    const manager = new TaskManager();
+    const start = async (contextId: string, userId?: string) => {
+      const message = ask([{ kind: 'text', text: 'Plan' }]);
+      const task = await manager.createTask(message, contextId, { ownerId: userId });
+      return manager.executeTask(task, host, planner, message, { userId });
+    };
+    const adas = await start('ctx', 'ada');
+    const bobs = await start('ctx', 'bob');
+    const elsewhere = await start('other', 'ada');
+    const asked = await manager.advanceTask(
+      (await manager.createTask(ask([{ kind: 'text', text: 'x' }]), 'ctx', { ownerId: 'ada' })).id,
+      { state: 'input-required', message: 'A question of a person' }
+    );
+
+    const newer = await start('ctx', 'ada');
+
+    const stateOf = async (task: A2ATask) => (await manager.getTask(task.id)).status.state;
+    expect(await stateOf(adas)).toBe('canceled');
+    expect(await stateOf(bobs)).toBe('input-required');
+    expect(await stateOf(elsewhere)).toBe('input-required');
+    expect(await stateOf(asked)).toBe('input-required');
+    expect(newer.status.state).toBe('input-required');
+  });
+
+  const expired = async () => {
+    throw new CogitatorError({
+      message: 'expired',
+      code: ErrorCode.INTERRUPT_EXPIRED,
+      details: { interruptId: 'q1#0' },
+    });
+  };
+
+  it('does not lift the pause of a newer run when an old question expired', async () => {
+    const cancelPause = vi.fn(async () => true);
+    const pausedRun = vi
+      .fn<NonNullable<CogitatorLike['pausedRun']>>()
+      .mockResolvedValueOnce({ runId: 'run_t1' })
+      .mockResolvedValue({ runId: 'run_newer' });
+    const manager = new TaskManager();
+    const host: CogitatorLike = {
+      run: async () => pausedOn('run_t1'),
+      resume: expired,
+      pausedRun,
+      cancelPause,
+    };
+    const task = await pausedTask(manager, host);
+
+    const failed = await answer(manager, host, task, [{ kind: 'text', text: 'yes' }]);
+
+    expect(failed.status.state).toBe('failed');
+    expect(cancelPause).not.toHaveBeenCalled();
+  });
+
+  it('resumes and lifts pauses as the user of the task', async () => {
+    const resume = vi.fn(expired);
+    const cancelPause = vi.fn(async () => true);
+    const host: CogitatorLike = { run: async () => pausedOn('run_t1'), resume, cancelPause };
+    const manager = new TaskManager();
+    const task = await pausedTask(manager, host);
+    const message = ask([{ kind: 'text', text: 'yes' }], task.id);
+
+    await manager.executeTask(
+      await manager.continueTask(task.id, message),
+      host,
+      planner,
+      message,
+      { userId: 'ada', timeout: 700 }
+    );
+
+    expect(resume).toHaveBeenCalledWith(
+      planner,
+      expect.anything(),
+      expect.objectContaining({ userId: 'ada', timeout: 700, stream: false })
+    );
+    expect(cancelPause).toHaveBeenCalledWith('ctx', {
+      userId: 'ada',
+      reason: 'the question expired',
+    });
+  });
+
+  it('is canceled, not asked again, when it is canceled while its answer is read', async () => {
+    const manager = new TaskManager();
+    const host: CogitatorLike = {
+      run: async () => pausedOn('run_t1'),
+      resume: (_agent, _from, { signal }) =>
+        new Promise((_resolve, reject) => {
+          signal!.addEventListener('abort', () =>
+            reject(new CogitatorError({ message: 'no', code: ErrorCode.INTERRUPT_ANSWER_INVALID }))
+          );
+        }),
+    };
+    const task = await pausedTask(manager, host);
+
+    const answering = answer(manager, host, task, [{ kind: 'text', text: 'yes' }]);
+    await vi.waitFor(() => expect(manager.isExecuting(task.id)).toBe(true));
+    await new Promise((resolve) => setImmediate(resolve));
+    manager.abortExecution(task.id);
+
+    expect((await answering).status.state).toBe('canceled');
+  });
 });
 
 describe('plan and budget questions', () => {

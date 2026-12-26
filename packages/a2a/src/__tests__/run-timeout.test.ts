@@ -1,45 +1,15 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { Agent, AgentConfig } from '@cogitator-ai/types';
 import { A2AServer } from '../server';
-import type { AgentRunResult, CogitatorLike } from '../types';
+import type { CogitatorLike } from '../types';
 import { collect, expectResponse, userMessage } from './helpers';
+import { mockAgent, runResult } from './v1-helpers';
 
 type RunOptions = Parameters<CogitatorLike['run']>[1];
 
-function mockAgent(timeout?: number): Agent {
-  const config: AgentConfig = {
-    name: 'helper',
-    model: 'test',
-    instructions: 'test',
-    ...(timeout !== undefined && { timeout }),
-  };
-  return {
-    id: 'agent_helper',
-    name: 'helper',
-    config,
-    model: config.model,
-    instructions: config.instructions,
-    tools: [],
-    clone: vi.fn() as Agent['clone'],
-    serialize: vi.fn() as Agent['serialize'],
-  };
-}
-
-function runResult(): AgentRunResult {
-  return {
-    output: 'ok',
-    runId: 'run',
-    agentId: 'agent',
-    threadId: 'thread',
-    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cost: 0, duration: 1 },
-    toolCalls: [],
-  };
-}
-
 function setup(agentTimeout?: number, maxRunTimeoutMs?: number) {
-  const run = vi.fn(async (_agent: unknown, _options: RunOptions) => runResult());
+  const run = vi.fn(async (_agent: unknown, _options: RunOptions) => runResult('ok'));
   const server = new A2AServer({
-    agents: { helper: mockAgent(agentTimeout) },
+    agents: { helper: mockAgent('helper', { timeout: agentTimeout }) },
     cogitator: { run },
     ...(maxRunTimeoutMs !== undefined && { maxRunTimeoutMs }),
   });
@@ -118,8 +88,8 @@ describe('a client timeout never lifts the operator run timeout', () => {
       expect(
         () =>
           new A2AServer({
-            agents: { helper: mockAgent() },
-            cogitator: { run: async () => runResult() },
+            agents: { helper: mockAgent('helper') },
+            cogitator: { run: async () => runResult('ok') },
             maxRunTimeoutMs,
           })
       ).toThrow(/maxRunTimeoutMs/);

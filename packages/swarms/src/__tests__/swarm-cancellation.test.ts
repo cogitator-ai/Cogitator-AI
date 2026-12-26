@@ -1,161 +1,239 @@
-import { describe, it, expect, vi } from 'vitest';
-import type { Cogitator } from '@cogitator-ai/core';
-import type { Agent, RunOptions, RunResult } from '@cogitator-ai/types';
-import { WorkflowBuilder, WorkflowExecutor } from '@cogitator-ai/workflows';
-import { Swarm } from '../swarm';
-import { swarmNode, parallelSwarmsNode } from '../workflow/swarm-node';
-import { createMockAgent, createMockRunResult } from './strategies/__mocks__/mock-helpers';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { Agent } from '@cogitator-ai/core';
+import type { SwarmConfig } from '@cogitator-ai/types';
+import { Swarm, SwarmTimeoutError } from '../swarm';
+import {
+  createMockAgent,
+  createMockCogitator,
+  sleep,
+  untilAborted,
+} from './strategies/__mocks__/mock-helpers';
 
-function mockCogitator(handler: (agent: Agent, options: RunOptions) => Promise<RunResult>) {
-  const run = vi.fn(handler);
-  const resolveModel = (agent: Agent) => agent.model ?? 'ollama/test';
-  return { cogitator: { run, resolveModel } as unknown as Cogitator, run };
-}
+const roundRobin: SwarmConfig = {
+  name: 'one-agent',
+  strategy: 'round-robin',
+  agents: [createMockAgent('a')],
+};
 
-/** An agent run that lasts until its signal aborts, or `ms`. */
-function hangingRun(ms = 5000) {
-  const signals: AbortSignal[] = [];
-  const handler = (_agent: Agent, options: RunOptions) =>
-    new Promise<RunResult>((resolve, reject) => {
-      if (options.signal) signals.push(options.signal);
-      const timer = setTimeout(() => resolve(createMockRunResult('late answer')), ms);
-      options.signal?.addEventListener('abort', () => {
-        clearTimeout(timer);
-        reject(new Error('aborted'));
+const pipeline: SwarmConfig = {
+  name: 'two-stages',
+  strategy: 'pipeline',
+  stages: [
+    { name: 'draft', agent: createMockAgent('writer') },
+    { name: 'review', agent: createMockAgent('editor') },
+  ],
+};
+
+describe('ending a swarm run early', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  describe('timeout', () => {
+    it('should reject with SwarmTimeoutError, cancel the turn and leave the swarm usable', async () => {
+      const { cogitator, run } = createMockCogitator((agent, options) =>
+        options.input === 'slow' ? untilAborted(agent, options) : 'quick'
+      );
+      const swarm = new Swarm(cogitator, roundRobin);
+      const failed = swarm.run({ input: 'slow', timeout: 20 }).catch((e: unknown) => e);
+
+      await vi.advanceTimersByTimeAsync(19);
+      expect(run.mock.calls[0][1].signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      const error = await failed;
+      expect(error).toBeInstanceOf(SwarmTimeoutError);
+      expect(error).toMatchObject({
+        message: "Swarm 'one-agent' timed out after 20ms",
+        swarmName: 'one-agent',
+        timeoutMs: 20,
       });
+      expect(run.mock.calls[0][1].signal?.aborted).toBe(true);
+      expect(swarm.isAborted()).toBe(false);
+      expect((await swarm.run({ input: 'fast', timeout: 20 })).output).toBe('quick');
+      expect(vi.getTimerCount()).toBe(0);
     });
-  return { signals, handler };
-}
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    it.each([3_000_000_000, 0])('should take a timeout of %s as none', async (timeout) => {
+      const { cogitator } = createMockCogitator(async () => {
+        await sleep(10);
+        return 'ok';
+      });
 
-describe('Swarm.run signal', () => {
-  it('stops the run and its agent turns when the caller aborts', async () => {
-    const { signals, handler } = hangingRun();
-    const { cogitator } = mockCogitator(handler);
-    const swarm = new Swarm(cogitator, {
-      name: 'cancellable',
-      strategy: 'round-robin',
-      agents: [createMockAgent('a')],
+      const pending = new Swarm(cogitator, roundRobin).run({ input: 'go', timeout });
+      await vi.runAllTimersAsync();
+
+      expect((await pending).output).toBe('ok');
     });
-    const controller = new AbortController();
 
-    const running = swarm.run({ input: 'go', signal: controller.signal });
-    await vi.waitFor(() => expect(signals).toHaveLength(1));
-    controller.abort(new Error('caller gave up'));
+    it('should start no more agents once it has rejected', async () => {
+      const { cogitator, run } = createMockCogitator(async () => {
+        await sleep(60);
+        return 'late';
+      });
+      const failed = expect(
+        new Swarm(cogitator, pipeline).run({ input: 'go', timeout: 20 })
+      ).rejects.toBeInstanceOf(SwarmTimeoutError);
 
-    await expect(running).rejects.toThrow('caller gave up');
-    expect(signals[0].aborted).toBe(true);
+      await vi.runAllTimersAsync();
+
+      await failed;
+      expect(run.mock.calls.map(([agent]) => agent.name)).toEqual(['writer']);
+    });
+
+    it('should not retry the turn it cancelled', async () => {
+      const { cogitator, run } = createMockCogitator(untilAborted);
+      const failed = expect(
+        new Swarm(cogitator, {
+          ...roundRobin,
+          errorHandling: {
+            onAgentFailure: 'retry',
+            retry: { maxRetries: 3, backoff: 'constant', initialDelay: 1 },
+          },
+        }).run({ input: 'go', timeout: 20 })
+      ).rejects.toBeInstanceOf(SwarmTimeoutError);
+
+      await vi.runAllTimersAsync();
+
+      await failed;
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
+    it('should not let the agents of the old run into the next one', async () => {
+      const { cogitator, run } = createMockCogitator(async (agent, options) => {
+        if (agent.name !== 'writer') return 'reviewed';
+        if (options.input !== 'slow') return 'fast draft';
+        await sleep(60);
+        return 'slow draft';
+      });
+      const swarm = new Swarm(cogitator, pipeline);
+      const failed = expect(swarm.run({ input: 'slow', timeout: 20 })).rejects.toBeInstanceOf(
+        SwarmTimeoutError
+      );
+      await vi.advanceTimersByTimeAsync(20);
+      await failed;
+
+      const next = swarm.run({ input: 'fast' });
+      await vi.runAllTimersAsync();
+      await next;
+
+      const reviews = run.mock.calls.filter(([agent]) => agent.name === 'editor');
+      expect(reviews).toHaveLength(1);
+      expect(reviews[0][1].input).toContain('fast draft');
+    });
   });
 
-  it('does not start when the signal is already aborted', async () => {
-    const { cogitator, run } = mockCogitator(async () => createMockRunResult('x'));
-    const swarm = new Swarm(cogitator, {
-      name: 'never',
-      strategy: 'round-robin',
-      agents: [createMockAgent('a')],
+  describe('signal of the caller', () => {
+    it('should end the run with the reason of the caller and cancel the turn', async () => {
+      const { cogitator, run } = createMockCogitator(untilAborted);
+      const controller = new AbortController();
+      const failed = expect(
+        new Swarm(cogitator, roundRobin).run({ input: 'go', signal: controller.signal })
+      ).rejects.toThrow('caller gave up');
+      await vi.advanceTimersByTimeAsync(0);
+
+      controller.abort(new Error('caller gave up'));
+
+      await failed;
+      expect(run.mock.calls[0][1].signal?.aborted).toBe(true);
     });
 
-    await expect(
-      swarm.run({ input: 'go', signal: AbortSignal.abort(new Error('too late')) })
-    ).rejects.toThrow('too late');
-    expect(run).not.toHaveBeenCalled();
-  });
-});
+    it('should not start with a signal that is already aborted', async () => {
+      const { cogitator, run } = createMockCogitator();
+      const swarm = new Swarm(cogitator, roundRobin);
 
-describe('swarmNode in a workflow', () => {
-  it('aborts the swarm on a node timeout so the retry can run it again', async () => {
-    let calls = 0;
-    const signals: AbortSignal[] = [];
-    const { cogitator } = mockCogitator((agent, options) => {
-      calls++;
-      if (options.signal) signals.push(options.signal);
-      if (calls === 1) return hangingRun().handler(agent, options);
-      return Promise.resolve(createMockRunResult('second try'));
+      await expect(
+        swarm.run({ input: 'go', signal: AbortSignal.abort(new Error('too late')) })
+      ).rejects.toThrow('too late');
+      await expect(
+        swarm.run({ input: 'go', signal: AbortSignal.abort('no error') })
+      ).rejects.toThrow('Swarm run aborted');
+      expect(run).not.toHaveBeenCalled();
+      await expect(swarm.run({ input: 'go' })).resolves.toBeDefined();
     });
-    const swarm = new Swarm(cogitator, {
-      name: 's',
-      strategy: 'round-robin',
-      agents: [createMockAgent('a')],
-    });
-    const workflow = new WorkflowBuilder('with-swarm')
-      .addNode('team', swarmNode(swarm), { config: { timeout: 50, retries: 1 } })
-      .build();
-
-    const result = await new WorkflowExecutor(cogitator).execute(workflow);
-
-    expect(result.error).toBeUndefined();
-    expect(result.nodeResults.get('team')?.output).toBe('second try');
-    expect(signals[0].aborted).toBe(true);
   });
 
-  it('stops the swarm when the workflow run is cancelled', async () => {
-    const { signals, handler } = hangingRun(300);
-    const { cogitator, run } = mockCogitator(handler);
-    const workflow = new WorkflowBuilder('cancelled')
-      .addNode(
-        'team',
-        swarmNode({
-          name: 'owned',
-          strategy: 'pipeline',
-          stages: [
-            { name: 'one', agent: createMockAgent('one') },
-            { name: 'two', agent: createMockAgent('two') },
-          ],
-        })
-      )
-      .build();
-    const controller = new AbortController();
+  it('should cancel the agents a failed run left working', async () => {
+    const agent = (name: string) =>
+      new Agent({ name, model: 'ollama/test', instructions: name, tools: [] });
+    const { cogitator, run } = createMockCogitator((who, options) => {
+      if (who.name === 'worker') return untilAborted(who, options);
+      const delegate = who.tools.find((t) => t.name === 'delegate_task');
+      void Promise.resolve(
+        delegate?.execute(
+          { worker: 'worker', task: 'long work' },
+          { agentId: 'boss', runId: 'r', signal: new AbortController().signal }
+        )
+      ).catch(() => {});
+      return sleep(10).then(() => Promise.reject(new Error('boss broke')));
+    });
+    const swarm = new Swarm(cogitator, {
+      name: 'left-behind',
+      strategy: 'hierarchical',
+      supervisor: agent('boss'),
+      workers: [agent('worker')],
+    });
+    const failed = expect(swarm.run({ input: 'go' })).rejects.toThrow('boss broke');
 
-    const running = new WorkflowExecutor(cogitator).execute(
-      workflow,
-      {},
-      {
-        signal: controller.signal,
-      }
-    );
-    await vi.waitFor(() => expect(signals).toHaveLength(1));
-    controller.abort(new Error('cancelled'));
-    const result = await running;
-    await sleep(350);
+    await vi.runAllTimersAsync();
 
-    expect(result.error).toBeDefined();
-    expect(signals[0].aborted).toBe(true);
+    await failed;
+    const worker = run.mock.calls.find(([who]) => who.name === 'worker');
+    expect(worker?.[1].signal?.aborted).toBe(true);
+  });
+
+  it('should stop a run on abort and announce it, until a reset', async () => {
+    const { cogitator } = createMockCogitator(untilAborted);
+    const swarm = new Swarm(cogitator, roundRobin);
+    const types: string[] = [];
+    swarm.on('*', (e) => {
+      types.push(e.type);
+    });
+    const failed = expect(swarm.run({ input: 'go' })).rejects.toThrow('run cancelled');
+    await vi.advanceTimersByTimeAsync(0);
+
+    swarm.abort();
+    await failed;
+
+    expect(swarm.isAborted()).toBe(true);
+    await expect(swarm.run({ input: 'go' })).rejects.toThrow('Swarm execution aborted');
+    await swarm.reset();
+    expect(swarm.isAborted()).toBe(false);
+    expect(types.filter((t) => t.startsWith('swarm:'))).toEqual([
+      'swarm:start',
+      'swarm:aborted',
+      'swarm:error',
+      'swarm:start',
+      'swarm:error',
+      'swarm:reset',
+    ]);
+  });
+
+  it('should hold the next agent back while paused', async () => {
+    const { cogitator, run } = createMockCogitator((agent) => {
+      if (agent.name === 'writer') swarm.pause();
+      return 'ok';
+    });
+    const swarm = new Swarm(cogitator, pipeline);
+    const types: string[] = [];
+    swarm.on('*', (e) => {
+      if (e.type === 'swarm:paused' || e.type === 'swarm:resumed') types.push(e.type);
+    });
+
+    const pending = swarm.run({ input: 'go' });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(swarm.isPaused()).toBe(true);
     expect(run).toHaveBeenCalledTimes(1);
-  });
 
-  it('passes the run signal to every swarm of a parallel node', async () => {
-    const { signals, handler } = hangingRun();
-    const { cogitator } = mockCogitator(handler);
-    const workflow = new WorkflowBuilder('parallel')
-      .addNode(
-        'teams',
-        parallelSwarmsNode([
-          {
-            key: 'x',
-            swarm: { name: 'x', strategy: 'round-robin', agents: [createMockAgent('x')] },
-          },
-          {
-            key: 'y',
-            swarm: { name: 'y', strategy: 'round-robin', agents: [createMockAgent('y')] },
-          },
-        ])
-      )
-      .build();
-    const controller = new AbortController();
-
-    const running = new WorkflowExecutor(cogitator).execute(
-      workflow,
-      {},
-      {
-        signal: controller.signal,
-      }
-    );
-    await vi.waitFor(() => expect(signals).toHaveLength(2));
-    controller.abort(new Error('cancelled'));
-    const result = await running;
-
-    expect(result.error).toBeDefined();
-    expect(signals.every((s) => s.aborted)).toBe(true);
+    swarm.resume();
+    await vi.advanceTimersByTimeAsync(100);
+    await pending;
+    expect(swarm.isPaused()).toBe(false);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(types).toEqual(['swarm:paused', 'swarm:resumed']);
   });
 });

@@ -68,22 +68,6 @@ describe('koa adapter bodies', () => {
       await close();
     }
   });
-
-  it('refuses a body over the limit with 413', async () => {
-    const app = new Koa();
-    app.use(a2aKoa(newServer()));
-    const { url, close } = await listen(app.callback());
-    try {
-      const response = await fetch(`${url}/a2a`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: tooLarge,
-      });
-      expect(response.status).toBe(413);
-    } finally {
-      await close();
-    }
-  });
 });
 
 describe('express adapter bodies', () => {
@@ -123,18 +107,37 @@ describe('express adapter bodies', () => {
       await close();
     }
   });
+});
 
-  it('refuses a body over the limit with 413', async () => {
-    const app = express();
-    app.use(a2aExpress(newServer()));
-    const { url, close } = await listen(app);
-    try {
-      const response = await fetch(`${url}/a2a`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: tooLarge,
+describe('a body over the limit', () => {
+  const mounts: Record<string, () => ReturnType<typeof listen>> = {
+    express: () => listen(express().use(a2aExpress(newServer()))),
+    koa: () => listen(new Koa().use(a2aKoa(newServer())).callback()),
+  };
+
+  it.each(Object.keys(mounts))('is refused with 413 on %s, declared or streamed', async (name) => {
+    const { url, close } = await mounts[name]();
+    const chunks = () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          const bytes = new TextEncoder().encode(tooLarge);
+          for (let at = 0; at < bytes.length; at += 65_536) {
+            controller.enqueue(bytes.subarray(at, at + 65_536));
+          }
+          controller.close();
+        },
       });
-      expect(response.status).toBe(413);
+    const post = (path: string, init: RequestInit) =>
+      fetch(`${url}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'A2A-Version': '1.0' },
+        ...init,
+      });
+    const streamed = { body: chunks(), duplex: 'half' } as RequestInit;
+    try {
+      expect((await post('/a2a', { body: tooLarge })).status).toBe(413);
+      expect((await post('/a2a', streamed)).status).toBe(413);
+      expect((await post('/a2a/rest/message:send', { body: tooLarge })).status).toBe(413);
     } finally {
       await close();
     }

@@ -1,420 +1,381 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { A2AServer } from '../server';
-import type { Agent, AgentConfig } from '@cogitator-ai/types';
-import type { CogitatorLike, AgentRunResult } from '../types';
+import type { TaskManager } from '../task-manager';
+import { InMemoryTaskStore } from '../task-store';
+import type { A2ATask, AgentRunResult, CogitatorLike, TaskStore } from '../types';
 import { collect, collectEvents, expectResponse, userMessage } from './helpers';
+import { echoCogitator, mockAgent, runResult } from './v1-helpers';
 
-function createMockAgent(name: string): Agent {
-  const config: AgentConfig = {
-    name,
-    model: 'test-model',
-    instructions: 'test',
-    description: `${name} agent`,
-  };
-  return {
-    id: `agent_${name}`,
-    name,
-    config,
-    model: config.model,
-    instructions: config.instructions,
-    tools: [],
-    clone: vi.fn() as Agent['clone'],
-    serialize: vi.fn() as Agent['serialize'],
-  };
+type Config = ConstructorParameters<typeof A2AServer>[0];
+
+function newServer(config: Partial<Config> = {}): A2AServer {
+  return new A2AServer({
+    agents: { helper: mockAgent('helper') },
+    cogitator: echoCogitator(),
+    ...config,
+  });
 }
 
-function createMockCogitator(output: string = 'test output', structured?: unknown): CogitatorLike {
-  const result: AgentRunResult = {
-    output,
-    structured,
-    runId: 'run_1',
-    agentId: 'agent_1',
-    threadId: 'thread_1',
-    usage: {
-      inputTokens: 10,
-      outputTokens: 20,
-      totalTokens: 30,
-      cost: 0.001,
-      duration: 100,
-    },
-    toolCalls: [],
-  };
-  return { run: vi.fn().mockResolvedValue(result) };
+function rpc(method: string, params: unknown, id: string | number = 1) {
+  return { jsonrpc: '2.0' as const, method, params, id };
 }
 
-describe('A2AServer', () => {
-  let server: A2AServer;
-  let cogitator: CogitatorLike;
+function send(text: string, configuration?: Record<string, unknown>) {
+  return rpc('message/send', {
+    message: userMessage(text),
+    ...(configuration && { configuration }),
+  });
+}
 
-  beforeEach(() => {
-    cogitator = createMockCogitator('Hello from agent');
-    server = new A2AServer({
-      agents: { researcher: createMockAgent('researcher') },
-      cogitator,
+function stream(text: string, extra: Parameters<typeof userMessage>[1] = {}) {
+  return rpc('message/stream', { message: userMessage(text, extra) });
+}
+
+/** A Cogitator whose run waits until it is released or aborted. */
+function waitingCogitator() {
+  const signals: AbortSignal[] = [];
+  let release!: (result: AgentRunResult) => void;
+  const cogitator: CogitatorLike = {
+    run: (_agent, { signal }) =>
+      new Promise((resolve, reject) => {
+        signals.push(signal!);
+        release = resolve;
+        signal!.addEventListener('abort', () => reject(new Error('aborted')));
+      }),
+  };
+  return { cogitator, signals, release: (output: string) => release(runResult(output)) };
+}
+
+describe('A2AServer agents', () => {
+  it('needs at least one', () => {
+    expect(() => newServer({ agents: {} })).toThrow('at least one agent');
+  });
+
+  it('serves the card of the first agent by default and refuses an unknown name', () => {
+    const server = newServer({
+      agents: { helper: mockAgent('helper'), writer: mockAgent('writer') },
+    });
+
+    expect(server.getAgentCard().name).toBe('helper');
+    expect(server.getAgentCard('writer').name).toBe('writer');
+    expect(server.getAgentCards().map((card) => card.name)).toEqual(['helper', 'writer']);
+    expect(() => server.getAgentCard('ghost')).toThrow('Agent not found: ghost');
+    expect(() => server.getAgentCard('toString')).toThrow('Agent not found: toString');
+  });
+});
+
+describe('requests the server refuses', () => {
+  it.each<[string, unknown, { code: number; id: unknown; message?: string }]>([
+    ['a string', 'not an object', { code: -32600, id: null }],
+    ['null', null, { code: -32600, id: null }],
+    ['a malformed request', { jsonrpc: '1.0', method: 5, id: 'r1' }, { code: -32600, id: 'r1' }],
+    ['a batch', [send('a'), send('b')], { code: -32600, id: null, message: 'Batch' }],
+    ['an unknown method', rpc('unknown/method', {}, 'r2'), { code: -32601, id: 'r2' }],
+    [
+      'a message without role',
+      rpc('message/send', { message: { messageId: 'm' } }),
+      { code: -32602, id: 1, message: 'message.role' },
+    ],
+    ['no message', rpc('message/send', {}), { code: -32602, id: 1, message: 'message' }],
+    ['a negative historyLength', send('q', { historyLength: -1 }), { code: -32602, id: 1 }],
+    [
+      'an unknown agent',
+      rpc('message/send', { message: userMessage('q'), agentName: 'ghost' }),
+      { code: -32602, id: 1, message: 'Agent not found: ghost' },
+    ],
+    ['an unknown task', rpc('tasks/get', { id: 'nope' }), { code: -32001, id: 1 }],
+    ['cancel of an unknown task', rpc('tasks/cancel', { id: 'nope' }), { code: -32001, id: 1 }],
+  ])('%s, as a request and as a stream', async (_name, body, { code, id, message = '' }) => {
+    const server = newServer();
+
+    const response = expectResponse(await server.handleJsonRpc(body));
+    const streamed = await collect(server.handleJsonRpcStream(body));
+
+    expect(response).toMatchObject({ jsonrpc: '2.0', id, error: { code } });
+    expect(response.error?.message).toContain(message);
+    expect(streamed).toEqual([response]);
+  });
+
+  it.each(['message/stream', 'tasks/resubscribe'])(
+    'a %s that is not asked for as a stream',
+    async (method) => {
+      const response = expectResponse(await newServer().handleJsonRpc(rpc(method, {})));
+      expect(response.error?.code).toBe(-32004);
+    }
+  );
+
+  it('never answers a notification, whatever becomes of it', async () => {
+    const notification = { jsonrpc: '2.0', method: 'tasks/list', params: {} };
+    const secured = newServer({ auth: { type: 'bearer', validate: async () => false } });
+
+    expect(await newServer().handleJsonRpc(notification)).toBeNull();
+    expect(await newServer().handleJsonRpc({ ...notification, method: 'x' })).toBeNull();
+    expect(await secured.handleJsonRpc(notification)).toBeNull();
+    expect(await collect(newServer().handleJsonRpcStream(notification))).toEqual([]);
+  });
+});
+
+describe('message/stream', () => {
+  it('sends the task, its artifacts, then the final status, under the request id', async () => {
+    const server = newServer({
+      cogitator: { run: async () => runResult('answer', { structured: { ok: true } }) },
+    });
+
+    const responses = await collect(server.handleJsonRpcStream({ ...stream('hi'), id: 'req-1' }));
+    const events = await collectEvents(server.handleJsonRpcStream(stream('hi')));
+
+    expect(responses.every((r) => r.jsonrpc === '2.0' && r.id === 'req-1')).toBe(true);
+    expect(
+      events.map((e) => (e.kind === 'status-update' ? [e.status.state, e.final] : e.kind))
+    ).toEqual([
+      'task',
+      ['working', false],
+      'artifact-update',
+      'artifact-update',
+      ['completed', true],
+    ]);
+  });
+
+  it('ends on input-required without a spurious failure', async () => {
+    const events = await collectEvents(newServer().handleJsonRpcStream(stream('please ask')));
+
+    expect(events.at(-1)).toMatchObject({ final: true, status: { state: 'input-required' } });
+    expect(events.filter((e) => e.kind === 'status-update')).toHaveLength(2);
+  });
+
+  it('answers a method that does not stream with its single response', async () => {
+    const responses = await collect(newServer().handleJsonRpcStream(send('Not streaming')));
+
+    expect(responses).toHaveLength(1);
+    expect(responses[0].result).toMatchObject({ kind: 'task', status: { state: 'completed' } });
+  });
+
+  it('reports a task that cannot be continued and leaks no listeners', async () => {
+    const server = newServer();
+    const manager = Reflect.get(server, 'taskManager') as TaskManager;
+    const baseline = manager.listenerCount('event');
+
+    const responses = await collect(
+      server.handleJsonRpcStream(stream('more', { taskId: 'task_missing' }))
+    );
+
+    expect(responses).toMatchObject([{ error: { code: -32001 } }]);
+    expect(manager.listenerCount('event')).toBe(baseline);
+  });
+
+  it('fails instead of hanging when the task store breaks', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const inner = new InMemoryTaskStore();
+    const taskStore: TaskStore = {
+      create: (task) => inner.create(task),
+      get: (id) => inner.get(id),
+      list: (filter) => inner.list(filter),
+      delete: (id) => inner.delete(id),
+      update: async () => {
+        throw new Error('store unavailable');
+      },
+    };
+
+    const responses = await collect(newServer({ taskStore }).handleJsonRpcStream(stream('hi')));
+
+    expect(responses.at(-1)?.error).toEqual({ code: -32603, message: 'Internal error' });
+    consoleError.mockRestore();
+  });
+
+  it('aborts the run and cancels the task when the client goes away', async () => {
+    const { cogitator, signals } = waitingCogitator();
+    const server = newServer({ cogitator });
+    const controller = new AbortController();
+    const responses = server.handleJsonRpcStream(stream('slow'), undefined, controller.signal);
+    const { id } = (await responses.next()).value!.result as A2ATask;
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+
+    controller.abort();
+    const rest = await collect(responses);
+
+    expect(signals[0].aborted).toBe(true);
+    expect(JSON.stringify(rest)).not.toContain('completed');
+    const task = expectResponse(await server.handleJsonRpc(rpc('tasks/get', { id }))).result;
+    expect(task).toMatchObject({ status: { state: 'canceled' } });
+  });
+
+  it('starts no task for a client that is gone already', async () => {
+    const taskStore = new InMemoryTaskStore();
+    const server = newServer({ taskStore });
+
+    const responses = await collect(
+      server.handleJsonRpcStream(stream('hi'), undefined, AbortSignal.abort())
+    );
+
+    expect(responses).toEqual([]);
+    expect(await taskStore.list()).toEqual([]);
+  });
+
+  it('leaves a running task alone when a second message to it is refused', async () => {
+    const { cogitator, signals, release } = waitingCogitator();
+    const run = vi
+      .fn(cogitator.run)
+      .mockResolvedValueOnce(runResult('Which one?', { requiresInput: true }));
+    const server = newServer({ cogitator: { run } });
+    const { id: taskId } = expectResponse(await server.handleJsonRpc(send('a'))).result as A2ATask;
+
+    const running = server.handleJsonRpcStream(stream('b', { taskId }));
+    await running.next();
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    const refused = await collect(server.handleJsonRpcStream(stream('c', { taskId })));
+
+    expect(refused[0].error?.code).toBe(-32600);
+    expect(signals[0].aborted).toBe(false);
+    release('second');
+    expect((await collect(running)).at(-1)?.result).toMatchObject({
+      status: { state: 'completed' },
+    });
+  });
+});
+
+describe('tasks/resubscribe', () => {
+  it('follows a running task, and a subscriber that leaves does not stop it', async () => {
+    const { cogitator, signals, release } = waitingCogitator();
+    const server = newServer({ cogitator });
+    const { id } = expectResponse(await server.handleJsonRpc(send('slow', { blocking: false })))
+      .result as A2ATask;
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    const leaving = new AbortController();
+    const left = server.handleJsonRpcStream(
+      rpc('tasks/resubscribe', { id }),
+      undefined,
+      leaving.signal
+    );
+    await left.next();
+    const pending = left.next();
+    leaving.abort();
+    expect(await pending).toEqual({ done: true, value: undefined });
+    expect(signals[0].aborted).toBe(false);
+
+    const followed = server.handleJsonRpcStream(rpc('tasks/resubscribe', { id }));
+    expect((await followed.next()).value?.result).toMatchObject({
+      kind: 'task',
+      status: { state: 'working' },
+    });
+    release('done');
+    expect(
+      (await collectEvents(followed)).map((e) => (e.kind === 'status-update' ? e.final : e.kind))
+    ).toEqual(['artifact-update', true]);
+  });
+});
+
+describe('message/send configuration', () => {
+  it('returns immediately for blocking: false and finishes in the background', async () => {
+    const { cogitator, signals, release } = waitingCogitator();
+    const server = newServer({ cogitator });
+
+    const task = expectResponse(await server.handleJsonRpc(send('go', { blocking: false })))
+      .result as A2ATask;
+    expect(task.status.state).toBe('submitted');
+
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    release('later');
+    await vi.waitFor(async () => {
+      const current = await server.handleJsonRpc(rpc('tasks/get', { id: task.id }));
+      expect(current?.result).toMatchObject({ status: { state: 'completed' } });
     });
   });
 
-  describe('constructor', () => {
-    it('should throw if no agents provided', () => {
-      expect(() => new A2AServer({ agents: {}, cogitator })).toThrow('at least one agent');
+  it('applies historyLength and acceptedOutputModes to the answer, not to the task', async () => {
+    const server = newServer({
+      cogitator: { run: async () => runResult('text', { structured: { a: 1 } }) },
     });
 
-    it('should accept multiple agents', () => {
-      const s = new A2AServer({
-        agents: {
-          researcher: createMockAgent('researcher'),
-          writer: createMockAgent('writer'),
-        },
-        cogitator,
-      });
-      expect(s.getAgentCards()).toHaveLength(2);
-    });
+    const task = expectResponse(
+      await server.handleJsonRpc(
+        send('q', { historyLength: 1, acceptedOutputModes: ['application/json'] })
+      )
+    ).result as A2ATask;
+    const none = expectResponse(
+      await server.handleJsonRpc(rpc('tasks/get', { id: task.id, historyLength: 0 }))
+    ).result as A2ATask;
+
+    expect(task.history?.map((message) => message.role)).toEqual(['agent']);
+    expect(task.artifacts?.map((a) => a.parts[0].kind)).toEqual(['data']);
+    expect(none.history).toEqual([]);
+    expect(none.artifacts?.map((a) => a.parts[0].kind)).toEqual(['text', 'data']);
   });
 
-  describe('getAgentCard', () => {
-    it('should return card for named agent', () => {
-      const card = server.getAgentCard('researcher');
-      expect(card.name).toBe('researcher');
-    });
+  it('refuses a private webhook without creating a task', async () => {
+    const taskStore = new InMemoryTaskStore();
 
-    it('should return default card when no name provided', () => {
-      const card = server.getAgentCard();
-      expect(card.name).toBe('researcher');
-    });
+    const response = expectResponse(
+      await newServer({ taskStore }).handleJsonRpc(
+        send('q', { pushNotificationConfig: { url: 'http://127.0.0.2/hook' } })
+      )
+    );
 
-    it('should throw for unknown agent', () => {
-      expect(() => server.getAgentCard('unknown')).toThrow();
+    expect(response.error).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining('private/internal'),
     });
+    expect(await taskStore.list()).toEqual([]);
+  });
+});
+
+describe('authentication', () => {
+  const bearer = newServer({
+    auth: { type: 'bearer', validate: async (token) => token === 'secret' },
   });
 
-  describe('getAgentCards', () => {
-    it('should return all cards', () => {
-      const cards = server.getAgentCards();
-      expect(cards).toHaveLength(1);
-      expect(cards[0].name).toBe('researcher');
-    });
+  it.each([
+    ['Bearer secret', 'secret'],
+    [' bearer   secret ', 'secret'],
+    ['Basic abc', undefined],
+    ['Bearer', undefined],
+    [undefined, undefined],
+  ])('reads the bearer token of the Authorization header %j', (value, token) => {
+    expect(bearer.getAuthToken((name) => (name === 'authorization' ? value : undefined))).toBe(
+      token
+    );
   });
 
-  describe('handleJsonRpc — message/send', () => {
-    it('should handle message/send and return completed task', async () => {
-      const response = expectResponse(
-        await server.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'message/send',
-          params: { message: userMessage('Hello') },
-          id: 1,
-        })
-      );
-      expect(response.error).toBeUndefined();
-      expect(response.result).toBeDefined();
-      const task = response.result as Record<string, unknown>;
-      expect((task.status as Record<string, unknown>).state).toBe('completed');
-      expect(task.id).toMatch(/^task_/);
-    });
+  it('reads an API key from x-api-key or the configured header', () => {
+    const headers: Record<string, string> = {
+      'x-api-key': ' k1 ',
+      'x-agent-key': 'k2',
+      empty: ' ',
+    };
+    const read = (headerName?: string) =>
+      newServer({
+        auth: { type: 'apiKey', ...(headerName && { headerName }), validate: async () => true },
+      }).getAuthToken((name) => headers[name]);
 
-    it('should call cogitator.run with agent and input', async () => {
-      await server.handleJsonRpc({
-        jsonrpc: '2.0',
-        method: 'message/send',
-        params: { message: userMessage('Research quantum computing') },
-        id: 1,
-      });
-      expect(cogitator.run).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ input: 'Research quantum computing' })
-      );
-    });
-
-    it('should handle missing message in params', async () => {
-      const response = expectResponse(
-        await server.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'message/send',
-          params: {},
-          id: 1,
-        })
-      );
-      expect(response.error).toBeDefined();
-      expect(response.error!.code).toBe(-32602);
-    });
-
-    it('should handle agent run failure', async () => {
-      const failingCogitator: CogitatorLike = {
-        run: vi.fn().mockRejectedValue(new Error('LLM crashed')),
-      };
-      const s = new A2AServer({
-        agents: { test: createMockAgent('test') },
-        cogitator: failingCogitator,
-      });
-      const response = expectResponse(
-        await s.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'message/send',
-          params: { message: userMessage('Crash') },
-          id: 1,
-        })
-      );
-      const task = response.result as Record<string, unknown>;
-      expect((task.status as Record<string, unknown>).state).toBe('failed');
-    });
+    expect(read()).toBe('k1');
+    expect(read('x-agent-key')).toBe('k2');
+    expect(read('empty')).toBeUndefined();
+    expect(newServer().getAuthToken((name) => headers[name])).toBeUndefined();
   });
 
-  describe('handleJsonRpc — tasks/get', () => {
-    it('should get a previously created task', async () => {
-      const sendResponse = expectResponse(
-        await server.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'message/send',
-          params: { message: userMessage('Hello') },
-          id: 1,
-        })
-      );
-      const taskId = (sendResponse.result as Record<string, unknown>).id;
-
-      const getResponse = expectResponse(
-        await server.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'tasks/get',
-          params: { id: taskId },
-          id: 2,
-        })
-      );
-      expect(getResponse.error).toBeUndefined();
-      expect((getResponse.result as Record<string, unknown>).id).toBe(taskId);
-    });
-
-    it('should return error for unknown task', async () => {
-      const response = expectResponse(
-        await server.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'tasks/get',
-          params: { id: 'nonexistent' },
-          id: 1,
-        })
-      );
-      expect(response.error).toBeDefined();
-      expect(response.error!.code).toBe(-32001);
-    });
+  it('challenges a client only where the scheme has a challenge', () => {
+    expect(bearer.authChallenge).toBe('Bearer realm="a2a"');
+    expect(
+      newServer({ auth: { type: 'apiKey', validate: async () => true } }).authChallenge
+    ).toBeUndefined();
   });
 
-  describe('handleJsonRpc — tasks/cancel', () => {
-    it('should return error for unknown task', async () => {
-      const response = expectResponse(
-        await server.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'tasks/cancel',
-          params: { id: 'nonexistent' },
-          id: 1,
-        })
-      );
-      expect(response.error).toBeDefined();
-    });
-  });
-
-  describe('handleJsonRpc — errors', () => {
-    it('should return methodNotFound for unknown method', async () => {
-      const response = expectResponse(
-        await server.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'unknown/method',
-          params: {},
-          id: 1,
-        })
-      );
-      expect(response.error).toBeDefined();
-      expect(response.error!.code).toBe(-32601);
+  it('refuses missing and invalid credentials, on requests and on streams', async () => {
+    const run = vi.fn<CogitatorLike['run']>().mockResolvedValue(runResult('x'));
+    const server = newServer({
+      cogitator: { run },
+      auth: { type: 'bearer', validate: async (token) => token === 'secret' },
     });
 
-    it('should return invalidRequest for a body that is not a JSON-RPC object', async () => {
-      const response = expectResponse(await server.handleJsonRpc('not an object'));
-      expect(response.error).toBeDefined();
-      expect(response.error!.code).toBe(-32600);
-    });
-
-    it('should return invalidRequest for a malformed request object', async () => {
-      const response = expectResponse(await server.handleJsonRpc({ jsonrpc: '1.0', method: 5 }));
-      expect(response.error!.code).toBe(-32600);
-    });
-
-    it('should return parseError for null body', async () => {
-      const response = expectResponse(await server.handleJsonRpc(null));
-      expect(response.error).toBeDefined();
-    });
-  });
-
-  describe('handleJsonRpcStream', () => {
-    it('should yield the task, then status updates, each as a JSON-RPC response with the request id', async () => {
-      const responses = await collect(
-        server.handleJsonRpcStream({
-          jsonrpc: '2.0',
-          method: 'message/stream',
-          params: { message: userMessage('Stream me') },
-          id: 1,
-        })
-      );
-
-      expect(responses.length).toBeGreaterThan(1);
-      expect(responses.every((r) => r.jsonrpc === '2.0' && r.id === 1)).toBe(true);
-      const events = responses.map((r) => r.result as { kind: string });
-      expect(events[0].kind).toBe('task');
-      expect(events.filter((e) => e.kind === 'status-update').length).toBeGreaterThanOrEqual(1);
-    });
-
-    it('should complete with a final terminal status update', async () => {
-      const events = await collectEvents(
-        server.handleJsonRpcStream({
-          jsonrpc: '2.0',
-          method: 'message/stream',
-          params: { message: userMessage('Quick task') },
-          id: 1,
-        })
-      );
-
-      const last = events.at(-1);
-      expect(last?.kind).toBe('status-update');
-      if (last?.kind === 'status-update') {
-        expect(last.final).toBe(true);
-        expect(last.status.state).toBe('completed');
-      }
-    });
-
-    it('should answer a method that does not stream with its single response', async () => {
-      const responses = await collect(
-        server.handleJsonRpcStream({
-          jsonrpc: '2.0',
-          method: 'message/send',
-          params: { message: userMessage('Not streaming') },
-          id: 1,
-        })
-      );
-      expect(responses).toHaveLength(1);
-      expect((responses[0].result as { kind: string }).kind).toBe('task');
-    });
-
-    it('should yield an error response for a malformed JSON-RPC request', async () => {
-      const responses = await collect(server.handleJsonRpcStream('not valid json-rpc'));
-      expect(responses).toHaveLength(1);
-      expect(responses[0].error?.code).toBe(-32600);
-    });
-
-    it('should yield invalid params for a message without role', async () => {
-      const responses = await collect(
-        server.handleJsonRpcStream({
-          jsonrpc: '2.0',
-          method: 'message/stream',
-          params: { message: { messageId: 'm', parts: [{ kind: 'text', text: 'no role' }] } },
-          id: 1,
-        })
-      );
-      expect(responses).toHaveLength(1);
-      expect(responses[0].error?.code).toBe(-32602);
-      expect(responses[0].error?.message).toContain('message');
-    });
-
-    it('should yield an error for an unknown agent name', async () => {
-      const responses = await collect(
-        server.handleJsonRpcStream({
-          jsonrpc: '2.0',
-          method: 'message/stream',
-          params: { message: userMessage('Hello'), agentName: 'nonexistent' },
-          id: 1,
-        })
-      );
-      expect(responses).toHaveLength(1);
-      expect(responses[0].error?.message).toContain('Agent not found');
-    });
-
-    it('should yield invalid params for missing message params', async () => {
-      const responses = await collect(
-        server.handleJsonRpcStream({
-          jsonrpc: '2.0',
-          method: 'message/stream',
-          params: {},
-          id: 1,
-        })
-      );
-      expect(responses).toHaveLength(1);
-      expect(responses[0].error?.code).toBe(-32602);
-      expect(responses[0].error?.message).toContain('message');
-    });
-
-    it('should yield an error for batch requests', async () => {
-      const responses = await collect(
-        server.handleJsonRpcStream([
-          {
-            jsonrpc: '2.0',
-            method: 'message/stream',
-            params: { message: userMessage('a') },
-            id: 1,
-          },
-          {
-            jsonrpc: '2.0',
-            method: 'message/stream',
-            params: { message: userMessage('b') },
-            id: 2,
-          },
-        ])
-      );
-      expect(responses).toHaveLength(1);
-      expect(responses[0].error?.code).toBe(-32600);
-      expect(responses[0].error?.message).toContain('Batch');
-    });
-  });
-
-  describe('SSRF protection', () => {
-    it('should reject private webhook URLs by default', async () => {
-      const response = expectResponse(
-        await server.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'tasks/pushNotificationConfig/set',
-          params: {
-            taskId: 'task_1',
-            pushNotificationConfig: { url: 'http://localhost:8080/hook' },
-          },
-          id: 1,
-        })
-      );
-      expect(response.error).toBeDefined();
-      expect(response.error!.code).toBe(-32602);
-      expect(response.error!.message).toContain('private/internal');
-    });
-
-    it('should allow private webhook URLs when allowPrivateUrls is true', async () => {
-      const permissiveServer = new A2AServer({
-        agents: { researcher: createMockAgent('researcher') },
-        cogitator,
-        allowPrivateUrls: true,
-      });
-      const sent = await permissiveServer.handleJsonRpc({
-        jsonrpc: '2.0',
-        method: 'message/send',
-        params: { message: userMessage('hi') },
-        id: 0,
-      });
-      const taskId = (sent!.result as { id: string }).id;
-      const response = expectResponse(
-        await permissiveServer.handleJsonRpc({
-          jsonrpc: '2.0',
-          method: 'tasks/pushNotificationConfig/set',
-          params: { taskId, pushNotificationConfig: { url: 'http://localhost:8080/hook' } },
-          id: 1,
-        })
-      );
-      expect(response!.error).toBeUndefined();
-    });
-  });
-
-  describe('handleJsonRpc — batch rejection', () => {
-    it('should reject batch requests with error', async () => {
-      const response = expectResponse(
-        await server.handleJsonRpc([
-          { jsonrpc: '2.0', method: 'message/send', params: { message: userMessage('a') }, id: 1 },
-          { jsonrpc: '2.0', method: 'message/send', params: { message: userMessage('b') }, id: 2 },
-        ])
-      );
-      expect(response.error).toBeDefined();
-      expect(response.error!.code).toBe(-32600);
-      expect(response.error!.message).toContain('Batch');
-    });
+    for (const [token, message] of [
+      [undefined, 'Unauthorized: Authentication required'],
+      ['', 'Unauthorized: Authentication required'],
+      ['wrong', 'Unauthorized: Invalid credentials'],
+    ]) {
+      const refused = { jsonrpc: '2.0', id: 1, error: { code: -32000, message } };
+      expect(await server.handleJsonRpc(send('hi'), token)).toEqual(refused);
+      expect(await collect(server.handleJsonRpcStream(stream('hi'), token))).toEqual([refused]);
+    }
+    expect(run).not.toHaveBeenCalled();
+    expect((await server.handleJsonRpc(send('hi'), 'secret'))?.error).toBeUndefined();
   });
 });

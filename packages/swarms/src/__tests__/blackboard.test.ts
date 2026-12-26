@@ -1,190 +1,174 @@
-/**
- * Tests for InMemoryBlackboard
- */
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import type { BlackboardConfig } from '@cogitator-ai/types';
+import { InMemoryBlackboard, type ObservableBlackboard } from '../communication/blackboard';
+import { RedisBlackboard } from '../communication/redis-blackboard';
+import { asRedis, FakeRedisServer } from './distributed/__mocks__/fake-redis';
 
-import { describe, it, expect, beforeEach } from 'vitest';
-import { InMemoryBlackboard } from '../communication/blackboard';
+type BoardFactory = (config?: Partial<BlackboardConfig>) => Promise<ObservableBlackboard>;
 
-describe('InMemoryBlackboard', () => {
-  let blackboard: InMemoryBlackboard;
+const inMemory: BoardFactory = async (config) =>
+  new InMemoryBlackboard({ enabled: true, sections: {}, trackHistory: true, ...config });
+const redis: BoardFactory = async (config) => {
+  const board = new RedisBlackboard(
+    { enabled: true, sections: {}, trackHistory: true, ...config },
+    { redis: asRedis(new FakeRedisServer().client()), swarmId: 's' }
+  );
+  await board.initialize();
+  return board;
+};
 
-  beforeEach(() => {
-    blackboard = new InMemoryBlackboard({
-      enabled: true,
-      sections: {},
-      trackHistory: true,
-    });
+describe.each([
+  ['InMemoryBlackboard', inMemory],
+  ['RedisBlackboard', redis],
+])('%s', (_name, createBoard) => {
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  describe('read/write', () => {
-    it('should write and read data', () => {
-      blackboard.write('test', { value: 42 }, 'agent1');
-      const result = blackboard.read<{ value: number }>('test');
-      expect(result.value).toBe(42);
-    });
+  it('starts with the configured sections as version 1 of the system', async () => {
+    const board = await createBoard({ sections: { tasks: [], config: { retries: 3 } } });
 
-    it('should overwrite existing section', () => {
-      blackboard.write('test', { value: 1 }, 'agent1');
-      blackboard.write('test', { value: 2 }, 'agent2');
-      const result = blackboard.read<{ value: number }>('test');
-      expect(result.value).toBe(2);
+    expect(board.getSections()).toEqual(['tasks', 'config']);
+    expect(board.getSection('config')).toMatchObject({
+      name: 'config',
+      data: { retries: 3 },
+      modifiedBy: 'system',
+      version: 1,
     });
-
-    it('should throw when reading non-existent section', () => {
-      expect(() => blackboard.read('nonexistent')).toThrow(
-        "Blackboard section 'nonexistent' not found"
-      );
-    });
-
-    it('should throw when disabled', () => {
-      const disabled = new InMemoryBlackboard({
-        enabled: false,
-        sections: {},
-      });
-      expect(() => disabled.write('test', {}, 'agent')).toThrow('Blackboard is not enabled');
-    });
+    expect(board.getHistory('config')).toEqual([
+      { value: { retries: 3 }, writtenBy: 'system', version: 1, timestamp: expect.any(Number) },
+    ]);
   });
 
-  describe('append', () => {
-    it('should create array section if not exists', () => {
-      blackboard.append('list', 'item1', 'agent1');
-      const result = blackboard.read<string[]>('list');
-      expect(result).toEqual(['item1']);
-    });
+  it('replaces a section on write, counting versions and keeping who wrote what', async () => {
+    const board = await createBoard();
+    const before = Date.now();
 
-    it('should append to existing array', () => {
-      blackboard.write('list', ['a', 'b'], 'agent1');
-      blackboard.append('list', 'c', 'agent2');
-      const result = blackboard.read<string[]>('list');
-      expect(result).toEqual(['a', 'b', 'c']);
-    });
+    board.write('plan', 'v1', 'a');
+    board.write('plan', 'v2', 'b');
 
-    it('should throw when appending to non-array', () => {
-      blackboard.write('obj', { key: 'value' }, 'agent1');
-      expect(() => blackboard.append('obj', 'item', 'agent2')).toThrow(
-        "Section 'obj' is not an array, cannot append"
-      );
-    });
+    expect(board.read('plan')).toBe('v2');
+    expect(board.getSection('plan')).toMatchObject({ data: 'v2', modifiedBy: 'b', version: 2 });
+    expect(board.getSection('plan')!.lastModified).toBeGreaterThanOrEqual(before);
+    expect(board.getHistory('plan')).toMatchObject([
+      { value: 'v1', writtenBy: 'a', version: 1 },
+      { value: 'v2', writtenBy: 'b', version: 2 },
+    ]);
   });
 
-  describe('has/delete', () => {
-    it('should check if section exists', () => {
-      expect(blackboard.has('test')).toBe(false);
-      blackboard.write('test', {}, 'agent1');
-      expect(blackboard.has('test')).toBe(true);
-    });
+  it('returns a copy of the history, and none when it is not tracked', async () => {
+    const board = await createBoard();
+    board.write('plan', 1, 'a');
+    board.getHistory('plan').pop();
+    expect(board.getHistory('plan')).toHaveLength(1);
 
-    it('should delete section', () => {
-      blackboard.write('test', {}, 'agent1');
-      blackboard.delete('test');
-      expect(blackboard.has('test')).toBe(false);
-    });
+    const untracked = await createBoard({ sections: { plan: 0 }, trackHistory: false });
+    untracked.write('plan', 1, 'a');
+    expect(untracked.getHistory('plan')).toEqual([]);
   });
 
-  describe('subscriptions', () => {
-    it('should notify subscribers on write', () => {
-      const received: unknown[] = [];
-      blackboard.subscribe('test', (data) => {
-        received.push(data);
-      });
+  it('knows no section that was never written', async () => {
+    const board = await createBoard();
 
-      blackboard.write('test', { a: 1 }, 'agent1');
-      blackboard.write('test', { b: 2 }, 'agent2');
-
-      expect(received).toHaveLength(2);
-      expect(received[0]).toEqual({ a: 1 });
-      expect(received[1]).toEqual({ b: 2 });
-    });
-
-    it('should allow unsubscription', () => {
-      const received: unknown[] = [];
-      const unsub = blackboard.subscribe('test', (data) => {
-        received.push(data);
-      });
-
-      blackboard.write('test', { a: 1 }, 'agent1');
-      unsub();
-      blackboard.write('test', { b: 2 }, 'agent2');
-
-      expect(received).toHaveLength(1);
-    });
+    expect(board.has('nope')).toBe(false);
+    expect(board.getSection('nope')).toBeUndefined();
+    expect(() => board.read('nope')).toThrow("Blackboard section 'nope' not found");
   });
 
-  describe('sections', () => {
-    it('should return all section names', () => {
-      blackboard.write('a', {}, 'agent');
-      blackboard.write('b', {}, 'agent');
-      blackboard.write('c', {}, 'agent');
+  it('refuses reads and writes when it is disabled', async () => {
+    const board = await createBoard({ enabled: false, sections: { plan: [] } });
 
-      const sections = blackboard.getSections();
-      expect(sections).toContain('a');
-      expect(sections).toContain('b');
-      expect(sections).toContain('c');
-    });
-
-    it('should return section with metadata', () => {
-      blackboard.write('test', { key: 'value' }, 'agent1');
-      const section = blackboard.getSection('test');
-
-      expect(section).toBeDefined();
-      expect(section!.name).toBe('test');
-      expect(section!.data).toEqual({ key: 'value' });
-      expect(section!.modifiedBy).toBe('agent1');
-      expect(section!.version).toBe(1);
-    });
+    expect(() => board.read('plan')).toThrow('Blackboard is not enabled');
+    expect(() => board.write('plan', 1, 'a')).toThrow('Blackboard is not enabled');
+    expect(() => board.append('plan', 1, 'a')).toThrow('Blackboard is not enabled');
   });
 
-  describe('history', () => {
-    it('should track history when enabled', () => {
-      blackboard.write('test', { v: 1 }, 'agent1');
-      blackboard.write('test', { v: 2 }, 'agent2');
-      blackboard.write('test', { v: 3 }, 'agent3');
+  it('appends to an array, creates a missing one and refuses anything else', async () => {
+    const board = await createBoard();
 
-      const history = blackboard.getHistory('test');
-      expect(history).toHaveLength(3);
-      expect(history[0].version).toBe(1);
-      expect(history[1].version).toBe(2);
-      expect(history[2].version).toBe(3);
-    });
+    board.append('list', 'one', 'a');
+    const first = board.read<string[]>('list');
+    board.append('list', 'two', 'b');
+    board.write('text', 'not a list', 'a');
 
-    it('should not track history when disabled', () => {
-      const noHistory = new InMemoryBlackboard({
-        enabled: true,
-        sections: {},
-        trackHistory: false,
-      });
-
-      noHistory.write('test', { v: 1 }, 'agent1');
-      noHistory.write('test', { v: 2 }, 'agent2');
-
-      const history = noHistory.getHistory('test');
-      expect(history).toHaveLength(0);
-    });
+    expect(board.read('list')).toEqual(['one', 'two']);
+    expect(first).toEqual(['one']);
+    expect(() => board.append('text', 'x', 'a')).toThrow(
+      "Section 'text' is not an array, cannot append"
+    );
   });
 
-  describe('clear', () => {
-    it('should remove all sections', () => {
-      blackboard.write('a', {}, 'agent');
-      blackboard.write('b', {}, 'agent');
-      blackboard.clear();
+  it('tells subscribers of a section about its writes until they unsubscribe', async () => {
+    const board = await createBoard();
+    const handler = vi.fn();
+    const stop = board.subscribe('plan', handler);
 
-      expect(blackboard.getSections()).toHaveLength(0);
-    });
+    board.write('plan', 'v1', 'a');
+    board.write('other', 'x', 'a');
+    stop();
+    board.write('plan', 'v2', 'a');
+
+    expect(handler.mock.calls).toEqual([['v1', 'a']]);
   });
 
-  describe('initial sections', () => {
-    it('should initialize with provided sections', () => {
-      const withSections = new InMemoryBlackboard({
-        enabled: true,
-        sections: {
-          tasks: [],
-          config: { maxRetries: 3 },
-        },
-        trackHistory: true,
-      });
+  it('tells write listeners about every write and deletion', async () => {
+    const board = await createBoard();
+    const listener = vi.fn();
+    const handler = vi.fn();
+    const stop = board.onWrite(listener);
+    board.write('plan', 1, 'a');
+    board.subscribe('plan', handler);
 
-      expect(withSections.read<unknown[]>('tasks')).toEqual([]);
-      expect(withSections.read<{ maxRetries: number }>('config').maxRetries).toBe(3);
-    });
+    board.delete('plan');
+    board.delete('plan');
+    stop();
+    board.write('plan', 2, 'a');
+
+    expect(listener.mock.calls.map(([write]) => write)).toEqual([
+      { section: 'plan', data: 1, agentName: 'a', version: 1 },
+      { section: 'plan', data: undefined, agentName: 'system', version: 1, deleted: true },
+    ]);
+    expect(handler.mock.calls).toEqual([[2, 'a']]);
+  });
+
+  it('forgets a deleted section with its history', async () => {
+    const board = await createBoard();
+    board.write('plan', 1, 'a');
+
+    board.delete('plan');
+    expect(board.has('plan')).toBe(false);
+    expect(board.getHistory('plan')).toEqual([]);
+
+    board.write('plan', 2, 'a');
+    expect(board.getSection('plan')?.version).toBe(1);
+  });
+
+  it('forgets every section on clear but keeps subscriptions', async () => {
+    const board = await createBoard();
+    const handler = vi.fn();
+    board.subscribe('plan', handler);
+    board.write('plan', 'v1', 'a');
+
+    board.clear();
+    expect(board.getSections()).toEqual([]);
+    expect(board.getHistory('plan')).toEqual([]);
+
+    board.write('plan', 'v2', 'a');
+    expect(handler).toHaveBeenLastCalledWith('v2', 'a');
+  });
+
+  it('writes even when a subscriber or a listener throws', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const board = await createBoard();
+    const fail = () => {
+      throw new Error('subscriber failure');
+    };
+    board.subscribe('plan', fail);
+    board.onWrite(fail);
+
+    board.write('plan', 1, 'a');
+
+    expect(board.read('plan')).toBe(1);
+    expect(warn).toHaveBeenCalledTimes(2);
   });
 });

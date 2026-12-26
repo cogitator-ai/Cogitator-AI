@@ -1,10 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import { A2AError } from '../errors';
-import { decodePageToken, encodePageToken, paginateTasks } from '../list-tasks';
+import {
+  decodePageToken,
+  encodePageToken,
+  paginatePushConfigs,
+  paginateTasks,
+} from '../list-tasks';
 import { InMemoryTaskStore } from '../task-store';
-import { RedisTaskStore, type RedisClientLike } from '../redis-task-store';
 import { A2AServer } from '../server';
-import { compareTasksNewestFirst } from '../ownership';
 import type { A2ATask, TaskState } from '../types';
 import { expectResponse } from './helpers';
 import { echoCogitator, mockAgent } from './v1-helpers';
@@ -14,17 +17,6 @@ function taskAt(id: string, time: string, state: TaskState = 'completed'): A2ATa
 }
 
 const SAME = '2026-10-28T10:00:00.000Z';
-
-function mapRedis(): RedisClientLike {
-  const data = new Map<string, string>();
-  return {
-    get: async (key) => data.get(key) ?? null,
-    set: async (key, value) => data.set(key, value),
-    del: async (key) => data.delete(key),
-    keys: async (pattern) =>
-      [...data.keys()].filter((key) => key.startsWith(pattern.replace(/\*$/, ''))),
-  };
-}
 
 describe('keyset cursor of ListTasks', () => {
   it('encodes the cursor as base64url of { v, t, id }', () => {
@@ -97,22 +89,28 @@ describe('keyset cursor of ListTasks', () => {
       'task_b',
       'task_a',
     ]);
-    expect([...tasks].sort(compareTasksNewestFirst).map((task) => task.id)).toEqual([
-      'task_c',
-      'task_b',
-      'task_a',
-    ]);
+  });
+});
+
+describe('keyset cursor of push notification configs', () => {
+  const configs = ['c', 'a', 'd', 'b'].map((id) => ({ id }));
+
+  it('pages by id, and goes on after the last id of a page that is gone', () => {
+    const first = paginatePushConfigs(configs, { pageSize: 2 });
+    expect(first.configs).toEqual([{ id: 'a' }, { id: 'b' }]);
+
+    const left = configs.filter(({ id }) => id !== 'b');
+    expect(paginatePushConfigs(left, { pageSize: 2, pageToken: first.nextPageToken })).toEqual({
+      configs: [{ id: 'c' }, { id: 'd' }],
+      nextPageToken: '',
+    });
+    expect(paginatePushConfigs(configs, { pageSize: 4 }).nextPageToken).toBe('');
   });
 
-  it('pages the same with RedisTaskStore', async () => {
-    const store = new RedisTaskStore({ client: mapRedis() });
-    for (const task of [taskAt('task_a', SAME), taskAt('task_b', SAME)]) await store.create(task);
-    const first = paginateTasks(await store.list(), { pageSize: 1 });
-    const second = paginateTasks(await store.list(), {
-      pageSize: 1,
-      pageToken: first.nextPageToken,
-    });
-    expect([...first.tasks, ...second.tasks].map((task) => task.id)).toEqual(['task_b', 'task_a']);
+  it('refuses a page token with anything after it', () => {
+    const pageToken = `${Buffer.from(JSON.stringify({ v: 1, c: 'a' })).toString('base64url')}!`;
+
+    expect(() => paginatePushConfigs(configs, { pageToken })).toThrow(/pageToken/);
   });
 });
 
@@ -183,32 +181,46 @@ describe('ListTasks of the server', () => {
     expect(inContext.tasks[0]).not.toHaveProperty('history');
     expect(inContext.tasks[0]).not.toHaveProperty('artifacts');
   });
+});
 
-  it('keeps the 0.3 tasks/list offset extension', async () => {
-    const target = server();
-    for (const text of ['a', 'b', 'c']) {
-      await target.handleJsonRpc({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'message/send',
-        params: {
-          message: {
-            kind: 'message',
-            messageId: text,
-            role: 'user',
-            parts: [{ kind: 'text', text }],
-          },
-        },
-      });
-    }
-    const response = expectResponse(
-      await target.handleJsonRpc({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tasks/list',
-        params: { offset: 1, limit: 1 },
-      })
+describe('tasks/list of A2A 0.3', () => {
+  async function call(tasks: A2ATask[], params: unknown) {
+    const taskStore = new InMemoryTaskStore();
+    for (const task of tasks) await taskStore.create(task);
+    const target = new A2AServer({
+      agents: { helper: mockAgent('helper') },
+      cogitator: echoCogitator(),
+      taskStore,
+    });
+    return expectResponse(
+      await target.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tasks/list', params })
     );
-    expect((response.result as { tasks: A2ATask[] }).tasks).toHaveLength(1);
+  }
+
+  it('filters the tasks, newest first, then takes limit of them after offset', async () => {
+    const tasks = [
+      taskAt('old', '2026-01-01T00:00:00.000Z'),
+      taskAt('new', '2026-01-04T00:00:00.000Z'),
+      taskAt('mid', '2026-01-03T00:00:00.000Z', 'failed'),
+      { ...taskAt('elsewhere', '2026-01-02T00:00:00.000Z'), contextId: 'other' },
+    ];
+    const list = async (params: unknown) =>
+      ((await call(tasks, params)).result as { tasks: A2ATask[] }).tasks.map((task) => task.id);
+
+    expect(await list({})).toEqual(['new', 'mid', 'elsewhere', 'old']);
+    expect(await list({ offset: 1, limit: 2 })).toEqual(['mid', 'elsewhere']);
+    expect(await list({ contextId: 'ctx' })).toEqual(['new', 'mid', 'old']);
+    expect(await list({ state: 'failed' })).toEqual(['mid']);
+  });
+
+  it('answers at most 1000 tasks', async () => {
+    const tasks = Array.from({ length: 1001 }, (_, i) => taskAt(`task_${i}`, SAME));
+    const { result } = await call(tasks, { limit: 5000 });
+
+    expect((result as { tasks: A2ATask[] }).tasks).toHaveLength(1000);
+  });
+
+  it.each([{ limit: -5 }, { offset: 1.5 }, { state: 'done' }])('refuses %j', async (params) => {
+    expect((await call([], params)).error?.code).toBe(-32602);
   });
 });

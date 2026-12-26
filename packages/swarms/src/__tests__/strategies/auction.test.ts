@@ -1,7 +1,10 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import type { AuctionConfig, SwarmEvent } from '@cogitator-ai/types';
 import { AuctionStrategy } from '../../strategies/auction';
 import { MockCoordinator } from './__mocks__/mock-coordinator';
-import { createMockSwarmAgent } from './__mocks__/mock-helpers';
+import { createMockRunResult, createMockSwarmAgent } from './__mocks__/mock-helpers';
+
+const isBid = (input: string) => input.includes('participating in an auction');
 
 describe('AuctionStrategy', () => {
   let coordinator: MockCoordinator;
@@ -10,560 +13,228 @@ describe('AuctionStrategy', () => {
     coordinator = new MockCoordinator();
   });
 
-  describe('initialization', () => {
-    it('should throw when no agents exist', async () => {
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      await expect(strategy.execute({ input: 'test task' })).rejects.toThrow(
-        'Auction strategy requires at least 1 agent'
-      );
-    });
-
-    it('should use default minBid of 0', async () => {
-      coordinator.addAgent(createMockSwarmAgent('bidder-1'));
-      coordinator.setAgentResponse('bidder-1', 'SCORE: 0.01\nCAPABILITIES: testing');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      const result = await strategy.execute({ input: 'test' });
-      expect(result.auctionWinner).toBe('bidder-1');
-    });
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  describe('bid collection', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('agent-a', { expertise: ['coding'] }));
-      coordinator.addAgent(createMockSwarmAgent('agent-b', { expertise: ['testing'] }));
-    });
+  /** Agents that answer the bid prompt with `bid` and the task with "<name> did it" */
+  function addBidders(bids: Record<string, string>) {
+    for (const [name, bid] of Object.entries(bids)) {
+      coordinator.addAgent(createMockSwarmAgent(name, { expertise: [`${name}-skill`] }));
+      coordinator.setAgentResponse(name, (input) => (isBid(input) ? bid : `${name} did it`));
+    }
+  }
 
-    it('should collect bids from all agents via runAgentsParallel', async () => {
-      coordinator.setAgentResponse('agent-a', 'SCORE: 0.8\nCAPABILITIES: coding');
-      coordinator.setAgentResponse('agent-b', 'SCORE: 0.6\nCAPABILITIES: testing');
+  const auction = (config: Partial<AuctionConfig> = {}, input = 'the task') =>
+    new AuctionStrategy(coordinator, {
+      bidding: 'capability-match',
+      selection: 'highest-bid',
+      ...config,
+    }).execute({ input, context: { tenant: 'acme' } });
 
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
+  const board = () => coordinator.blackboard.read<Record<string, unknown>>('auction');
 
-      await strategy.execute({ input: 'build a feature' });
-
-      const calls = coordinator.getCalls();
-      const bidCalls = calls.filter((c) => c.input.includes('auction'));
-      expect(bidCalls).toHaveLength(2);
-    });
-
-    it('should pass biddingContext to agents', async () => {
-      coordinator.setAgentResponse('agent-a', 'SCORE: 0.8');
-      coordinator.setAgentResponse('agent-b', 'SCORE: 0.6');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      await strategy.execute({ input: 'task' });
-
-      const callA = coordinator.getCallsFor('agent-a')[0];
-      expect(callA?.context?.biddingContext).toMatchObject({
-        isBidPhase: true,
-        expertise: ['coding'],
-      });
-    });
-
-    it('should support custom bidFunction', async () => {
-      const customBidFn = vi.fn().mockReturnValueOnce(0.9).mockReturnValueOnce(0.3);
-
-      coordinator.setAgentResponse('agent-a', 'Winner output');
-      coordinator.setAgentResponse('agent-b', 'Loser output');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        selection: 'highest-bid',
-        bidding: 'custom',
-        bidFunction: customBidFn,
-      });
-
-      const result = await strategy.execute({ input: 'custom bid task' });
-
-      expect(customBidFn).toHaveBeenCalledTimes(2);
-      expect(result.auctionWinner).toBe('agent-a');
-    });
-
-    it('should handle bidFunction errors gracefully', async () => {
-      const failingBidFn = vi
-        .fn()
-        .mockRejectedValueOnce(new Error('Bid failed'))
-        .mockReturnValueOnce(0.5);
-
-      coordinator.setAgentResponse('agent-a', 'output');
-      coordinator.setAgentResponse('agent-b', 'output');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        selection: 'highest-bid',
-        bidding: 'custom',
-        bidFunction: failingBidFn,
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-
-      expect(result.bids?.get('agent-a')).toBe(0);
-      expect(result.bids?.get('agent-b')).toBe(0.5);
-    });
+  it('should throw when no agents exist', async () => {
+    await expect(auction()).rejects.toThrow('Auction strategy requires at least 1 agent');
   });
 
-  describe('bid parsing', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('parser-test'));
+  it('should ask every agent for a bid and give the task to the highest bidder only', async () => {
+    addBidders({ low: 'SCORE: 0.3', high: 'SCORE: 0.9', mid: 'SCORE: 0.5' });
+
+    const result = await auction();
+
+    const bidCalls = coordinator.getCalls().slice(0, 3);
+    expect(bidCalls.map((c) => c.agent)).toEqual(['low', 'high', 'mid']);
+    expect(bidCalls.every((c) => isBid(c.input) && c.input.includes('the task'))).toBe(true);
+    expect(bidCalls[0].context).toEqual({
+      tenant: 'acme',
+      biddingContext: { isBidPhase: true, expertise: ['low-skill'] },
     });
 
-    it('should parse SCORE from response', async () => {
-      coordinator.setAgentResponse('parser-test', 'SCORE: 0.75\nCAPABILITIES: parsing');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      const result = await strategy.execute({ input: 'test' });
-      expect(result.bids?.get('parser-test')).toBe(0.75);
+    const execution = coordinator.getCalls().slice(3);
+    expect(execution).toHaveLength(1);
+    expect(execution[0]).toMatchObject({
+      agent: 'high',
+      input: 'the task',
+      context: {
+        tenant: 'acme',
+        auctionContext: {
+          wonBid: true,
+          bidScore: 0.9,
+          totalParticipants: 3,
+          competingBids: 2,
+        },
+        auctionInstructions: expect.stringContaining('score of 0.90'),
+      },
     });
 
-    it('should clamp score to 0-1 range', async () => {
-      coordinator.addAgent(createMockSwarmAgent('high-bidder'));
-      coordinator.setAgentResponse('parser-test', 'SCORE: 1.5');
-      coordinator.setAgentResponse('high-bidder', 'SCORE: -0.5');
+    expect(result.auctionWinner).toBe('high');
+    expect(result.output).toBe('high did it');
+    expect([...result.agentResults.keys()]).toEqual(['high']);
+    expect(result.bids).toEqual(
+      new Map([
+        ['low', 0.3],
+        ['high', 0.9],
+        ['mid', 0.5],
+      ])
+    );
+  });
 
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
+  it('should give a tie to the agent that comes first', async () => {
+    addBidders({ first: 'SCORE: 0.7', second: 'SCORE: 0.7' });
 
-      const result = await strategy.execute({ input: 'test' });
+    expect((await auction()).auctionWinner).toBe('first');
+  });
 
-      expect(result.bids?.get('parser-test')).toBeLessThanOrEqual(1);
-      expect(result.bids?.get('high-bidder')).toBeGreaterThanOrEqual(0);
+  it.each([
+    ['a plain score', 'SCORE: 0.75\nCAPABILITIES: x', 0.75],
+    ['a lower-case label', 'score: 0.2', 0.2],
+    ['a score above 1', 'SCORE: 1.5', 1],
+    ['a score that is not a number', 'SCORE: very high', 0.5],
+    ['dots in place of a number', 'SCORE: ...', 0.5],
+    ['no score at all', 'I can do this task well', 0.5],
+  ])('should read %s', async (_name, response, expected) => {
+    addBidders({ bidder: response });
+
+    expect((await auction()).bids?.get('bidder')).toBe(expected);
+  });
+
+  it('should keep the capabilities and reasoning of a bid, or the expertise without them', async () => {
+    addBidders({
+      detailed: 'SCORE: 0.8\nCAPABILITIES: coding, , testing \nREASONING: did it before\nand again',
+      terse: 'SCORE: 0.1',
     });
 
-    it('should default to 0.5 for invalid score', async () => {
-      coordinator.setAgentResponse('parser-test', 'SCORE: invalid\nCAPABILITIES: testing');
+    await auction();
 
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
+    expect(board().bids).toEqual([
+      {
+        agentName: 'detailed',
+        score: 0.8,
+        capabilities: ['coding', 'testing'],
+        reasoning: 'did it before\nand again',
+      },
+      { agentName: 'terse', score: 0.1, capabilities: ['terse-skill'], reasoning: undefined },
+    ]);
+  });
 
-      const result = await strategy.execute({ input: 'test' });
-      expect(result.bids?.get('parser-test')).toBe(0.5);
-    });
-
-    it('should default to 0.5 when no SCORE found', async () => {
-      coordinator.setAgentResponse('parser-test', 'I can do this task well');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      const result = await strategy.execute({ input: 'test' });
-      expect(result.bids?.get('parser-test')).toBe(0.5);
-    });
-
-    it('should parse CAPABILITIES from response', async () => {
-      coordinator.setAgentResponse(
-        'parser-test',
-        'SCORE: 0.8\nCAPABILITIES: coding, testing, debugging'
+  describe('custom bidding', () => {
+    it('should score agents with bidFunction and run only the winner', async () => {
+      addBidders({ a: '', b: '' });
+      const bidFunction = vi.fn(async (agent: { agent: { name: string } }) =>
+        agent.agent.name === 'b' ? 0.9 : 0.3
       );
 
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
+      const result = await auction({ bidding: 'custom', bidFunction });
+
+      expect(bidFunction.mock.calls.map((call) => call.slice(1))).toEqual([
+        ['the task'],
+        ['the task'],
+      ]);
+      expect(result.auctionWinner).toBe('b');
+      expect(coordinator.getCalls().map((c) => c.agent)).toEqual(['b']);
+      expect(board().bids).toMatchObject([
+        { agentName: 'a', capabilities: ['a-skill'] },
+        { agentName: 'b', capabilities: ['b-skill'] },
+      ]);
+    });
+
+    it('should count a bidFunction that throws as a zero bid', async () => {
+      addBidders({ a: '', b: '' });
+
+      const result = await auction({
+        bidding: 'custom',
+        bidFunction: (agent) => {
+          if (agent.agent.name === 'a') throw new Error('Bid failed');
+          return 0.5;
+        },
       });
 
-      await strategy.execute({ input: 'test' });
-
-      const call = coordinator.getLastCallFor('parser-test');
-      expect(call?.context?.auctionContext).toBeDefined();
+      expect(result.bids).toEqual(
+        new Map([
+          ['a', 0],
+          ['b', 0.5],
+        ])
+      );
+      expect(result.auctionWinner).toBe('b');
     });
   });
 
-  describe('winner selection', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('low-bidder'));
-      coordinator.addAgent(createMockSwarmAgent('mid-bidder'));
-      coordinator.addAgent(createMockSwarmAgent('high-bidder'));
-    });
+  describe('minBid', () => {
+    it('should drop bids below minBid and keep one equal to it', async () => {
+      addBidders({ below: 'SCORE: 0.49', equal: 'SCORE: 0.5' });
 
-    it('should select highest bidder by default', async () => {
-      coordinator.setAgentResponse('low-bidder', 'SCORE: 0.3');
-      coordinator.setAgentResponse('mid-bidder', 'SCORE: 0.5');
-      coordinator.setAgentResponse('high-bidder', 'SCORE: 0.9');
+      const result = await auction({ minBid: 0.5 });
 
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
+      expect(result.auctionWinner).toBe('equal');
+      expect(result.bids).toEqual(new Map([['equal', 0.5]]));
+      expect(coordinator.getLastCall()?.context?.auctionContext).toMatchObject({
+        totalParticipants: 2,
+        competingBids: 0,
       });
-
-      const result = await strategy.execute({ input: 'task' });
-      expect(result.auctionWinner).toBe('high-bidder');
     });
 
-    it('should select via weighted-random when configured', async () => {
-      coordinator.setAgentResponse('low-bidder', 'SCORE: 0.0');
-      coordinator.setAgentResponse('mid-bidder', 'SCORE: 0.0');
-      coordinator.setAgentResponse('high-bidder', 'SCORE: 1.0');
+    it('should fail without running the task when every bid is below minBid', async () => {
+      addBidders({ a: 'SCORE: 0.1', b: 'SCORE: 0.2' });
 
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'weighted-random',
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-      expect(result.auctionWinner).toBe('high-bidder');
-    });
-
-    it('should handle all-zero weights in weighted-random', async () => {
-      coordinator.setAgentResponse('low-bidder', 'SCORE: 0.0');
-      coordinator.setAgentResponse('mid-bidder', 'SCORE: 0.0');
-      coordinator.setAgentResponse('high-bidder', 'SCORE: 0.0');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'weighted-random',
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-      expect(['low-bidder', 'mid-bidder', 'high-bidder']).toContain(result.auctionWinner);
-    });
-  });
-
-  describe('minBid filtering', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('below-threshold'));
-      coordinator.addAgent(createMockSwarmAgent('above-threshold'));
-    });
-
-    it('should filter out bids below minBid', async () => {
-      coordinator.setAgentResponse('below-threshold', 'SCORE: 0.2');
-      coordinator.setAgentResponse('above-threshold', 'SCORE: 0.6');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-        minBid: 0.5,
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-
-      expect(result.auctionWinner).toBe('above-threshold');
-      expect(result.bids?.has('below-threshold')).toBe(false);
-    });
-
-    it('should throw when all bids are below minBid', async () => {
-      coordinator.setAgentResponse('below-threshold', 'SCORE: 0.1');
-      coordinator.setAgentResponse('above-threshold', 'SCORE: 0.2');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-        minBid: 0.5,
-      });
-
-      await expect(strategy.execute({ input: 'task' })).rejects.toThrow(
+      await expect(auction({ minBid: 0.5 })).rejects.toThrow(
         'No valid bids received (all below minimum threshold)'
       );
-    });
-
-    it('should include bids equal to minBid', async () => {
-      coordinator.setAgentResponse('below-threshold', 'SCORE: 0.49');
-      coordinator.setAgentResponse('above-threshold', 'SCORE: 0.5');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-        minBid: 0.5,
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-      expect(result.auctionWinner).toBe('above-threshold');
+      expect(coordinator.getCalls().every((c) => isBid(c.input))).toBe(true);
     });
   });
 
-  describe('winner execution', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('winner-agent'));
-      coordinator.addAgent(createMockSwarmAgent('loser-agent'));
+  describe('weighted-random selection', () => {
+    it.each([
+      [0, 'a'],
+      [0.19, 'a'],
+      [0.21, 'b'],
+      [0.99, 'b'],
+    ])('should pick by share of the bids at random %d', async (random, winner) => {
+      addBidders({ a: 'SCORE: 0.2', b: 'SCORE: 0.8' });
+      vi.spyOn(Math, 'random').mockReturnValue(random);
+
+      expect((await auction({ selection: 'weighted-random' })).auctionWinner).toBe(winner);
     });
 
-    it('should execute task with winning agent', async () => {
-      coordinator.setAgentResponse('winner-agent', (input) => {
-        if (input.includes('auction')) return 'SCORE: 0.9';
-        return 'Winner executed the task';
-      });
-      coordinator.setAgentResponse('loser-agent', 'SCORE: 0.1');
+    it('should pick evenly when every bid is zero', async () => {
+      addBidders({ a: 'SCORE: 0', b: 'SCORE: 0', c: 'SCORE: 0' });
+      vi.spyOn(Math, 'random').mockReturnValue(0.5);
 
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      const result = await strategy.execute({ input: 'do something' });
-
-      expect(result.output).toBe('Winner executed the task');
-    });
-
-    it('should pass auctionContext to winner', async () => {
-      coordinator.setAgentResponse('winner-agent', (input) => {
-        if (input.includes('auction')) return 'SCORE: 0.8';
-        return 'executed';
-      });
-      coordinator.setAgentResponse('loser-agent', 'SCORE: 0.2');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      await strategy.execute({ input: 'task' });
-
-      const executionCall = coordinator
-        .getCallsFor('winner-agent')
-        .find((c) => !c.input.includes('auction'));
-
-      expect(executionCall?.context?.auctionContext).toMatchObject({
-        wonBid: true,
-        bidScore: 0.8,
-        totalParticipants: 2,
-        competingBids: 1,
-      });
-    });
-
-    it('should include auctionInstructions in winner context', async () => {
-      coordinator.setAgentResponse('winner-agent', (input) => {
-        if (input.includes('auction')) return 'SCORE: 0.75';
-        return 'done';
-      });
-      coordinator.setAgentResponse('loser-agent', 'SCORE: 0.25');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      await strategy.execute({ input: 'task' });
-
-      const executionCall = coordinator
-        .getCallsFor('winner-agent')
-        .find((c) => !c.input.includes('auction'));
-
-      expect(executionCall?.context?.auctionInstructions).toContain('0.75');
-      expect(executionCall?.context?.auctionInstructions).toContain('You won the bid');
+      expect((await auction({ selection: 'weighted-random' })).auctionWinner).toBe('b');
     });
   });
 
-  describe('blackboard state', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('bidder'));
-      coordinator.setAgentResponse('bidder', 'SCORE: 0.7');
+  it('should report the auction as events and on the blackboard', async () => {
+    addBidders({ a: 'SCORE: 0.6', b: 'SCORE: 0.4' });
+    const events: SwarmEvent[] = [];
+    const statuses: unknown[] = [];
+    coordinator.events.on('*', (e) => {
+      events.push(e);
+    });
+    coordinator.blackboard.subscribe('auction', (data) => {
+      statuses.push((data as { status: string }).status);
     });
 
-    it('should initialize auction state on blackboard', async () => {
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
+    await auction({}, 'x'.repeat(150));
 
-      await strategy.execute({ input: 'test task' });
-
-      const state = coordinator.blackboard.read<Record<string, unknown>>('auction');
-      expect(state).toBeDefined();
-      expect(state?.status).toBe('completed');
-    });
-
-    it('should update blackboard with winner info', async () => {
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      await strategy.execute({ input: 'test' });
-
-      const state = coordinator.blackboard.read<Record<string, unknown>>('auction');
-      expect(state?.winner).toBe('bidder');
-      expect(state?.winningBid).toBe(0.7);
-    });
+    expect(events.map((e) => [e.type, e.data])).toEqual([
+      ['auction:start', { task: 'x'.repeat(100), participants: ['a', 'b'] }],
+      ['auction:bid', { agent: 'a', score: 0.6 }],
+      ['auction:bid', { agent: 'b', score: 0.4 }],
+      ['auction:winner', { winner: 'a', score: 0.6, totalBids: 2 }],
+      ['auction:complete', { winner: 'a', success: true }],
+    ]);
+    expect(statuses).toEqual(['bidding', 'selecting', 'executing', 'completed']);
+    expect(board()).toMatchObject({ winner: 'a', winningBid: 0.6, result: 'a did it' });
   });
 
-  describe('events', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('event-bidder'));
-      coordinator.setAgentResponse('event-bidder', 'SCORE: 0.6');
-    });
+  it('should pass the structured output of the winner through', async () => {
+    coordinator.addAgent(createMockSwarmAgent('a'));
+    coordinator.setAgentResponse('a', createMockRunResult('out', { structured: { data: 1 } }));
 
-    it('should emit auction:start event', async () => {
-      const startHandler = vi.fn();
-      coordinator.events.on('auction:start', startHandler);
+    const result = await auction({ bidding: 'custom', bidFunction: () => 1 });
 
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      await strategy.execute({ input: 'test task for auction' });
-
-      expect(startHandler).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({
-            task: expect.stringContaining('test task'),
-            participants: ['event-bidder'],
-          }),
-        })
-      );
-    });
-
-    it('should emit auction:bid for each agent', async () => {
-      coordinator.addAgent(createMockSwarmAgent('second-bidder'));
-      coordinator.setAgentResponse('second-bidder', 'SCORE: 0.4');
-
-      const bidHandler = vi.fn();
-      coordinator.events.on('auction:bid', bidHandler);
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      await strategy.execute({ input: 'task' });
-
-      expect(bidHandler).toHaveBeenCalledTimes(2);
-    });
-
-    it('should emit auction:winner event', async () => {
-      const winnerHandler = vi.fn();
-      coordinator.events.on('auction:winner', winnerHandler);
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      await strategy.execute({ input: 'task' });
-
-      expect(winnerHandler).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({
-            winner: 'event-bidder',
-            score: 0.6,
-            totalBids: 1,
-          }),
-        })
-      );
-    });
-
-    it('should emit auction:complete event', async () => {
-      const completeHandler = vi.fn();
-      coordinator.events.on('auction:complete', completeHandler);
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      await strategy.execute({ input: 'task' });
-
-      expect(completeHandler).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({
-            winner: 'event-bidder',
-            success: true,
-          }),
-        })
-      );
-    });
-  });
-
-  describe('result structure', () => {
-    beforeEach(() => {
-      coordinator.addAgent(createMockSwarmAgent('result-agent'));
-      coordinator.setAgentResponse('result-agent', (input) => {
-        if (input.includes('auction')) return 'SCORE: 0.85';
-        return 'Final output';
-      });
-    });
-
-    it('should return bids map', async () => {
-      coordinator.addAgent(createMockSwarmAgent('other-agent'));
-      coordinator.setAgentResponse('other-agent', 'SCORE: 0.45');
-
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-
-      expect(result.bids).toBeInstanceOf(Map);
-      expect(result.bids?.get('result-agent')).toBe(0.85);
-      expect(result.bids?.get('other-agent')).toBe(0.45);
-    });
-
-    it('should return auctionWinner', async () => {
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-      expect(result.auctionWinner).toBe('result-agent');
-    });
-
-    it('should return winner output as final output', async () => {
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-      expect(result.output).toBe('Final output');
-    });
-
-    it('should include winner result in agentResults', async () => {
-      const strategy = new AuctionStrategy(coordinator, {
-        bidding: 'capability-match',
-        selection: 'highest-bid',
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-
-      expect(result.agentResults.has('result-agent')).toBe(true);
-      expect(result.agentResults.get('result-agent')?.output).toBe('Final output');
-    });
-
-    it('should pass through structured output if present', async () => {
-      coordinator.setAgentResponse('result-agent', {
-        output: 'output',
-        structured: { data: 'value' },
-        runId: 'run1',
-        agentId: 'agent1',
-        threadId: 'thread1',
-        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, duration: 0 },
-        toolCalls: [],
-        messages: [],
-        trace: { traceId: 'trace1', spans: [] },
-      });
-
-      const strategy = new AuctionStrategy(coordinator, {
-        selection: 'highest-bid',
-        bidding: 'custom',
-        bidFunction: () => 1.0,
-      });
-
-      const result = await strategy.execute({ input: 'task' });
-      expect(result.structured).toEqual({ data: 'value' });
-    });
+    expect(result.structured).toEqual({ data: 1 });
   });
 });
