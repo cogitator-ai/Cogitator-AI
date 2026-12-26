@@ -61,7 +61,7 @@ Packages import each other through their built `dist/`, so build a dependency be
 
 ## Tests
 
-- Unit tests must not call real LLM providers or databases. Use `@cogitator-ai/test-utils`: `MockLLMBackend`, `MockMemoryAdapter`, fixtures and stream helpers.
+- Unit tests must not call real LLM providers or databases. In-memory SQLite (`:memory:`) is the exception: it needs no server and runs the real SQL. Use `@cogitator-ai/test-utils`: `MockLLMBackend`, `MockMemoryAdapter`, fixtures and stream helpers.
 - End-to-end tests are enabled by environment variables (`TEST_OLLAMA`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `TEST_REDIS`, `TEST_DOCKER` and others listed in CONTRIBUTING.md) and are skipped without them. Never commit keys or `.env` files.
 - Examples run from the repository root after `pnpm build`, with `npx tsx examples/<area>/<file>.ts`. A new example is listed in its folder README and in the root README. An example that needs no API key should not ask for one.
 
