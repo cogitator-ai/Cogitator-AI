@@ -2,172 +2,137 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-
-const { checkDocker, findDockerCompose, composePs } = vi.hoisted(() => ({
-  checkDocker: vi.fn(),
-  findDockerCompose: vi.fn(),
-  composePs: vi.fn(),
-}));
-
-vi.mock('../utils/docker.js', () => ({
-  checkDocker,
-  findDockerCompose,
-  composePs,
-}));
-
 import { modelsCommand } from '../commands/models.js';
-import { collectStatus } from '../commands/status.js';
+import { statusCommand } from '../commands/status.js';
 
-function headersOf(fetcher: ReturnType<typeof vi.fn>, index = 0): Record<string, string> {
-  const init = fetcher.mock.calls[index]?.[1] as RequestInit | undefined;
-  return (init?.headers ?? {}) as Record<string, string>;
-}
+const CONFIG = `llm:
+  defaultModel: ollama/qwen3:8b
+  providers:
+    ollama:
+      baseUrl: http://config.example
+      apiKey: config-key
+      headers:
+        X-Gateway-Key: secret
+        authorization: Bearer custom
+`;
+const BROKEN_CONFIG = 'limits:\n  maxConcurrentRuns: not-a-number\n';
+const MODEL = { name: 'qwen3:8b', size: 1, modified_at: '' };
 
-describe('Ollama command authorization', () => {
+describe('the Ollama server the commands talk to', () => {
   let dir: string;
-  let cwd: string;
-  const saved = { ...process.env };
+  let fetchMock: ReturnType<typeof vi.fn<(url: string, init?: RequestInit) => Promise<Response>>>;
+  let printed: string[];
+  let warned: string[];
+
+  const COMMANDS = { models: modelsCommand, status: statusCommand };
+
+  async function run(name: keyof typeof COMMANDS, ...args: string[]): Promise<unknown> {
+    printed.length = 0;
+    await COMMANDS[name].parseAsync([...args, '--json'], { from: 'user' });
+    return JSON.parse(printed.join('\n'));
+  }
+
+  const request = () => {
+    const [url, init] = fetchMock.mock.lastCall ?? [];
+    return { url, headers: init?.headers };
+  };
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'cli-ollama-auth-'));
-    cwd = process.cwd();
-    process.chdir(dir);
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
     for (const key of Object.keys(process.env)) {
-      if (/^(COGITATOR_|OLLAMA_)/.test(key)) delete process.env[key];
+      if (/^(COGITATOR_|OLLAMA_)/.test(key)) vi.stubEnv(key, undefined);
     }
-    writeFileSync(
-      join(dir, 'cogitator.yml'),
-      [
-        'llm:',
-        '  defaultModel: ollama/qwen3:8b',
-        '  providers:',
-        '    ollama:',
-        '      baseUrl: http://config.example',
-        '      apiKey: config-key',
-        '      headers:',
-        '        X-Gateway-Key: secret',
-        '        authorization: Bearer custom',
-        '',
-      ].join('\n')
+    vi.stubEnv('PATH', dir);
+    writeFileSync(join(dir, 'cogitator.yml'), CONFIG);
+    fetchMock = vi.fn(async (url: string) =>
+      url.endsWith('/api/pull')
+        ? new Response('{"status":"success"}\n')
+        : Response.json({ models: [MODEL] })
     );
-    checkDocker.mockReturnValue(false);
-    findDockerCompose.mockReturnValue(null);
-    composePs.mockReturnValue([]);
+    vi.stubGlobal('fetch', fetchMock);
+    printed = [];
+    warned = [];
+    vi.spyOn(console, 'log').mockImplementation((line: unknown) => void printed.push(String(line)));
+    vi.spyOn(console, 'error').mockImplementation(
+      (...args: unknown[]) => void warned.push(args.map(String).join(' '))
+    );
   });
 
   afterEach(() => {
-    process.chdir(cwd);
+    for (const command of Object.values(COMMANDS)) {
+      command.setOptionValue('url', undefined);
+      command.setOptionValue('pull', undefined);
+    }
     rmSync(dir, { recursive: true, force: true });
-    process.env = { ...saved };
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
-    vi.clearAllMocks();
     vi.restoreAllMocks();
   });
 
-  it('models sends config credentials and lets the config apiKey replace custom authorization', async () => {
-    const fetchMock = vi.fn(async (_url: string) =>
-      Response.json({ models: [{ name: 'qwen3:8b', size: 1, modified_at: '' }] })
-    );
-    vi.stubGlobal('fetch', fetchMock);
+  it('is the one of the config, with its key in place of a custom authorization', async () => {
+    const headers = { 'X-Gateway-Key': 'secret', Authorization: 'Bearer config-key' };
 
-    await modelsCommand.parseAsync(['--json'], { from: 'user' });
+    expect(await run('models')).toMatchObject({ models: [{ name: 'qwen3:8b' }] });
+    expect(request()).toEqual({ url: 'http://config.example/api/tags', headers });
 
-    expect(fetchMock).toHaveBeenCalledWith(
-      'http://config.example/api/tags',
-      expect.objectContaining({ headers: expect.any(Object) })
-    );
-    expect(headersOf(fetchMock)).toEqual({
-      'X-Gateway-Key': 'secret',
-      Authorization: 'Bearer config-key',
+    expect(await run('status')).toMatchObject({
+      ollama: { url: 'http://config.example', running: true },
+    });
+    expect(request()).toEqual({ url: 'http://config.example/api/tags', headers });
+
+    expect(await run('models', '--pull', 'phi3')).toMatchObject({ model: 'phi3', pulled: true });
+    expect(request()).toEqual({
+      url: 'http://config.example/api/pull',
+      headers: { ...headers, 'Content-Type': 'application/json' },
     });
   });
 
-  it('status sends config credentials and lets the config apiKey replace custom authorization', async () => {
-    const fetchMock = vi.fn(async (_url: string) =>
-      Response.json({ models: [{ name: 'qwen3:8b', size: 1, modified_at: '' }] })
+  it.each([
+    ['without a key', undefined, {}],
+    ['with OLLAMA_API_KEY', 'env-key', { Authorization: 'Bearer env-key' }],
+  ])(
+    'is the one --url names, which gets no credentials of the config: %s',
+    async (_case, key, headers) => {
+      vi.stubEnv('OLLAMA_API_KEY', key);
+      vi.stubEnv('COGITATOR_CONFIG', 'missing.yml');
+      await run('models', '--url', 'http://other.example');
+      expect(request()).toEqual({ url: 'http://other.example/api/tags', headers });
+    }
+  );
+
+  it('is the one of the environment, with a warning, when the config cannot be read', async () => {
+    writeFileSync(join(dir, 'cogitator.yml'), BROKEN_CONFIG);
+    vi.stubEnv('OLLAMA_BASE_URL', 'http://env.example');
+    vi.stubEnv('OLLAMA_API_KEY', 'env-key');
+
+    for (const name of ['models', 'status'] as const) {
+      warned.length = 0;
+      expect(JSON.stringify(await run(name))).toContain('http://env.example');
+      expect(request()).toEqual({
+        url: 'http://env.example/api/tags',
+        headers: { Authorization: 'Bearer env-key' },
+      });
+      expect(warned.join('\n')).toContain('limits.maxConcurrentRuns');
+    }
+  });
+
+  it('is not guessed for a download when the config cannot be read', async () => {
+    writeFileSync(join(dir, 'cogitator.yml'), BROKEN_CONFIG);
+    await expect(run('models', '--pull', 'qwen3:8b')).rejects.toThrow(
+      /Cannot read the Ollama configuration: .*limits\.maxConcurrentRuns/
     );
-    vi.stubGlobal('fetch', fetchMock);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 
-    const report = await collectStatus();
-
-    expect(report.ollama).toEqual({ url: 'http://config.example', running: true });
-    expect(headersOf(fetchMock)).toEqual({
-      'X-Gateway-Key': 'secret',
-      Authorization: 'Bearer config-key',
+  it('is said to be stopped by status, and fails models, when it does not answer', async () => {
+    fetchMock.mockRejectedValue(new Error('ECONNREFUSED'));
+    expect(await run('status')).toMatchObject({
+      ollama: { url: 'http://config.example', running: false },
     });
-  });
-
-  it('models --url uses the override without sending config credentials to another server', async () => {
-    const fetchMock = vi.fn(async (_url: string) =>
-      Response.json({ models: [{ name: 'qwen3:8b', size: 1, modified_at: '' }] })
+    await expect(run('models')).rejects.toThrow(
+      'Cannot connect to Ollama at http://config.example: ECONNREFUSED'
     );
-    vi.stubGlobal('fetch', fetchMock);
-
-    await modelsCommand.parseAsync(['--url', 'http://other.example', '--json'], { from: 'user' });
-
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('http://other.example/api/tags');
-    expect(headersOf(fetchMock)).toEqual({});
-  });
-
-  it('models --url sends OLLAMA_API_KEY from the environment without leaking config apiKey or custom headers', async () => {
-    process.env.OLLAMA_API_KEY = 'env-key';
-    const fetchMock = vi.fn(async (_url: string) =>
-      Response.json({ models: [{ name: 'qwen3:8b', size: 1, modified_at: '' }] })
-    );
-    vi.stubGlobal('fetch', fetchMock);
-
-    await modelsCommand.parseAsync(['--url', 'http://other.example', '--json'], { from: 'user' });
-
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('http://other.example/api/tags');
-    expect(headersOf(fetchMock)).toEqual({
-      Authorization: 'Bearer env-key',
-    });
-  });
-
-  it('models --url reads no config at all, not even the one COGITATOR_CONFIG names', async () => {
-    process.env.COGITATOR_CONFIG = 'missing.yml';
-    const fetchMock = vi.fn(async (_url: string) =>
-      Response.json({ models: [{ name: 'qwen3:8b', size: 1, modified_at: '' }] })
-    );
-    vi.stubGlobal('fetch', fetchMock);
-
-    await modelsCommand.parseAsync(['--url', 'http://other.example', '--json'], { from: 'user' });
-
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('http://other.example/api/tags');
-    expect(headersOf(fetchMock)).toEqual({});
-  });
-
-  it('status and models warn on stderr and emit valid JSON on stdout when config is invalid', async () => {
-    writeFileSync(
-      join(dir, 'cogitator.yml'),
-      ['limits:', '  maxConcurrentRuns: not-a-number', ''].join('\n')
-    );
-    process.env.OLLAMA_BASE_URL = 'http://env.example';
-    process.env.OLLAMA_API_KEY = 'env-key';
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const fetchMock = vi.fn(async (_url: string) =>
-      Response.json({ models: [{ name: 'qwen3:8b', size: 1, modified_at: '' }] })
-    );
-    vi.stubGlobal('fetch', fetchMock);
-
-    await modelsCommand.parseAsync(['--json'], { from: 'user' });
-
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('http://env.example/api/tags');
-    expect(headersOf(fetchMock)).toEqual({ Authorization: 'Bearer env-key' });
-    expect(JSON.parse(logSpy.mock.calls[0][0])).toEqual({
-      ok: true,
-      url: 'http://env.example',
-      models: [{ name: 'qwen3:8b', size: 1, modifiedAt: '' }],
-    });
-
-    const report = await collectStatus();
-
-    expect(report.ollama).toEqual({ url: 'http://env.example', running: true });
-    expect(headersOf(fetchMock, 1)).toEqual({ Authorization: 'Bearer env-key' });
-    expect(errSpy).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.stringContaining('limits.maxConcurrentRuns')
-    );
+    await expect(run('models', '--pull', 'phi3')).rejects.toThrow('ECONNREFUSED');
   });
 });

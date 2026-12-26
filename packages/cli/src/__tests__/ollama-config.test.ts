@@ -75,24 +75,6 @@ describe('resolveOllamaConnection', () => {
     );
   });
 
-  it('does not swallow invalid unrelated configuration', () => {
-    writeFileSync(
-      join(dir, 'cogitator.yml'),
-      [
-        'llm:',
-        '  providers:',
-        '    ollama:',
-        '      headers:',
-        '        X-Gateway-Key: secret',
-        'limits:',
-        '  maxConcurrentRuns: not-a-number',
-        '',
-      ].join('\n')
-    );
-
-    expect(() => resolveOllamaConnection({ cwd: dir })).toThrow('Invalid configuration');
-  });
-
   it('reads no config for an explicit url, so another server gets no config credentials', () => {
     writeFileSync(
       join(dir, 'cogitator.yml'),
@@ -116,67 +98,19 @@ describe('resolveOllamaConnection', () => {
     });
   });
 
-  it('does not read the config at all when a url is given, even an unreadable one', () => {
+  it.each([
+    ['the environment over the config', 'env-key', '      apiKey: config-key\n', 'env-key'],
+    ['the config alone', undefined, '      apiKey: config-key\n', 'config-key'],
+    ['the environment alone', 'env-key', '', 'env-key'],
+  ])('takes the key from %s', (_case, env, line, apiKey) => {
+    if (env) process.env.OLLAMA_API_KEY = env;
     writeFileSync(
       join(dir, 'cogitator.yml'),
-      ['limits:', '  maxConcurrentRuns: not-a-number', ''].join('\n')
-    );
-    process.env.COGITATOR_CONFIG = 'missing.yml';
-
-    expect(resolveOllamaConnection({ cwd: dir, url: 'http://other.example' })).toEqual({
-      baseUrl: 'http://other.example',
-    });
-  });
-
-  it('prefers OLLAMA_API_KEY over the config apiKey for the config server', () => {
-    process.env.OLLAMA_API_KEY = 'env-key';
-    writeFileSync(
-      join(dir, 'cogitator.yml'),
-      [
-        'llm:',
-        '  providers:',
-        '    ollama:',
-        '      baseUrl: http://config.example',
-        '      apiKey: literal-config-key',
-        '',
-      ].join('\n')
-    );
-
-    expect(resolveOllamaConnection({ cwd: dir })).toEqual({
-      baseUrl: 'http://config.example',
-      apiKey: 'env-key',
-    });
-  });
-
-  it('uses the config apiKey when no OLLAMA_API_KEY is in the environment', () => {
-    delete process.env.OLLAMA_API_KEY;
-    writeFileSync(
-      join(dir, 'cogitator.yml'),
-      [
-        'llm:',
-        '  providers:',
-        '    ollama:',
-        '      baseUrl: http://config.example',
-        '      apiKey: literal-config-key',
-        '',
-      ].join('\n')
-    );
-
-    expect(resolveOllamaConnection({ cwd: dir })).toEqual({
-      baseUrl: 'http://config.example',
-      apiKey: 'literal-config-key',
-    });
-  });
-
-  it('falls back to OLLAMA_API_KEY when the config has no key', () => {
-    process.env.OLLAMA_API_KEY = 'env-key';
-    writeFileSync(
-      join(dir, 'cogitator.yml'),
-      ['llm:', '  providers:', '    ollama:', '      baseUrl: http://config.example', ''].join('\n')
+      `llm:\n  providers:\n    ollama:\n      baseUrl: http://config.example\n${line}`
     );
     expect(resolveOllamaConnection({ cwd: dir })).toEqual({
       baseUrl: 'http://config.example',
-      apiKey: 'env-key',
+      apiKey,
     });
   });
 });

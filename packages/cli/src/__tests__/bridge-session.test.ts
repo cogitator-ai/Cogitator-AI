@@ -574,7 +574,7 @@ describe('bridge wait', () => {
   it('exits quietly with 0 when no mail comes', async () => {
     await startHost();
 
-    expect(await runBridgeWait({ timeout: 1 }, codex())).toBe(0);
+    expect(await runBridgeWait({ timeout: 0.05 }, codex())).toBe(0);
 
     expect(woken).toEqual([]);
     expect(lines).toEqual([]);
@@ -819,7 +819,7 @@ describe('what bridge wait exits with', () => {
 
 describe('text that starts with a dash', () => {
   it('goes after --, and the refusal says so', async () => {
-    const program = await createProgram();
+    const program = await createProgram(['bridge']);
     const said: string[] = [];
     const quiet = (command: Awaited<ReturnType<typeof createProgram>>): void => {
       command.configureOutput({ writeErr: (text) => said.push(text), writeOut: () => undefined });
@@ -906,7 +906,7 @@ describe('how a hook reaches the command line', () => {
       UsageError
     );
     expect(() => codexSandboxOf({}, 'wide-open')).toThrow('"wide-open" is not a sandbox of Codex');
-    const serve = (await createProgram()).commands
+    const serve = (await createProgram(['bridge'])).commands
       .find((command) => command.name() === 'bridge')
       ?.commands.find((command) => command.name() === 'serve');
     expect(serve?.options.find((option) => option.long === '--codex-sandbox')?.argChoices).toEqual([
@@ -924,7 +924,7 @@ describe('how a hook reaches the command line', () => {
       '"yolo" is not a permission mode of Claude Code'
     );
     expect(() => bridgeAdapters({ COGITATOR_BRIDGE_CLAUDE_MODE: 'yolo' })).toThrow(UsageError);
-    const serve = (await createProgram()).commands
+    const serve = (await createProgram(['bridge'])).commands
       .find((command) => command.name() === 'bridge')
       ?.commands.find((command) => command.name() === 'serve');
     expect(serve?.options.find((option) => option.long === '--claude-mode')?.argChoices).toEqual([
@@ -1227,7 +1227,9 @@ describe('bridge build, review and recipe', () => {
   });
 
   it('take the options of a review as flags', async () => {
-    const bridge = (await createProgram()).commands.find((command) => command.name() === 'bridge');
+    const bridge = (await createProgram(['bridge'])).commands.find(
+      (command) => command.name() === 'bridge'
+    );
     const options = (name: string) =>
       bridge?.commands.find((command) => command.name() === name)?.options.map((o) => o.long);
     expect(options('review')).toEqual([
@@ -1338,7 +1340,9 @@ describe('the agents bridge serve hosts itself', () => {
 
 describe('the bridge commands of the program', () => {
   it('parses what a session types', async () => {
-    const bridge = (await createProgram()).commands.find((command) => command.name() === 'bridge');
+    const bridge = (await createProgram(['bridge'])).commands.find(
+      (command) => command.name() === 'bridge'
+    );
     const send = bridge?.commands.find((command) => command.name() === 'send');
     expect(send?.options.find((option) => option.long === '--kind')?.argChoices).toEqual([
       'question',

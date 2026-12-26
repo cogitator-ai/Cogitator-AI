@@ -22,8 +22,9 @@ afterEach(() => {
 });
 
 describe('resolveOllamaUrl', () => {
-  it('defaults to localhost', () => {
+  it('defaults to localhost, also when the settings are blank', () => {
     expect(resolveOllamaUrl({})).toBe('http://localhost:11434');
+    expect(resolveOllamaUrl({ OLLAMA_URL: '  ' }, '')).toBe('http://localhost:11434');
   });
 
   it('prefers configured URL, then OLLAMA_URL, then OLLAMA_HOST', () => {
@@ -31,10 +32,6 @@ describe('resolveOllamaUrl', () => {
     expect(resolveOllamaUrl(env, 'https://cfg.example/')).toBe('https://cfg.example');
     expect(resolveOllamaUrl(env)).toBe('https://a.example');
     expect(resolveOllamaUrl({ OLLAMA_HOST: '127.0.0.1:11434' })).toBe('http://127.0.0.1:11434');
-  });
-
-  it('ignores blank values', () => {
-    expect(resolveOllamaUrl({ OLLAMA_URL: '  ' }, '')).toBe('http://localhost:11434');
   });
 
   it('reads OLLAMA_HOST the way Ollama does: default port 11434, 0.0.0.0 as localhost', () => {
@@ -71,17 +68,23 @@ describe('readNdjson', () => {
 });
 
 describe('listOllamaModels', () => {
-  it('returns validated models and sends the API key', async () => {
-    const fetchMock = vi.fn(async () =>
-      Response.json({ models: [{ name: 'llama3', size: 10, modified_at: 'x' }, { bogus: true }] })
+  it('returns the models it can read', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          models: [
+            { name: 'llama3', size: 10, modified_at: 'x' },
+            { name: 'old' },
+            { bogus: true },
+          ],
+        })
+      )
     );
-    vi.stubGlobal('fetch', fetchMock);
-    const models = await listOllamaModels('http://h:1', { apiKey: 'k' });
-    expect(models).toEqual([{ name: 'llama3', size: 10, modified_at: 'x' }]);
-    expect(fetchMock).toHaveBeenCalledWith(
-      'http://h:1/api/tags',
-      expect.objectContaining({ headers: { Authorization: 'Bearer k' } })
-    );
+    expect(await listOllamaModels('http://h:1')).toEqual([
+      { name: 'llama3', size: 10, modified_at: 'x' },
+      { name: 'old', size: 0, modified_at: '' },
+    ]);
   });
 
   it('sends custom headers and lets the API key replace their authorization', async () => {
@@ -173,17 +176,7 @@ describe('pullOllamaModel', () => {
     );
   });
 
-  it('sends the model field in the request body', async () => {
-    const fetchMock = vi.fn(
-      async (_url: string, _init?: RequestInit) => new Response(streamOf(['{"status":"success"}']))
-    );
-    vi.stubGlobal('fetch', fetchMock);
-    await pullOllamaModel('http://h:1', 'qwen2.5:0.5b', () => {});
-    const init = fetchMock.mock.calls[0]?.[1];
-    expect(JSON.parse(String(init?.body))).toEqual({ model: 'qwen2.5:0.5b', stream: true });
-  });
-
-  it('sends custom headers, keeping the JSON content type and the API key authorization', async () => {
+  it('names the model and sends custom headers, keeping the JSON content type and the API key authorization', async () => {
     const fetchMock = vi.fn(
       async (_url: string, _init?: RequestInit) => new Response(streamOf(['{"status":"success"}']))
     );
@@ -198,6 +191,7 @@ describe('pullOllamaModel', () => {
     });
 
     const init = fetchMock.mock.calls[0]?.[1];
+    expect(JSON.parse(String(init?.body))).toEqual({ model: 'm', stream: true });
     expect(init?.headers).toEqual({
       'X-Gateway-Key': 'secret',
       'Content-Type': 'application/json',

@@ -1,5 +1,13 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -10,6 +18,7 @@ import {
   planAdd,
 } from '../kit/add.js';
 import { IncompatibleSpecError } from '../kit/compat.js';
+import { AGENT_RULES_BEGIN, AGENT_RULES_END } from '../kit/emit.js';
 import { planProject } from '../kit/plan.js';
 import { hashContent, LOCK_PATH, readLock, writeFiles, writeLock } from '../kit/scaffold.js';
 import type { ProjectSpecInput } from '../kit/spec.js';
@@ -73,16 +82,41 @@ describe('planAdd', () => {
     expect(plan.command).toContain('--features rag');
   });
 
-  it('is up to date when the project already has the feature', async () => {
+  it('names every kind of change it makes, and the version that made the project', async () => {
     const directory = await scaffolded({ features: ['rag'] });
-    const plan = planAdd(directory, { features: ['rag'] });
-    expect(plan.upToDate).toBe(true);
-    expect(plan.changes).toEqual([]);
+    const pkg = JSON.parse(read(directory, 'package.json'));
+    pkg.cogitator.generator = 'create-cogitator-app@0.1.0';
+    writeFileSync(join(directory, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
+
+    const plan = planAdd(directory, {
+      features: ['rag', 'workflows'],
+      codingAgents: ['claude'],
+      memory: 'postgres',
+      deploy: 'docker',
+    });
+
+    expect(plan.summary).toEqual([
+      'feature workflows',
+      'coding agent claude',
+      'memory none -> postgres',
+      'deploy none -> docker',
+    ]);
+    expect(plan.services).toEqual(['postgres']);
+    expect(plan.notes.map((note) => note.message).join('\n')).toContain(
+      'created by create-cogitator-app@0.1.0'
+    );
   });
 
   it('refuses a project the scaffolder did not create', async () => {
     const directory = await scaffolded();
     writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'demo' }));
+    expect(() => planAdd(directory, { features: ['rag'] })).toThrow(NotAScaffoldedProjectError);
+    writeFileSync(
+      join(directory, 'package.json'),
+      JSON.stringify({ name: 'demo', cogitator: { example: 'core/01-basic-agent' } })
+    );
+    expect(() => planAdd(directory, { features: ['rag'] })).toThrow(/created from an example/);
+    writeFileSync(join(directory, 'package.json'), '[]');
     expect(() => planAdd(directory, { features: ['rag'] })).toThrow(NotAScaffoldedProjectError);
     expect(() => planAdd(join(directory, 'nowhere'), {})).toThrow(/no package.json/);
   });
@@ -179,11 +213,13 @@ describe('addToProject', () => {
       'defaultModel: openai/gpt-6.1-sol-mini # cheaper'
     );
     writeFileSync(join(directory, 'cogitator.yml'), yml);
-    writeFileSync(join(directory, '.gitignore'), `${read(directory, '.gitignore')}secrets/\n`);
+    const ignore = `${read(directory, '.gitignore')}secrets/\n`;
+    writeFileSync(join(directory, '.gitignore'), ignore);
 
     const result = await addToProject(directory, { memory: 'sqlite' }, { install: false });
 
     const merged = manifest(directory);
+    expect(merged.cogitator.spec.memory).toBe('sqlite');
     expect(merged.dependencies.lodash).toBe('^4.17.21');
     expect(merged.dependencies['better-sqlite3']).toBeDefined();
     expect(Object.keys(merged.dependencies)).toEqual(Object.keys(merged.dependencies).sort());
@@ -192,9 +228,7 @@ describe('addToProject', () => {
     expect(config).toContain('defaultModel: openai/gpt-6.1-sol-mini # cheaper');
     expect(config).toContain('\nmemory:\n  adapter: sqlite');
     expect(config).toContain('# The Cogitator runtime');
-    const ignore = read(directory, '.gitignore');
-    expect(ignore).toContain('secrets/\n');
-    expect(ignore).toContain('data/\n');
+    expect(read(directory, '.gitignore')).toBe(`${ignore}data/\n`);
     expect(result.plan.changes.find((change) => change.path === 'cogitator.yml')?.source).toBe(
       'merged'
     );
@@ -241,17 +275,67 @@ describe('addToProject', () => {
 
   it('rewrites only the managed block of an edited AGENTS.md', async () => {
     const directory = await scaffolded();
-    const agents = read(directory, 'AGENTS.md').replace(
-      'Add what agents should know about this project here.',
-      'Deploys go through the staging branch.'
-    );
-    writeFileSync(join(directory, 'AGENTS.md'), agents);
+    const generated = read(directory, 'AGENTS.md');
+    const end = generated.indexOf(AGENT_RULES_END) + AGENT_RULES_END.length;
+    const start = generated.indexOf(AGENT_RULES_BEGIN);
+    const [before, after] = [
+      `${generated.slice(0, start)}Ask before you deploy.\n\n`,
+      `${generated.slice(end)}\nDeploys go through the staging branch.\n`,
+    ];
+    writeFileSync(join(directory, 'AGENTS.md'), before + generated.slice(start, end) + after);
 
     await addToProject(directory, { features: ['workflows'] }, { install: false });
 
-    const after = read(directory, 'AGENTS.md');
-    expect(after).toContain('Deploys go through the staging branch.');
-    expect(after).toContain('agents, workflows');
+    const updated = read(directory, 'AGENTS.md');
+    const rules = updated.slice(before.length, updated.length - after.length);
+    expect(updated).toBe(before + rules + after);
+    expect(rules.startsWith(AGENT_RULES_BEGIN) && rules.endsWith(AGENT_RULES_END)).toBe(true);
+    expect(rules.split(AGENT_RULES_BEGIN)).toHaveLength(2);
+    expect(rules).toContain('agents, workflows');
+  });
+
+  it('leaves an AGENTS.md without the managed block alone, with a note', async () => {
+    const directory = await scaffolded();
+    writeFileSync(join(directory, 'AGENTS.md'), 'Our own rules.\n');
+
+    const { plan } = await addToProject(directory, { features: ['workflows'] }, { install: false });
+
+    expect(read(directory, 'AGENTS.md')).toBe('Our own rules.\n');
+    expect(plan.notes.find((note) => note.path === 'AGENTS.md')?.message).toContain('is gone');
+  });
+
+  it('never replaces a file of the user with a new generated one', async () => {
+    const directory = await scaffolded();
+    mkdirSync(join(directory, 'src/rag'));
+    writeFileSync(join(directory, 'src/rag/knowledge-base.ts'), 'mine');
+
+    await expect(
+      addToProject(directory, { features: ['rag'] }, { install: false })
+    ).rejects.toMatchObject({
+      conflicts: [
+        { path: 'src/rag/knowledge-base.ts', reason: expect.stringContaining('a file of yours') },
+      ],
+    });
+    expect(read(directory, 'src/rag/knowledge-base.ts')).toBe('mine');
+    expect(manifest(directory).cogitator.spec.features).toEqual([]);
+  });
+
+  it('removes a file that is no longer generated, unless the user edited it', async () => {
+    const edited = await scaffolded({ memory: 'postgres' });
+    const compose = `${read(edited, 'docker-compose.yml')}# ours\n`;
+    writeFileSync(join(edited, 'docker-compose.yml'), compose);
+    const kept = await addToProject(edited, { memory: 'memory' }, { install: false });
+    expect(read(edited, 'docker-compose.yml')).toBe(compose);
+    expect(kept.deleted).toEqual([]);
+    expect(kept.plan.notes.find((note) => note.path === 'docker-compose.yml')?.message).toContain(
+      'kept because you edited it'
+    );
+
+    const pristine = await scaffolded({ memory: 'postgres' });
+    const removed = await addToProject(pristine, { memory: 'memory' }, { install: false });
+    expect(removed.deleted).toEqual(['docker-compose.yml']);
+    expect(existsSync(join(pristine, 'docker-compose.yml'))).toBe(false);
+    expect(readLock(pristine)?.files).not.toHaveProperty(['docker-compose.yml']);
   });
 
   it('leaves an edited README alone with a note carrying the change', async () => {

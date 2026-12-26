@@ -19,7 +19,7 @@ describe('parseCliArgs', () => {
         '--memory',
         'postgres',
         '--features',
-        'rag,evals',
+        'rag, evals,',
         '--with',
         'otel',
         '--vector-store',
@@ -100,6 +100,10 @@ describe('parseCliArgs', () => {
   it('refuses a second directory, an empty key and conflicting presets', () => {
     expect(() => parseCliArgs(['a', 'b'])).toThrow(CliError);
     expect(() => parseCliArgs(['--api-key', ' '])).toThrow('--api-key is empty.');
+    expect(() => parseCliArgs(['--model', ' '])).toThrow('--model is empty.');
+    expect(() =>
+      parseCliArgs(['--template', 'github:acme/agents', '--example', 'core/01'])
+    ).toThrow('cannot be combined');
     expect(() => parseCliArgs(['--preset', 'basic', '--template', 'rag'])).toThrow(
       'name different presets'
     );

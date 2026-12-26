@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { buildCommand, createGatewayEntry, gatewayBuildOptions } from '../commands/build.js';
+import { buildCommand, createGatewayEntry } from '../commands/build.js';
 
 describe('createGatewayEntry', () => {
   let dir: string;
@@ -62,19 +62,6 @@ export const gateway = {
   });
 });
 
-describe('gatewayBuildOptions', () => {
-  it('bundles the project code and leaves every package, native addons included, to node_modules', () => {
-    const options = gatewayBuildOptions({
-      configPath: '/app/src/gateway.ts',
-      outfile: '/app/dist/cogitator.mjs',
-      target: 'node22',
-      sourcemap: true,
-    });
-    expect(options).toMatchObject({ bundle: true, packages: 'external', format: 'esm' });
-    expect(options).not.toHaveProperty('external');
-  });
-});
-
 interface BuildTestState {
   calls: string[];
 }
@@ -97,14 +84,19 @@ describe('cogitator build', () => {
     vi.restoreAllMocks();
   });
 
-  it('bundles a TypeScript gateway with the esbuild the CLI depends on', async () => {
+  it('bundles the code of a TypeScript project and leaves its packages to node_modules', async () => {
     mkdirSync(join(dir, 'src'));
+    mkdirSync(join(dir, 'node_modules', 'addon'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', 'addon', 'index.js'), "exports.first = 'addon';\n");
+    writeFileSync(join(dir, 'src', 'second.ts'), "export const second: string = 'start';\n");
     writeFileSync(
       join(dir, 'src', 'gateway.ts'),
-      `const state: { calls: string[] } = { calls: [] };
+      `import addon from 'addon';
+import { second } from './second.js';
+const state: { calls: string[] } = { calls: [] };
 (globalThis as { cliBuildTest?: typeof state }).cliBuildTest = state;
 export const gateway = {
-  async start(): Promise<void> { state.calls.push('start'); },
+  async start(): Promise<void> { state.calls.push(addon.first, second); },
   async stop(): Promise<void> { state.calls.push('stop'); },
 };`
     );
@@ -114,9 +106,9 @@ export const gateway = {
     await buildCommand.parseAsync(['--quiet', '--no-sourcemap'], { from: 'user' });
 
     const outfile = join(dir, 'dist', 'cogitator.mjs');
-    expect(existsSync(outfile)).toBe(true);
+    expect(readFileSync(outfile, 'utf-8')).toMatch(/from ["']addon["']/);
 
     await import(pathToFileURL(outfile).href);
-    expect(testGlobal.cliBuildTest?.calls).toEqual(['start']);
+    expect(testGlobal.cliBuildTest?.calls).toEqual(['addon', 'start']);
   });
 });

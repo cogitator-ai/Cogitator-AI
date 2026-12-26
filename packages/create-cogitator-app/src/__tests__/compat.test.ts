@@ -16,6 +16,15 @@ function issues(overrides: Partial<ProjectSpecInput>): string[] {
   ).map((issue) => issue.message);
 }
 
+describe('the name of a project', () => {
+  it('is a package name, since it lands in package.json, in paths and in code', () => {
+    expect(issues({ name: 'my.bot_2-x' })).toEqual([]);
+    for (const name of ['', '../evil', "bot'; evil('", 'My Bot', '.env', 'x'.repeat(215)]) {
+      expect(() => issues({ name }), name).toThrow();
+    }
+  });
+});
+
 describe('compatibilityIssues', () => {
   it('accepts a consistent spec', () => {
     expect(issues({})).toEqual([]);
@@ -25,6 +34,7 @@ describe('compatibilityIssues', () => {
   it('needs a server framework for a server and nothing else for other apps', () => {
     expect(issues({ app: 'server' })).toContain('A server app needs a server framework');
     expect(issues({ server: 'hono' })).toContain('--server hono only applies to the server app');
+    expect(issues({ app: 'next', server: 'hono' })).toContain('Next.js is its own server');
   });
 
   it('needs channels for a bot and none elsewhere', () => {
@@ -64,6 +74,8 @@ describe('compatibilityIssues', () => {
     expect(issues({ vectorStore: 'qdrant' })).toContain(
       '--vector-store qdrant only applies to RAG'
     );
+    expect(issues({ app: 'next', features: ['mcp'] })[0]).toContain('child processes');
+    expect(issues({ app: 'next', features: ['a2a'] })).toEqual([]);
     expect(issues({ features: ['a2a'] })[0]).toContain('A2A serves agents over HTTP');
     expect(
       issues({ app: 'server', server: 'tetsu', packageManager: 'bun', features: ['a2a'] })[0]

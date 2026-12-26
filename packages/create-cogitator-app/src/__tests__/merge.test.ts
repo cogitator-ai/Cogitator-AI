@@ -4,10 +4,6 @@ import { unifiedDiff } from '../kit/diff.js';
 import { applyOps, applyYamlOps, merge3 } from '../kit/merge.js';
 
 describe('unifiedDiff', () => {
-  it('is empty for equal texts', () => {
-    expect(unifiedDiff('a.ts', 'x\ny\n', 'x\ny\n')).toBe('');
-  });
-
   it('prints hunks with context the way git does', () => {
     const before = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'].join('\n') + '\n';
     const after = ['a', 'b', 'c', 'd', 'E', 'f', 'g', 'h', 'i', 'j', 'k'].join('\n') + '\n';
@@ -41,7 +37,8 @@ describe('unifiedDiff', () => {
     expect(diff).toContain('@@ -25,6 +25,6 @@');
   });
 
-  it('shows created and deleted files against /dev/null', () => {
+  it('shows created and deleted files against /dev/null, and equal ones not at all', () => {
+    expect(unifiedDiff('a.ts', 'x\ny\n', 'x\ny\n')).toBe('');
     expect(unifiedDiff('new.ts', undefined, 'x\n')).toBe(
       '--- /dev/null\n+++ b/new.ts\n@@ -0,0 +1,1 @@\n+x\n'
     );
@@ -52,52 +49,42 @@ describe('unifiedDiff', () => {
 });
 
 describe('merge3', () => {
-  it('takes the generated change when the user did not touch the key', () => {
-    const outcome = merge3(
-      { deps: { a: '1' } },
-      { deps: { a: '1' }, mine: true },
-      { deps: { a: '1', b: '2' } }
-    );
-    expect(outcome.conflicts).toEqual([]);
-    expect(applyOps({ deps: { a: '1' }, mine: true }, outcome.ops)).toEqual({
-      deps: { a: '1', b: '2' },
-      mine: true,
-    });
-  });
-
-  it("keeps the user's value of a key the generator did not change", () => {
-    const outcome = merge3({ model: 'a', x: 1 }, { model: 'mine', x: 1 }, { model: 'a', x: 2 });
-    expect(applyOps({ model: 'mine', x: 1 }, outcome.ops)).toEqual({ model: 'mine', x: 2 });
-  });
-
-  it('reports a key both sides changed differently', () => {
-    const outcome = merge3({ port: 3000 }, { port: 8080 }, { port: 4000 });
-    expect(outcome.conflicts).toEqual([['port']]);
-    expect(outcome.ops).toEqual([]);
-  });
-
-  it('accepts the same change on both sides', () => {
-    expect(merge3({ a: 1 }, { a: 2 }, { a: 2 })).toEqual({ ops: [], conflicts: [] });
-  });
-
-  it('merges lists of plain values as sets', () => {
-    const outcome = merge3(
+  it.each<[string, unknown, unknown, unknown, unknown]>([
+    [
+      'takes what the generator changed and keeps what the user added',
+      { deps: { a: '1' }, old: 1 },
+      { deps: { a: '1' }, old: 1, mine: true },
+      { deps: { a: '1', b: '2' } },
+      { deps: { a: '1', b: '2' }, mine: true },
+    ],
+    [
+      'keeps what only the user changed',
+      { model: 'a', x: 1 },
+      { model: 'mine', x: 1 },
+      { model: 'a', x: 2 },
+      { model: 'mine', x: 2 },
+    ],
+    ['accepts the same change on both sides', { a: 1 }, { a: 2 }, { a: 2 }, { a: 2 }],
+    [
+      'merges lists of plain values as sets',
       { secrets: ['A', 'B'] },
       { secrets: ['A', 'B', 'MINE'] },
-      { secrets: ['A', 'C'] }
-    );
-    expect(applyOps({ secrets: ['A', 'B', 'MINE'] }, outcome.ops)).toEqual({
-      secrets: ['A', 'MINE', 'C'],
-    });
+      { secrets: ['A', 'C'] },
+      { secrets: ['A', 'MINE', 'C'] },
+    ],
+  ])('%s', (_case, base, ours, theirs, merged) => {
+    const outcome = merge3(base, ours, theirs);
+    expect(outcome.conflicts).toEqual([]);
+    expect(applyOps(ours, outcome.ops)).toEqual(merged);
   });
 
-  it('deletes a key the generator dropped and the user left alone', () => {
-    const outcome = merge3({ a: 1, b: 2 }, { a: 1, b: 2 }, { a: 1 });
-    expect(applyOps({ a: 1, b: 2 }, outcome.ops)).toEqual({ a: 1 });
-  });
-
-  it('is a conflict when the user deleted a key the generator changes', () => {
-    expect(merge3({ a: 1 }, {}, { a: 2 }).conflicts).toEqual([['a']]);
+  it.each<[string, unknown, unknown, unknown]>([
+    ['changed differently by both', { port: 3000 }, { port: 8080 }, { port: 4000 }],
+    ['deleted by the user and changed by the generator', { port: 1 }, {}, { port: 2 }],
+    ['changed by the user and dropped by the generator', { port: 1 }, { port: 2 }, {}],
+    ['added differently by both', {}, { port: 1 }, { port: 2 }],
+  ])('reports a key %s, and touches nothing', (_case, base, ours, theirs) => {
+    expect(merge3(base, ours, theirs)).toEqual({ ops: [], conflicts: [['port']] });
   });
 });
 

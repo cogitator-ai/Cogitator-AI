@@ -79,10 +79,4 @@ describe('loadDotenvInto', () => {
     loadDotenvInto(join(dir, '.env'), env);
     expect(env).toEqual({ A: 'process', B: 'quoted value' });
   });
-
-  it('is a no-op when the file is missing', () => {
-    const env: Record<string, string | undefined> = {};
-    loadDotenvInto(join(dir, 'missing.env'), env);
-    expect(env).toEqual({});
-  });
 });

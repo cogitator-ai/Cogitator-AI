@@ -14,6 +14,7 @@ describe('cloudModelChoices', () => {
     expect(choices[0].value).toBe('claude-sonnet-5-6');
     expect(choices[0].hint).toMatch(/^recommended, /);
     expect(choices.length).toBeLessThanOrEqual(8);
+    expect(choices.filter((choice) => !choice.value.startsWith('claude-'))).toEqual([]);
   });
 
   it('takes prices from the live catalogue when it answers', async () => {

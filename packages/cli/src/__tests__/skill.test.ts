@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import {
   findMissingDependencies,
   findSkillFile,
-  getTemplate,
   isSafeSkillDirName,
   isValidSkillName,
   toSkill,
@@ -61,26 +60,6 @@ describe('toSkill', () => {
 
   it('rejects non-object exports', () => {
     expect(toSkill('nope').issues).toEqual(['Export is not an object']);
-  });
-});
-
-describe('getTemplate', () => {
-  it.each(['basic', 'device', 'api'] as const)('produces valid identifiers for %s', (template) => {
-    const files = getTemplate('weather-api', template);
-    expect(files.skill).toContain('weatherApiTool');
-    expect(files.tool).toContain('export const weatherApiTool');
-    expect(files.tool).toContain("name: 'weather_api'");
-    expect(files.skill).toContain('Use the weather_api tool');
-  });
-
-  it('declares the API key env var for the api template', () => {
-    const files = getTemplate('weather-api', 'api');
-    expect(files.skill).toContain("env: ['WEATHER_API_API_KEY']");
-    expect(files.tool).toContain('process.env.WEATHER_API_API_KEY');
-  });
-
-  it('does not import unused modules in the device template', () => {
-    expect(getTemplate('lights', 'device').tool).not.toContain('child_process');
   });
 });
 

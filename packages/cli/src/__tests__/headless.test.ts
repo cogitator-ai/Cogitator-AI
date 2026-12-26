@@ -80,6 +80,7 @@ async function headless(options: {
   plan: HeadlessPlan;
   message?: string;
   stdin?: string[];
+  atTerminal?: boolean;
   cogitator?: Cogitator;
 }) {
   const { backend, requests } = scripted(options.turns);
@@ -112,7 +113,7 @@ async function headless(options: {
         stdout,
         stderr: { write: (text: string) => (stderrText += text) },
         stdin,
-        stdinIsTTY: false,
+        stdinIsTTY: options.atTerminal ?? false,
       },
     });
     await new Promise((resolve) => setImmediate(resolve));
@@ -127,6 +128,8 @@ describe('headlessPlan', () => {
     expect(headlessPlan({})).toBeUndefined();
     for (const flags of [
       { outputFormat: 'json' },
+      { inputFormat: 'stream-json' },
+      { sessionId: 'x' },
       { resume: 'x' },
       { fork: true },
       { jsonSchema: '{}' },
@@ -147,6 +150,7 @@ describe('headlessPlan', () => {
       /--no-session-persistence/
     );
     expect(() => headlessPlan({ print: true, resume: 'a', sessionId: 'b' })).toThrow(/--fork/);
+    expect(() => headlessPlan({ print: true, sessionId: ' ' })).toThrow(/must not be empty/);
     expect(headlessPlan({ print: true, resume: 'a', sessionId: 'b', fork: true })).toMatchObject({
       resume: 'a',
       sessionId: 'b',
@@ -352,6 +356,72 @@ describe('runHeadless', () => {
       structured_output: { n: 3 },
       session_id: expect.any(String),
     });
+  });
+
+  it('prints the structured answer alone, or says why there is none and exits 1', async () => {
+    const outputSchema = {
+      type: 'object',
+      properties: { n: { type: 'number' } },
+      required: ['n'],
+    };
+    const matching = await headless({
+      turns: [answer(' {"n": 3} ')],
+      plan: plan({ outputSchema }),
+      message: 'count',
+    });
+    expect(matching).toMatchObject({ code: 0, stdout: '{"n":3}\n', stderr: '' });
+
+    const prose = await headless({
+      turns: [answer('three')],
+      plan: plan({ outputSchema }),
+      message: 'count',
+    });
+    expect(prose).toMatchObject({ code: 1, stdout: 'three\n' });
+    expect(prose.stderr).toContain('does not match --json-schema');
+  });
+
+  it('reports the tokens and the cost of a turn in its result', async () => {
+    const run = await headless({
+      turns: [answer('pong')],
+      plan: plan({ outputFormat: 'json' }),
+      message: 'ping',
+    });
+    expect(lines(run.stdout)).toEqual([
+      expect.objectContaining({
+        result: 'pong',
+        is_error: false,
+        total_cost_usd: expect.any(Number),
+        usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+      }),
+    ]);
+  });
+
+  it('needs a prompt, and never waits for one at a terminal', async () => {
+    const asked = { turns: [answer('pong')], plan: plan() };
+    await expect(headless(asked)).rejects.toThrow('empty prompt on stdin');
+    await expect(headless({ ...asked, atTerminal: true })).rejects.toThrow('-p needs a prompt');
+    const typed = await headless({ ...asked, message: 'ping', stdin: ['x'], atTerminal: true });
+    expect(typed.requests.at(-1)?.messages.at(-1)?.content).toBe('ping');
+  });
+
+  it('says in text what a paused turn waits on and how to answer it', async () => {
+    const run = await headless({
+      turns: [
+        {
+          id: 'r',
+          content: '',
+          toolCalls: [{ id: 'c1', name: 'deploy', arguments: { target: 'prod' } }],
+          finishReason: 'tool_calls',
+          usage: USAGE,
+        },
+      ],
+      plan: plan({ sessionId: 'release' }),
+      message: 'ship',
+    });
+    expect(run.code).toBe(3);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).toContain('waits on approval of deploy (call c1)');
+    expect(run.stderr).toContain('--resume release');
   });
 
   it('exits 3 for a paused turn and 1 for a failed one', async () => {

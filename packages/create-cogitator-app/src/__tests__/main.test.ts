@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +31,8 @@ async function cli(
 
 const roots: string[] = [];
 afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -146,6 +148,77 @@ describe('create-cogitator-app CLI', () => {
     expect(result.stderr).toContain('pnpm dev:studio');
     expect(result.stderr).not.toContain('cp .env.example .env');
     expect(result.stderr).not.toContain('sk-test');
+  });
+
+  it('answers --json with one document that never holds the key it checked', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cca-cli-'));
+    roots.push(root);
+    const flags = ['-p', 'openai', '--api-key', 'sk-secret', '--no-install', '--no-git', '--json'];
+    const rejected = async () => new Response('{}', { status: 401 });
+
+    const { code, stdout, stderr } = await cli([join(root, 'demo'), ...flags], rejected);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({
+      ok: true,
+      dryRun: false,
+      keyCheck: 'OPENAI_API_KEY was rejected (HTTP 401): check the key in .env',
+      steps: { install: { status: 'skipped' }, git: { status: 'skipped' } },
+    });
+    expect(stdout + stderr).not.toContain('sk-secret');
+
+    const again = await cli([join(root, 'demo'), ...flags], rejected);
+    expect(again.code).toBe(1);
+    expect(JSON.parse(again.stdout)).toMatchObject({
+      ok: false,
+      error: { message: expect.stringContaining('is not empty') },
+    });
+  });
+
+  it('says that the Ollama model is missing, and pulls it for nobody who was not asked', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cca-cli-'));
+    roots.push(root);
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      requests.push(url);
+      return Response.json({ models: [{ name: 'other:1b', size: 1 }] });
+    });
+    const flags = ['-p', 'ollama', '-m', 'mine:1b', '--no-docker', '--no-install', '--no-git'];
+
+    const missing = await cli([join(root, 'a'), '--yes', ...flags]);
+    expect(missing.stderr).toContain('ollama pull mine:1b');
+    const ready = await cli([join(root, 'b'), '--json', ...flags, '-m', 'other:1b']);
+    expect(JSON.parse(ready.stdout)).toMatchObject({ modelReady: true });
+    expect(requests.every((url) => url.endsWith('/api/tags'))).toBe(true);
+  });
+
+  it('sends GITHUB_TOKEN to GitHub for a private template, and nothing on a dry run', async () => {
+    vi.stubEnv('GITHUB_TOKEN', 'ghp_x');
+    const root = mkdtempSync(join(tmpdir(), 'cca-cli-'));
+    roots.push(root);
+    const requests: [string, unknown][] = [];
+    const missing: typeof fetch = async (url, init) => {
+      requests.push([String(url), init?.headers]);
+      return new Response('', { status: 404 });
+    };
+    const template = [join(root, 'bot'), '--template', 'github:acme/private/bot#v1', '--json'];
+
+    const dry = await cli([...template, '--dry-run'], missing);
+    expect(JSON.parse(dry.stdout)).toMatchObject({
+      dryRun: true,
+      template: { owner: 'acme', repo: 'private', path: 'bot', ref: 'v1' },
+    });
+    expect(requests).toEqual([]);
+
+    const { code, stdout } = await cli(template, missing);
+    expect(code).toBe(1);
+    expect(JSON.parse(stdout).error.message).toContain('github:acme/private/bot#v1 was not found');
+    expect(requests).toEqual([
+      [
+        'https://api.github.com/repos/acme/private/tarball/v1',
+        expect.objectContaining({ authorization: 'Bearer ghp_x' }),
+      ],
+    ]);
   });
 
   it('offers the compose services only to a person at a terminal', async () => {
