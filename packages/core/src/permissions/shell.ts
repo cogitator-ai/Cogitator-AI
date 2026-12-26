@@ -1266,6 +1266,24 @@ export function matchesCommandPattern(command: string, pattern: string): boolean
   return wildcardMatch(command, spec);
 }
 
+/** Stands for a space inside a word, a character no command line can hold */
+const SEALED_SPACE = '\0';
+
+/**
+ * A word of a command with its own spaces told apart from those between words. An allow rule
+ * compares words read this way: `"docker x/evil"` is one program and not `docker` with an argument
+ */
+export function sealWord(word: string): string {
+  return word.replace(/\s/g, SEALED_SPACE);
+}
+
+/** A command pattern with its quoted and escaped spaces sealed, see {@link sealWord} */
+export function sealQuotedSpaces(pattern: string): string {
+  return pattern.replace(/\\\s|\\.|'[^']*'|"(?:\\.|[^"\\])*"/gs, (part) =>
+    /^\\\s$/.test(part) ? SEALED_SPACE : sealWord(part)
+  );
+}
+
 /** Programs that change the files they name */
 const EDITORS = new Set([
   'tee',

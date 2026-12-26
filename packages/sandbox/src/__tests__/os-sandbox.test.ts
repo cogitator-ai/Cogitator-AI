@@ -16,7 +16,7 @@ import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CogitatorError, ErrorCode, WorkspaceError } from '@cogitator-ai/types';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { OsSandbox } from '../os/os-sandbox';
 import { probeOsSandbox } from '../os/probe';
 import { runSandboxed } from './helpers/os-sandbox-run';
@@ -659,21 +659,32 @@ describe.skipIf(!probe.available)(
     sandboxed.skipIf(!hasCurl)(
       'asks the call decider about other hosts, then the sandbox one',
       async ({ root, make }) => {
-        const own = vi.fn(async () => false);
-        const sandbox = make({ onUnknownHost: own });
-        const call = vi.fn(async () => true);
+        const own: unknown[] = [];
+        const call: unknown[] = [];
+        const sandbox = make({
+          onUnknownHost: async (request) => {
+            own.push(request);
+            return false;
+          },
+        });
         const allowed = await runSandboxed(
           sandbox,
           root,
           `curl -s -m 10 http://127.0.0.1:${serverPort}/`,
-          { onUnknownHost: call }
+          {
+            onUnknownHost: async (request) => {
+              call.push(request);
+              return true;
+            },
+          }
         );
         expect(allowed.stdout).toBe('hello from the test server');
-        expect(call).toHaveBeenCalledWith({
+        const request = {
           host: '127.0.0.1',
           port: serverPort,
           command: `curl -s -m 10 http://127.0.0.1:${serverPort}/`,
-        });
+        };
+        expect(call).toEqual([request]);
         const refused = await runSandboxed(
           sandbox,
           root,
@@ -681,7 +692,7 @@ describe.skipIf(!probe.available)(
         );
         expect(refused.stdout).not.toContain('hello from the test server');
         expect(refused.sandbox?.violations[0]?.reason).toContain('the permission check refused it');
-        expect(own).toHaveBeenCalledTimes(1);
+        expect(own).toEqual([request]);
       }
     );
 

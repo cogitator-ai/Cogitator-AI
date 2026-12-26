@@ -12,7 +12,7 @@ import type {
 } from '@cogitator-ai/types';
 import { BaseSandboxExecutor } from './base';
 import { ContainerPool } from '../pool/container-pool';
-import { parseMemory } from '../utils/parse-resources';
+import { parseLimits } from '../utils/parse-resources';
 import { OutputCollector } from '../utils/output-collector';
 import { abortMessage, untilAborted } from '../utils/abort';
 import { dockerConnectionCandidates } from '../utils/docker-connection';
@@ -114,28 +114,19 @@ export class DockerSandboxExecutor extends BaseSandboxExecutor {
     const timeout = request.timeout ?? config.timeout ?? DEFAULT_TIMEOUT;
     const image = config.image ?? DEFAULT_IMAGE;
 
-    let memory: number | undefined;
+    let limits: ReturnType<typeof parseLimits>;
     try {
-      memory = config.resources?.memory ? parseMemory(config.resources.memory) : undefined;
+      limits = parseLimits(config.resources ?? {});
     } catch (error) {
       return this.failure(error instanceof Error ? error.message : String(error));
-    }
-    if (memory !== undefined && memory <= 0) {
-      return this.failure(`Memory limit must be positive: ${config.resources?.memory}`);
-    }
-    const cpus = config.resources?.cpus;
-    if (cpus !== undefined && (!Number.isFinite(cpus) || cpus <= 0)) {
-      return this.failure(`CPU limit must be a positive number: ${cpus}`);
     }
 
     let containerCorrupted = true;
 
     try {
       const acquiring = pool.acquire(image, {
-        memory,
-        cpus,
+        ...limits,
         cpuShares: config.resources?.cpuShares,
-        pidsLimit: config.resources?.pidsLimit,
         networkMode: config.network?.mode ?? 'none',
         dns: config.network?.dns,
         mounts: config.mounts,

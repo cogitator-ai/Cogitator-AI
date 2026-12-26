@@ -37,7 +37,7 @@ function portOf(text: string): number | undefined {
 
 /** A host part with an optional port read: undefined when it is no host */
 function hostPattern(entry: string, host: string, port?: number): DomainPattern | undefined {
-  const name = host.endsWith('.') ? host.slice(0, -1) : host;
+  const name = host.endsWith('.') && host !== '*.' ? host.slice(0, -1) : host;
   const withPort = port === undefined ? {} : { port };
   if (name === '*') return { entry, kind: 'any', host: '*', ...withPort };
   if (isIPv4(name)) return { entry, kind: 'address', host: canonicalAddress(name)!, ...withPort };

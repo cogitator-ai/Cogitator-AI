@@ -77,6 +77,7 @@ describe('domain lists', () => {
       '-a.com',
       `${'a.'.repeat(126)}ab`,
       '*.-a.com',
+      '*.',
       'host:99999',
       'host:0',
       'host:12a',
@@ -134,6 +135,7 @@ describe('local addresses', () => {
     ['fd20:ce::254', 'cloud metadata'],
     ['fd00:c1::a9fe:a9fe', 'cloud metadata'],
     ['fd00:42::42', 'cloud metadata'],
+    ['2001:0:4136:e378:8000:63bf:5601:5601', 'Teredo tunnel'],
     ['192.168.1.20', "this host's"],
     ['2001:db8:0:0::20', "this host's"],
   ])('knows %s as %s', (address, expected) => {
@@ -162,6 +164,8 @@ describe('local addresses', () => {
     ['::ffff:192.168.1.20', "this host's"],
     ['64:ff9b::a9fe:a9fe', 'link-local'],
     ['2002:7f00:1::', 'loopback'],
+    ['64:ff9b:1::7f00:1', 'loopback'],
+    ['64:ff9b:1::a9fe:a9fe', 'link-local'],
     ['64:ff9b:0:1::7f00:1', undefined],
     ['64:ff9c::7f00:1', undefined],
     ['65:ff9b::7f00:1', undefined],
@@ -241,6 +245,10 @@ describe('excluded commands', () => {
       'git worktree move wt ~/wt',
       'git init /tmp/x',
       'git bundle create /tmp/x.bundle',
+      'git -C /tmp clone https://example.com/x.git',
+      'git -c a=b -C ../outside init',
+      'git --work-tree=/tmp/x --no-pager init',
+      'git --git-dir ~/x init',
       'docker run << EOF',
       'docker ps |& tee',
       'docker ps &> log',
@@ -266,6 +274,8 @@ describe('excluded commands', () => {
     for (const line of [
       'git clone https://example.com/x.git vendor/lib',
       'git worktree list /tmp/x',
+      'git -C vendor -c a=b clone https://example.com/x.git lib',
+      'git -C /tmp status',
       'docker clone /tmp/x',
     ]) {
       expect(plainCommands(line), line).toEqual([line.split(' ')]);
@@ -273,17 +283,19 @@ describe('excluded commands', () => {
   });
 
   it('matches patterns as Bash rules do', () => {
-    expect(matchesCommandPattern('docker', 'docker *')).toBe(true);
-    expect(matchesCommandPattern('docker ps', 'docker *')).toBe(true);
-    expect(matchesCommandPattern('docker', 'docker')).toBe(true);
-    expect(matchesCommandPattern('docker ps', 'docker')).toBe(false);
-    expect(matchesCommandPattern('docker compose up', 'docker compose:*')).toBe(true);
-    expect(matchesCommandPattern('dockerd', 'docker *')).toBe(false);
-    expect(matchesCommandPattern('npm run test --watch', 'npm run * --watch')).toBe(true);
-    expect(matchesCommandPattern('npm run test', 'npm run * --watch')).toBe(false);
-    expect(matchesCommandPattern('ab', 'ab*b')).toBe(false);
-    expect(matchesCommandPattern('git -C x push origin', 'git * push * origin')).toBe(false);
-    expect(matchesCommandPattern('git -C x push -f origin', 'git * push * origin')).toBe(true);
+    const matches = (command: string, pattern: string) =>
+      matchesCommandPattern(command.split(' '), pattern);
+    expect(matches('docker', 'docker *')).toBe(true);
+    expect(matches('docker ps', 'docker *')).toBe(true);
+    expect(matches('docker', 'docker')).toBe(true);
+    expect(matches('docker ps', 'docker')).toBe(false);
+    expect(matches('docker compose up', 'docker compose:*')).toBe(true);
+    expect(matches('dockerd', 'docker *')).toBe(false);
+    expect(matches('npm run test --watch', 'npm run * --watch')).toBe(true);
+    expect(matches('npm run test', 'npm run * --watch')).toBe(false);
+    expect(matches('ab', 'ab*b')).toBe(false);
+    expect(matches('git -C x push origin', 'git * push * origin')).toBe(false);
+    expect(matches('git -C x push -f origin', 'git * push * origin')).toBe(true);
   });
 
   it('takes a line out only when every command of it matches', () => {
@@ -296,6 +308,18 @@ describe('excluded commands', () => {
     expect(isExcludedCommand('docker run `id`', ['*'])).toBe(false);
     expect(isExcludedCommand('docker ps | jq .', ['jq *', 'docker *'])).toBe(true);
     expect(isExcludedCommand('any command', ['*'])).toBe(true);
+  });
+
+  it.each([
+    ['"docker x/evil"', 'docker *', false],
+    ['docker\\ x/evil', 'docker *', false],
+    ["'docker x/evil' ps", 'docker *', false],
+    ['make "-C /safe" all', 'make -C /safe *', false],
+    ['make -C "/my safe" all', 'make -C "/my safe" *', true],
+    ['git commit -m "fix a bug"', 'git commit -m *', true],
+    ['git commit -m "fix a bug"', "git commit -m 'fix a bug'", true],
+  ])('tells a space inside a word from one between words: %s by %s', (line, pattern, excluded) => {
+    expect(isExcludedCommand(line, [pattern])).toBe(excluded);
   });
 });
 

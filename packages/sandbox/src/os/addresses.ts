@@ -11,6 +11,7 @@ export type LocalAddressClass =
   | 'link-local'
   | 'multicast'
   | 'broadcast'
+  | 'Teredo tunnel'
   | 'cloud metadata'
   | "this host's";
 
@@ -68,7 +69,7 @@ export function canonicalAddress(text: string): string | undefined {
 /**
  * The IPv4 address an IPv6 address carries, which is judged as that IPv4 address: IPv4-mapped
  * (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`), IPv4-translated (`::ffff:0:a.b.c.d`), the
- * NAT64 well-known prefix (`64:ff9b::/96`) and 6to4 (`2002::/16`)
+ * NAT64 prefixes (`64:ff9b::/96`, and `64:ff9b:1::/48` for local use) and 6to4 (`2002::/16`)
  */
 function embeddedIPv4(groups: readonly number[]): string | undefined {
   const v4 = (high: number, low: number) =>
@@ -77,7 +78,9 @@ function embeddedIPv4(groups: readonly number[]): string | undefined {
   if (zeros(0, 5) && groups[5] === 0xffff) return v4(groups[6], groups[7]);
   if (zeros(0, 4) && groups[4] === 0xffff && groups[5] === 0) return v4(groups[6], groups[7]);
   if (zeros(0, 6) && (groups[6] !== 0 || groups[7] > 1)) return v4(groups[6], groups[7]);
-  if (groups[0] === 0x64 && groups[1] === 0xff9b && zeros(2, 6)) return v4(groups[6], groups[7]);
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && (zeros(2, 6) || groups[2] === 1)) {
+    return v4(groups[6], groups[7]);
+  }
   if (groups[0] === 0x2002) return v4(groups[1], groups[2]);
   return undefined;
 }
@@ -97,6 +100,7 @@ function classifyIPv6(groups: readonly number[]): LocalAddressClass | undefined 
   if (groups.every((group) => group === 0)) return 'unspecified';
   if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return 'loopback';
   if ((groups[0] & 0xffc0) === 0xfe80) return 'link-local';
+  if (groups[0] === 0x2001 && groups[1] === 0) return 'Teredo tunnel';
   if ((groups[0] & 0xff00) === 0xff00) return 'multicast';
   if (groups[0] === 0xfd00 && groups[1] === 0x0ec2) return 'cloud metadata';
   const text = groups.map((group) => group.toString(16)).join(':');

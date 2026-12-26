@@ -596,6 +596,29 @@ describe('shell commands an allow rule cannot be fooled by', () => {
     }
   );
 
+  it.each([
+    ['docker *', '"docker x/evil"', 'ask'],
+    ['docker *', 'docker\\ x/evil', 'ask'],
+    ['docker *', "'docker x/evil' ps", 'ask'],
+    ['make -C /safe *', 'make "-C /safe" all', 'ask'],
+    ['ls a b', 'ls "a b"', 'ask'],
+    ['ls "a b"', 'ls a\\ b', 'allow'],
+    ['ls a\\ b', "ls 'a b'", 'allow'],
+    ['git commit -m "fix *"', 'git commit -m "fix a bug" --amend', 'allow'],
+    ['git commit -m *', 'git commit -m "fix a bug"', 'allow'],
+  ])(
+    'tells a space inside a word from one between words: Bash(%s) for %s',
+    async (rule, line, decision) => {
+      expect(await run(line, { allow: [`Bash(${rule})`] })).toBe(decision);
+    }
+  );
+
+  it('refuses by the text of a command, however its words are quoted', async () => {
+    expect(await run('"docker x/evil"', { deny: ['Bash(docker *)'], allow: ['Bash'] })).toBe(
+      'deny'
+    );
+  });
+
   it('treats find -delete as a critical removal, which asks in every mode but dontAsk', async () => {
     expect(await run('find . -delete', { allow: ['Bash'] })).toBe('ask');
     expect(await run('find . -delete', {}, 'bypassPermissions')).toBe('ask');
