@@ -78,8 +78,9 @@ function parseCsv(
     }
 
     if (char === '\n' || char === '\r') {
+      const blank = currentRow.length === 0 && !fieldStarted;
       currentRow.push(currentField);
-      rows.push(currentRow);
+      if (!blank) rows.push(currentRow);
       currentRow = [];
       currentField = '';
       fieldStarted = false;
@@ -101,17 +102,15 @@ function parseCsv(
     rows.push(currentRow);
   }
 
-  const filteredRows = rows.filter((row) => row.length > 0 && !(row.length === 1 && row[0] === ''));
-
   if (Array.isArray(headers)) {
-    return { rows: filteredRows, headers };
+    return { rows, headers };
   }
 
-  if (headers && filteredRows.length > 0) {
-    return { rows: filteredRows.slice(1), headers: filteredRows[0] };
+  if (headers && rows.length > 0) {
+    return { rows: rows.slice(1), headers: rows[0] };
   }
 
-  return { rows: filteredRows };
+  return { rows };
 }
 
 function stringifyCsv(
@@ -130,20 +129,22 @@ function stringifyCsv(
       str.includes(delimiter) || str.includes(quote) || str.includes('\n') || str.includes('\r');
 
     if (needsQuotes) {
-      const escapedQuote = quote.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const escaped = str.replace(new RegExp(escapedQuote, 'g'), quote + quote);
-      return quote + escaped + quote;
+      return quote + str.split(quote).join(quote + quote) + quote;
     }
 
     return str;
   };
 
+  /** A row of one empty field is quoted: as an empty line it would not be read back. */
+  const toLine = (row: unknown[]): string =>
+    row.map(escapeField).join(delimiter) || (row.length === 1 ? quote + quote : '');
+
   if (headers && headers.length > 0) {
-    rows.push(headers.map(escapeField).join(delimiter));
+    rows.push(toLine(headers));
   }
 
   for (const row of data) {
-    rows.push(row.map(escapeField).join(delimiter));
+    rows.push(toLine(row));
   }
 
   return rows.join('\n');

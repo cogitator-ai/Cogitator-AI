@@ -162,7 +162,7 @@ A manager tool is named after the file (`calc.wasm` → `calc`), described as `W
 
 ### File Watching
 
-The manager can watch a glob pattern for `.wasm` files and automatically load, reload, or unload modules as they change on disk:
+The manager can watch `.wasm` files and automatically load, reload, or unload modules as they change on disk. The pattern is a file, a folder or a glob with `*`, `**`, `?`, `[ab]` and `{a,b}`. A path that exists is taken as it is, whatever characters it has.
 
 ```typescript
 await manager.watch('./plugins/*.wasm', {
@@ -173,7 +173,7 @@ await manager.watch('./plugins/*.wasm', {
 });
 ```
 
-When a `.wasm` file is modified, the manager closes the old plugin instance and loads the new one; deleting the file unloads it. Agents keep the same tool object, so a reload is picked up on the next call. A manager watches one pattern at a time — `watch()` throws if it is already watching. `WasmLoader` and `FileWatcher`, the building blocks of the manager, are exported as well.
+When a `.wasm` file is modified, the manager closes the old plugin instance and loads the new one; deleting the file a tool was loaded from unloads it. Agents keep the same tool object, so a reload is picked up on the next call. A manager watches one pattern at a time, `watch()` throws if it is already watching. `WasmLoader` and `FileWatcher`, the building blocks of the manager, are exported as well.
 
 Plugins run in worker threads: when a call exceeds `timeout` (default 30 s) or its `context.signal` aborts, the call rejects and the plugin is replaced with a fresh instance.
 
@@ -233,7 +233,7 @@ Each WASM tool runs inside an Extism plugin -- a lightweight WebAssembly runtime
 - **Memory bounds checking** -- buffer overflows in WASM trap instead of corrupting host memory
 - **No ambient authority** -- no file system, network, or secure randomness inside the sandbox (randomness, when needed, is supplied by the host)
 - **Timeout enforcement** -- the worker thread running a long computation is terminated after the configured timeout
-- **ReDoS containment** -- catastrophic regexes run in the worker, never on the host event loop; the timeout kills them
+- **ReDoS containment** -- the regex tool refuses patterns that may take exponential time, and runs the rest in the worker, never on the host event loop, where the timeout kills a slow one
 
 ---
 

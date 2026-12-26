@@ -46,6 +46,12 @@ describe('markdown plugin', () => {
     [`\`<img onerror='x'>\``, '<code>&lt;img onerror=&#39;x&#39;&gt;</code>'],
     ['\\<b\\>', '&lt;b&gt;'],
     ['\uE0000\uE000 <b>', '0 &lt;b&gt;'],
+    [
+      '[a](https://x.com/foo\\_bar "a \\* b")',
+      '<a href="https://x.com/foo_bar" title="a * b">a</a>',
+    ],
+    ['![the `<run>` x\\_](a\\_b.png)', '<img src="a_b.png" alt="the &lt;run&gt; x_">'],
+    ['[a](java`script:`alert)', '<a href="#">a</a>'],
   ])('lets nothing in %j out as markup of its own', (markup, html) => {
     expect(markdown({ markdown: markup }).html).toBe(`<p>${html}</p>`);
   });
@@ -192,6 +198,18 @@ describe('regex plugin', () => {
     '([^a]+)*',
     '([]a]+)*',
     '(\\)+)*',
+    '[^](a+)+$',
+    '(a{1,3})+',
+    '(a?b?)+$',
+    '(a|a)+$',
+    '(a|aa)+$',
+    '(\\w|\\d)*$',
+    '(?:x|[a-f]|e)+$',
+    '(ab|a|b)+$',
+    '((?:a|b)|b)+$',
+    '(?<name>\\u0061|a)+$',
+    '(.|\\n|b)+$',
+    '(a{100}b{100}c{100}d{100}e{100}f{100}g{100}h{100}i{100}j{100}k{100})+',
   ])('rejects catastrophic pattern %s', (pattern) => {
     expect(regex({ text: 'aaaa', pattern, operation: 'test' }).error).toContain('ReDoS');
   });
@@ -202,14 +220,47 @@ describe('regex plugin', () => {
     '[(]+\\)',
     '\\(a+\\)+',
     '(ab)+c',
-    '(a{1,3})+',
     '(a{100})+',
+    '([\\d*])+',
+    '([\\w-]{1,63}\\.)+[a-z]{2,}',
+    '(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+',
+    '(in|long|lot)*;',
+    '(foo|fob|f)+',
+    '(?:[^"\\\\]|\\\\.)*',
+    '(?=a|ab)(?:a\\b|\\Bb|^c$)+',
     '(a{x)+',
     '(a+)?b',
     '(a+){2,3}',
     '[(a+)+]',
   ])('accepts safe pattern %s', (pattern) => {
     expect(regex({ text: 'x', pattern, operation: 'test' }).error).toBeUndefined();
+  });
+
+  it.each([
+    ['(a|A)+$', 'i', '(a|B)+$', 'i'],
+    ['(a|A)+$', 'i', '(a|A)+$', ''],
+    ['(.|\\n)+$', 's', '(.|\\n)+$', ''],
+    ['(\\p{L}|\\u{41})+$', 'u', '(\\p{L}|\\u{31})+$', 'u'],
+    [
+      '([\\u4e00-\\u9fa5]|[\\u5000-\\u6000])+$',
+      'u',
+      '([\\u4e00-\\u4fff]|[\\u5000-\\u6000])+$',
+      'u',
+    ],
+    ['([[a-z]--[b]]|c)+$', 'v', '([[a-z]--[b]]|b)+$', 'v'],
+  ])('refuses %s with flags "%s" and accepts %s with "%s"', (bad, badFlags, good, goodFlags) => {
+    const error = (pattern: string, flags: string) =>
+      regex({ text: 'x', pattern, flags, operation: 'test' }).error;
+    expect(error(bad, badFlags)).toContain('ReDoS');
+    expect(error(good, goodFlags)).toBeUndefined();
+  });
+
+  it('decides about a long list of words at once', () => {
+    const words = Array.from({ length: 120 }, (_, i) => `w${i.toString(36).padStart(2, '0')}x`);
+    const started = performance.now();
+    const out = regex({ text: 'w01x', pattern: `(${words.join('|')})+`, operation: 'test' });
+    expect(out).toEqual({ result: true });
+    expect(performance.now() - started).toBeLessThan(5_000);
   });
 });
 
@@ -256,6 +307,9 @@ describe('datetime plugin', () => {
 
   it.each([
     ['2024-05-01T12:30:00+05:30', '2024-05-01T07:00:00.000Z'],
+    ['2023-12-31T24:00:00Z', '2024-01-01T00:00:00.000Z'],
+    ['2023-02-28T24:00:00Z', '2023-03-01T00:00:00.000Z'],
+    ['0099-12-31T24:00:00Z', '0100-01-01T00:00:00.000Z'],
     ['2024-05-01T12:30:00-0800', '2024-05-01T20:30:00.000Z'],
     ['2024-05-01T12:30+02', '2024-05-01T10:30:00.000Z'],
     ['2024-05-01T12:30:00.5z', '2024-05-01T12:30:00.500Z'],
@@ -389,6 +443,8 @@ describe('slug plugin', () => {
   it('supports custom separators and maxLength', () => {
     expect(slug({ text: 'Hello Big World', separator: '_' }).slug).toBe('hello_big_world');
     expect(slug({ text: 'one two three four', maxLength: 12 }).slug).toBe('one-two');
+    expect(slug({ text: 'a b', separator: '$$' }).slug).toBe('a$$b');
+    expect(slug({ text: 'a b', separator: "$'" }).slug).toBe("a$'b");
     expect(slug({ text: 'x', maxLength: 0 }).error).toContain('maxLength');
   });
 });
@@ -461,6 +517,16 @@ describe('validation plugin', () => {
     ['http://[::1]8080', false, undefined],
     ['http://good.com@-bad.com/', false, undefined],
     ['http://-a.com', false, undefined],
+    ['http://127.0.0.1:80/', true, 'http://127.0.0.1:80/'],
+    ['http://10.1', true, 'http://10.1'],
+    ['http://4294967295', true, 'http://4294967295'],
+    ['http://4294967296', false, undefined],
+    ['http://999.1.1.1', false, undefined],
+    ['http://1.1.256', true, 'http://1.1.256'],
+    ['http://1.1.1.256', false, undefined],
+    ['http://1.2.3.4.5', false, undefined],
+    ['http://a.1', false, undefined],
+    ['http://1a.com', true, 'http://1a.com'],
     ['http://', false, undefined],
   ])('url %s', (value, valid, normalized) => {
     const out = validate({ value, type: 'url' });

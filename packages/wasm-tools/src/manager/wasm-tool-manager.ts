@@ -1,4 +1,4 @@
-import { basename } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Tool, ToolContext, ToolSchema } from '@cogitator-ai/types';
 import { FileWatcher } from './file-watcher.js';
@@ -141,7 +141,7 @@ export class WasmToolManager {
     await this.runSerialized(name, async () => {
       try {
         const existing = this.modules.get(name);
-        if (existing) {
+        if (existing && resolve(existing.path) === resolve(wasmPath)) {
           await existing.plugin.close?.();
           this.modules.delete(name);
           this.callbacks.onUnload?.(name, wasmPath);

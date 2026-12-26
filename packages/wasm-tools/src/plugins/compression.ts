@@ -218,7 +218,7 @@ function reverseBits(value: number, bits: number): number {
   return result;
 }
 
-function inflateRaw(data: Uint8Array): Uint8Array {
+function inflateRaw(data: Uint8Array, limit: number): { bytes: Uint8Array; consumed: number } {
   const output: number[] = [];
   let pos = 0;
   let bitBuf = 0;
@@ -268,7 +268,7 @@ function inflateRaw(data: Uint8Array): Uint8Array {
       if ((len ^ 0xffff) !== nlen) throw new Error('Invalid stored block length');
       pos += 4;
       if (pos + len > data.length) throw new Error('Unexpected end of data');
-      if (output.length + len > MAX_OUTPUT_BYTES) throw new Error('Decompressed data too large');
+      if (output.length + len > limit) throw new Error('Decompressed data too large');
 
       for (let i = 0; i < len; i++) {
         output.push(data[pos++]);
@@ -331,7 +331,7 @@ function inflateRaw(data: Uint8Array): Uint8Array {
         const sym = decodeSymbol(litlenTree, () => readBits(1));
 
         if (sym < 256) {
-          if (output.length >= MAX_OUTPUT_BYTES) throw new Error('Decompressed data too large');
+          if (output.length >= limit) throw new Error('Decompressed data too large');
           output.push(sym);
         } else if (sym === 256) {
           break;
@@ -344,7 +344,7 @@ function inflateRaw(data: Uint8Array): Uint8Array {
           if (distSym >= DIST_BASE.length) throw new Error('Invalid distance symbol');
           const distance = DIST_BASE[distSym] + readBits(DIST_EXTRA[distSym]);
           if (distance > output.length) throw new Error('Invalid distance: too far back');
-          if (output.length + length > MAX_OUTPUT_BYTES) {
+          if (output.length + length > limit) {
             throw new Error('Decompressed data too large');
           }
 
@@ -359,7 +359,7 @@ function inflateRaw(data: Uint8Array): Uint8Array {
     }
   }
 
-  return new Uint8Array(output);
+  return { bytes: new Uint8Array(output), consumed: pos };
 }
 
 interface HuffmanNode {
@@ -463,63 +463,67 @@ function gzipCompress(data: Uint8Array, level: number): Uint8Array {
   return output;
 }
 
-function gzipDecompress(data: Uint8Array): Uint8Array {
+function readUint32(data: Uint8Array, pos: number): number {
+  return (data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24)) >>> 0;
+}
+
+function gzipHeaderLength(data: Uint8Array): number {
   if (data.length < 18 || data[0] !== 0x1f || data[1] !== 0x8b) {
     throw new Error('Invalid gzip header');
   }
-
   if (data[2] !== 8) {
     throw new Error('Unsupported compression method');
   }
 
   const flags = data[3];
   let pos = 10;
-
-  if (flags & 4) {
-    const xlen = data[pos] | (data[pos + 1] << 8);
-    pos += 2 + xlen;
-  }
-
-  if (flags & 8) {
-    while (data[pos++] !== 0);
-  }
-
-  if (flags & 16) {
-    while (data[pos++] !== 0);
-  }
-
-  if (flags & 2) {
-    pos += 2;
-  }
+  const skipText = (): void => {
+    const end = data.indexOf(0, pos);
+    pos = end === -1 ? data.length : end + 1;
+  };
+  if (flags & 4) pos += 2 + (data[pos] | (data[pos + 1] << 8));
+  if (flags & 8) skipText();
+  if (flags & 16) skipText();
+  if (flags & 2) pos += 2;
 
   if (pos > data.length - 8) {
     throw new Error('Truncated gzip data');
   }
+  return pos;
+}
 
-  const deflatedData = data.slice(pos, data.length - 8);
-  const inflated = inflateRaw(deflatedData);
-
-  const trailer = data.length - 8;
-  const expectedCrc =
-    (data[trailer] |
-      (data[trailer + 1] << 8) |
-      (data[trailer + 2] << 16) |
-      (data[trailer + 3] << 24)) >>>
-    0;
-  const expectedSize =
-    (data[trailer + 4] |
-      (data[trailer + 5] << 8) |
-      (data[trailer + 6] << 16) |
-      (data[trailer + 7] << 24)) >>>
-    0;
-  if (crc32(inflated) !== expectedCrc) {
+function gzipMember(data: Uint8Array, limit: number): { bytes: Uint8Array; length: number } {
+  const start = gzipHeaderLength(data);
+  const { bytes, consumed } = inflateRaw(data.subarray(start, data.length - 8), limit);
+  const trailer = start + consumed;
+  if (crc32(bytes) !== readUint32(data, trailer)) {
     throw new Error('Gzip CRC32 mismatch: data is corrupted');
   }
-  if (inflated.length >>> 0 !== expectedSize) {
+  if (bytes.length >>> 0 !== readUint32(data, trailer + 4)) {
     throw new Error('Gzip size mismatch: data is corrupted');
   }
+  return { bytes, length: trailer + 8 };
+}
 
-  return inflated;
+/** The content of a gzip file: its members one after another, zero padding after the last allowed. */
+function gzipDecompress(data: Uint8Array): Uint8Array {
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  let rest = data;
+  do {
+    const { bytes, length } = gzipMember(rest, MAX_OUTPUT_BYTES - size);
+    parts.push(bytes);
+    size += bytes.length;
+    rest = rest.subarray(length);
+  } while (rest.some((byte) => byte !== 0));
+
+  const output = new Uint8Array(size);
+  let pos = 0;
+  for (const part of parts) {
+    output.set(part, pos);
+    pos += part.length;
+  }
+  return output;
 }
 
 export function compression(): number {

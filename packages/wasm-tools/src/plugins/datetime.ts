@@ -52,8 +52,9 @@ function utcDate(
   second = 0,
   ms = 0
 ): Date {
-  const date = new Date(Date.UTC(2000, monthIndex, day, hour, minute, second, ms));
-  date.setUTCFullYear(year);
+  const date = new Date(0);
+  date.setUTCFullYear(year, monthIndex, day);
+  date.setUTCHours(hour, minute, second, ms);
   return date;
 }
 

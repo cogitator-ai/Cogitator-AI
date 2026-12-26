@@ -159,16 +159,16 @@ describeIfWasm('WASM Tools: real execution (tool.execute)', () => {
     ).toMatchObject({ valid: true, normalized: '2001:db8::1' });
   });
 
-  it('regex rejects nested quantifiers and the timeout stops other catastrophic patterns', async () => {
+  it('regex rejects ambiguous repeats and the timeout stops other slow patterns', async () => {
     expect(
-      await run(createRegexTool(), { text: 'aaaa', pattern: '(a+)+$', operation: 'test' })
+      await run(createRegexTool(), { text: 'aaaa', pattern: '(a|aa)+$', operation: 'test' })
     ).toMatchObject({ error: expect.stringContaining('ReDoS') });
 
     const started = Date.now();
     await expect(
       run(createRegexTool({ timeout: 500 }), {
         text: `${'a'.repeat(40)}!`,
-        pattern: '(a|aa)+$',
+        pattern: '(a+){20}$',
         operation: 'test',
       })
     ).rejects.toThrow('timed out after 500ms');

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtismPlugin, PluginOutput } from '../manager/types.js';
@@ -248,6 +248,39 @@ describe('WasmToolManager', () => {
         await watching.close();
         expect(stopped).toHaveBeenCalledTimes(1);
       } finally {
+        await watching.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('loads what a glob matches, and keeps a tool whose own file is still there', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'wasm-glob-'));
+      const events: string[] = [];
+      const seen = (event: string) => vi.waitFor(() => expect(events).toContain(event), 5_000);
+      const [calc, late, other] = ['calc.wasm', 'late.wasm', 'sub/calc.wasm'].map((file) =>
+        join(dir, file)
+      );
+      const watching = new WasmToolManager({ debounceMs: 10 });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        await mkdir(join(dir, 'sub'));
+        for (const file of [calc, other, join(dir, 'notes.md')]) await writeFile(file, 'x');
+        await watching.watch(`${dir}/*.wasm`, {
+          onLoad: (_name, path) => events.push(`load ${path}`),
+          onUnload: (_name, path) => events.push(`unload ${path}`),
+        });
+        await seen(`load ${calc}`);
+        await watching.load(other);
+        await rm(calc);
+        await writeFile(late, 'x');
+        await seen(`load ${late}`);
+        await rm(late);
+        await seen(`unload ${late}`);
+
+        expect(watching.getModules().map((mod) => mod.path)).toEqual([other]);
+        expect(events).toEqual([`load ${calc}`, `load ${late}`, `unload ${late}`]);
+      } finally {
+        warn.mockRestore();
         await watching.close();
         await rm(dir, { recursive: true, force: true });
       }

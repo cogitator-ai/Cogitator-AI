@@ -131,16 +131,10 @@ function parseXml(xml: string): XmlNode {
   };
 
   const parseNode = (): XmlNode | null => {
-    skipWhitespace();
-
     if (pos >= xml.length) return null;
 
     if (xml[pos] !== '<') {
-      const text = parseText().trim();
-      if (text) {
-        return { type: 'text', value: text };
-      }
-      return null;
+      return { type: 'text', value: parseText() };
     }
 
     pos++;
@@ -208,8 +202,6 @@ function parseXml(xml: string): XmlNode {
     let closed = false;
 
     while (pos < xml.length) {
-      skipWhitespace();
-
       if (xml.slice(pos, pos + 2) === '</') {
         pos += 2;
         const closeName = readName();
@@ -239,6 +231,8 @@ function parseXml(xml: string): XmlNode {
 
   let root: XmlNode | null = null;
   while (pos < xml.length) {
+    skipWhitespace();
+    if (pos >= xml.length) break;
     const node = parseNode();
     if (!node) continue;
     if (node.type === 'comment') continue;
@@ -248,7 +242,34 @@ function parseXml(xml: string): XmlNode {
   }
   if (!root) throw new Error('Empty document');
 
+  dropLayout(root, false);
   return root;
+}
+
+function isBlank(node: XmlNode): boolean {
+  return node.type === 'text' && !node.value?.trim();
+}
+
+/**
+ * Takes out the whitespace that only lays the document out: text on its own is trimmed, and blank
+ * text between elements goes. Where text and elements mix (`Hello <b>big</b> world`) the spaces
+ * between them are part of the text, and only the edges of the outermost such element are trimmed.
+ */
+function dropLayout(node: XmlNode, inText: boolean): void {
+  const children = node.children ?? [];
+  const mixed =
+    children.length > 1 && children.some((child) => child.type === 'text' && !isBlank(child));
+  if (!inText) {
+    children.forEach((child, index) => {
+      if (child.type !== 'text') return;
+      if (!mixed || index === 0) child.value = child.value?.trimStart();
+      if (!mixed || index === children.length - 1) child.value = child.value?.trimEnd();
+    });
+    node.children = children.filter((child) => child.type !== 'text' || child.value);
+  }
+  for (const child of node.children ?? []) {
+    if (child.type === 'element') dropLayout(child, inText || mixed);
+  }
 }
 
 interface QueryStep {

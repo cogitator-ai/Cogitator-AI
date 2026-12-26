@@ -26,7 +26,7 @@ type PathSegment =
   | { kind: 'index'; index: number }
   | { kind: 'slice'; start?: number; end?: number; step?: number }
   | { kind: 'wildcard' }
-  | { kind: 'descendant'; key: string | null };
+  | { kind: 'descendant'; key: string | null; self?: boolean };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -124,7 +124,7 @@ function parsePath(path: string): PathSegment[] {
         if (first.kind === 'key') segments.push({ kind: 'descendant', key: first.key });
         else if (first.kind === 'wildcard') segments.push({ kind: 'descendant', key: null });
         else {
-          segments.push({ kind: 'descendant', key: null });
+          segments.push({ kind: 'descendant', key: null, self: true });
           segments.push(first);
         }
         i = end;
@@ -229,6 +229,7 @@ function evaluatePath(root: unknown, segments: PathSegment[]): unknown[] {
           next.push(...childrenOf(node));
           break;
         case 'descendant':
+          if (segment.self) next.push(node);
           collectDescendants(node, segment.key, next);
           break;
       }

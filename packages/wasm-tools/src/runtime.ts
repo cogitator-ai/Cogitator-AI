@@ -102,47 +102,54 @@ function parseOutput(text: string): unknown {
   }
 }
 
-export async function invokeWasm(invocation: WasmInvocation): Promise<unknown> {
+/** The result of `work`, unless the timeout of the tool passes or its signal aborts first. */
+async function untilInterrupted<T>(invocation: WasmInvocation, work: Promise<T>): Promise<T> {
   const { toolName, signal, timeout } = invocation;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await new Promise<T>((resolvePromise, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`WASM tool ${toolName} timed out after ${timeout}ms`)),
+        timeout
+      );
+      onAbort = () => reject(new Error(`WASM tool ${toolName} aborted`));
+      if (signal?.aborted) onAbort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      work.then(resolvePromise, (error: unknown) =>
+        reject(error instanceof Error ? error : new Error(String(error)))
+      );
+    });
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function invokeWasm(invocation: WasmInvocation): Promise<unknown> {
+  const { toolName, signal } = invocation;
   if (signal?.aborted) {
     throw new Error(`WASM tool ${toolName} aborted`);
   }
 
   const createPlugin = await getFactory();
   const manifest = await manifestFor(invocation.wasmModule);
-  const plugin = await createPlugin(manifest, { useWasi: invocation.wasi, runInWorker: true });
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
+  const created = createPlugin(manifest, { useWasi: invocation.wasi, runInWorker: true });
+  const plugin = await untilInterrupted(invocation, created).catch((error: unknown) => {
+    void created.then((late) => late.close()).catch(() => undefined);
+    throw error;
+  });
 
   try {
-    const output = await new Promise<RuntimePluginOutput | null>((resolvePromise, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`WASM tool ${toolName} timed out after ${timeout}ms`)),
-        timeout
-      );
-      if (signal) {
-        onAbort = () => reject(new Error(`WASM tool ${toolName} aborted`));
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      plugin
-        .call(invocation.wasmFunction, invocation.input)
-        .then(resolvePromise, (error: unknown) =>
-          reject(error instanceof Error ? error : new Error(String(error)))
-        );
-    });
-
+    const output = await untilInterrupted(
+      invocation,
+      plugin.call(invocation.wasmFunction, invocation.input)
+    );
     if (!output) {
       throw new Error(`WASM tool ${toolName} returned no output`);
     }
     return parseOutput(output.text());
   } finally {
-    clearTimeout(timer);
-    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     await plugin.close().catch(() => undefined);
   }
 }

@@ -159,8 +159,8 @@ function generateSlug(
   const sep = escapeRegex(separator);
   slug = slug
     .replace(/['\u2019`]/g, '')
-    .replace(/[^a-zA-Z0-9]+/g, separator)
-    .replace(new RegExp(`(?:${sep})+`, 'g'), separator)
+    .replace(/[^a-zA-Z0-9]+/g, () => separator)
+    .replace(new RegExp(`(?:${sep})+`, 'g'), () => separator)
     .replace(new RegExp(`^(?:${sep})+|(?:${sep})+$`, 'g'), '');
 
   if (maxLength !== undefined && maxLength > 0 && slug.length > maxLength) {

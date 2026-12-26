@@ -60,34 +60,38 @@ function applyEmphasis(text: string): string {
 }
 
 function parseInline(text: string, sanitize: boolean): string {
-  const stash: string[] = [];
-  const hold = (html: string): string =>
-    `${PLACEHOLDER_MARK}${stash.push(html) - 1}${PLACEHOLDER_MARK}`;
+  const stash: { html: string; text: string }[] = [];
+  const hold = (html: string, text = ''): string =>
+    `${PLACEHOLDER_MARK}${stash.push({ html, text }) - 1}${PLACEHOLDER_MARK}`;
+  /** `held` as plain text, for an attribute: what an escape or a code span stands for. */
+  const plain = (held: string): string =>
+    held.replace(PLACEHOLDER, (_m, index: string) => stash[Number(index)]?.text ?? '');
 
   let result = text.split(PLACEHOLDER_MARK).join('');
 
   result = result.replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (_m, _ticks: string, code: string) => {
     const content = /^ [\s\S]* $/.test(code) && code.trim() ? code.slice(1, -1) : code;
-    return hold(`<code>${escapeHtml(content)}</code>`);
+    return hold(`<code>${escapeHtml(content)}</code>`, content);
   });
 
   result = result.replace(/\\([\\`*_{}[\]()#+\-.!~|<>])/g, (_m, ch: string) =>
-    hold(escapeHtml(ch))
+    hold(escapeHtml(ch), ch)
   );
 
   result = result.replace(IMAGE_REGEX, (_m, alt: string, rawUrl: string, title?: string) => {
-    const src = escapeHtml(safeUrl(cleanUrl(rawUrl), sanitize));
-    const titleAttr = title !== undefined ? ` title="${escapeHtml(title)}"` : '';
-    return hold(`<img src="${src}" alt="${escapeHtml(alt)}"${titleAttr}>`);
+    const src = escapeHtml(safeUrl(cleanUrl(plain(rawUrl)), sanitize));
+    const titleAttr = title !== undefined ? ` title="${escapeHtml(plain(title))}"` : '';
+    return hold(`<img src="${src}" alt="${escapeHtml(plain(alt))}"${titleAttr}>`, plain(alt));
   });
 
   result = result.replace(LINK_REGEX, (_m, label: string, rawUrl: string, title?: string) => {
-    const href = escapeHtml(safeUrl(cleanUrl(rawUrl), sanitize));
-    const titleAttr = title !== undefined ? ` title="${escapeHtml(title)}"` : '';
+    const href = escapeHtml(safeUrl(cleanUrl(plain(rawUrl)), sanitize));
+    const titleAttr = title !== undefined ? ` title="${escapeHtml(plain(title))}"` : '';
     return `${hold(`<a href="${href}"${titleAttr}>`)}${label}${hold('</a>')}`;
   });
 
-  result = result.replace(/<((?:https?|mailto):[^\s<>]+)>/gi, (_m, url: string) => {
+  result = result.replace(/<((?:https?|mailto):[^\s<>]+)>/gi, (_m, held: string) => {
+    const url = plain(held);
     const href = escapeHtml(safeUrl(url, sanitize));
     return hold(`<a href="${href}">${escapeHtml(url)}</a>`);
   });
@@ -98,7 +102,7 @@ function parseInline(text: string, sanitize: boolean): string {
 
   result = applyEmphasis(result);
 
-  return result.replace(PLACEHOLDER, (_m, index: string) => stash[Number(index)] ?? '');
+  return result.replace(PLACEHOLDER, (_m, index: string) => stash[Number(index)]?.html ?? '');
 }
 
 function splitTableRow(line: string): string[] {

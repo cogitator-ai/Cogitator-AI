@@ -1,3 +1,5 @@
+import { backtracksExponentially } from './shared/backtracking';
+
 interface RegexInput {
   text: string;
   pattern: string;
@@ -23,97 +25,6 @@ type RegexResult = boolean | string | string[] | MatchResult | MatchResult[] | n
 
 const MAX_ITERATIONS = 100000;
 const MAX_PATTERN_LENGTH = 1000;
-const MAX_FINITE_REPEAT = 100;
-
-interface GroupFrame {
-  hasQuantifier: boolean;
-}
-
-function readQuantifier(
-  pattern: string,
-  index: number
-): { length: number; unbounded: boolean } | null {
-  const char = pattern[index];
-  if (char === '*' || char === '+') return { length: 1, unbounded: true };
-  if (char === '?') return { length: 1, unbounded: false };
-  if (char === '{') {
-    const match = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(index));
-    if (!match) return null;
-    const max =
-      match[2] === undefined ? Number(match[1]) : match[3] === '' ? Infinity : Number(match[3]);
-    return { length: match[0].length, unbounded: max > MAX_FINITE_REPEAT };
-  }
-  return null;
-}
-
-function isDangerousPattern(pattern: string): boolean {
-  if (pattern.length > MAX_PATTERN_LENGTH) return true;
-
-  const stack: GroupFrame[] = [{ hasQuantifier: false }];
-  let inClass = false;
-
-  for (let i = 0; i < pattern.length; i++) {
-    const char = pattern[i];
-
-    if (char === '\\') {
-      i++;
-      const quantifier = readQuantifier(pattern, i + 1);
-      if (quantifier) {
-        if (quantifier.unbounded) stack[stack.length - 1].hasQuantifier = true;
-        i += quantifier.length;
-      }
-      continue;
-    }
-
-    if (inClass) {
-      if (char === ']') {
-        inClass = false;
-        const quantifier = readQuantifier(pattern, i + 1);
-        if (quantifier) {
-          if (quantifier.unbounded) stack[stack.length - 1].hasQuantifier = true;
-          i += quantifier.length;
-        }
-      }
-      continue;
-    }
-
-    if (char === '[') {
-      inClass = true;
-      if (pattern[i + 1] === '^') i++;
-      if (pattern[i + 1] === ']') i++;
-      continue;
-    }
-
-    if (char === '(') {
-      stack.push({ hasQuantifier: false });
-      continue;
-    }
-
-    if (char === ')') {
-      if (stack.length === 1) continue;
-      const group = stack.pop()!;
-      const parent = stack[stack.length - 1];
-      const quantifier = readQuantifier(pattern, i + 1);
-      if (quantifier) {
-        if (quantifier.unbounded && group.hasQuantifier) {
-          return true;
-        }
-        i += quantifier.length;
-        if (quantifier.unbounded) parent.hasQuantifier = true;
-      }
-      if (group.hasQuantifier) parent.hasQuantifier = true;
-      continue;
-    }
-
-    const quantifier = readQuantifier(pattern, i + 1);
-    if (quantifier) {
-      if (quantifier.unbounded) stack[stack.length - 1].hasQuantifier = true;
-      i += quantifier.length;
-    }
-  }
-
-  return false;
-}
 
 function safeMatch(text: string, regex: RegExp): MatchResult | null {
   const match = regex.exec(text);
@@ -172,14 +83,19 @@ export function regex(): number {
     const inputStr = Host.inputString();
     const input: RegexInput = JSON.parse(inputStr);
 
-    if (isDangerousPattern(input.pattern)) {
+    if (input.pattern.length > MAX_PATTERN_LENGTH) {
       throw new Error(
-        'Pattern may cause catastrophic backtracking (ReDoS): nested unbounded quantifiers detected'
+        `Pattern may cause catastrophic backtracking (ReDoS): longer than ${MAX_PATTERN_LENGTH} characters`
       );
     }
 
     const flags = input.flags ?? '';
     const regex = new RegExp(input.pattern, flags);
+    if (backtracksExponentially(input.pattern, flags)) {
+      throw new Error(
+        'Pattern may cause catastrophic backtracking (ReDoS): a repeated group holds another unbounded repeat or can match one text in several ways'
+      );
+    }
     const limit = input.limit ?? 1000;
 
     let result: RegexResult;
