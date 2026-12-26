@@ -1068,9 +1068,9 @@ export class TelegramChannel implements Channel {
   async deleteMessage(channelId: string, messageId: string): Promise<void> {
     const chatId = telegramChatId(channelId);
     const rest = this.partsOf(chatId, messageId).slice(1);
-    this.parts.delete(`${chatId}:${messageId}`);
-    await this.call('deleteMessage', { chat_id: chatId, message_id: Number(messageId) });
     await this.dropParts(chatId, rest);
+    await this.call('deleteMessage', { chat_id: chatId, message_id: Number(messageId) });
+    this.parts.delete(`${chatId}:${messageId}`);
   }
 
   async setReaction(channelId: string, messageId: string, emoji: string): Promise<void> {

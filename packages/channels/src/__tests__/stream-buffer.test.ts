@@ -271,6 +271,30 @@ describe('StreamBuffer', () => {
       ]);
     });
 
+    it.each([
+      ['being sent', 0],
+      ['sent again after it failed', 1],
+    ])('loses no text split off while the message before it is %s', async (_name, failures) => {
+      const channel = createChannel();
+      const send = channel.sendText.getMockImplementation()!;
+      let release = () => {};
+      for (let i = 0; i < failures; i++) channel.sendText.mockRejectedValueOnce(new Error('429'));
+      channel.sendText.mockImplementationOnce(async (...args) => {
+        await new Promise<void>((resolve) => (release = resolve));
+        return send(...args);
+      });
+      const buffer = new StreamBuffer(channel, 'c', { ...EVERY_100MS, maxMessageChars: 10 });
+
+      buffer.start();
+      buffer.append('0123456789hello');
+      await vi.advanceTimersByTimeAsync(100);
+      buffer.append('WorldMoreData');
+      release();
+      await buffer.finish();
+
+      expect(channel.shown()).toEqual(['0123456789', 'helloWorld', 'MoreData']);
+    });
+
     it('throws from finish when a full message was never delivered, sending nothing after it', async () => {
       const channel = createChannel();
       channel.sendText.mockImplementation(async (_chat, text) => {
