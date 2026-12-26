@@ -74,7 +74,7 @@ await session.close();
 | `browser_press_key`     | Press a keyboard key with optional modifier keys                                  |
 | `browser_drag_and_drop` | Drag an element onto another element                                              |
 | `browser_fill_form`     | Smart form filler -- finds inputs by name, placeholder, aria-label, or label text |
-| `browser_upload_file`   | Upload files to a file input element                                              |
+| `browser_upload_file`   | Upload files of the working directory or `uploadDirs` to a file input             |
 
 ### Extraction (7 tools)
 
@@ -227,6 +227,7 @@ interface BrowserSessionConfig {
   actionTimeout?: number; // action timeout, default: 10000ms
   pool?: { maxPages: number }; // maximum number of open tabs for newTab()
   robots?: RobotsChecker; // block navigations a site's robots.txt disallows
+  uploadDirs?: string[]; // folders browser_upload_file may use besides the working directory
 }
 ```
 

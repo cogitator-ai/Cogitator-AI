@@ -44,6 +44,7 @@ interface BrowserSessionConfig {
   actionTimeout?: number; // action timeout, default: 10000ms
   pool?: { maxPages: number }; // max open tabs for newTab(), positive integer
   robots?: RobotsChecker; // block navigations the site's robots.txt disallows
+  uploadDirs?: string[]; // folders browser_upload_file may use besides the working directory
 }
 ```
 
@@ -63,6 +64,16 @@ await session.start();
 ```typescript
 const session = new BrowserSession({ pool: { maxPages: 3 } });
 ```
+
+### Upload Folders
+
+A page can talk an agent into uploading a file it should not see, such as a private key. So `browser_upload_file` takes only files of the working directory, with symbolic links followed. `uploadDirs` opens more folders, relative ones are resolved against the working directory.
+
+```typescript
+const session = new BrowserSession({ uploadDirs: ['/srv/reports', '../shared'] });
+```
+
+The working directory itself is always open, so run the agent in a folder without secrets when it visits pages you do not trust.
 
 ### robots.txt
 

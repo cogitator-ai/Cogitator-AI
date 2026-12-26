@@ -1,4 +1,4 @@
-import type { StealthConfig } from '@cogitator-ai/types';
+import type { BrowserSessionConfig, StealthConfig } from '@cogitator-ai/types';
 import type { BrowserSession } from '../session';
 
 export type Call = [action: string, ...details: unknown[]];
@@ -108,8 +108,9 @@ export class FakePage {
     return this.locator(`placeholder:${placeholder}`);
   }
 
-  session(stealth: StealthConfig | null = null): BrowserSession {
+  session(stealth: StealthConfig | null = null, config: BrowserSessionConfig = {}): BrowserSession {
     return {
+      config,
       page: this,
       stealthEnabled: stealth !== null,
       stealthConfig: stealth,

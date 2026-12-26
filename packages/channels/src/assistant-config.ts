@@ -235,6 +235,7 @@ const AssistantCapabilitiesSchema = z.object({
       z.object({
         headless: z.boolean().default(true),
         stealth: z.boolean().default(false),
+        uploadDirs: z.array(z.string().min(1)).optional(),
       }),
     ])
     .optional(),

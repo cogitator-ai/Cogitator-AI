@@ -609,6 +609,7 @@ export class RuntimeBuilder {
     const browserCfg = this.config.capabilities.browser;
     const headless = typeof browserCfg === 'object' ? (browserCfg.headless ?? true) : true;
     const stealth = typeof browserCfg === 'object' ? (browserCfg.stealth ?? false) : false;
+    const uploadDirs = typeof browserCfg === 'object' ? browserCfg.uploadDirs : undefined;
 
     try {
       const { BrowserSession, browserTools } = await import('@cogitator-ai/browser' as string);
@@ -618,6 +619,7 @@ export class RuntimeBuilder {
       const session = new BrowserSession({
         headless,
         ...(stealth ? { stealth: true } : {}),
+        ...(uploadDirs ? { uploadDirs } : {}),
       });
       tools.push(...browserTools(session));
 
