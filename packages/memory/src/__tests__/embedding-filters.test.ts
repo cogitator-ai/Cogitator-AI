@@ -1,14 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import type { EmbeddingService } from '@cogitator-ai/types';
+import type { MemoryResult } from '@cogitator-ai/types';
 import { InMemoryEmbeddingAdapter } from '../adapters/memory-embedding';
-import { HybridSearch } from '../search/hybrid-search';
-
-const embeddings: EmbeddingService = {
-  dimensions: 2,
-  model: 'fake',
-  embed: async () => [1, 0],
-  embedBatch: async (texts) => texts.map(() => [1, 0]),
-};
 
 async function seeded(): Promise<InMemoryEmbeddingAdapter> {
   const store = new InMemoryEmbeddingAdapter();
@@ -36,55 +28,65 @@ async function seeded(): Promise<InMemoryEmbeddingAdapter> {
   return store;
 }
 
-describe('embedding metadata filters', () => {
-  it('searches by metadata values', async () => {
+const sources = (result: MemoryResult<{ sourceId: string }[]>) =>
+  result.success ? result.data.map((e) => e.sourceId) : result.error;
+
+describe('InMemoryEmbeddingAdapter', () => {
+  it('finds nothing of a deleted embedding by words', async () => {
     const store = await seeded();
 
-    const found = await store.search({
-      vector: [1, 0],
-      threshold: 0,
-      filter: { sourceType: 'document', metadata: { source: '/a.md' } },
-    });
+    await store.deleteByFilter({ sourceType: 'document', metadata: { source: '/a.md' } });
 
-    expect(found.success && found.data.map((e) => e.sourceId)).toEqual(['c1']);
-  });
-
-  it('deletes only what a filter matches', async () => {
-    const store = await seeded();
-
-    const deleted = await store.deleteByFilter({
-      sourceType: 'document',
-      metadata: { source: '/a.md' },
-    });
-
-    expect(deleted.success).toBe(true);
-    const left = await store.search({ vector: [1, 0], threshold: 0 });
-    expect(left.success && left.data.map((e) => e.sourceId).sort()).toEqual(['c2', 'f1']);
-    const keyword = await store.keywordSearch({ query: 'chapter' });
-    expect(keyword.success && keyword.data.map((e) => e.sourceId)).toEqual(['c2']);
+    expect(sources(await store.keywordSearch({ query: 'chapter' }))).toEqual(['c2']);
+    expect(sources(await store.search({ vector: [1, 0] }))).toEqual(['c2', 'f1']);
   });
 
   it('refuses a delete filter without conditions', async () => {
     const store = await seeded();
 
-    const deleted = await store.deleteByFilter({ metadata: {} });
-
-    expect(deleted.success).toBe(false);
+    expect((await store.deleteByFilter({ metadata: {} })).success).toBe(false);
     expect(store.size).toBe(3);
   });
 
-  it('filters the local keyword index of HybridSearch by indexed metadata', async () => {
+  it('keeps a keyword search to the filter and the limit', async () => {
     const store = await seeded();
-    const search = new HybridSearch({ embeddingAdapter: store, embeddingService: embeddings });
-    search.indexDocument('k1', 'cats in the docs', { namespace: 'docs' });
-    search.indexDocument('k2', 'cats in the wiki', { namespace: 'wiki' });
 
-    const result = await search.search({
-      query: 'cats',
-      strategy: 'keyword',
-      filter: { sourceType: 'document', metadata: { namespace: 'wiki' } },
-    });
+    expect(
+      sources(await store.keywordSearch({ query: 'cats', filter: { userId: 'bob' } }))
+    ).toEqual(['c1', 'c2']);
+    expect(
+      sources(await store.keywordSearch({ query: 'cats', filter: { userId: 'bob' }, limit: 1 }))
+    ).toEqual(['c1']);
+  });
 
-    expect(result.success && result.data.map((r) => r.id)).toEqual(['k2']);
+  it('scores by the angle between vectors, whatever their length', async () => {
+    const store = new InMemoryEmbeddingAdapter();
+    const vectors = { long: [30, 40], zero: [0, 0], otherSize: [3, 4, 0] };
+    for (const [sourceId, vector] of Object.entries(vectors)) {
+      await store.addEmbedding({ sourceId, sourceType: 'document', vector, content: sourceId });
+    }
+
+    const found = await store.search({ vector: [0.3, 0.4], threshold: 0 });
+
+    expect(found.success && found.data.map((e) => [e.sourceId, e.score])).toEqual([
+      ['long', expect.closeTo(1, 10)],
+      ['zero', 0],
+      ['otherSize', 0],
+    ]);
+  });
+
+  it('refuses a search without a vector', async () => {
+    const store = await seeded();
+
+    expect((await store.search({ query: 'cats' })).success).toBe(false);
+  });
+
+  it('starts over after a clear', async () => {
+    const store = await seeded();
+    store.clear();
+
+    expect(store.size).toBe(0);
+    expect(sources(await store.search({ vector: [1, 0], threshold: 0 }))).toEqual([]);
+    expect(sources(await store.keywordSearch({ query: 'cats' }))).toEqual([]);
   });
 });

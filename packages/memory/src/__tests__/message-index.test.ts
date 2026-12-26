@@ -211,6 +211,93 @@ describe('MessageIndex', () => {
     expect(indexedText({ ...added.data, message: { role: 'user', content: 'cat' } })).toBeDefined();
   });
 
+  it('deletes the vector of a redacted entry', async () => {
+    const [secret, kept] = [await say('cat secret'), await say('tax note')];
+    await index.flush();
+
+    await memory.redactEntry(secret.id, { at: new Date() });
+    await index.flush();
+
+    expect(await storedSources()).toEqual([kept.id]);
+  });
+
+  it('works on a store that can only add, delete and search', async () => {
+    const plain = Object.assign(Object.create(store) as InMemoryEmbeddingAdapter, {
+      replaceBySource: undefined,
+      getBySources: undefined,
+      deleteByFilter: undefined,
+    });
+    const onError = vi.fn();
+    const minimal = new MessageIndex({ store: plain, embedding, onError });
+    const text = { entryId: 'e1', threadId, role: 'user' as const, text: 'rain today' };
+
+    await minimal.index([text]);
+    minimal.changed({ type: 'thread-cleared', threadId });
+    await minimal.index([text]);
+    await minimal.flush();
+
+    expect(await storedSources()).toEqual(['e1']);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('keeps nothing of an answer with fewer vectors than texts', async () => {
+    embedding.embedBatch.mockResolvedValueOnce([topicVector('cat')]);
+
+    await expect(
+      index.index([
+        { entryId: 'e1', threadId, role: 'user', text: 'cat' },
+        { entryId: 'e2', threadId, role: 'user', text: 'tax' },
+      ])
+    ).rejects.toThrow('Embedding returned 1 vectors for 2 entries');
+    expect(await storedSources()).toEqual([]);
+  });
+
+  it('embeds again an entry whose kept vector has another length', async () => {
+    const entry = await say('rain today');
+    await index.flush();
+    const longer = { ...fakeEmbeddings(), dimensions: 2 };
+    longer.embedBatch.mockResolvedValue([[1, 2]]);
+
+    const vectors = await new MessageIndex({ store, embedding: longer }).vectorsOf([
+      { entryId: entry.id, threadId, role: 'user', text: 'rain today' },
+    ]);
+
+    expect(Array.from(vectors.get(entry.id)!)).toEqual([1, 2]);
+  });
+
+  it('reads the vectors of a long history in parts, embedding none of them again', async () => {
+    const texts = Array.from({ length: 501 }, (_, i) => ({
+      entryId: `e${i}`,
+      threadId,
+      role: 'user' as const,
+      text: `note ${i}`,
+    }));
+    await new MessageIndex({ store, embedding }).index(texts);
+    embedding.embedBatch.mockClear();
+    const read = vi.spyOn(store, 'getBySources');
+
+    const vectors = await new MessageIndex({ store, embedding }).vectorsOf(texts);
+
+    expect(vectors.size).toBe(501);
+    expect(embedding.embedBatch).not.toHaveBeenCalled();
+    expect(read.mock.calls.map(([ids]) => ids.length)).toEqual([500, 1]);
+  });
+
+  it('finds only entries of the thread, close enough, at most as many as asked', async () => {
+    await memory.createThread('agent', {}, 'thread-2');
+    const cat = await say('cat');
+    const both = await say('cat and tax');
+    await say('rain');
+    await say('cat elsewhere', 'user', 'thread-2');
+    await index.flush();
+    const found = async (limit: number, minScore: number) => [
+      ...(await index.search(threadId, topicVector('cat'), limit, minScore)).keys(),
+    ];
+
+    expect(await found(10, 0.5)).toEqual([cat.id, both.id]);
+    expect(await found(1, 0.5)).toEqual([cat.id]);
+  });
+
   it('stops indexing an adapter once closed', async () => {
     await index.close();
     await say('cat after close');

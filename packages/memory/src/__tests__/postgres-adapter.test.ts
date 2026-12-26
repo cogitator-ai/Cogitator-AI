@@ -1,44 +1,71 @@
 import { createRequire } from 'node:module';
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Fact, MemoryFileVersion, MemoryItem, MemoryResult } from '@cogitator-ai/types';
+import { MEMORY_FILE_CONFLICT } from '@cogitator-ai/types';
 import { PostgresAdapter } from '../adapters/postgres';
-import type {
-  Evidence,
-  MemoryEntity,
-  MemoryItem,
-  Message,
-  ToolCall,
-  ToolResult,
-} from '@cogitator-ai/types';
 
 /** How node-pg turns a JS parameter into the text it sends to the server. */
 const { prepareValue } = createRequire(import.meta.url)('pg/lib/utils.js') as {
   prepareValue(value: unknown): unknown;
 };
 
-type QueryResult = { rows: Record<string, unknown>[] };
+type Rows = Record<string, unknown>[];
+interface Sent {
+  sql: string;
+  params: unknown[];
+}
 
-const mockPool = {
-  query: vi.fn<(sql: string, params?: unknown[]) => Promise<QueryResult>>(),
-  connect: vi.fn(),
-  end: vi.fn().mockResolvedValue(undefined),
-};
+const server = vi.hoisted(() => ({
+  sent: [] as { sql: string; params: unknown[] }[],
+  timeouts: [] as (number | undefined)[],
+  released: [] as (boolean | undefined)[],
+  answer: (_sql: string, _params: unknown[]): Record<string, unknown>[] | Error => [],
+}));
 
-const TRANSACTION_CONTROL = /^\s*(BEGIN|COMMIT|ROLLBACK)\b|set_config\(/;
+vi.mock('pg', () => {
+  async function query(
+    asked: string | { text: string; query_timeout?: number },
+    params: unknown[] = []
+  ) {
+    if (typeof asked !== 'string') server.timeouts.push(asked.query_timeout);
+    const sql = (typeof asked === 'string' ? asked : asked.text).replace(/\s+/g, ' ').trim();
+    server.sent.push({ sql, params });
+    const answer = server.answer(sql, params);
+    if (answer instanceof Error) throw answer;
+    return { rows: answer };
+  }
+  class Pool {
+    query = query;
+    connect = async () => ({
+      query,
+      release: (destroy?: boolean) => void server.released.push(destroy),
+    });
+    end = async () => {
+      const answer = server.answer('end', []);
+      if (answer instanceof Error) throw answer;
+    };
+  }
+  return { default: { Pool }, Pool };
+});
 
-const mockPoolClient = {
-  query: vi.fn(async (sql: string, params?: unknown[]): Promise<QueryResult> =>
-    TRANSACTION_CONTROL.test(sql) ? { rows: [] } : mockPool.query(sql, params)
-  ),
-  release: vi.fn(),
-};
-mockPool.connect.mockResolvedValue(mockPoolClient);
+/** What a working database with pgvector answers, with a thread that has no entries yet */
+function working(sql: string): Rows {
+  if (sql.includes("to_regtype('vector')")) return [{ available: true }];
+  if (sql.startsWith('SELECT active_leaf_id FROM')) return [{ active_leaf_id: null }];
+  if (sql.includes('RETURNING seq')) return [{ seq: '1' }];
+  return [];
+}
 
-/** The SQL and the parameters, as node-pg serializes them, of the first query containing `fragment`. */
-function sentToPostgres(fragment: string): { sql: string; params: unknown[] } {
-  const call = mockPool.query.mock.calls.find(([sql]) => sql.includes(fragment));
-  if (!call) throw new Error(`No query containing ${fragment}`);
-  const [sql, params = []] = call;
-  return { sql, params: params.map((param) => prepareValue(param)) };
+function unwrap<T>(result: MemoryResult<T>): T {
+  if (!result.success) throw new Error(result.error);
+  return result.data;
+}
+
+/** The first query sent that holds `fragment`, its parameters as node-pg serializes them */
+function sent(fragment: string): Sent {
+  const found = server.sent.find(({ sql }) => sql.includes(fragment));
+  if (!found) throw new Error(`No query containing ${fragment}`);
+  return { sql: found.sql, params: found.params.map((param) => prepareValue(param)) };
 }
 
 /** Parses a JSONB parameter the way Postgres would, failing on anything that is not JSON text. */
@@ -48,1535 +75,1069 @@ function asJsonb(param: unknown): unknown {
   return JSON.parse(param);
 }
 
-/** What a database with pgvector answers to the adapter's schema probes. */
-/**
- * Rows a working database answers with: pgvector installed, a thread with no entries yet for a
- * new entry, the seq of an inserted entry, and the entry a delete looks up
- */
-function withPgvector(sql: string): QueryResult | undefined {
-  if (sql.includes("to_regtype('vector')")) return { rows: [{ available: true }] };
-  if (sql.includes('SELECT active_leaf_id FROM')) return { rows: [{ active_leaf_id: null }] };
-  if (sql.includes('RETURNING seq')) return { rows: [{ seq: 1 }] };
-  if (sql.includes('SELECT thread_id, parent_id FROM') || sql.includes('SELECT thread_id FROM')) {
-    return { rows: [{ thread_id: 'thread_123', parent_id: null }] };
-  }
-  return undefined;
-}
+const newAdapter = (config: { schema?: string; dimensions?: number } = {}) =>
+  new PostgresAdapter({
+    provider: 'postgres',
+    connectionString: 'postgresql://localhost:5432/test',
+    ...config,
+  });
 
-vi.mock('pg', () => {
-  class Pool {
-    query = mockPool.query;
-    connect = mockPool.connect;
-    end = mockPool.end;
-  }
-  return {
-    default: { Pool },
-    Pool,
-  };
+const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
+
+let adapter: PostgresAdapter;
+
+beforeEach(async () => {
+  server.answer = working;
+  adapter = newAdapter();
+  unwrap(await adapter.connect());
+  forgetQueries();
 });
 
-describe('PostgresAdapter', () => {
-  let adapter: PostgresAdapter;
+afterEach(async () => {
+  server.answer = working;
+  await adapter.disconnect();
+});
 
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    mockPool.query.mockImplementation(async (sql: string) => withPgvector(sql) ?? { rows: [] });
-    adapter = new PostgresAdapter({
-      provider: 'postgres',
-      connectionString: 'postgresql://localhost:5432/test',
-    });
-    await adapter.connect();
+function forgetQueries() {
+  server.sent = [];
+  server.released = [];
+  server.timeouts = [];
+}
+
+describe('PostgresAdapter setup', () => {
+  it('keeps every table in the configured schema', async () => {
+    const custom = newAdapter({ schema: 'custom_schema' });
+    unwrap(await custom.connect());
+
+    expect(server.sent.map(({ sql }) => sql)).toContain(
+      'CREATE SCHEMA IF NOT EXISTS custom_schema'
+    );
+    expect(server.sent.filter(({ sql }) => sql.includes('cogitator.'))).toEqual([]);
   });
 
-  afterEach(async () => {
-    await adapter.disconnect();
+  it.each(['a.b', 'a b', 'a"b', 'a-b', '1a', ''])('refuses the schema name "%s"', (schema) => {
+    expect(() => newAdapter({ schema })).toThrow('Invalid schema name');
   });
 
-  describe('connect/disconnect', () => {
-    it('connects and initializes schema', async () => {
-      const newAdapter = new PostgresAdapter({
-        provider: 'postgres',
-        connectionString: 'postgresql://localhost:5432/test',
-      });
+  it('refuses vector sizes that are not positive whole numbers', () => {
+    for (const dimensions of [0, -1, 1.5, NaN]) {
+      expect(() => newAdapter({ dimensions })).toThrow('Invalid vector dimensions');
+    }
+  });
 
-      const result = await newAdapter.connect();
+  it('refuses another vector size once the table was made', () => {
+    expect(() => adapter.setVectorDimensions(1536)).toThrow(
+      'Cannot change vector dimensions after connecting'
+    );
+  });
 
-      expect(result.success).toBe(true);
-      expect(mockPool.query.mock.calls.map(([sql]) => sql)).toContain(
-        'CREATE SCHEMA IF NOT EXISTS cogitator'
+  it('indexes threads in the order they are listed', async () => {
+    unwrap(await newAdapter().connect());
+
+    expect(sent('idx_threads_agent_updated').sql).toContain(
+      `agent_id, (date_trunc('milliseconds', updated_at AT TIME ZONE 'UTC')), (id COLLATE "C")`
+    );
+  });
+
+  describe('with facts written before memory items', () => {
+    async function statements(tables: { facts: boolean; legacy: boolean }): Promise<string[]> {
+      server.answer = (sql) =>
+        sql.includes('AS facts, to_regclass') ? [{ ...tables }] : working(sql);
+      const migrated = newAdapter();
+      unwrap(await migrated.connect());
+      return server.sent.map(({ sql }) => sql);
+    }
+
+    it('keeps the old table once its facts were moved into items', async () => {
+      const ran = await statements({ facts: true, legacy: false });
+
+      const move = ran.findIndex((sql) => sql.startsWith('INSERT INTO cogitator.memory_items'));
+      expect(ran[move]).toContain('FROM cogitator.facts');
+      expect(ran[move]).toMatch(/ON CONFLICT \(id\) DO NOTHING$/);
+      expect(ran.indexOf('ALTER TABLE cogitator.facts RENAME TO facts_legacy')).toBeGreaterThan(
+        move
       );
+      expect(ran.filter((sql) => sql.startsWith('DROP TABLE'))).toEqual([]);
     });
 
-    it('uses custom schema name', async () => {
-      vi.clearAllMocks();
-      mockPool.query.mockImplementation(async (sql: string) => withPgvector(sql) ?? { rows: [] });
+    it('drops a facts table made again only after its rows are in facts_legacy', async () => {
+      const ran = await statements({ facts: true, legacy: true });
 
-      const newAdapter = new PostgresAdapter({
-        provider: 'postgres',
-        connectionString: 'postgresql://localhost:5432/test',
-        schema: 'custom_schema',
-      });
-
-      await newAdapter.connect();
-
-      expect(mockPool.query.mock.calls.map(([sql]) => sql)).toContain(
-        'CREATE SCHEMA IF NOT EXISTS custom_schema'
-      );
+      const move = ran.findIndex((sql) => sql.startsWith('INSERT INTO cogitator.memory_items'));
+      const copy = ran.findIndex((sql) => sql.startsWith('INSERT INTO cogitator.facts_legacy'));
+      expect(move).toBeGreaterThan(-1);
+      expect(copy).toBeGreaterThan(move);
+      expect(ran[copy]).toMatch(/FROM cogitator\.facts ON CONFLICT \(id\) DO NOTHING$/);
+      expect(ran.indexOf('DROP TABLE cogitator.facts')).toBeGreaterThan(copy);
+      expect(ran).not.toContain('ALTER TABLE cogitator.facts RENAME TO facts_legacy');
     });
 
-    it('disconnects and closes pool', async () => {
-      await adapter.disconnect();
+    it('touches no facts when there is no such table', async () => {
+      const ran = await statements({ facts: false, legacy: false });
 
-      expect(mockPool.end).toHaveBeenCalled();
+      expect(ran.filter((sql) => /cogitator\.facts\b/.test(sql))).toEqual([]);
     });
   });
+});
 
-  describe('thread operations', () => {
-    it('creates a thread', async () => {
-      mockPool.query.mockImplementationOnce(async (_sql: string, params: unknown[] = []) => ({
-        rows: [
-          {
-            id: params[0],
-            agent_id: params[1],
-            metadata: JSON.parse(String(params[2])),
-            created_at: params[3],
-            updated_at: params[3],
-          },
-        ],
-      }));
+describe('PostgresAdapter failures', () => {
+  const version: MemoryFileVersion = {
+    id: 'v1',
+    path: 'notes.md',
+    content: 'x',
+    sha256: 'hash',
+    sequence: 1,
+    scope: { agentId: 'agent1' },
+    previousId: null,
+    author: 'user',
+    createdAt: at(0),
+  };
+  const item: MemoryItem = {
+    id: 'mem_1',
+    kind: 'fact',
+    content: 'x',
+    status: 'active',
+    trust: 'user',
+    confidence: 1,
+    scope: { agentId: 'agent1' },
+    evidence: [],
+    verified: false,
+    saidAt: at(0),
+    sessionAt: at(0),
+    recordedAt: at(0),
+  };
+  const fact = {
+    agentId: 'agent1',
+    content: 'x',
+    category: 'c',
+    confidence: 1,
+    source: 'user',
+  } as const;
+  const embedding = {
+    sourceId: 's',
+    sourceType: 'message' as const,
+    vector: [1],
+    content: 'x',
+  };
+  const entry = {
+    threadId: 't',
+    message: { role: 'user', content: 'x' },
+    tokenCount: 1,
+  } as const;
 
-      const result = await adapter.createThread('agent1', { foo: 'bar' });
+  const operations: [string, () => Promise<MemoryResult<unknown>>][] = [
+    ['healthCheck', () => adapter.healthCheck()],
+    ['createThread', () => adapter.createThread('agent1')],
+    ['getThread', () => adapter.getThread('t')],
+    ['listThreads', () => adapter.listThreads()],
+    ['updateThread', () => adapter.updateThread('t', { a: 1 })],
+    ['deleteThread', () => adapter.deleteThread('t')],
+    ['addEntry', () => adapter.addEntry(entry)],
+    ['getPath', () => adapter.getPath({ threadId: 't', leafId: 'e' })],
+    ['checkout', () => adapter.checkout('t', 'e')],
+    ['getEntries', () => adapter.getEntries({ threadId: 't' })],
+    ['getEntry', () => adapter.getEntry('e')],
+    ['deleteEntry', () => adapter.deleteEntry('e')],
+    ['clearThread', () => adapter.clearThread('t')],
+    ['putItem', () => adapter.putItem(item)],
+    ['getItem', () => adapter.getItem('i')],
+    ['findItems', () => adapter.findItems({ agentId: 'agent1' })],
+    ['deleteItems', () => adapter.deleteItems(['i'])],
+    ['countRetrieved', () => adapter.countRetrieved(['i'], at(0))],
+    ['putFileVersions', () => adapter.putFileVersions([version])],
+    ['findFileVersions', () => adapter.findFileVersions({ agentId: 'agent1' })],
+    ['findFileHeads', () => adapter.findFileHeads({ agentId: 'agent1' })],
+    ['withdrawFileVersions', () => adapter.withdrawFileVersions(['v'], at(0))],
+    [
+      'redactFileVersions',
+      () => adapter.redactFileVersions(['v'], { content: '', sha256: 'h', at: at(0) }),
+    ],
+    ['deleteFileVersions', () => adapter.deleteFileVersions(['v'])],
+    [
+      'putEntity',
+      () =>
+        adapter.putEntity({
+          id: 'ent_1',
+          scope: { agentId: 'agent1' },
+          name: 'Ana',
+          aliases: [],
+          firstSeenAt: at(0),
+          lastSeenAt: at(0),
+        }),
+    ],
+    ['findEntities', () => adapter.findEntities({ agentId: 'agent1' })],
+    ['deleteEntities', () => adapter.deleteEntities(['e'])],
+    ['addFact', () => adapter.addFact(fact)],
+    ['getFacts', () => adapter.getFacts('agent1')],
+    ['updateFact', () => adapter.updateFact('f', { content: 'y' })],
+    ['deleteFact', () => adapter.deleteFact('f')],
+    ['searchFacts', () => adapter.searchFacts('agent1', 'x')],
+    ['addEmbedding', () => adapter.addEmbedding(embedding)],
+    ['replaceBySource', () => adapter.replaceBySource(embedding)],
+    ['search', () => adapter.search({ vector: [1] })],
+    ['getBySources', () => adapter.getBySources(['s'])],
+    ['deleteEmbedding', () => adapter.deleteEmbedding('e')],
+    ['deleteBySource', () => adapter.deleteBySource('s')],
+    ['deleteByFilter', () => adapter.deleteByFilter({ sourceType: 'message' })],
+    ['keywordSearch', () => adapter.keywordSearch({ query: 'x' })],
+  ];
 
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^thread_/);
-        expect(result.data.agentId).toBe('agent1');
-        expect(result.data.metadata).toEqual({ foo: 'bar' });
-      }
-    });
+  it.each(operations)('%s says why it failed instead of throwing', async (_name, call) => {
+    server.answer = (sql) =>
+      /^(BEGIN|ROLLBACK)$/.test(sql) ? [] : new Error('connection terminated');
 
-    it('gets a thread', async () => {
-      const now = new Date().toISOString();
-      mockPool.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: 'thread_123',
-            agent_id: 'agent1',
-            metadata: { key: 'value' },
-            created_at: now,
-            updated_at: now,
-          },
-        ],
-      });
+    expect(await call()).toEqual({ success: false, error: 'connection terminated' });
 
-      const result = await adapter.getThread('thread_123');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.id).toBe('thread_123');
-        expect(result.data?.agentId).toBe('agent1');
-        expect(result.data?.createdAt).toBeInstanceOf(Date);
-      }
-    });
-
-    it('returns null for non-existent thread', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [] });
-
-      const result = await adapter.getThread('nonexistent');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toBeNull();
-      }
-    });
-
-    it('updates thread metadata', async () => {
-      const now = new Date().toISOString();
-      mockPool.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: 'thread_123',
-            agent_id: 'agent1',
-            metadata: { a: 1, b: 2 },
-            created_at: now,
-            updated_at: now,
-          },
-        ],
-      });
-
-      const result = await adapter.updateThread('thread_123', { b: 2 });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.metadata).toEqual({ a: 1, b: 2 });
-      }
-    });
-
-    it('returns error for updating non-existent thread', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [] });
-
-      const result = await adapter.updateThread('nonexistent', {});
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('not found');
-      }
-    });
-
-    it('deletes thread', async () => {
-      const result = await adapter.deleteThread('thread_123');
-
-      expect(result.success).toBe(true);
-      expect(mockPool.query).toHaveBeenCalledWith(expect.stringContaining('DELETE FROM'), [
-        'thread_123',
-      ]);
-    });
+    server.answer = working;
+    unwrap(await adapter.disconnect());
+    expect(await call()).toEqual({ success: false, error: 'Not connected' });
   });
 
-  describe('listThreads', () => {
-    it('filters by agent, metadata containment and update time, one past the page', async () => {
-      const updatedAfter = new Date('2026-01-01T00:00:00.000Z');
+  it('gives up its pool even when closing it fails', async () => {
+    server.answer = () => new Error('pool already ended');
 
-      const result = await adapter.listThreads({
-        agentId: 'agent1',
-        metadata: { userId: 'u1', archived: false },
-        updatedAfter,
-        limit: 10,
-      });
-
-      expect(result.success).toBe(true);
-      const { sql, params } = sentToPostgres('ORDER BY date_trunc');
-      expect(sql).toContain('agent_id = $1');
-      expect(sql).toContain('metadata @> $2::jsonb');
-      expect(sql).toContain('>= ($3::timestamptz AT TIME ZONE');
-      expect(sql).toMatch(/DESC, id COLLATE "C" DESC\s+LIMIT \$4/);
-      expect(asJsonb(params[1])).toEqual({ userId: 'u1', archived: false });
-      expect(params[2]).toBe(updatedAfter.toISOString());
-      expect(params[3]).toBe('11');
-    });
-
-    it('hands out a cursor that continues after the last thread at millisecond precision', async () => {
-      const at = (ms: number) => new Date(Date.UTC(2026, 0, 1) + ms).toISOString();
-      const row = (id: string, ms: number) => ({
-        id,
-        agent_id: 'agent1',
-        metadata: {},
-        created_at: at(ms),
-        updated_at: at(ms),
-      });
-      mockPool.query.mockResolvedValueOnce({ rows: [row('b', 2), row('a', 1)] });
-
-      const first = await adapter.listThreads({ agentId: 'agent1', limit: 1 });
-
-      expect(first.success).toBe(true);
-      if (!first.success || !first.data.nextCursor) throw new Error('expected a next page');
-      expect(first.data.threads.map((thread) => thread.id)).toEqual(['b']);
-
-      mockPool.query.mockClear();
-      await adapter.listThreads({ agentId: 'agent1', limit: 1, cursor: first.data.nextCursor });
-
-      const { sql, params } = sentToPostgres('ORDER BY date_trunc');
-      expect(sql).toContain(
-        `(date_trunc('milliseconds', updated_at AT TIME ZONE 'UTC'), id COLLATE "C") < ` +
-          `($2::timestamptz AT TIME ZONE 'UTC', $3)`
-      );
-      expect(params.slice(1)).toEqual([at(2), 'b', '2']);
-    });
-
-    it('refuses a bad page size or cursor without querying', async () => {
-      const queries = mockPool.query.mock.calls.length;
-
-      expect((await adapter.listThreads({ limit: 0 })).success).toBe(false);
-      expect((await adapter.listThreads({ cursor: 'nope' })).success).toBe(false);
-      expect(mockPool.query.mock.calls.length).toBe(queries);
-    });
-
-    it('creates an index that serves the listing order', () => {
-      expect(sentToPostgres('idx_threads_agent_updated').sql).toContain(
-        `agent_id, (date_trunc('milliseconds', updated_at AT TIME ZONE 'UTC')), (id COLLATE "C")`
-      );
-    });
+    expect(await adapter.disconnect()).toEqual({ success: false, error: 'pool already ended' });
+    expect(await adapter.getThread('t')).toEqual({ success: false, error: 'Not connected' });
   });
 
-  describe('entry operations', () => {
-    it('adds an entry', async () => {
-      const message: Message = { role: 'user', content: 'Hello' };
-      const result = await adapter.addEntry({
-        threadId: 'thread_123',
-        message,
-        tokenCount: 10,
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^entry_/);
-        expect(result.data.message).toEqual(message);
-      }
-    });
-
-    it('gets entries for thread', async () => {
-      const now = new Date().toISOString();
-      mockPool.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: 'entry_123',
-            thread_id: 'thread_123',
-            message: { role: 'user', content: 'Hello' },
-            tool_calls: null,
-            tool_results: null,
-            token_count: 10,
-            metadata: {},
-            created_at: now,
-          },
-        ],
-      });
-
-      const result = await adapter.getEntries({ threadId: 'thread_123' });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(1);
-        expect(result.data[0].id).toBe('entry_123');
-      }
-    });
-
-    it('gets entries with time range filter', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [] });
-
-      await adapter.getEntries({
-        threadId: 'thread_123',
-        after: new Date('2024-01-01'),
-        before: new Date('2024-12-31'),
-      });
-
-      const lastCall = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(lastCall[0]).toContain('created_at <');
-      expect(lastCall[0]).toContain('created_at >');
-    });
-
-    it('gets entries with limit', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [] });
-
-      await adapter.getEntries({ threadId: 'thread_123', limit: 5 });
-
-      const lastCall = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(lastCall[0]).toContain('LIMIT');
-      expect(lastCall[1]).toContain(5);
-    });
-
-    it('breaks ties of creation time by insertion order', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [] });
-
-      await adapter.getEntries({ threadId: 'thread_123', limit: 5 });
-
-      const { sql } = sentToPostgres('FROM cogitator.entries WHERE thread_id');
-      expect(sql).toContain('ORDER BY created_at DESC, seq DESC');
-      expect(sql).toContain('ORDER BY created_at ASC, seq ASC');
-      expect(sentToPostgres('ADD COLUMN IF NOT EXISTS seq').sql).toContain('seq BIGINT');
-      expect(sentToPostgres('ALTER COLUMN seq SET DEFAULT').sql).toContain('nextval(');
-      expect(sentToPostgres('CREATE SEQUENCE IF NOT EXISTS').sql).toContain('entries_seq');
-    });
-
-    it('refuses a limit that is not a whole number of 0 or more', async () => {
-      const queries = mockPool.query.mock.calls.length;
-
-      expect((await adapter.getEntries({ threadId: 'thread_123', limit: -1 })).success).toBe(false);
-      expect((await adapter.getEntries({ threadId: 'thread_123', limit: 1.5 })).success).toBe(
-        false
-      );
-      expect(mockPool.query.mock.calls.length).toBe(queries);
-    });
-
-    it('leaves out columns that hold NULL instead of returning null', async () => {
-      mockPool.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: 'entry_123',
-            thread_id: 'thread_123',
-            message: { role: 'user', content: 'Hello' },
-            tool_calls: null,
-            tool_results: null,
-            token_count: 10,
-            metadata: null,
-            created_at: new Date().toISOString(),
-          },
-        ],
-      });
-
-      const result = await adapter.getEntries({ threadId: 'thread_123', includeToolCalls: true });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(Object.keys(result.data[0]).sort()).toEqual(
-          [
-            'createdAt',
-            'formatVersion',
-            'id',
-            'message',
-            'parentId',
-            'threadId',
-            'tokenCount',
-            'type',
-          ].sort()
-        );
-      }
-    });
-
-    it('gets single entry', async () => {
-      const now = new Date().toISOString();
-      mockPool.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: 'entry_123',
-            thread_id: 'thread_123',
-            message: { role: 'user', content: 'Hello' },
-            tool_calls: null,
-            tool_results: null,
-            token_count: 10,
-            metadata: {},
-            created_at: now,
-          },
-        ],
-      });
-
-      const result = await adapter.getEntry('entry_123');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.id).toBe('entry_123');
-      }
-    });
-
-    it('deletes entry', async () => {
-      const result = await adapter.deleteEntry('entry_123');
-
-      expect(result.success).toBe(true);
-      expect(mockPool.query).toHaveBeenCalledWith(expect.stringContaining('DELETE FROM'), [
-        'entry_123',
-      ]);
-    });
-
-    it('clears thread entries', async () => {
-      const result = await adapter.clearThread('thread_123');
-
-      expect(result.success).toBe(true);
-      expect(mockPool.query).toHaveBeenCalledWith(expect.stringContaining('DELETE FROM'), [
-        'thread_123',
-      ]);
-    });
-  });
-
-  describe('memory items', () => {
-    const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
-    const full: MemoryItem = {
-      id: 'mem_1',
-      kind: 'preference',
-      content: 'Ana prefers window seats',
-      subject: 'Ana',
-      entityId: 'ent_1',
-      attribute: 'seat',
-      value: 'window',
-      slot: 'ent_1:seat',
-      status: 'active',
-      trust: 'user',
-      confidence: 0.9,
-      scope: { agentId: 'agent1', userId: 'u1' },
-      evidence: [{ entryId: 'e1', quote: 'window seat please' }],
-      verified: true,
-      saidAt: at(1),
-      sessionAt: at(2),
-      about: { text: 'last Friday', start: at(3), end: at(4), precision: 'day' },
-      validFrom: at(5),
-      validTo: at(6),
-      recordedAt: at(7),
-      expiredAt: at(8),
-      supersedes: ['mem_0'],
-      metadata: { note: 'x' },
+  it.each([
+    ['addEntry', () => adapter.addEntry(entry), 'INSERT INTO cogitator.entries'],
+    ['replaceBySource', () => adapter.replaceBySource(embedding), 'INSERT INTO cogitator.embed'],
+    ['deleteEntry', () => adapter.deleteEntry('e'), 'DELETE FROM cogitator.entries'],
+    ['clearThread', () => adapter.clearThread('t'), 'UPDATE cogitator.threads'],
+  ])('%s undoes what it did when a later step fails', async (_name, call, step) => {
+    server.answer = (sql) => {
+      if (sql.startsWith(step)) return new Error('disk full');
+      if (sql.startsWith('SELECT thread_id')) return [{ thread_id: 't', parent_id: null }];
+      return working(sql);
     };
 
-    it('creates the item and entity tables with their indexes', () => {
-      const statements = mockPool.query.mock.calls.map(([sql]) => sql.replace(/\s+/g, ' '));
-      expect(
-        statements.some((sql) =>
-          /CREATE TABLE IF NOT EXISTS cogitator\.memory_items \(.*item JSONB NOT NULL/.test(sql)
-        )
-      ).toBe(true);
-      expect(statements).toContain(
-        'CREATE INDEX IF NOT EXISTS idx_memory_items_slot ON cogitator.memory_items(agent_id, slot)'
-      );
-      expect(statements).toContain(
-        'CREATE INDEX IF NOT EXISTS idx_memory_items_entity ON cogitator.memory_items(agent_id, entity_id)'
-      );
-      expect(statements).toContain(
-        'CREATE INDEX IF NOT EXISTS idx_memory_items_user ON cogitator.memory_items(agent_id, user_id)'
-      );
-      expect(
-        statements.some((sql) =>
-          /memory_items \(.*user_id TEXT, project_id TEXT, thread_id TEXT,/.test(sql)
-        )
-      ).toBe(true);
-      expect(sentToPostgres('idx_memory_items_recorded').sql).toContain(
-        'agent_id, recorded_at, (id COLLATE "C")'
-      );
-      expect(statements).toContain(
-        'CREATE INDEX IF NOT EXISTS idx_memory_entities_names ON cogitator.memory_entities USING GIN (names)'
-      );
+    expect(await call()).toEqual({ success: false, error: 'disk full' });
+
+    const ran = server.sent.map(({ sql }) => sql);
+    expect(ran[0]).toBe('BEGIN');
+    expect(ran.slice(-2)[0]).toContain(step);
+    expect(ran.at(-1)).toBe('ROLLBACK');
+    expect(server.released).toEqual([false]);
+  });
+
+  it('does not return a connection to the pool with a transaction it could not undo', async () => {
+    server.answer = (sql) => (sql === 'BEGIN' ? [] : new Error('connection lost'));
+
+    expect(await adapter.addEntry(entry)).toEqual({ success: false, error: 'connection lost' });
+    expect(server.released).toEqual([true]);
+  });
+
+  it('tells a taken place in a file history from other failures, and writes none of them', async () => {
+    server.answer = (sql) =>
+      sql.startsWith('INSERT') && server.sent.length > 2
+        ? Object.assign(new Error('duplicate key'), { code: '23505' })
+        : [];
+
+    expect(await adapter.putFileVersions([version, { ...version, id: 'v2' }])).toEqual({
+      success: false,
+      error: MEMORY_FILE_CONFLICT,
     });
+    expect(server.sent.map(({ sql }) => sql.split(' ')[0])).toEqual([
+      'BEGIN',
+      'INSERT',
+      'INSERT',
+      'ROLLBACK',
+    ]);
+    expect(server.released).toHaveLength(1);
+  });
 
-    it('upserts an item with its filtered fields in columns and the whole item as JSON', async () => {
-      const result = await adapter.putItem(full);
+  it('asks nothing of the database for no ids', async () => {
+    for (const result of [
+      await adapter.deleteItems([]),
+      await adapter.countRetrieved([], at(0)),
+      await adapter.putFileVersions([]),
+      await adapter.withdrawFileVersions([], at(0)),
+      await adapter.redactFileVersions([], { content: '', sha256: '', at: at(0) }),
+      await adapter.deleteFileVersions([]),
+      await adapter.deleteEntities([]),
+      await adapter.getBySources([]),
+    ]) {
+      expect(result.success).toBe(true);
+    }
+    expect(server.sent).toEqual([]);
+  });
 
-      const { sql, params } = sentToPostgres('INSERT INTO cogitator.memory_items');
-      expect(sql).toContain('ON CONFLICT (id) DO UPDATE SET');
-      expect(params.slice(0, 6)).toEqual([
-        'mem_1',
-        'agent1',
-        'preference',
-        'active',
-        'ent_1:seat',
-        'ent_1',
-      ]);
-      expect(params.slice(6, 9)).toEqual(['u1', null, null]);
-      expect(new Date(String(params[9]))).toEqual(full.recordedAt);
-      expect(new Date(String(params[10]))).toEqual(full.expiredAt);
-      expect(asJsonb(params[11])).toEqual(JSON.parse(JSON.stringify(full)));
-      expect(result).toEqual({ success: true, data: full });
-    });
+  it('refuses bad limits and cursors without asking the database', async () => {
+    for (const result of [
+      await adapter.listThreads({ limit: 0 }),
+      await adapter.listThreads({ cursor: 'nope' }),
+      await adapter.getEntries({ threadId: 't', limit: -1 }),
+      await adapter.getPath({ threadId: 't', limit: 1.5 }),
+      await adapter.search({}),
+    ]) {
+      expect(result.success).toBe(false);
+    }
+    expect(server.sent).toEqual([]);
+  });
 
-    it('reads an item back with its dates as dates and no field it never had', async () => {
-      const bare: MemoryItem = {
-        ...full,
-        id: 'mem_2',
-        about: { precision: 'approximate' },
-      };
-      for (const field of ['subject', 'entityId', 'validTo', 'expiredAt', 'supersedes'] as const) {
-        delete bare[field];
-      }
-      mockPool.query.mockResolvedValueOnce({ rows: [{ item: JSON.parse(JSON.stringify(full)) }] });
-      mockPool.query.mockResolvedValueOnce({ rows: [{ item: JSON.parse(JSON.stringify(bare)) }] });
+  it('gives a health check three seconds', async () => {
+    unwrap(await adapter.healthCheck());
 
-      const read = await adapter.getItem('mem_1');
-      const readBare = await adapter.getItem('mem_2');
+    expect(server.timeouts).toEqual([3000]);
+  });
+});
 
-      expect(read).toEqual({ success: true, data: full });
-      expect(read.success && read.data?.about?.start).toBeInstanceOf(Date);
-      expect(readBare).toEqual({ success: true, data: bare });
-      expect(readBare.success && readBare.data).not.toHaveProperty('validTo');
-    });
-
-    it('finds items by every filter, oldest recorded first, without expired ones by default', async () => {
-      await adapter.findItems({
+describe('PostgresAdapter threads and entries', () => {
+  it('lists threads by agent, metadata containment and update time, one past the page', async () => {
+    unwrap(
+      await adapter.listThreads({
         agentId: 'agent1',
-        ids: ['mem_1'],
-        slots: ['s'],
-        entityIds: ['ent_1'],
-        kinds: ['fact'],
-        statuses: ['active'],
+        metadata: { userId: 'u1', archived: false },
+        updatedAfter: at(0),
+        limit: 10,
+      })
+    );
+
+    const { sql, params } = sent('FROM cogitator.threads');
+    expect(sql).toMatch(
+      /WHERE agent_id = \$1 AND metadata @> \$2::jsonb AND .* >= \(\$3::timestamptz AT TIME ZONE 'UTC'\) ORDER BY .* DESC, id COLLATE "C" DESC LIMIT \$4$/
+    );
+    expect(params).toEqual([
+      'agent1',
+      '{"userId":"u1","archived":false}',
+      at(0).toISOString(),
+      '11',
+    ]);
+  });
+
+  it.each([
+    ['desc', '<', 'DESC'],
+    ['asc', '>', 'ASC'],
+  ] as const)(
+    'continues a %s listing after its last thread at millisecond precision',
+    async (order, after, direction) => {
+      const row = (id: string, minute: number) => ({
+        id,
+        agent_id: 'agent1',
+        metadata: null,
+        created_at: at(minute).toISOString(),
+        updated_at: at(minute).toISOString(),
       });
+      server.answer = () => [row('b', 2), row('a', 1)];
+      const first = unwrap(await adapter.listThreads({ limit: 1, order }));
+      expect(first.threads).toEqual([
+        { id: 'b', agentId: 'agent1', metadata: {}, createdAt: at(2), updatedAt: at(2) },
+      ]);
+      forgetQueries();
 
-      const { sql, params } = sentToPostgres(
-        'SELECT item FROM cogitator.memory_items WHERE agent_id'
+      await adapter.listThreads({ limit: 1, order, cursor: first.nextCursor });
+
+      const { sql, params } = sent('FROM cogitator.threads');
+      expect(sql).toContain(
+        `(date_trunc('milliseconds', updated_at AT TIME ZONE 'UTC'), id COLLATE "C") ${after} ` +
+          `($1::timestamptz AT TIME ZONE 'UTC', $2)`
       );
-      expect(sql.replace(/\s+/g, ' ')).toContain(
-        'agent_id = $1 AND id = ANY($2::text[]) AND slot = ANY($3::text[]) AND ' +
-          'entity_id = ANY($4::text[]) AND kind = ANY($5::text[]) AND status = ANY($6::text[]) ' +
-          'AND (expired_at IS NULL OR expired_at > NOW()) ORDER BY recorded_at, id COLLATE "C"'
-      );
-      expect(params[0]).toBe('agent1');
+      expect(sql).toContain(`id COLLATE "C" ${direction} LIMIT $3`);
+      expect(params).toEqual([at(2).toISOString(), 'b', '2']);
+    }
+  );
+
+  it('sends message, tool calls, results and metadata as JSON text, not as array literals', async () => {
+    const message = { role: 'assistant', content: '' } as const;
+    const toolCalls = [{ id: 'call_1', name: 'book', arguments: { guests: 2 } }];
+    const toolResults = [{ callId: 'call_1', name: 'book', result: { code: 'QX' } }];
+    unwrap(
+      await adapter.addEntry({
+        threadId: 't',
+        message,
+        toolCalls,
+        toolResults,
+        tokenCount: 1,
+        metadata: { tags: ['a'] },
+      })
+    );
+
+    const { sql, params } = sent('INSERT INTO cogitator.entries');
+    expect(sql).toMatch(/\$3::jsonb, \$4::jsonb, \$5::jsonb, \$6, \$7::jsonb/);
+    expect([params[2], params[3], params[4], params[6]].map(asJsonb)).toEqual([
+      message,
+      toolCalls,
+      toolResults,
+      { tags: ['a'] },
+    ]);
+  });
+
+  it.each([
+    [
+      'createThread',
+      () => adapter.createThread('agent1', { tags: ['a'] }),
+      'INSERT INTO cogitator.threads',
+      2,
+    ],
+    [
+      'updateThread',
+      () => adapter.updateThread('t', { tags: ['a'] }),
+      'SET metadata = COALESCE(metadata',
+      1,
+    ],
+    [
+      'addEmbedding',
+      () =>
+        adapter.addEmbedding({
+          sourceId: 'doc_1',
+          sourceType: 'document',
+          vector: [0.1, 0.2],
+          content: 'Doc',
+          metadata: { tags: ['a'] },
+        }),
+      'INSERT INTO cogitator.embeddings',
+      5,
+    ],
+  ])('%s sends metadata as JSON text cast to jsonb', async (_name, call, fragment, index) => {
+    await call();
+
+    const { sql, params } = sent(fragment);
+    expect(sql).toContain(`$${index + 1}::jsonb`);
+    expect(asJsonb(params[index])).toEqual({ tags: ['a'] });
+  });
+
+  it('appends after the leaf it read under a lock on the thread, then moves the leaf', async () => {
+    server.answer = (sql) =>
+      sql.startsWith('SELECT active_leaf_id') ? [{ active_leaf_id: 'leaf' }] : working(sql);
+
+    const added = unwrap(
+      await adapter.addEntry({
+        threadId: 't',
+        message: { role: 'user', content: 'x' },
+        tokenCount: 1,
+      })
+    );
+
+    expect(added).toMatchObject({ parentId: 'leaf', seq: 1 });
+    const ran = server.sent.map(({ sql }) => sql);
+    expect(ran[0]).toBe('BEGIN');
+    expect(ran[1]).toMatch(/FROM cogitator\.threads WHERE id = \$1 FOR UPDATE$/);
+    expect(ran[2]).toContain('INSERT INTO cogitator.entries');
+    expect(ran[3]).toBe('UPDATE cogitator.threads SET active_leaf_id = $1 WHERE id = $2');
+    expect(server.sent[3]?.params).toEqual([added.id, 't']);
+    expect(ran[4]).toBe('COMMIT');
+    expect(server.released).toEqual([false]);
+  });
+
+  it('looks for a parent and a leaf only in the thread they are asked for', async () => {
+    const appended = await adapter.addEntry({
+      threadId: 't',
+      parentId: 'elsewhere',
+      message: { role: 'user', content: 'x' },
+      tokenCount: 1,
     });
+    server.answer = (sql) =>
+      sql.startsWith('SELECT 1 FROM cogitator.threads') ? [{ found: 1 }] : [];
+    const moved = await adapter.checkout('t', 'elsewhere');
 
-    it('finds items a scope sees: of no user, project or thread, or of the same one', async () => {
+    expect([appended.success, moved.success]).toEqual([false, false]);
+    const lookups = server.sent.filter(({ sql }) => sql.includes('FROM cogitator.entries'));
+    expect(lookups.length).toBeGreaterThanOrEqual(1);
+    for (const { sql, params } of lookups.filter(({ sql }) => sql.startsWith('SELECT 1'))) {
+      expect(sql).toMatch(/WHERE id = \$1 AND thread_id = \$2$/);
+      expect(params).toEqual(['elsewhere', 't']);
+    }
+    expect(server.sent.filter(({ sql }) => /^(INSERT|UPDATE)/.test(sql))).toEqual([]);
+  });
+
+  it('cuts to the newest entries, ties of creation time in the order they were added', async () => {
+    unwrap(
+      await adapter.getEntries({
+        threadId: 't',
+        after: at(1),
+        before: at(9),
+        limit: 5,
+        types: 'all',
+      })
+    );
+
+    expect(server.sent).toEqual([
+      {
+        sql:
+          'SELECT * FROM (SELECT * FROM cogitator.entries WHERE thread_id = $1' +
+          ' AND created_at < $2 AND created_at > $3' +
+          ' ORDER BY created_at DESC, seq DESC NULLS LAST, (id COLLATE "C") DESC LIMIT $4) sub' +
+          ' ORDER BY created_at ASC, seq ASC NULLS FIRST, (id COLLATE "C") ASC',
+        params: ['t', at(9), at(1), 5],
+      },
+    ]);
+  });
+
+  it('leaves out of an entry the columns that hold NULL', async () => {
+    server.answer = () => [
+      {
+        id: 'e',
+        thread_id: 't',
+        message: { role: 'user', content: 'Hello' },
+        tool_calls: null,
+        tool_results: null,
+        token_count: 10,
+        metadata: null,
+        created_at: at(0).toISOString(),
+        type: null,
+        parent_id: null,
+        seq: null,
+        event: null,
+        format_version: null,
+      },
+    ];
+
+    const [entry] = unwrap(await adapter.getEntries({ threadId: 't', includeToolCalls: true }));
+
+    expect(Object.entries(entry ?? {})).toEqual(
+      Object.entries({
+        id: 'e',
+        threadId: 't',
+        message: { role: 'user', content: 'Hello' },
+        tokenCount: 10,
+        createdAt: at(0),
+        type: 'message',
+        parentId: null,
+        formatVersion: 1,
+      })
+    );
+  });
+
+  it('splices a deleted entry out of its own thread only, under a lock', async () => {
+    server.answer = (sql) =>
+      sql.startsWith('SELECT thread_id') ? [{ thread_id: 't', parent_id: 'p' }] : [];
+
+    unwrap(await adapter.deleteEntry('e'));
+
+    expect(server.sent.slice(2, -1)).toEqual([
+      { sql: 'SELECT 1 FROM cogitator.threads WHERE id = $1 FOR UPDATE', params: ['t'] },
+      {
+        sql: 'SELECT thread_id, parent_id FROM cogitator.entries WHERE id = $1 FOR UPDATE',
+        params: ['e'],
+      },
+      {
+        sql: 'UPDATE cogitator.entries SET parent_id = $1 WHERE parent_id = $2 AND thread_id = $3',
+        params: ['p', 'e', 't'],
+      },
+      {
+        sql: 'UPDATE cogitator.threads SET active_leaf_id = $1 WHERE id = $2 AND active_leaf_id = $3',
+        params: ['p', 't', 'e'],
+      },
+      { sql: 'DELETE FROM cogitator.entries WHERE id = $1', params: ['e'] },
+    ]);
+  });
+});
+
+describe('PostgresAdapter memory items', () => {
+  const full: MemoryItem = {
+    id: 'mem_1',
+    kind: 'preference',
+    content: 'Ana prefers window seats',
+    subject: 'Ana',
+    entityId: 'ent_1',
+    attribute: 'seat',
+    value: 'window',
+    slot: 'ent_1:seat',
+    status: 'active',
+    trust: 'user',
+    confidence: 0.9,
+    scope: { agentId: 'agent1', userId: 'u1' },
+    evidence: [{ entryId: 'e1', quote: 'window seat please' }],
+    verified: true,
+    saidAt: at(1),
+    sessionAt: at(2),
+    about: { text: 'last Friday', start: at(3), end: at(4), precision: 'day' },
+    validFrom: at(5),
+    validTo: at(6),
+    recordedAt: at(7),
+    expiredAt: at(8),
+    supersedes: ['mem_0'],
+    metadata: { note: 'x' },
+  };
+
+  it('stores the fields it filters by in columns and the whole item as JSON', async () => {
+    const stored = await adapter.putItem(full);
+
+    const { params } = sent('INSERT INTO cogitator.memory_items');
+    expect(params.slice(0, 9)).toEqual([
+      'mem_1',
+      'agent1',
+      'preference',
+      'active',
+      'ent_1:seat',
+      'ent_1',
+      'u1',
+      null,
+      null,
+    ]);
+    expect(new Date(String(params[9]))).toEqual(full.recordedAt);
+    expect(new Date(String(params[10]))).toEqual(full.expiredAt);
+    expect(asJsonb(params[11])).toEqual(JSON.parse(JSON.stringify(full)));
+    expect(stored).toEqual({ success: true, data: full });
+  });
+
+  it('finds items by every filter, oldest recorded first, without expired ones by default', async () => {
+    const filter = {
+      agentId: 'agent1',
+      ids: ['mem_1'],
+      slots: ['s'],
+      entityIds: ['ent_1'],
+      kinds: ['fact' as const],
+      statuses: ['active' as const],
+    };
+    unwrap(await adapter.findItems(filter));
+    unwrap(await adapter.findItems({ agentId: 'agent1', includeExpired: true }));
+
+    expect(server.sent).toEqual([
+      {
+        sql:
+          'SELECT item FROM cogitator.memory_items WHERE agent_id = $1 AND id = ANY($2::text[]) ' +
+          'AND slot = ANY($3::text[]) AND entity_id = ANY($4::text[]) AND kind = ANY($5::text[]) ' +
+          'AND status = ANY($6::text[]) AND (expired_at IS NULL OR expired_at > NOW()) ' +
+          'ORDER BY recorded_at, id COLLATE "C"',
+        params: ['agent1', ['mem_1'], ['s'], ['ent_1'], ['fact'], ['active']],
+      },
+      {
+        sql: 'SELECT item FROM cogitator.memory_items WHERE agent_id = $1 ORDER BY recorded_at, id COLLATE "C"',
+        params: ['agent1'],
+      },
+    ]);
+  });
+
+  it('shows a scope the items of no user, project or thread, or of the same one', async () => {
+    unwrap(
       await adapter.findItems({
         agentId: 'agent1',
         visibleTo: { agentId: 'agent1', userId: 'u1', threadId: 't1' },
-      });
+      })
+    );
 
-      const { sql, params } = sentToPostgres(
-        'SELECT item FROM cogitator.memory_items WHERE agent_id'
-      );
-      expect(sql.replace(/\s+/g, ' ')).toContain(
-        'agent_id = $1 AND (user_id IS NULL OR user_id = $2) AND project_id IS NULL AND ' +
-          '(thread_id IS NULL OR thread_id = $3) AND (expired_at IS NULL'
-      );
-      expect(params).toEqual(['agent1', 'u1', 't1']);
-    });
+    const { sql, params } = sent('FROM cogitator.memory_items');
+    expect(sql).toContain(
+      'WHERE agent_id = $1 AND (user_id IS NULL OR user_id = $2) AND project_id IS NULL AND ' +
+        '(thread_id IS NULL OR thread_id = $3) AND (expired_at IS NULL'
+    );
+    expect(params).toEqual(['agent1', 'u1', 't1']);
+  });
 
-    it('finds items of exactly a scope', async () => {
+  it('finds items of exactly a scope', async () => {
+    unwrap(
       await adapter.findItems({
         agentId: 'agent1',
-        statuses: ['active'],
         scope: { agentId: 'agent1', projectId: 'p1' },
-      });
+      })
+    );
 
-      const { sql, params } = sentToPostgres(
-        'SELECT item FROM cogitator.memory_items WHERE agent_id'
-      );
-      expect(sql.replace(/\s+/g, ' ')).toContain(
-        'agent_id = $1 AND status = ANY($2::text[]) AND user_id IS NULL AND ' +
-          'project_id = $3 AND thread_id IS NULL AND (expired_at IS NULL'
-      );
-      expect([params[0], params[2]]).toEqual(['agent1', 'p1']);
-    });
+    const { sql, params } = sent('FROM cogitator.memory_items');
+    expect(sql).toContain(
+      'WHERE agent_id = $1 AND user_id IS NULL AND project_id = $2 AND thread_id IS NULL AND (expired_at'
+    );
+    expect(params).toEqual(['agent1', 'p1']);
+  });
 
-    it('finds expired items when asked to', async () => {
-      await adapter.findItems({ agentId: 'agent1', includeExpired: true });
+  it('counts an item asked for twice once', async () => {
+    unwrap(await adapter.countRetrieved(['a', 'b', 'a'], at(3)));
 
-      const lastCall = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(lastCall[0]).not.toContain('expired_at');
-      expect(lastCall[1]).toEqual(['agent1']);
-    });
+    expect(server.sent[0]?.params).toEqual([['a', 'b'], at(3).toISOString()]);
+  });
 
-    it('deletes nothing without ids and the given ids otherwise', async () => {
-      const before = mockPool.query.mock.calls.length;
-      await adapter.deleteItems([]);
-      await adapter.deleteEntities([]);
-      expect(mockPool.query.mock.calls.length).toBe(before);
-
-      await adapter.deleteItems(['mem_1', 'mem_2']);
-      const lastCall = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(lastCall[0]).toContain(
-        'DELETE FROM cogitator.memory_items WHERE id = ANY($1::text[])'
-      );
-      expect(lastCall[1]).toEqual([['mem_1', 'mem_2']]);
-    });
-
-    it('stores every normalized name of an entity and finds entities by them', async () => {
-      const entity: MemoryEntity = {
+  it('indexes an entity by every normalized name', async () => {
+    unwrap(
+      await adapter.putEntity({
         id: 'ent_1',
         scope: { agentId: 'agent1' },
         name: 'The Eiffel Tower',
         aliases: ['Tour  Eiffel'],
         firstSeenAt: at(1),
         lastSeenAt: at(2),
-      };
-      await adapter.putEntity(entity);
-      const { params } = sentToPostgres('INSERT INTO cogitator.memory_entities');
-      expect(params[2]).toBe('{"eiffel tower","tour eiffel"}');
+      })
+    );
+    unwrap(await adapter.findEntities({ agentId: 'agent1', ids: ['x'], names: ['eiffel tower'] }));
 
-      mockPool.query.mockResolvedValueOnce({
-        rows: [{ entity: JSON.parse(JSON.stringify(entity)) }],
-      });
-      const found = await adapter.findEntities({ agentId: 'agent1', names: ['eiffel tower'] });
-
-      expect(found).toEqual({ success: true, data: [entity] });
-      const lastCall = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(lastCall[0]).toContain('names && $2::text[]');
-      expect(lastCall[1]).toEqual(['agent1', ['eiffel tower']]);
+    expect(sent('INSERT INTO cogitator.memory_entities').params[2]).toBe(
+      '{"eiffel tower","tour eiffel"}'
+    );
+    expect(server.sent[1]).toEqual({
+      sql:
+        'SELECT entity FROM cogitator.memory_entities WHERE agent_id = $1 ' +
+        'AND id = ANY($2::text[]) AND names && $3::text[] ORDER BY id COLLATE "C"',
+      params: ['agent1', ['x'], ['eiffel tower']],
     });
   });
+});
 
-  describe('fact operations', () => {
-    const created = new Date('2026-01-01T00:00:00.000Z');
-    const updated = new Date('2026-01-02T00:00:00.000Z');
+describe('PostgresAdapter memory files', () => {
+  it.each(['findFileVersions', 'findFileHeads'] as const)(
+    '%s asks only for files the scope sees, with a prefix taken as it is',
+    async (method) => {
+      unwrap(
+        await adapter[method]({
+          agentId: 'agent1',
+          ids: ['v1'],
+          paths: ['a.md'],
+          prefix: '100%_📁/',
+          visibleTo: { agentId: 'agent1', userId: 'u1' },
+        })
+      );
 
-    /** The first item of the fact `fact_123`, as `addFact` writes it */
-    const firstItem = (fields: Partial<MemoryItem> = {}): MemoryItem => ({
-      id: 'fact_123',
-      kind: 'fact',
-      content: 'User likes coffee',
-      attribute: 'preferences',
-      slot: 'fact:fact_123',
-      status: 'active',
-      trust: 'model',
-      confidence: 0.9,
-      scope: { agentId: 'agent1' },
-      evidence: [],
-      verified: false,
-      saidAt: created,
-      sessionAt: created,
-      validFrom: created,
-      recordedAt: created,
-      metadata: { source: 'chat', category: 'preferences' },
-      ...fields,
-    });
-
-    const factRow = (item: MemoryItem, createdAt: Date = item.recordedAt) => ({
-      item: JSON.parse(JSON.stringify(item)) as Record<string, unknown>,
-      created_at: createdAt,
-    });
-
-    /** The items written, in order */
-    const writtenItems = (): MemoryItem[] =>
-      mockPool.query.mock.calls
-        .filter(([sql]) => sql.includes('INSERT INTO cogitator.memory_items'))
-        .map(([, params = []]) => asJsonb(prepareValue(params[11])) as MemoryItem);
-
-    /**
-     * Keeps the items of one fact the way the table would: writes replace by id, lookups by id
-     * find one, lookups by agent filter by status and expiry
-     */
-    function storedFact(items: MemoryItem[]): void {
-      const table = new Map(items.map((item) => [item.id, factRow(item).item]));
-      mockPool.query.mockImplementation(async (sql: string, params: unknown[] = []) => {
-        if (sql.includes('INSERT INTO cogitator.memory_items')) {
-          const item = asJsonb(prepareValue(params[11])) as Record<string, unknown>;
-          table.set(String(item.id), item);
-          return { rows: [] };
-        }
-        if (sql.includes('FROM cogitator.memory_items WHERE id = $1')) {
-          const item = table.get(String(params[0]));
-          return { rows: item ? [{ item }] : [] };
-        }
-        if (sql.includes('FROM cogitator.memory_items WHERE agent_id')) {
-          const statuses = /status = ANY\(\$(\d+)/.exec(sql);
-          const wanted = statuses ? (params[Number(statuses[1]) - 1] as string[]) : undefined;
-          const rows = [...table.values()]
-            .filter((item) => wanted === undefined || wanted.includes(String(item.status)))
-            .filter(
-              (item) =>
-                !sql.includes('expired_at IS NULL') ||
-                !('expiredAt' in item) ||
-                new Date(String(item.expiredAt)) > new Date()
-            )
-            .map((item) => ({ item }));
-          return { rows };
-        }
-        return withPgvector(sql) ?? { rows: [] };
-      });
+      const { sql, params } = sent('FROM cogitator.memory_file_versions');
+      expect(sql).toContain(
+        'WHERE agent_id = $1 AND id = ANY($2::text[]) AND path = ANY($3::text[]) ' +
+          'AND left(path, $4) = $5 AND (user_id IS NULL OR user_id = $6) ' +
+          'AND project_id IS NULL AND thread_id IS NULL'
+      );
+      expect(server.sent[0]?.params).toEqual(['agent1', ['v1'], ['a.md'], 7, '100%_📁/', 'u1']);
+      expect(params[0]).toBe('agent1');
     }
+  );
 
-    it('adds a fact as the first active item of its own slot', async () => {
-      const result = await adapter.addFact({
+  it('keeps out of the heads of a place the versions written on other branches', async () => {
+    unwrap(
+      await adapter.findFileHeads({
         agentId: 'agent1',
-        content: 'User prefers dark mode',
-        category: 'preferences',
+        place: { threadId: 't', pathIds: ['e1', 'e2'] },
+      })
+    );
+
+    const { sql } = sent('DISTINCT ON (file_key)');
+    expect(sql).toContain(
+      "version->'place'->>'threadId' <> $2 OR version->'place'->>'entryId' = ANY($3::text[])"
+    );
+    expect(sql).toContain("AND NOT (version ? 'withdrawn') ORDER BY file_key, sequence DESC");
+    expect(server.sent[0]?.params).toEqual(['agent1', 't', ['e1', 'e2']]);
+  });
+});
+
+describe('PostgresAdapter facts', () => {
+  const evidence = [{ entryId: 'entry_1', quote: 'I take my coffee black' }];
+
+  const firstItem = (fields: Partial<MemoryItem> = {}): MemoryItem => ({
+    id: 'fact_1',
+    kind: 'fact',
+    content: 'User likes coffee',
+    attribute: 'drinks',
+    slot: 'fact:fact_1',
+    status: 'active',
+    trust: 'model',
+    confidence: 0.9,
+    scope: { agentId: 'agent1' },
+    evidence: [],
+    verified: false,
+    saidAt: at(0),
+    sessionAt: at(0),
+    validFrom: at(0),
+    recordedAt: at(0),
+    metadata: { source: 'chat', category: 'drinks' },
+    ...fields,
+  });
+
+  let table: Map<string, Record<string, unknown>>;
+
+  /** Keeps items as the table would: writes replace by id, lookups go by status, user and expiry */
+  function store(...items: MemoryItem[]) {
+    table = new Map(
+      items.map((item) => [item.id, JSON.parse(JSON.stringify(item)) as Record<string, unknown>])
+    );
+    server.answer = (sql, params) => {
+      if (sql.startsWith('INSERT INTO cogitator.memory_items')) {
+        table.set(String(params[0]), asJsonb(prepareValue(params[11])) as Record<string, unknown>);
+      }
+      if (sql.startsWith('DELETE FROM cogitator.memory_items')) {
+        for (const id of params[0] as string[]) table.delete(id);
+      }
+      if (sql.includes('FROM cogitator.memory_items WHERE id = $1')) {
+        const item = table.get(String(params[0]));
+        return item ? [{ item }] : [];
+      }
+      if (sql.includes('FROM cogitator.memory_items WHERE agent_id')) {
+        const wanted = /status = ANY\(\$(\d+)/.exec(sql);
+        const owner = /AND user_id = \$(\d+)/.exec(sql);
+        const ends = (item: Record<string, unknown>) =>
+          item.expiredAt === undefined ? Infinity : Date.parse(String(item.expiredAt));
+        return [...table.values()]
+          .filter(
+            (item) =>
+              (!wanted || (params[Number(wanted[1]) - 1] as unknown[]).includes(item.status)) &&
+              (!owner ||
+                (item.scope as MemoryItem['scope']).userId === params[Number(owner[1]) - 1]) &&
+              (!sql.includes('expired_at') || ends(item) > Date.now())
+          )
+          .map((item) => ({ item }));
+      }
+      return working(sql);
+    };
+  }
+
+  it('keeps a new fact as the first active item of its own slot', async () => {
+    store();
+
+    const fact = unwrap(
+      await adapter.addFact({
+        agentId: 'agent1',
+        content: 'Prefers dark mode',
+        category: 'ui',
         confidence: 0.9,
         source: 'inferred',
         metadata: { userId: 'alice' },
-      });
+        evidence,
+        expiresAt: at(9),
+      })
+    );
 
-      expect(result.success).toBe(true);
-      if (!result.success) return;
-      expect(result.data.id).toMatch(/^fact_/);
-      expect(result.data.content).toBe('User prefers dark mode');
-      const [item] = writtenItems();
-      expect(item).toMatchObject({
-        id: result.data.id,
+    expect([...table.values()]).toEqual([
+      {
+        id: fact.id,
         kind: 'fact',
-        content: 'User prefers dark mode',
-        attribute: 'preferences',
-        slot: `fact:${result.data.id}`,
+        content: 'Prefers dark mode',
+        attribute: 'ui',
+        slot: `fact:${fact.id}`,
         status: 'active',
         trust: 'model',
         confidence: 0.9,
         scope: { agentId: 'agent1', userId: 'alice' },
-        evidence: [],
-        verified: false,
-        metadata: { userId: 'alice', category: 'preferences' },
-      });
-      expect(item?.recordedAt).toBe(result.data.createdAt.toISOString());
+        evidence,
+        verified: true,
+        saidAt: fact.createdAt.toISOString(),
+        sessionAt: fact.createdAt.toISOString(),
+        validFrom: fact.createdAt.toISOString(),
+        recordedAt: fact.createdAt.toISOString(),
+        expiredAt: at(9).toISOString(),
+        metadata: { userId: 'alice', category: 'ui' },
+      },
+    ]);
+  });
+
+  it.each([
+    ['user', 'user'],
+    ['system', 'system'],
+    ['inferred', 'model'],
+  ] as const)('trusts a fact from %s as %s, and reads the source back', async (source, trust) => {
+    store();
+    await adapter.addFact({ agentId: 'a', content: 'c', category: 'g', confidence: 1, source });
+    const [item] = [...table.values()];
+    expect(item).toMatchObject({ trust, evidence: [], verified: false });
+
+    server.answer = () => [{ item, created_at: at(0) }];
+    expect(unwrap(await adapter.getFacts('a'))[0]?.source).toBe(source);
+  });
+
+  it('reads the current facts of an agent, a fact dated from its first item', async () => {
+    const current = firstItem({
+      id: 'mem_2',
+      content: 'User likes tea',
+      evidence,
+      recordedAt: at(5),
+      expiredAt: at(9),
     });
+    server.answer = () => [{ item: JSON.parse(JSON.stringify(current)), created_at: at(0) }];
 
-    it.each([
-      ['user', 'user'],
-      ['system', 'system'],
-      ['inferred', 'model'],
-    ] as const)('trusts a fact from %s as %s', async (source, trust) => {
-      await adapter.addFact({ agentId: 'a', content: 'c', category: 'g', confidence: 1, source });
+    const facts = unwrap(await adapter.getFacts('agent1', 'drinks'));
 
-      expect(writtenItems()[0]?.trust).toBe(trust);
-    });
-
-    it('gets facts for agent from the current items of their slots', async () => {
-      const current = firstItem({
-        id: 'mem_2',
+    expect(facts).toEqual([
+      {
+        id: 'fact_1',
+        agentId: 'agent1',
         content: 'User likes tea',
-        trust: 'user',
-        recordedAt: updated,
-        expiredAt: new Date('2099-01-01T00:00:00.000Z'),
-      });
-      mockPool.query.mockResolvedValueOnce({ rows: [factRow(current, created)] });
-
-      const result = await adapter.getFacts('agent1');
-
-      expect(result).toEqual({
-        success: true,
-        data: [
-          {
-            id: 'fact_123',
-            agentId: 'agent1',
-            content: 'User likes tea',
-            category: 'preferences',
-            confidence: 0.9,
-            source: 'user',
-            metadata: { source: 'chat' },
-            createdAt: created,
-            updatedAt: updated,
-            expiresAt: new Date('2099-01-01T00:00:00.000Z'),
-          },
-        ],
-      });
-      const { sql, params } = sentToPostgres('SELECT latest.item');
-      const flat = sql.replace(/\s+/g, ' ');
-      expect(flat).toContain("latest.status = 'active'");
-      expect(flat).toContain("latest.slot LIKE 'fact:%'");
-      expect(flat).toContain('(latest.expired_at IS NULL OR latest.expired_at > NOW())');
-      expect(flat).toContain(
-        "ORDER BY (latest.item->>'confidence')::float8 DESC, latest.recorded_at DESC"
-      );
-      expect(params).toEqual(['agent1']);
-    });
-
-    it('gets facts by category', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [] });
-
-      await adapter.getFacts('agent1', 'preferences');
-
-      const lastCall = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(lastCall[0]).toContain("latest.item->>'attribute' = $2");
-      expect(lastCall[1]).toEqual(['agent1', 'preferences']);
-    });
-
-    it('updates the content of a fact with a new item that supersedes the current one', async () => {
-      storedFact([firstItem()]);
-
-      const result = await adapter.updateFact('fact_123', {
-        content: 'User likes tea',
-        confidence: 0.8,
-      });
-
-      expect(result.success).toBe(true);
-      if (!result.success) return;
-      expect(result.data).toMatchObject({
-        id: 'fact_123',
-        content: 'User likes tea',
-        confidence: 0.8,
-        category: 'preferences',
+        category: 'drinks',
+        confidence: 0.9,
         source: 'inferred',
         metadata: { source: 'chat' },
-        createdAt: created,
-      });
-      const written = writtenItems();
-      const added = written.filter((item) => item?.id !== 'fact_123').at(-1);
-      const closed = written.filter((item) => item?.id === 'fact_123').at(-1);
-      expect(added).toMatchObject({
+        evidence,
+        createdAt: at(0),
+        updatedAt: at(5),
+        expiresAt: at(9),
+      },
+    ] satisfies Fact[]);
+    const { sql, params } = sent('SELECT latest.item');
+    expect(sql).toContain(
+      "WHERE latest.agent_id = $1 AND latest.kind = 'fact' AND latest.status = 'active' " +
+        "AND latest.slot LIKE 'fact:%' AND NOT latest.item ? 'validTo' " +
+        'AND (latest.expired_at IS NULL OR latest.expired_at > NOW()) ' +
+        "AND latest.item->>'attribute' = $2 ORDER BY"
+    );
+    expect(params).toEqual(['agent1', 'drinks']);
+  });
+
+  it('searches facts for wildcards as they are', async () => {
+    unwrap(await adapter.searchFacts('agent1', '100%_\\off'));
+
+    const { sql, params } = sent('SELECT latest.item');
+    expect(sql).toContain("latest.item->>'content' ILIKE $2");
+    expect(params).toEqual(['agent1', '%100\\%\\_\\\\off%']);
+  });
+
+  it('keeps what a fact said before when it says something new, with a stopped clock too', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: at(0) });
+    try {
+      store(firstItem({ evidence, verified: true, expiredAt: at(9) }));
+
+      const updated = unwrap(await adapter.updateFact('fact_1', { content: 'User likes tea' }));
+
+      expect(updated).toMatchObject({
+        id: 'fact_1',
         content: 'User likes tea',
-        slot: 'fact:fact_123',
-        status: 'active',
-        confidence: 0.8,
-        supersedes: ['fact_123'],
+        category: 'drinks',
+        metadata: { source: 'chat' },
+        evidence,
+        createdAt: at(0),
+        expiresAt: at(9),
       });
-      expect(added?.id).not.toBe('fact_123');
-      expect(closed).toMatchObject({
-        id: 'fact_123',
+      expect(updated.updatedAt.getTime()).toBeGreaterThan(at(0).getTime());
+      const [before, after] = [...table.values()];
+      expect(before).toMatchObject({
+        id: 'fact_1',
         content: 'User likes coffee',
         status: 'superseded',
-        supersededBy: added?.id,
-        validTo: added?.validFrom,
+        supersededBy: after?.id,
+        validTo: after?.validFrom,
       });
-      expect(result.data.updatedAt.toISOString()).toBe(added?.recordedAt);
-    });
-
-    it('starts an update after the current item even when the clock has not moved', async () => {
-      vi.useFakeTimers({ toFake: ['Date'] });
-      vi.setSystemTime(created);
-      try {
-        storedFact([firstItem()]);
-
-        await adapter.updateFact('fact_123', { content: 'User likes tea' });
-
-        const written = writtenItems();
-        const added = written.filter((item) => item?.id !== 'fact_123').at(-1);
-        const closed = written.filter((item) => item?.id === 'fact_123').at(-1);
-        expect(added).toMatchObject({ content: 'User likes tea', status: 'active' });
-        expect(closed).toMatchObject({ status: 'superseded', supersededBy: added?.id });
-        expect(new Date(String(added?.validFrom)).getTime()).toBeGreaterThan(created.getTime());
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it('corrects the current item when an update keeps the statement', async () => {
-      storedFact([firstItem()]);
-
-      const result = await adapter.updateFact('fact_123', {
-        confidence: 0.5,
-        category: 'drinks',
-        metadata: { userId: 'bob' },
-      });
-
-      expect(writtenItems()).toEqual([
-        expect.objectContaining({
-          id: 'fact_123',
-          content: 'User likes coffee',
-          confidence: 0.5,
-          attribute: 'drinks',
-          scope: { agentId: 'agent1', userId: 'bob' },
-          metadata: { userId: 'bob', category: 'drinks' },
-        }),
-      ]);
-      expect(result.success && result.data).toMatchObject({
-        id: 'fact_123',
-        category: 'drinks',
-        metadata: { userId: 'bob' },
-      });
-    });
-
-    it('moves the expiry of a fact to the item that supersedes it', async () => {
-      const expiresAt = new Date('2099-01-01T00:00:00.000Z');
-      storedFact([firstItem({ expiredAt: expiresAt })]);
-
-      const result = await adapter.updateFact('fact_123', { content: 'User likes tea' });
-
-      const written = writtenItems();
-      expect(written[0]).toMatchObject({ id: 'fact_123', status: 'active' });
-      expect(written[0]).not.toHaveProperty('expiredAt');
-      expect(written.at(-1)).toMatchObject({
+      expect(after).toMatchObject({
         content: 'User likes tea',
-        expiredAt: expiresAt.toISOString(),
+        slot: 'fact:fact_1',
+        status: 'active',
+        supersedes: ['fact_1'],
+        verified: true,
+        expiredAt: at(9).toISOString(),
       });
-      expect(result.success && result.data.expiresAt).toEqual(expiresAt);
-    });
-
-    it('returns error for updating non-existent fact', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [] });
-
-      const result = await adapter.updateFact('nonexistent', { content: 'test' });
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('not found');
-      }
-    });
-
-    it('does not take an item of another slot for a fact', async () => {
-      storedFact([firstItem({ id: 'mem_9', slot: 'ana:city' })]);
-
-      const result = await adapter.updateFact('mem_9', { content: 'test' });
-
-      expect(result).toEqual({ success: false, error: 'Fact not found: mem_9' });
-      expect(writtenItems()).toEqual([]);
-    });
-
-    it('deletes a fact with every item of its slot', async () => {
-      storedFact([firstItem({ status: 'superseded' }), firstItem({ id: 'mem_2' })]);
-
-      const result = await adapter.deleteFact('fact_123');
-
-      expect(result.success).toBe(true);
-      const { params } = sentToPostgres('DELETE FROM cogitator.memory_items');
-      expect(params[0]).toBe('{"fact_123","mem_2"}');
-    });
-
-    it('deletes nothing for a fact that is not there', async () => {
-      const result = await adapter.deleteFact('fact_missing');
-
-      expect(result.success).toBe(true);
-      expect(() => sentToPostgres('DELETE FROM cogitator.memory_items')).toThrow();
-    });
-
-    it('searches facts', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [factRow(firstItem())] });
-
-      const result = await adapter.searchFacts('agent1', 'coffee');
-
-      expect(result.success && result.data.map((fact) => fact.id)).toEqual(['fact_123']);
-      const lastCall = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(lastCall[0]).toContain("latest.item->>'content' ILIKE $2");
-      expect(lastCall[1]).toEqual(['agent1', '%coffee%']);
-    });
-
-    it('searches for wildcards as they are', async () => {
-      await adapter.searchFacts('agent1', '100%_off');
-
-      const lastCall = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(lastCall[1]).toEqual(['agent1', '%100\\%\\_off%']);
-    });
-  });
-
-  describe('facts written before memory items', () => {
-    async function connectWithFacts(tables: {
-      facts: boolean;
-      legacy: boolean;
-    }): Promise<string[]> {
-      vi.clearAllMocks();
-      mockPool.query.mockImplementation(async (sql: string) => {
-        if (sql.includes('AS facts, to_regclass')) return { rows: [tables] };
-        return withPgvector(sql) ?? { rows: [] };
-      });
-      const migrated = new PostgresAdapter({
-        provider: 'postgres',
-        connectionString: 'postgresql://localhost:5432/test',
-      });
-      await migrated.connect();
-      await migrated.disconnect();
-      return mockPool.query.mock.calls.map(([sql]) => sql.replace(/\s+/g, ' ').trim());
+    } finally {
+      vi.useRealTimers();
     }
-
-    it('moves every fact into an item with its id and keeps the old table as facts_legacy', async () => {
-      const statements = await connectWithFacts({ facts: true, legacy: false });
-
-      expect(statements).toContain(
-        'ALTER TABLE cogitator.facts ADD COLUMN IF NOT EXISTS evidence JSONB'
-      );
-      const move = statements.find((sql) => sql.startsWith('INSERT INTO cogitator.memory_items'));
-      expect(move).toContain("'fact:' || id AS slot");
-      expect(move).toContain(
-        "CASE f.source WHEN 'user' THEN 'user' WHEN 'system' THEN 'system' ELSE 'model' END"
-      );
-      expect(move).toContain("'verified', jsonb_array_length(f.evidence) > 0");
-      expect(move).toContain("jsonb_build_object('category', f.category)");
-      expect(move).toContain(
-        "CASE WHEN jsonb_typeof(metadata -> 'userId') = 'string' THEN metadata ->> 'userId' END AS user_id"
-      );
-      expect(move).toContain('f.slot, NULL, f.user_id, f.at');
-      expect(move).toContain('FROM cogitator.facts');
-      expect(move).toContain('ON CONFLICT (id) DO NOTHING');
-      expect(statements).toContain('ALTER TABLE cogitator.facts RENAME TO facts_legacy');
-      expect(statements.some((sql) => sql.startsWith('DROP TABLE'))).toBe(false);
-    });
-
-    it('moves facts written after an earlier move into facts_legacy too', async () => {
-      const statements = await connectWithFacts({ facts: true, legacy: true });
-
-      expect(statements.some((sql) => sql.startsWith('INSERT INTO cogitator.memory_items'))).toBe(
-        true
-      );
-      expect(
-        statements.some(
-          (sql) =>
-            sql.startsWith('INSERT INTO cogitator.facts_legacy') &&
-            sql.endsWith('ON CONFLICT (id) DO NOTHING')
-        )
-      ).toBe(true);
-      expect(statements).toContain('DROP TABLE cogitator.facts');
-      expect(statements).not.toContain('ALTER TABLE cogitator.facts RENAME TO facts_legacy');
-    });
-
-    it('moves nothing when there is no facts table', async () => {
-      const statements = await connectWithFacts({ facts: false, legacy: false });
-
-      expect(statements.some((sql) => sql.includes('FROM cogitator.facts'))).toBe(false);
-      expect(
-        statements.some((sql) => sql.includes('CREATE TABLE IF NOT EXISTS cogitator.facts'))
-      ).toBe(false);
-    });
   });
 
-  describe('fact evidence', () => {
-    const evidence: Evidence[] = [
-      { entryId: 'entry_1', quote: 'I take my coffee black' },
-      { toolCallId: 'call_1', fileRange: { path: 'notes.md', start: 3, end: 9 }, quote: 'black' },
-    ];
-
-    const factItem = (stored: Evidence[]): MemoryItem => ({
-      id: 'fact_1',
-      kind: 'fact',
-      content: 'Takes coffee black',
-      attribute: 'preferences',
-      slot: 'fact:fact_1',
-      status: 'active',
-      trust: 'model',
-      confidence: 0.9,
-      scope: { agentId: 'agent1' },
-      evidence: stored,
-      verified: stored.length > 0,
-      saidAt: new Date('2026-01-01T00:00:00.000Z'),
-      sessionAt: new Date('2026-01-01T00:00:00.000Z'),
-      recordedAt: new Date('2026-01-01T00:00:00.000Z'),
-      metadata: { category: 'preferences' },
-    });
-
-    const row = (item: MemoryItem) => ({
-      item: JSON.parse(JSON.stringify(item)) as Record<string, unknown>,
-      created_at: item.recordedAt,
-    });
-
-    const insertedItems = () =>
-      mockPool.query.mock.calls
-        .filter(([sql]) => sql.includes('INSERT INTO cogitator.memory_items'))
-        .map(([sql, params = []]) => ({
-          sql,
-          item: asJsonb(prepareValue(params[11])) as MemoryItem,
-        }));
-
-    it('stores evidence in the item, verified, and an empty list for a fact without it', async () => {
-      const fact = {
-        agentId: 'agent1',
-        content: 'Takes coffee black',
-        category: 'preferences',
-        confidence: 0.9,
-        source: 'inferred' as const,
-      };
-      await adapter.addFact({ ...fact, evidence });
-      await adapter.addFact(fact);
-
-      const [proven, bare] = insertedItems();
-      expect(proven?.sql).toContain('$12::jsonb');
-      expect(proven?.item).toMatchObject({ evidence, verified: true });
-      expect(bare?.item).toMatchObject({ evidence: [], verified: false });
-    });
-
-    it.each([
-      ['getFacts', () => adapter.getFacts('agent1')],
-      ['searchFacts', () => adapter.searchFacts('agent1', 'coffee')],
-    ])('%s reads evidence back and leaves it out of facts without it', async (_name, read) => {
-      mockPool.query.mockResolvedValueOnce({
-        rows: [row(factItem(evidence)), row(factItem([]))],
-      });
-
-      const result = await read();
-
-      expect(result.success).toBe(true);
-      if (!result.success) return;
-      expect(result.data[0].evidence).toEqual(evidence);
-      expect(result.data[1]).not.toHaveProperty('evidence');
-    });
-
-    it('updates evidence and returns the stored fact with it', async () => {
-      mockPool.query.mockImplementation(async (sql: string) =>
-        sql.includes('FROM cogitator.memory_items')
-          ? { rows: [row(factItem([]))] }
-          : (withPgvector(sql) ?? { rows: [] })
-      );
-
-      const result = await adapter.updateFact('fact_1', { evidence });
-
-      const [updated] = insertedItems();
-      expect(updated?.item).toMatchObject({ id: 'fact_1', evidence, verified: true });
-      expect(result.success && result.data.evidence).toEqual(evidence);
-    });
-
-    it('leaves evidence alone when an update does not carry it', async () => {
-      mockPool.query.mockImplementation(async (sql: string) =>
-        sql.includes('FROM cogitator.memory_items')
-          ? { rows: [row(factItem(evidence))] }
-          : (withPgvector(sql) ?? { rows: [] })
-      );
-
-      await adapter.updateFact('fact_1', { content: 'Takes coffee black, no sugar' });
-
-      const written = insertedItems().map(({ item }) => item);
-      expect(written[0]).toMatchObject({ content: 'Takes coffee black, no sugar', evidence });
-    });
-  });
-
-  describe('embedding operations', () => {
-    it('adds an embedding', async () => {
-      const result = await adapter.addEmbedding({
-        sourceId: 'entry_123',
-        sourceType: 'message',
-        vector: [0.1, 0.2, 0.3],
-        content: 'Hello world',
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^emb_/);
-        expect(result.data.vector).toEqual([0.1, 0.2, 0.3]);
-      }
-    });
-
-    it('searches embeddings by vector', async () => {
-      mockPool.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: 'emb_123',
-            source_id: 'entry_123',
-            source_type: 'entry',
-            vector: [0.1, 0.2, 0.3],
-            content: 'Test content',
-            metadata: {},
-            created_at: new Date().toISOString(),
-            score: 0.95,
-          },
-        ],
-      });
-
-      const result = await adapter.search({
-        vector: [0.1, 0.2, 0.3],
-        limit: 10,
-        threshold: 0.7,
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(1);
-        expect(result.data[0].score).toBe(0.95);
-      }
-    });
-
-    it('requires vector for search', async () => {
-      const result = await adapter.search({});
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('requires vector');
-      }
-    });
-
-    it('filters search by source type', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [] });
-
-      await adapter.search({
-        vector: [0.1, 0.2, 0.3],
-        filter: { sourceType: 'fact' },
-      });
-
-      const lastCall = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(lastCall[0]).toContain('source_type = ANY(');
-      expect(lastCall[1]).toContainEqual(['fact']);
-    });
-
-    it('filters search by user, letting through embeddings of no user', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [] });
-
-      await adapter.search({ vector: [0.1, 0.2, 0.3], filter: { userId: 'alice' } });
-
-      const [sql, params] = mockPool.query.mock.calls[mockPool.query.mock.calls.length - 1];
-      expect(sql).toMatch(/\(metadata->>'userId' = \$\d+ OR metadata->>'userId' IS NULL\)/);
-      expect(params).toContain('alice');
-    });
-
-    it('deletes an embedding', async () => {
-      const result = await adapter.deleteEmbedding('emb_123');
-
-      expect(result.success).toBe(true);
-    });
-
-    it('deletes embeddings by source', async () => {
-      const result = await adapter.deleteBySource('entry_123');
-
-      expect(result.success).toBe(true);
-      expect(mockPool.query).toHaveBeenCalledWith(expect.stringContaining('source_id = $1'), [
-        'entry_123',
-      ]);
-    });
-  });
-
-  describe('error handling', () => {
-    it('returns error when not connected', async () => {
-      const disconnectedAdapter = new PostgresAdapter({
-        provider: 'postgres',
-        connectionString: 'postgresql://localhost:5432/test',
-      });
-
-      const result = await disconnectedAdapter.createThread('agent1');
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Not connected');
-      }
-    });
-
-    it.each([
-      ['getThread', () => adapter.getThread('thread_1')],
-      ['updateThread', () => adapter.updateThread('thread_1', { a: 1 })],
-      ['getEntries', () => adapter.getEntries({ threadId: 'thread_1' })],
-      ['getEntry', () => adapter.getEntry('entry_1')],
-      ['getFacts', () => adapter.getFacts('agent1')],
-      ['updateFact', () => adapter.updateFact('fact_1', { content: 'x' })],
-    ])('%s returns a failed result when the query fails', async (_name, call) => {
-      mockPool.query.mockRejectedValueOnce(new Error('connection terminated'));
-
-      const result = await call();
-
-      expect(result).toEqual({ success: false, error: 'connection terminated' });
-    });
-
-    it('disconnect returns a failed result when closing the pool fails', async () => {
-      mockPool.end.mockRejectedValueOnce(new Error('pool already ended'));
-
-      const result = await adapter.disconnect();
-
-      expect(result).toEqual({ success: false, error: 'pool already ended' });
-      expect((await adapter.getThread('thread_1')).success).toBe(false);
-    });
-  });
-
-  describe('createThread upsert', () => {
-    it('returns the stored createdAt when the thread already exists', async () => {
-      const storedCreatedAt = new Date('2024-01-01T00:00:00.000Z');
-      mockPool.query.mockImplementationOnce(async (_sql: string, params: unknown[] = []) => ({
-        rows: [
-          {
-            id: params[0],
-            agent_id: params[1],
-            metadata: JSON.parse(String(params[2])),
-            created_at: storedCreatedAt.toISOString(),
-            updated_at: params[3],
-          },
-        ],
-      }));
-
-      const result = await adapter.createThread('agent1', { v: 2 }, 'thread_existing');
-
-      expect(mockPool.query).toHaveBeenLastCalledWith(
-        expect.stringContaining('RETURNING *'),
-        expect.any(Array)
-      );
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.createdAt).toEqual(storedCreatedAt);
-        expect(result.data.updatedAt.getTime()).toBeGreaterThan(storedCreatedAt.getTime());
-        expect(result.data.metadata).toEqual({ v: 2 });
-      }
-    });
-  });
-
-  describe('JSONB columns', () => {
-    const toolCalls: ToolCall[] = [
-      { id: 'call_1', name: 'book_table', arguments: { venue: 'Quillon', guests: 2 } },
-    ];
-    const toolResults: ToolResult[] = [
-      { callId: 'call_1', name: 'book_table', result: { confirmation: 'QX-5521' } },
-    ];
-
-    it('sends tool calls and tool results as JSON text, not as Postgres array literals', async () => {
-      const message: Message = { role: 'assistant', content: '' };
-      const result = await adapter.addEntry({
-        threadId: 'thread_1',
-        message,
-        toolCalls,
-        toolResults,
-        tokenCount: 1,
-        metadata: { tags: ['booking'] },
-      });
-
-      expect(result.success).toBe(true);
-      const { sql, params } = sentToPostgres('INSERT INTO cogitator.entries');
-      expect(sql).toMatch(/\$3::jsonb, \$4::jsonb, \$5::jsonb, \$6, \$7::jsonb/);
-      expect(asJsonb(params[2])).toEqual(message);
-      expect(asJsonb(params[3])).toEqual(toolCalls);
-      expect(asJsonb(params[4])).toEqual(toolResults);
-      expect(asJsonb(params[6])).toEqual({ tags: ['booking'] });
-    });
-
-    it('stores NULL for an entry without tool calls', async () => {
-      await adapter.addEntry({
-        threadId: 'thread_1',
-        message: { role: 'user', content: 'Hi' },
-        tokenCount: 1,
-      });
-
-      const { params } = sentToPostgres('INSERT INTO cogitator.entries');
-      expect(params[3]).toBeNull();
-      expect(params[4]).toBeNull();
-      expect(asJsonb(params[6])).toEqual({});
-    });
-
-    it.each([
+  it('closes the current item also when it expired, or when the fact goes to another user', async () => {
+    for (const [was, updates] of [
+      [{ expiredAt: at(1) }, { content: 'User likes tea' }],
       [
-        'createThread',
-        () => adapter.createThread('agent1', { tags: ['a'] }),
-        'INSERT INTO cogitator.threads',
-        2,
+        { scope: { agentId: 'agent1', userId: 'alice' } },
+        { content: 'User likes tea', metadata: { userId: 'bob' } },
       ],
-      [
-        'updateThread',
-        () => adapter.updateThread('thread_1', { tags: ['b'] }),
-        'SET metadata = COALESCE',
-        1,
-      ],
-      [
-        'addEmbedding',
-        () =>
-          adapter.addEmbedding({
-            sourceId: 'doc_1',
-            sourceType: 'document',
-            vector: [0.1, 0.2],
-            content: 'Doc',
-            metadata: { tags: ['e'] },
-          }),
-        'INSERT INTO cogitator.embeddings',
-        5,
-      ],
-    ])('%s sends metadata as JSON text cast to jsonb', async (_name, call, fragment, index) => {
-      await call();
+    ] as const) {
+      store(firstItem(was));
 
-      const { sql, params } = sentToPostgres(fragment);
-      expect(sql).toContain(`$${index + 1}::jsonb`);
-      expect(asJsonb(params[index])).toEqual({ tags: [expect.any(String)] });
-    });
-    it('addFact sends the item, metadata included, as JSON text cast to jsonb', async () => {
-      await adapter.addFact({
-        agentId: 'agent1',
-        content: 'Likes tea',
-        category: 'preference',
-        confidence: 1,
-        source: 'user',
-        metadata: { tags: ['c'] },
-      });
+      unwrap(await adapter.updateFact('fact_1', updates));
 
-      const { sql, params } = sentToPostgres('INSERT INTO cogitator.memory_items');
-      expect(sql).toContain('$12::jsonb');
-      expect(asJsonb(params[11])).toMatchObject({
-        metadata: { tags: ['c'], category: 'preference' },
-      });
-    });
-  });
-
-  describe('vector index', () => {
-    async function connectWith(
-      answer: (sql: string) => QueryResult | undefined
-    ): Promise<{ fresh: PostgresAdapter; queries: string[] }> {
-      vi.clearAllMocks();
-      mockPool.query.mockImplementation(
-        async (sql: string) => answer(sql) ?? withPgvector(sql) ?? { rows: [] }
-      );
-      const fresh = new PostgresAdapter({
-        provider: 'postgres',
-        connectionString: 'postgresql://localhost:5432/test',
-      });
-      const result = await fresh.connect();
-      expect(result.success).toBe(true);
-      const queries = mockPool.query.mock.calls.map(([sql]) => sql.replace(/\s+/g, ' ').trim());
-      return { fresh, queries };
+      const [before, after] = [...table.values()];
+      expect(table.size).toBe(2);
+      expect(before).toMatchObject({ status: 'superseded', supersededBy: after?.id });
+      expect(after).toMatchObject({ status: 'active', supersedes: ['fact_1'] });
+      expect(after?.scope).toEqual(before?.scope);
     }
+  });
 
-    it('builds an HNSW cosine index, which needs no rows to be trained on', async () => {
-      const { queries } = await connectWith(() => undefined);
+  it('corrects the current item when the statement stays', async () => {
+    store(firstItem({ evidence, verified: true }));
 
-      expect(queries).toContainEqual(
-        expect.stringMatching(
-          /CREATE INDEX IF NOT EXISTS idx_embeddings_vector ON cogitator\.embeddings USING hnsw \(vector vector_cosine_ops\)/
-        )
-      );
-      expect(queries.some((sql) => /ivfflat/i.test(sql))).toBe(false);
-    });
-
-    it('replaces the ivfflat index that earlier versions built on the empty table', async () => {
-      const { queries } = await connectWith((sql) =>
-        sql.includes('pg_indexes')
-          ? {
-              rows: [
-                {
-                  indexdef:
-                    'CREATE INDEX idx_embeddings_vector ON cogitator.embeddings USING ivfflat (vector vector_cosine_ops) WITH (lists=100)',
-                },
-              ],
-            }
-          : undefined
-      );
-
-      const drop = queries.indexOf('DROP INDEX IF EXISTS cogitator.idx_embeddings_vector');
-      const create = queries.findIndex((sql) => sql.includes('USING hnsw'));
-      expect(drop).toBeGreaterThan(-1);
-      expect(create).toBeGreaterThan(drop);
-    });
-
-    it('keeps an HNSW index that already exists', async () => {
-      const { queries } = await connectWith((sql) =>
-        sql.includes('pg_indexes')
-          ? {
-              rows: [
-                {
-                  indexdef:
-                    'CREATE INDEX idx_embeddings_vector ON cogitator.embeddings USING hnsw (vector vector_cosine_ops)',
-                },
-              ],
-            }
-          : undefined
-      );
-
-      expect(queries.some((sql) => sql.startsWith('DROP INDEX'))).toBe(false);
-      expect(queries.some((sql) => sql.includes('USING hnsw'))).toBe(false);
-    });
-
-    it('orders equally distant rows by id across all candidates the index computes', async () => {
-      await adapter.search({ vector: [0.1, 0.2], limit: 3, threshold: 0 });
-
-      const [sql, params] = mockPool.query.mock.calls.at(-1) ?? [''];
-      const flat = sql.replace(/\s+/g, ' ');
-      expect(flat).toMatch(
-        /ORDER BY vector <=> \$1 LIMIT \$3 \) nearest ORDER BY score DESC, id LIMIT \$4/
-      );
-      expect(params).toEqual(['[0.1,0.2]', 0, 40, 3]);
-    });
-
-    it('does not cap a limit above the largest HNSW candidate list', async () => {
-      await adapter.search({ vector: [0.1], limit: 5000, threshold: 0 });
-
-      const [, params] = mockPool.query.mock.calls.at(-1) ?? [''];
-      expect(params?.slice(-2)).toEqual([5000, 5000]);
-    });
-
-    it.each([
-      ['0.8.0', 100, true],
-      ['0.7.4', 100, false],
-      ['0.8.5', 3, true],
-    ])(
-      'with pgvector %s a search for %i rows asks the index for enough candidates',
-      async (version, limit, iterative) => {
-        const { fresh } = await connectWith((sql) =>
-          sql.includes('pg_extension') ? { rows: [{ extversion: version }] } : undefined
-        );
-        mockPoolClient.query.mockClear();
-        await fresh.search({ vector: [0.1, 0.2], limit, threshold: 0 });
-
-        const sent = mockPoolClient.query.mock.calls.map(([sql, params]) => ({ sql, params }));
-        const settings = sent.find(({ sql }) => sql.includes('set_config'));
-        expect(sent[0]?.sql).toBe('BEGIN');
-        expect(settings?.params).toEqual([String(Math.max(40, limit))]);
-        expect(settings?.sql.includes("'hnsw.iterative_scan', 'strict_order'")).toBe(iterative);
-        const search = sent.find(({ sql }) => sql.includes('ORDER BY vector <=> $1'));
-        expect(search?.params?.slice(-2)).toEqual([Math.max(40, limit), limit]);
-        expect(sent.at(-1)?.sql).toBe('COMMIT');
-        expect(mockPoolClient.release).toHaveBeenCalled();
-      }
+    unwrap(
+      await adapter.updateFact('fact_1', {
+        content: 'user likes  COFFEE',
+        confidence: 0.5,
+        category: 'taste',
+        metadata: { userId: 'bob' },
+        evidence: [],
+        expiresAt: at(9),
+      })
     );
+
+    expect([...table.values()]).toEqual([
+      expect.objectContaining({
+        id: 'fact_1',
+        status: 'active',
+        confidence: 0.5,
+        attribute: 'taste',
+        scope: { agentId: 'agent1', userId: 'bob' },
+        metadata: { userId: 'bob', category: 'taste' },
+        evidence: [],
+        verified: false,
+        expiredAt: at(9).toISOString(),
+      }),
+    ]);
   });
 
-  describe('provider', () => {
-    it('returns postgres as provider', () => {
-      expect(adapter.provider).toBe('postgres');
-    });
+  it('deletes a fact with its history', async () => {
+    store(firstItem({ status: 'superseded' }), firstItem({ id: 'mem_2' }));
+
+    unwrap(await adapter.deleteFact('fact_1'));
+
+    expect(table.size).toBe(0);
   });
 
-  describe('vector dimensions', () => {
-    it('allows setting custom dimensions before connect', () => {
-      const freshAdapter = new PostgresAdapter({
-        provider: 'postgres',
-        connectionString: 'postgresql://test:test@localhost:5432/test',
-      });
-      freshAdapter.setVectorDimensions(1536);
-    });
+  it('takes no item of another slot for a fact', async () => {
+    store(firstItem({ id: 'mem_9', slot: 'ana:city' }));
 
-    it('throws when setting dimensions after connect', () => {
-      expect(() => adapter.setVectorDimensions(1536)).toThrow(
-        'Cannot change vector dimensions after connecting'
+    expect(await adapter.updateFact('mem_9', { content: 'x' })).toEqual({
+      success: false,
+      error: 'Fact not found: mem_9',
+    });
+    unwrap(await adapter.deleteFact('mem_9'));
+    expect(table.get('mem_9')).toMatchObject({ content: 'User likes coffee' });
+  });
+});
+
+describe('PostgresAdapter embeddings', () => {
+  it.each([
+    ['0.8.0', 100, true],
+    ['0.7.4', 100, false],
+    ['0.8.5', 3, true],
+    ['0.8.5', 5000, true],
+  ])(
+    'with pgvector %s asks the index for enough candidates for %i rows, in one transaction',
+    async (version, limit, iterative) => {
+      server.answer = (sql) =>
+        sql.includes('pg_extension') ? [{ extversion: version }] : working(sql);
+      const fresh = newAdapter();
+      unwrap(await fresh.connect());
+      forgetQueries();
+
+      unwrap(await fresh.search({ vector: [0.1, 0.2], limit, threshold: 0 }));
+
+      const [begin, settings, search, commit] = server.sent;
+      expect([begin?.sql, commit?.sql]).toEqual(['BEGIN', 'COMMIT']);
+      expect(settings?.params).toEqual([String(Math.min(1000, Math.max(40, limit)))]);
+      expect(settings?.sql.includes("'hnsw.iterative_scan', 'strict_order'")).toBe(iterative);
+      expect(search?.sql).toMatch(
+        /ORDER BY vector <=> \$1 LIMIT \$3 \) nearest ORDER BY score DESC, id LIMIT \$4$/
       );
-    });
+      expect(search?.params).toEqual(['[0.1,0.2]', 0, Math.max(40, limit), limit]);
+    }
+  );
 
-    it('rejects invalid dimensions', () => {
-      const freshAdapter = new PostgresAdapter({
-        provider: 'postgres',
-        connectionString: 'postgresql://test:test@localhost:5432/test',
-      });
-      expect(() => freshAdapter.setVectorDimensions(0)).toThrow();
-      expect(() => freshAdapter.setVectorDimensions(-1)).toThrow();
-      expect(() => freshAdapter.setVectorDimensions(NaN)).toThrow();
-    });
+  it('searches only what every filter lets through, a user also what belongs to no one', async () => {
+    const filter = {
+      sourceTypes: ['message' as const, 'fact' as const],
+      agentId: 'agent1',
+      threadId: 't',
+      userId: 'alice',
+      metadata: { lang: 'en' },
+    };
+    unwrap(await adapter.search({ vector: [1], limit: 50, filter }));
+    unwrap(await adapter.keywordSearch({ query: 'x', filter }));
+
+    const conditions = (first: number) =>
+      ` AND source_type = ANY($${first}::text[]) AND metadata->>'agentId' = $${first + 1}` +
+      ` AND metadata->>'threadId' = $${first + 2}` +
+      ` AND (metadata->>'userId' = $${first + 3} OR metadata->>'userId' IS NULL)` +
+      ` AND metadata @> $${first + 4}::jsonb ORDER BY`;
+    const values = [['message', 'fact'], 'agent1', 't', 'alice', '{"lang":"en"}'];
+    const [, , search, , keyword] = server.sent;
+    expect(search?.sql).toContain(conditions(3));
+    expect(search?.params).toEqual(['[1]', 0.7, ...values, 50, 50]);
+    expect(keyword?.sql).toContain(conditions(2));
+    expect(keyword?.params).toEqual(['x', ...values, 10]);
   });
 
-  describe('healthCheck', () => {
-    it('returns success on connected adapter and queries SELECT 1 with 3s driver query_timeout', async () => {
-      mockPool.query.mockResolvedValueOnce({ rows: [{ '?column?': 1 }] });
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(true);
-      expect(mockPool.query).toHaveBeenCalledWith({ text: 'SELECT 1', query_timeout: 3000 });
-    });
+  it('replaces the embedding of a source under a lock on that source', async () => {
+    unwrap(
+      await adapter.replaceBySource({
+        sourceId: 's',
+        sourceType: 'message',
+        vector: [1, 2],
+        content: 'x',
+      })
+    );
 
-    it('returns failure when not connected', async () => {
-      const unconnected = new PostgresAdapter({
-        provider: 'postgres',
-        connectionString: 'postgresql://localhost:5432/db',
-      });
-      const result = await unconnected.healthCheck();
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toBe('Not connected');
-      }
-    });
-
-    it('returns failure when query times out with driver error', async () => {
-      const timeoutError = new Error('Query read timeout');
-      mockPool.query.mockRejectedValueOnce(timeoutError);
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Query read timeout');
-      }
-    });
+    expect(server.sent.map(({ sql }) => sql.split(' (')[0])).toEqual([
+      'BEGIN',
+      'SELECT pg_advisory_xact_lock(hashtext($1))',
+      'DELETE FROM cogitator.embeddings WHERE source_id = $1',
+      'INSERT INTO cogitator.embeddings',
+      'COMMIT',
+    ]);
+    expect(server.sent[1]?.params).toEqual(['cogitator.embeddings:s']);
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveTime, type TimeExpression } from '../time-resolution';
+import { isTimeZone, resolveTime, type TimeExpression } from '../time-resolution';
 
 const session = new Date('2026-01-07T12:00:00Z');
 
@@ -78,10 +78,29 @@ describe('resolveTime', () => {
     ]);
   });
 
-  it('keeps only the words of a time it cannot work out', () => {
-    expect(resolveTime({ text: 'back in the day', date: '2024-13' }, session)).toEqual({
+  it('reads the first and the last month, day and minute there are', () => {
+    expect(resolved({ date: ' 2024-01-01 ' })[0]).toBe('2024-01-01T00:00:00.000Z');
+    expect(resolved({ date: '2024-12-31' })[1]).toBe('2025-01-01T00:00:00.000Z');
+    expect(resolved({ date: '2024-12-31T23:59' })[0]).toBe('2024-12-31T23:59:00.000Z');
+  });
+
+  it.each([
+    '2024-13',
+    '2024-00',
+    '2024-02-30',
+    '2024-02-00',
+    '2024-02-03T24:00',
+    '2024-02-03T10:60',
+    'May 2024',
+  ])('keeps only the words of the impossible date %s', (date) => {
+    expect(resolveTime({ text: ' back in the day ', date }, session)).toEqual({
       text: 'back in the day',
       precision: 'approximate',
     });
+  });
+
+  it('tells time zones it knows from others', () => {
+    expect(isTimeZone('Europe/Lisbon')).toBe(true);
+    expect(isTimeZone('Mars/Olympus')).toBe(false);
   });
 });

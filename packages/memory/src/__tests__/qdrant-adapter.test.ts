@@ -1,4 +1,4 @@
-import { describe, it, expect, expectTypeOf, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, expectTypeOf, beforeEach, vi } from 'vitest';
 import type { QdrantClient as RealQdrantClient, Schemas } from '@qdrant/js-client-rest';
 import type { MemoryResult } from '@cogitator-ai/types';
 import { QdrantAdapter } from '../adapters/qdrant';
@@ -29,9 +29,12 @@ const mockClient = {
   createPayloadIndex: vi.fn<ClientSurface['createPayloadIndex']>().mockResolvedValue(updated),
 } satisfies ClientSurface;
 
+const clientOptions: unknown[] = [];
+
 vi.mock('@qdrant/js-client-rest', () => {
   class QdrantClient {
-    constructor() {
+    constructor(options: unknown) {
+      clientOptions.push(options);
       return mockClient;
     }
   }
@@ -80,526 +83,122 @@ describe('QdrantAdapter', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    mockClient.getCollections.mockResolvedValue({ collections: [] });
-    mockClient.query.mockResolvedValue({ points: [] });
-
-    adapter = new QdrantAdapter({
-      provider: 'qdrant',
-      url: 'http://localhost:6333',
-      collection: 'test_collection',
-      dimensions: 1536,
+    mockClient.getCollections.mockResolvedValue({
+      collections: [{ name: 'other' }, { name: 'docs' }],
     });
+    mockClient.query.mockResolvedValue({ points: [] });
+    adapter = new QdrantAdapter({ provider: 'qdrant', collection: 'docs', dimensions: 2 });
     await adapter.connect();
   });
 
-  afterEach(async () => {
-    await adapter.disconnect();
+  const embedding = () => ({
+    sourceId: 'entry_1',
+    sourceType: 'message' as const,
+    vector: [0.1, 0.2],
+    content: 'First',
+    metadata: { threadId: 't' },
   });
 
-  describe('connect/disconnect', () => {
-    it('connects and creates collection if not exists', async () => {
-      vi.clearAllMocks();
-      mockClient.getCollections.mockResolvedValue({ collections: [] });
+  describe('connect', () => {
+    it('makes a missing collection for the vector size, with the fields it filters by indexed', async () => {
+      const fresh = new QdrantAdapter({ provider: 'qdrant', apiKey: 'k', dimensions: 768 });
+      mockClient.createPayloadIndex.mockClear();
 
-      const newAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://localhost:6333',
-        collection: 'new_collection',
-        dimensions: 768,
-      });
+      expect((await fresh.connect()).success).toBe(true);
 
-      const result = await newAdapter.connect();
-
-      expect(result.success).toBe(true);
-      expect(mockClient.getCollections).toHaveBeenCalled();
-      expect(mockClient.createCollection).toHaveBeenCalledWith('new_collection', {
-        vectors: { size: 768, distance: 'Cosine' },
-      });
+      expect(clientOptions.at(-1)).toEqual({ url: 'http://localhost:6333', apiKey: 'k' });
+      expect(mockClient.createCollection.mock.calls).toEqual([
+        ['cogitator', { vectors: { size: 768, distance: 'Cosine' } }],
+      ]);
       expect(mockClient.createPayloadIndex.mock.calls.map(([, index]) => index.field_name)).toEqual(
         ['sourceId', 'sourceType', 'metadata.threadId']
       );
     });
 
+    it('leaves an existing collection as it is', () => {
+      expect(mockClient.createCollection).not.toHaveBeenCalled();
+    });
+
     it('connects without payload indexes it may not create, with a warning', async () => {
-      vi.clearAllMocks();
-      mockClient.getCollections.mockResolvedValue({ collections: [{ name: 'shared' }] });
       mockClient.createPayloadIndex.mockRejectedValueOnce(new Error('forbidden'));
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-      const result = await new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://localhost:6333',
-        collection: 'shared',
-        dimensions: 8,
-      }).connect();
+      const result = await new QdrantAdapter({ provider: 'qdrant', dimensions: 8 }).connect();
 
       expect(result.success).toBe(true);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('sourceId'), 'forbidden');
       warn.mockRestore();
     });
 
-    it('skips collection creation if exists', async () => {
-      vi.clearAllMocks();
-      mockClient.getCollections.mockResolvedValue({
-        collections: [{ name: 'existing_collection' }],
+    it('stays disconnected when the collection cannot be made', async () => {
+      const fresh = new QdrantAdapter({ provider: 'qdrant', dimensions: 8 });
+      mockClient.createCollection.mockRejectedValueOnce(new Error('Insufficient permissions'));
+
+      expect(await fresh.connect()).toEqual({ success: false, error: 'Insufficient permissions' });
+      expect(await fresh.search({ vector: [1] })).toEqual({
+        success: false,
+        error: 'Not connected',
       });
-
-      const newAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://localhost:6333',
-        collection: 'existing_collection',
-        dimensions: 1536,
-      });
-
-      await newAdapter.connect();
-
-      expect(mockClient.createCollection).not.toHaveBeenCalled();
-    });
-
-    it('uses default URL and collection', async () => {
-      vi.clearAllMocks();
-      mockClient.getCollections.mockResolvedValue({ collections: [] });
-
-      const newAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        dimensions: 1536,
-      });
-
-      await newAdapter.connect();
-
-      expect(mockClient.createCollection).toHaveBeenCalledWith('cogitator', expect.any(Object));
-    });
-
-    it('uses API key when provided', async () => {
-      const newAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://localhost:6333',
-        apiKey: 'test-api-key',
-        collection: 'test',
-        dimensions: 1536,
-      });
-
-      const result = await newAdapter.connect();
-      expect(result.success).toBe(true);
-    });
-
-    it('disconnects by clearing client', async () => {
-      const result = await adapter.disconnect();
-
-      expect(result.success).toBe(true);
-    });
-
-    it('handles multiple connect calls', async () => {
-      const result = await adapter.connect();
-
-      expect(result.success).toBe(true);
     });
   });
 
-  describe('addEmbedding', () => {
-    it('adds an embedding', async () => {
-      const result = await adapter.addEmbedding({
-        sourceId: 'entry_123',
-        sourceType: 'message',
-        vector: Array(1536).fill(0.1),
-        content: 'Test content',
+  describe('points', () => {
+    it('stores an embedding under a UUID that Qdrant accepts, and deletes the same point', async () => {
+      const added = [
+        await adapter.addEmbedding(embedding()),
+        await adapter.addEmbedding(embedding()),
+      ].map((result) => {
+        if (!result.success) throw new Error(result.error);
+        return result.data;
       });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^emb_/);
-        expect(result.data.sourceId).toBe('entry_123');
-        expect(result.data.sourceType).toBe('message');
-        expect(result.data.content).toBe('Test content');
-        expect(result.data.createdAt).toBeInstanceOf(Date);
-      }
-
-      expect(mockClient.upsert).toHaveBeenCalledWith('test_collection', {
-        points: [
-          {
-            id: expect.stringMatching(UUID_PATTERN),
-            vector: expect.any(Array),
-            payload: expect.objectContaining({
-              embeddingId: expect.stringMatching(/^emb_/),
-              sourceId: 'entry_123',
-              sourceType: 'message',
-              content: 'Test content',
-            }),
-          },
-        ],
-      });
-    });
-
-    it('stores the embedding under a UUID point id that Qdrant accepts', async () => {
-      const first = await adapter.addEmbedding({
-        sourceId: 'entry_1',
-        sourceType: 'message',
-        vector: [0.1, 0.2],
-        content: 'First',
-      });
-      const second = await adapter.addEmbedding({
-        sourceId: 'entry_2',
-        sourceType: 'message',
-        vector: [0.3, 0.4],
-        content: 'Second',
-      });
+      await adapter.deleteEmbedding(added[1]!.id);
+      await adapter.deleteBySource('entry_1');
 
       const points = upsertedPoints();
-      expect(points[0].id).toMatch(UUID_PATTERN);
-      expect(points[1].id).toMatch(UUID_PATTERN);
-      expect(points[0].id).not.toBe(points[1].id);
-      expect(points[0].payload?.embeddingId).toBe(first.success && first.data.id);
-      expect(points[1].payload?.embeddingId).toBe(second.success && second.data.id);
-    });
-
-    it('deletes the same point it stored for an embedding id', async () => {
-      const added = await adapter.addEmbedding({
-        sourceId: 'entry_1',
-        sourceType: 'message',
-        vector: [0.1, 0.2],
-        content: 'First',
-      });
-      if (!added.success) throw new Error(added.error);
-
-      await adapter.deleteEmbedding(added.data.id);
-
-      const storedId = upsertedPoints()[0]?.id;
-      expect(mockClient.delete).toHaveBeenCalledWith('test_collection', {
-        wait: true,
-        points: [storedId],
-      });
-    });
-
-    it('includes metadata in payload', async () => {
-      await adapter.addEmbedding({
-        sourceId: 'entry_123',
-        sourceType: 'message',
-        vector: [0.1, 0.2],
-        content: 'Test',
-        metadata: { category: 'science', language: 'en' },
-      });
-
-      expect(mockClient.upsert).toHaveBeenCalledWith('test_collection', {
-        points: [
-          expect.objectContaining({
-            payload: expect.objectContaining({
-              metadata: { category: 'science', language: 'en' },
-            }),
-          }),
+      expect(points.map((point) => point.payload)).toEqual(
+        added.map(({ id, createdAt }) => ({
+          embeddingId: id,
+          sourceId: 'entry_1',
+          sourceType: 'message',
+          content: 'First',
+          createdAt: createdAt.toISOString(),
+          metadata: { threadId: 't' },
+        }))
+      );
+      expect(new Set(points.map(({ id }) => id)).size).toBe(2);
+      for (const { id } of points) expect(id).toMatch(UUID_PATTERN);
+      expect(mockClient.delete.mock.calls).toEqual([
+        ['docs', { wait: true, points: [points[1]?.id] }],
+        [
+          'docs',
+          { wait: true, filter: { must: [{ key: 'sourceId', match: { value: 'entry_1' } }] } },
         ],
-      });
+      ]);
     });
 
-    it('returns error when not connected', async () => {
-      const disconnectedAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://localhost:6333',
-        collection: 'test',
-        dimensions: 1536,
-      });
+    it('replaces a source with one point whose id is the same in every process', async () => {
+      const other = new QdrantAdapter({ provider: 'qdrant', collection: 'docs', dimensions: 2 });
+      await other.connect();
 
-      const result = await disconnectedAdapter.addEmbedding({
-        sourceId: 'entry_123',
-        sourceType: 'message',
-        vector: [0.1],
-        content: 'Test',
-      });
+      await adapter.replaceBySource(embedding());
+      await other.replaceBySource({ ...embedding(), content: 'Second' });
+      await adapter.replaceBySource({ ...embedding(), sourceId: 'entry_2' });
 
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Not connected');
-      }
-    });
-
-    it('handles upsert errors', async () => {
-      mockClient.upsert.mockRejectedValueOnce(new Error('Upsert failed'));
-
-      const result = await adapter.addEmbedding({
-        sourceId: 'entry_123',
-        sourceType: 'message',
-        vector: [0.1],
-        content: 'Test',
-      });
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Upsert failed');
-      }
-    });
-  });
-
-  describe('search', () => {
-    it('searches by vector', async () => {
-      const now = new Date();
-      mockClient.query.mockResolvedValueOnce({
-        points: [
-          scored('6f1c2f8e-1d2b-5c3a-8e4f-0a1b2c3d4e5f', 0.95, {
-            embeddingId: 'emb_123',
-            sourceId: 'entry_123',
-            sourceType: 'message',
-            content: 'Similar content',
-            createdAt: now.toISOString(),
-            metadata: { category: 'test' },
-          }),
-        ],
-      });
-
-      const result = await adapter.search({
-        vector: Array(1536).fill(0.1),
-        limit: 10,
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(1);
-        expect(result.data[0].id).toBe('emb_123');
-        expect(result.data[0].score).toBe(0.95);
-        expect(result.data[0].content).toBe('Similar content');
-        expect(result.data[0].metadata).toEqual({ category: 'test' });
-      }
-    });
-
-    it('uses default limit', async () => {
-      await adapter.search({ vector: [0.1] });
-
-      expect(mockClient.query).toHaveBeenCalledWith('test_collection', {
-        query: [0.1],
-        limit: 10,
-        score_threshold: undefined,
-        with_payload: true,
-        filter: undefined,
-      });
-    });
-
-    it('applies threshold', async () => {
-      await adapter.search({
-        vector: [0.1],
-        threshold: 0.8,
-      });
-
-      expect(mockClient.query).toHaveBeenCalledWith('test_collection', {
-        query: [0.1],
-        limit: 10,
-        score_threshold: 0.8,
-        with_payload: true,
-        filter: undefined,
-      });
-    });
-
-    it('filters by sourceType', async () => {
-      await adapter.search({
-        vector: [0.1],
-        filter: { sourceType: 'fact' },
-      });
-
-      expect(mockClient.query).toHaveBeenCalledWith('test_collection', {
-        query: [0.1],
-        limit: 10,
-        score_threshold: undefined,
-        with_payload: true,
-        filter: {
-          must: [{ key: 'sourceType', match: { value: 'fact' } }],
-        },
-      });
-    });
-
-    it('filters by any of several source types', async () => {
-      await adapter.search({ vector: [0.1], filter: { sourceTypes: ['fact', 'document'] } });
-
-      expect(mockClient.query).toHaveBeenCalledWith(
-        'test_collection',
-        expect.objectContaining({
-          filter: { must: [{ key: 'sourceType', match: { any: ['fact', 'document'] } }] },
-        })
+      const [first, second, unrelated] = upsertedPoints();
+      expect(first?.id).toMatch(UUID_PATTERN);
+      expect(second?.id).toBe(first?.id);
+      expect(second?.payload).toMatchObject({ content: 'Second', sourceId: 'entry_1' });
+      expect(unrelated?.id).not.toBe(first?.id);
+      expect(mockClient.delete.mock.calls[0]).toEqual([
+        'docs',
+        { wait: true, filter: { must: [{ key: 'sourceId', match: { value: 'entry_1' } }] } },
+      ]);
+      expect(mockClient.delete.mock.invocationCallOrder[0]).toBeLessThan(
+        mockClient.upsert.mock.invocationCallOrder[0]!
       );
     });
 
-    it('filters by user, letting through embeddings of no user', async () => {
-      await adapter.search({ vector: [0.1], filter: { userId: 'alice' } });
-
-      expect(mockClient.query).toHaveBeenCalledWith('test_collection', {
-        query: [0.1],
-        limit: 10,
-        score_threshold: undefined,
-        with_payload: true,
-        filter: {
-          must: [
-            {
-              should: [
-                { key: 'metadata.userId', match: { value: 'alice' } },
-                { is_empty: { key: 'metadata.userId' } },
-              ],
-            },
-          ],
-        },
-      });
-    });
-
-    it('filters by threadId', async () => {
-      await adapter.search({
-        vector: [0.1],
-        filter: { threadId: 'thread_123' },
-      });
-
-      expect(mockClient.query).toHaveBeenCalledWith('test_collection', {
-        query: [0.1],
-        limit: 10,
-        score_threshold: undefined,
-        with_payload: true,
-        filter: {
-          must: [{ key: 'metadata.threadId', match: { value: 'thread_123' } }],
-        },
-      });
-    });
-
-    it('filters by agentId', async () => {
-      await adapter.search({
-        vector: [0.1],
-        filter: { agentId: 'agent_123' },
-      });
-
-      expect(mockClient.query).toHaveBeenCalledWith('test_collection', {
-        query: [0.1],
-        limit: 10,
-        score_threshold: undefined,
-        with_payload: true,
-        filter: {
-          must: [{ key: 'metadata.agentId', match: { value: 'agent_123' } }],
-        },
-      });
-    });
-
-    it('combines multiple filters', async () => {
-      await adapter.search({
-        vector: [0.1],
-        filter: {
-          sourceType: 'message',
-          threadId: 'thread_123',
-          agentId: 'agent_456',
-        },
-      });
-
-      expect(mockClient.query).toHaveBeenCalledWith('test_collection', {
-        query: [0.1],
-        limit: 10,
-        score_threshold: undefined,
-        with_payload: true,
-        filter: {
-          must: [
-            { key: 'sourceType', match: { value: 'message' } },
-            { key: 'metadata.threadId', match: { value: 'thread_123' } },
-            { key: 'metadata.agentId', match: { value: 'agent_456' } },
-          ],
-        },
-      });
-    });
-
-    it('returns error when vector is missing', async () => {
-      const result = await adapter.search({});
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('vector is required');
-      }
-    });
-
-    it('returns error when not connected', async () => {
-      const disconnectedAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://localhost:6333',
-        collection: 'test',
-        dimensions: 1536,
-      });
-
-      const result = await disconnectedAdapter.search({ vector: [0.1] });
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Not connected');
-      }
-    });
-
-    it('handles search errors', async () => {
-      mockClient.query.mockRejectedValueOnce(new Error('Search timeout'));
-
-      const result = await adapter.search({ vector: [0.1] });
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Search timeout');
-      }
-    });
-
-    it('returns empty vector in results', async () => {
-      mockClient.query.mockResolvedValueOnce({
-        points: [
-          scored('emb_123', 0.9, {
-            sourceId: 'entry_123',
-            sourceType: 'message',
-            content: 'Test',
-            createdAt: new Date().toISOString(),
-          }),
-        ],
-      });
-
-      const result = await adapter.search({ vector: [0.1] });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data[0].vector).toEqual([]);
-      }
-    });
-
-    it('maps a point without payload instead of failing the whole search', async () => {
-      mockClient.query.mockResolvedValueOnce({ points: [scored('emb_1', 0.5, null)] });
-
-      const result = await adapter.search({ vector: [0.1] });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data[0]).toMatchObject({ id: 'emb_1', score: 0.5, metadata: {} });
-      }
-    });
-  });
-
-  describe('deleteEmbedding', () => {
-    it('deletes embedding by id', async () => {
-      const result = await adapter.deleteEmbedding('emb_123');
-
-      expect(result.success).toBe(true);
-      expect(mockClient.delete).toHaveBeenCalledWith('test_collection', {
-        wait: true,
-        points: [expect.stringMatching(UUID_PATTERN)],
-      });
-    });
-
-    it('returns error when not connected', async () => {
-      const disconnectedAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://localhost:6333',
-        collection: 'test',
-        dimensions: 1536,
-      });
-
-      const result = await disconnectedAdapter.deleteEmbedding('emb_123');
-
-      expect(result.success).toBe(false);
-    });
-
-    it('handles delete errors', async () => {
-      mockClient.delete.mockRejectedValueOnce(new Error('Delete failed'));
-
-      const result = await adapter.deleteEmbedding('emb_123');
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Delete failed');
-      }
-    });
-  });
-
-  describe('getBySources', () => {
-    it('reads the points of the sources with their vectors, page by page', async () => {
+    it('reads the points of sources with their vectors, page by page', async () => {
       const point = (id: string, sourceId: string): Schemas['Record'] => ({
         id,
         payload: {
@@ -613,7 +212,7 @@ describe('QdrantAdapter', () => {
         vector: [0.5, 0.25],
       });
       mockClient.scroll
-        .mockResolvedValueOnce({ points: [point('p1', 'e1')], next_page_offset: 'p2' })
+        .mockResolvedValueOnce({ points: [point('p1', 'e1')], next_page_offset: 0 })
         .mockResolvedValueOnce({ points: [point('p2', 'e2')], next_page_offset: null });
 
       const result = await adapter.getBySources(['e1', 'e2']);
@@ -622,144 +221,135 @@ describe('QdrantAdapter', () => {
         ['emb_p1', 'e1', [0.5, 0.25]],
         ['emb_p2', 'e2', [0.5, 0.25]],
       ]);
-      expect(mockClient.scroll).toHaveBeenNthCalledWith(1, 'test_collection', {
+      const page = {
         filter: { must: [{ key: 'sourceId', match: { any: ['e1', 'e2'] } }] },
         limit: 256,
         with_payload: true,
         with_vector: true,
-      });
-      expect(mockClient.scroll).toHaveBeenNthCalledWith(
-        2,
-        'test_collection',
-        expect.objectContaining({ offset: 'p2' })
-      );
+      };
+      expect(mockClient.scroll.mock.calls).toEqual([
+        ['docs', page],
+        ['docs', { ...page, offset: 0 }],
+      ]);
     });
 
-    it('reads nothing for no sources', async () => {
+    it('asks for nothing when there are no sources', async () => {
       expect(await adapter.getBySources([])).toEqual({ success: true, data: [] });
       expect(mockClient.scroll).not.toHaveBeenCalled();
     });
-  });
 
-  describe('deleteBySource', () => {
-    it('deletes all embeddings by sourceId', async () => {
-      const result = await adapter.deleteBySource('entry_123');
+    it('maps a point without payload instead of failing the whole search', async () => {
+      mockClient.query.mockResolvedValueOnce({ points: [scored('emb_1', 0.5, null)] });
 
-      expect(result.success).toBe(true);
-      expect(mockClient.delete).toHaveBeenCalledWith('test_collection', {
-        wait: true,
-        filter: {
-          must: [{ key: 'sourceId', match: { value: 'entry_123' } }],
-        },
-      });
-    });
+      const result = await adapter.search({ vector: [0.1] });
 
-    it('returns error when not connected', async () => {
-      const disconnectedAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://localhost:6333',
-        collection: 'test',
-        dimensions: 1536,
-      });
-
-      const result = await disconnectedAdapter.deleteBySource('entry_123');
-
-      expect(result.success).toBe(false);
-    });
-
-    it('handles delete errors', async () => {
-      mockClient.delete.mockRejectedValueOnce(new Error('Bulk delete failed'));
-
-      const result = await adapter.deleteBySource('entry_123');
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Bulk delete failed');
-      }
+      expect(result.success && result.data).toEqual([
+        expect.objectContaining({ id: 'emb_1', score: 0.5, metadata: {}, vector: [] }),
+      ]);
     });
   });
 
-  describe('connection errors', () => {
-    it('handles connection failures', async () => {
-      mockClient.getCollections.mockRejectedValueOnce(new Error('Connection refused'));
-
-      const newAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://invalid:6333',
-        collection: 'test',
-        dimensions: 1536,
-      });
-
-      const result = await newAdapter.connect();
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Connection refused');
-      }
-    });
-
-    it('handles collection creation errors', async () => {
-      vi.clearAllMocks();
-      mockClient.getCollections.mockResolvedValue({ collections: [] });
-      mockClient.createCollection.mockRejectedValueOnce(new Error('Insufficient permissions'));
-
-      const newAdapter = new QdrantAdapter({
-        provider: 'qdrant',
-        url: 'http://localhost:6333',
-        collection: 'new_collection',
-        dimensions: 1536,
-      });
-
-      const result = await newAdapter.connect();
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Insufficient permissions');
-      }
-    });
-  });
-
-  describe('metadata filters', () => {
-    it('searches by metadata values', async () => {
-      mockClient.query.mockResolvedValue({ points: [] });
-
+  describe('filters', () => {
+    it('searches only what every filter lets through, a user also what belongs to no one', async () => {
       await adapter.search({
         vector: [0.1],
-        filter: { sourceType: 'document', metadata: { namespace: 'docs', page: 2 } },
-      });
-
-      expect(mockClient.query.mock.calls[0][1].filter).toEqual({
-        must: [
-          { key: 'sourceType', match: { value: 'document' } },
-          { key: 'metadata.namespace', match: { value: 'docs' } },
-          { key: 'metadata.page', match: { value: 2 } },
-        ],
-      });
-    });
-
-    it('deletes every point a filter matches', async () => {
-      const result = await adapter.deleteByFilter({
-        sourceType: 'document',
-        metadata: { source: '/docs/a.md' },
-      });
-
-      expect(result.success).toBe(true);
-      expect(mockClient.delete).toHaveBeenCalledWith('test_collection', {
-        wait: true,
+        limit: 3,
+        threshold: 0.8,
         filter: {
-          must: [
-            { key: 'sourceType', match: { value: 'document' } },
-            { key: 'metadata.source', match: { value: '/docs/a.md' } },
-          ],
+          sourceTypes: ['fact', 'document'],
+          agentId: 'a',
+          threadId: 't',
+          userId: 'alice',
+          metadata: { namespace: 'docs', page: 2 },
         },
       });
+
+      expect(mockClient.query.mock.calls).toEqual([
+        [
+          'docs',
+          {
+            query: [0.1],
+            limit: 3,
+            score_threshold: 0.8,
+            with_payload: true,
+            filter: {
+              must: [
+                { key: 'sourceType', match: { any: ['fact', 'document'] } },
+                { key: 'metadata.threadId', match: { value: 't' } },
+                { key: 'metadata.agentId', match: { value: 'a' } },
+                {
+                  should: [
+                    { key: 'metadata.userId', match: { value: 'alice' } },
+                    { is_empty: { key: 'metadata.userId' } },
+                  ],
+                },
+                { key: 'metadata.namespace', match: { value: 'docs' } },
+                { key: 'metadata.page', match: { value: 2 } },
+              ],
+            },
+          },
+        ],
+      ]);
     });
 
-    it('refuses a delete filter without conditions', async () => {
-      const result = await adapter.deleteByFilter({ metadata: {} });
+    it('finds nothing for an empty list of source types, and everything without a filter', async () => {
+      await adapter.search({ vector: [0.1], filter: { sourceTypes: [] } });
+      await adapter.search({ vector: [0.1], filter: {} });
 
-      expect(result.success).toBe(false);
+      expect(mockClient.query.mock.calls.map(([, query]) => query.filter)).toEqual([
+        { must: [{ key: 'sourceType', match: { any: ['__no_source_type__'] } }] },
+        undefined,
+      ]);
+    });
+
+    it('deletes only what a filter matches, and refuses one without conditions', async () => {
+      const refused = await adapter.deleteByFilter({ metadata: {} });
+      expect(refused.success).toBe(false);
       expect(mockClient.delete).not.toHaveBeenCalled();
+
+      await adapter.deleteByFilter({ sourceType: 'document', metadata: { source: '/a.md' } });
+      expect(mockClient.delete.mock.calls).toEqual([
+        [
+          'docs',
+          {
+            wait: true,
+            filter: {
+              must: [
+                { key: 'sourceType', match: { value: 'document' } },
+                { key: 'metadata.source', match: { value: '/a.md' } },
+              ],
+            },
+          },
+        ],
+      ]);
     });
+  });
+
+  it.each<[string, () => Promise<MemoryResult<unknown>>]>([
+    ['addEmbedding', () => adapter.addEmbedding(embedding())],
+    ['replaceBySource', () => adapter.replaceBySource(embedding())],
+    ['search', () => adapter.search({ vector: [1] })],
+    ['getBySources', () => adapter.getBySources(['s'])],
+    ['deleteEmbedding', () => adapter.deleteEmbedding('e')],
+    ['deleteBySource', () => adapter.deleteBySource('s')],
+    ['deleteByFilter', () => adapter.deleteByFilter({ sourceType: 'fact' })],
+  ])('%s says why it failed instead of throwing', async (_name, call) => {
+    const lost = new Error('fetch failed');
+    for (const method of ['upsert', 'query', 'scroll', 'delete'] as const) {
+      mockClient[method].mockRejectedValueOnce(lost);
+    }
+
+    expect(await call()).toEqual({ success: false, error: 'fetch failed' });
+
+    for (const method of ['upsert', 'query', 'scroll', 'delete'] as const) {
+      mockClient[method].mockReset();
+    }
+    await adapter.disconnect();
+    expect(await call()).toEqual({ success: false, error: 'Not connected' });
+  });
+
+  it('refuses a search without a vector', async () => {
+    expect((await adapter.search({})).success).toBe(false);
+    expect(mockClient.query).not.toHaveBeenCalled();
   });
 });

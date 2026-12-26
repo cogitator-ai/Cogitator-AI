@@ -4,7 +4,7 @@ import { InMemoryAdapter } from '../adapters/memory';
 import { MemoryItems } from '../memory-items';
 import { analyzeQuery, timeExpressionOf } from '../retrieval/query';
 import { diversify, fuse, lexicalScore, recencyBias, wordsOf } from '../retrieval/rank';
-import { MemoryRetriever } from '../retrieval/retriever';
+import { MemoryRetriever, type RetrievalRequest } from '../retrieval/retriever';
 import { BM25Index } from '../search/bm25';
 
 const anchor = new Date('2026-03-15T12:00:00Z');
@@ -53,6 +53,36 @@ describe('analyzeQuery', () => {
     expect(timeExpressionOf('in May', today)).toEqual({ text: 'may', date: '2025-05' });
     expect(timeExpressionOf('in mid-May', today)).toEqual({ text: 'may', date: '2025-05' });
     expect(timeExpressionOf('What did I plant in April?', today)?.date).toBe('2025-04');
+  });
+
+  it.each([
+    ['yesterday', { relative: { unit: 'day', amount: -1 } }],
+    ['tonight', { relative: { unit: 'day', amount: 0 } }],
+    ['tomorrow', { relative: { unit: 'day', amount: 1 } }],
+    ['this month', { relative: { unit: 'month', amount: 0 } }],
+    ['next year', { relative: { unit: 'year', amount: 1 } }],
+    ['next monday', { weekday: { day: 'monday', amount: 1 } }],
+    ['this sunday', { weekday: { day: 'sunday', amount: 0 } }],
+    ['march 9th, 2024', { date: '2024-03-09' }],
+    ['3 march 2024', { date: '2024-03-03' }],
+    ['march 15', { date: '2026-03-15' }],
+    ['march 16', { date: '2025-03-16' }],
+    ['December plans', { date: '2025-12' }],
+  ])('reads "%s" as a time asked on March 15 2026', (text, expected) => {
+    expect(timeExpressionOf(text, { year: 2026, month: 3, day: 15 })).toMatchObject(expected);
+  });
+
+  it('cannot place a day or month without a year when it does not know the date', () => {
+    expect(timeExpressionOf('on March 9')).toBeUndefined();
+    expect(timeExpressionOf('in April')).toBeUndefined();
+  });
+
+  it('reads the date a question is asked on in the time zone given', () => {
+    const late = new Date('2026-03-15T23:30:00Z');
+    const start = (zone?: string) => analyzeQuery('What is on today?', late, zone).time?.start;
+
+    expect(start()).toEqual(new Date('2026-03-15T00:00:00Z'));
+    expect(start('Asia/Tokyo')).toEqual(new Date('2026-03-15T15:00:00Z'));
   });
 
   it('does not take a verb or a number for a date', () => {
@@ -421,5 +451,210 @@ describe('MemoryRetriever', () => {
     expect(found.some((hit) => hit.channels.includes('graph'))).toBe(true);
     const ana = found.find((hit) => hit.item.content === 'Ana works at Acme');
     expect(ana?.channels).toEqual(['graph']);
+  });
+
+  describe('over many turns and items', () => {
+    const scope = { agentId: 'a', userId: 'u1' };
+    const item = (content: string, fields: Partial<NewMemoryItem> = {}): NewMemoryItem => ({
+      kind: 'fact',
+      content,
+      trust: 'user',
+      confidence: 0.9,
+      scope,
+      evidence: [],
+      verified: true,
+      saidAt: at(1),
+      sessionAt: at(1),
+      ...fields,
+    });
+    const search = async (
+      input: string,
+      options: {
+        history?: MemoryEntry[];
+        items?: NewMemoryItem[];
+        prepare?: (items: MemoryItems, ids: string[]) => Promise<void>;
+      } & Partial<Omit<RetrievalRequest, 'items' | 'history'>>
+    ) => {
+      const { items: given = [], prepare, history: turns = [], ...rest } = options;
+      const adapter = new InMemoryAdapter({ provider: 'memory' });
+      const items = new MemoryItems({ adapter });
+      const written = await items.write(given);
+      await prepare?.(
+        items,
+        written.map(({ id }) => id)
+      );
+      const { hits } = await new MemoryRetriever().retrieve({
+        input,
+        anchor,
+        history: turns,
+        items,
+        itemAdapter: adapter,
+        scope,
+        ...rest,
+      });
+      return {
+        entries: hits.flatMap((hit) => (hit.kind === 'entry' ? [hit.hit] : [])),
+        items: hits.flatMap((hit) => (hit.kind === 'item' ? [hit.hit] : [])),
+      };
+    };
+    const contents = (found: { item: { content: string } }[]) =>
+      found.map((hit) => hit.item.content);
+
+    it('reads a question with its answer and an answer with its question, unless held', async () => {
+      const turns = [
+        entry('q1', 'user', 'Where is the parcel?', 1),
+        entry('a1', 'assistant', 'It went to Porto.', 1),
+        entry('q2', 'user', 'And the letter?', 2),
+        entry('q3', 'user', 'Hello, about the letter', 2),
+        entry('a3', 'assistant', '', 2),
+        entry('a4', 'assistant', 'Sent.', 2),
+      ];
+      const next = async (input: string, id: string, held?: Set<string>) =>
+        (await search(input, { history: turns, ...(held && { held }) })).entries
+          .find((hit) => hit.entry.id === id)
+          ?.neighbors.map((neighbor) => neighbor.id);
+
+      expect(await next('parcel', 'q1')).toEqual(['a1']);
+      expect(await next('Porto', 'a1')).toEqual(['q1']);
+      expect(await next('Porto', 'a1', new Set(['q1']))).toEqual([]);
+      expect(await next('letter', 'q2')).toEqual([]);
+      expect(await next('letter', 'q3')).toEqual(['a4']);
+    });
+
+    it('puts the later of two turns that say the same first', async () => {
+      const filler = Array.from({ length: 400 }, (_, i) =>
+        entry(`f${i}`, i % 2 ? 'assistant' : 'user', `filler ${i}`, 2)
+      );
+      const found = await search('parcel', {
+        history: [
+          entry('old', 'user', 'parcel sent', 1),
+          ...filler,
+          entry('new', 'user', 'parcel sent', 3),
+        ],
+      });
+
+      expect(found.entries.map((hit) => hit.entry.id)).toEqual(['new', 'old']);
+    });
+
+    it('gives at most fifty turns a channel, the closest ones', async () => {
+      const turns = Array.from({ length: 80 }, (_, i) => entry(`t${i}`, 'user', `turn ${i}`, 1));
+      const found = await search('something else', {
+        history: turns,
+        cosines: new Map(turns.map((turn, i) => [turn.id, 0.5 + i / 200])),
+      });
+
+      expect(found.entries).toHaveLength(50);
+      expect(found.entries.map((hit) => hit.entry.id)).not.toContain('t29');
+      expect(found.entries[0]?.entry.id).toBe('t79');
+    });
+
+    it('holds a vector hit to a share of the best one, the bar included', async () => {
+      const turns = ['a', 'b', 'c', 'd'].map((id) => entry(id, 'user', `turn ${id}`, 1));
+      const ids = async (cosines: [string, number][]) =>
+        (await search('something else', { history: turns, cosines: new Map(cosines) })).entries.map(
+          (hit) => hit.entry.id
+        );
+
+      expect(
+        await ids([
+          ['a', 0.45],
+          ['b', 0.449],
+        ])
+      ).toEqual(['a']);
+      expect(
+        await ids([
+          ['a', 1],
+          ['b', 0.6],
+          ['c', 0.59],
+        ])
+      ).toEqual(['a', 'b']);
+    });
+
+    it('finds the items about, valid from or said in the time a question names', async () => {
+      const early = { sessionAt: at(1), saidAt: at(1) };
+      const found = await search('What about March 9 2026?', {
+        items: [
+          item('trip', {
+            ...early,
+            about: { text: '', start: at(8), end: at(10), precision: 'day' },
+          }),
+          item('job', { ...early, slot: 'user:job', validFrom: at(9) }),
+          item('said then', { sessionAt: at(9), saidAt: at(9) }),
+          item('later', { sessionAt: at(10), saidAt: at(10) }),
+          item('earlier', early),
+        ],
+      });
+
+      const byTime = found.items.filter((hit) => hit.channels.includes('itemTime'));
+      expect(contents(byTime).sort()).toEqual(['job', 'said then', 'trip']);
+    });
+
+    it('brings the states that held before only for questions about time or many things', async () => {
+      const city = (value: string, day: number) =>
+        item(`The user lives in ${value}`, {
+          subject: 'user',
+          attribute: 'city',
+          value,
+          sessionAt: at(day),
+          saidAt: at(day),
+        });
+      const items = [city('Porto', 1), city('Lisbon', 5)];
+      const lives = async (input: string) =>
+        contents((await search(input, { items })).items).sort();
+
+      expect(await lives('What city does the user live in?')).toEqual(['The user lives in Lisbon']);
+      expect(await lives('List every city the user lived in')).toEqual([
+        'The user lives in Lisbon',
+        'The user lives in Porto',
+      ]);
+    });
+
+    it('prefers what was used before, and preferences when asked for advice', async () => {
+      const used = await search('coffee', {
+        items: [item('coffee beans'), item('coffee cups')],
+        prepare: async (items, ids) => {
+          await items.noteRetrieved([ids[1]!]);
+          await items.noteRetrieved([ids[1]!]);
+        },
+      });
+      expect(contents(used.items)).toEqual(['coffee cups', 'coffee beans']);
+
+      const items = [item('coffee fact'), item('coffee wish', { kind: 'preference' })];
+      expect(contents((await search('coffee', { items })).items)[0]).toBe('coffee fact');
+      expect(contents((await search('Any coffee tips?', { items })).items)[0]).toBe('coffee wish');
+    });
+
+    it("reads the memory of every agent asked for, never another user's", async () => {
+      const items = [
+        item('coffee of a'),
+        item('coffee of b', { scope: { agentId: 'b', userId: 'u1' } }),
+        item('coffee of c', { scope: { agentId: 'c', userId: 'u1' } }),
+        item('coffee of another user', { scope: { agentId: 'b', userId: 'u2' } }),
+      ];
+
+      expect(contents((await search('coffee', { items })).items)).toEqual(['coffee of a']);
+      expect(
+        contents((await search('coffee', { items, agentIds: ['a', 'b'] })).items).sort()
+      ).toEqual(['coffee of a', 'coffee of b']);
+      const nameless = await search('coffee', { items, scope: undefined });
+      expect(nameless.items).toEqual([]);
+    });
+
+    it('finds a turn by an entity of two words or an alias, not by a name too short', async () => {
+      const found = await search('What did Ana Lima and Bo say?', {
+        items: [
+          item('Ana Lima teaches', { subject: 'Ana Lima' }),
+          item('Bo runs', { subject: 'Bo' }),
+        ],
+        history: [
+          entry('ana', 'user', 'Saw ana lima, again', 1),
+          entry('bo', 'user', 'bo', 1),
+          entry('other', 'user', 'Ana Limassol', 1),
+        ],
+      });
+
+      const byEntity = found.entries.filter((hit) => hit.channels.includes('entity'));
+      expect(byEntity.map((hit) => hit.entry.id)).toEqual(['ana']);
+    });
   });
 });

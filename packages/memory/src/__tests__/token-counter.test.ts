@@ -1,70 +1,80 @@
 import { describe, it, expect } from 'vitest';
+import type { MemoryEntry, Message, ToolCall } from '@cogitator-ai/types';
 import {
-  countTokens,
+  countEntryTokens,
   countMessageTokens,
   countMessagesTokens,
+  countTokens,
+  countToolCallsTokens,
   truncateToTokens,
 } from '../token-counter';
 
-describe('countTokens', () => {
-  it('returns 0 for empty string', () => {
-    expect(countTokens('')).toBe(0);
+const calls: ToolCall[] = [{ id: 'c1', name: 'search_docs', arguments: { query: 'refund' } }];
+
+describe('token estimates', () => {
+  it.each([
+    ['', 0],
+    ['Hell', 1],
+    ['Hello', 2],
+    ['Привет', 2],
+  ])('counts a token per started four characters of %j', (text, tokens) => {
+    expect(countTokens(text)).toBe(tokens);
   });
 
-  it('estimates tokens based on character count', () => {
-    expect(countTokens('Hello')).toBe(2);
-    expect(countTokens('Hello World!')).toBe(3);
-    expect(countTokens('This is a longer sentence.')).toBe(7);
-  });
-
-  it('handles unicode characters', () => {
-    expect(countTokens('Привет')).toBe(2);
-    expect(countTokens('🚀🌟')).toBe(1);
-  });
-});
-
-describe('countMessageTokens', () => {
-  it('counts tokens with message overhead', () => {
-    const message = { role: 'user' as const, content: 'Hello' };
-    expect(countMessageTokens(message)).toBe(6);
-  });
-
-  it('handles empty content', () => {
-    const message = { role: 'system' as const, content: '' };
-    expect(countMessageTokens(message)).toBe(4);
-  });
-});
-
-describe('countMessagesTokens', () => {
-  it('counts total tokens for multiple messages', () => {
-    const messages = [
-      { role: 'system' as const, content: 'You are helpful.' },
-      { role: 'user' as const, content: 'Hello' },
-      { role: 'assistant' as const, content: 'Hi there!' },
+  it('counts an overhead of 4 per message', () => {
+    const messages: Message[] = [
+      { role: 'system', content: '' },
+      { role: 'user', content: 'Hello' },
     ];
-    expect(countMessagesTokens(messages)).toBe(21);
+
+    expect(countMessagesTokens(messages)).toBe(4 + 6);
   });
 
-  it('returns 0 for empty array', () => {
-    expect(countMessagesTokens([])).toBe(0);
+  it('counts the name and the arguments of a tool call, and its overhead of 8', () => {
+    expect(countToolCallsTokens(calls)).toBe(8 + 3 + 5);
+    expect(countToolCallsTokens([...calls, ...calls])).toBe(32);
+    const message = { role: 'assistant', content: 'Hello', toolCalls: calls } as Message;
+    expect(countMessageTokens(message)).toBe(6 + 16);
+  });
+
+  it('counts images at their upper price, low detail ones at 85', () => {
+    const url = 'https://x.test/a.png';
+    const priced = (...content: Extract<Message['content'], unknown[]>) =>
+      countMessageTokens({ role: 'user', content }) - 4;
+
+    expect(priced({ type: 'image_url', image_url: { url } })).toBe(1600);
+    expect(priced({ type: 'image_url', image_url: { url, detail: 'low' } })).toBe(85);
+    expect(
+      priced(
+        { type: 'text', text: 'Hello' },
+        { type: 'image_base64', image_base64: { data: 'aGk=', media_type: 'image/png' } }
+      )
+    ).toBe(1602);
+  });
+
+  it('takes the larger of the stored count of an entry and its own estimate', () => {
+    const entry: MemoryEntry = {
+      id: 'e',
+      threadId: 't',
+      message: { role: 'assistant', content: 'Hello' },
+      toolCalls: calls,
+      tokenCount: 1,
+      createdAt: new Date(0),
+    };
+
+    expect(countEntryTokens(entry)).toBe(22);
+    expect(countEntryTokens({ ...entry, tokenCount: 500 })).toBe(500);
+    const inMessage = { ...entry.message, toolCalls: calls } as Message;
+    expect(countEntryTokens({ ...entry, message: inMessage })).toBe(22);
   });
 });
 
 describe('truncateToTokens', () => {
-  it('returns text unchanged if within limit', () => {
-    const text = 'Hello';
-    expect(truncateToTokens(text, 10)).toBe('Hello');
-  });
-
-  it('truncates text to fit token limit', () => {
-    const text = 'This is a very long sentence that needs to be truncated';
-    const result = truncateToTokens(text, 5);
-    expect(result).toBe('This is a very long ');
-    expect(result.length).toBe(20);
-  });
-
-  it('handles edge cases', () => {
-    expect(truncateToTokens('', 10)).toBe('');
-    expect(truncateToTokens('Hi', 0)).toBe('');
+  it.each([
+    ['Hello world', 3, 'Hello world'],
+    ['Hello world', 2, 'Hello wo'],
+    ['Hi', 0, ''],
+  ])('cuts %j to %i tokens', (text, limit, expected) => {
+    expect(truncateToTokens(text, limit)).toBe(expected);
   });
 });

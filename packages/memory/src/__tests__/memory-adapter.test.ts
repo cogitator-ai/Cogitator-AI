@@ -1,427 +1,316 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import type { MemoryEntry, MemoryFileVersion, MemoryResult } from '@cogitator-ai/types';
+import { MEMORY_FILE_CONFLICT } from '@cogitator-ai/types';
 import { InMemoryAdapter } from '../adapters/memory';
-import { BaseMemoryAdapter } from '../adapters/base';
-import type { Message } from '@cogitator-ai/types';
+import { BaseMemoryAdapter, redactedEntry } from '../adapters/base';
 
-describe('InMemoryAdapter', () => {
-  let adapter: InMemoryAdapter;
+function unwrap<T>(result: MemoryResult<T>): T {
+  if (!result.success) throw new Error(result.error);
+  return result.data;
+}
 
-  beforeEach(async () => {
-    adapter = new InMemoryAdapter({ provider: 'memory' });
-    await adapter.connect();
-  });
-
-  afterEach(async () => {
-    await adapter.disconnect();
-  });
-
-  describe('connect/disconnect', () => {
-    it('connects successfully', async () => {
-      const result = await adapter.connect();
-      expect(result.success).toBe(true);
-    });
-
-    it('disconnects and clears data', async () => {
-      await adapter.createThread('agent1');
-      expect(adapter.stats.threads).toBe(1);
-
-      await adapter.disconnect();
-      expect(adapter.stats.threads).toBe(0);
-    });
-
-    it('healthCheck succeeds', async () => {
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toBeUndefined();
-      }
-    });
-  });
-
-  describe('thread operations', () => {
-    it('creates a thread', async () => {
-      const result = await adapter.createThread('agent1', { foo: 'bar' });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^thread_/);
-        expect(result.data.agentId).toBe('agent1');
-        expect(result.data.metadata).toEqual({ foo: 'bar' });
-        expect(result.data.createdAt).toBeInstanceOf(Date);
-      }
-    });
-
-    it('gets a thread', async () => {
-      const created = await adapter.createThread('agent1');
-      if (!created.success) throw new Error('Failed to create');
-
-      const result = await adapter.getThread(created.data.id);
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.id).toBe(created.data.id);
-      }
-    });
-
-    it('returns null for non-existent thread', async () => {
-      const result = await adapter.getThread('nonexistent');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toBeNull();
-      }
-    });
-
-    it('updates thread metadata', async () => {
-      const created = await adapter.createThread('agent1', { a: 1 });
-      if (!created.success) throw new Error('Failed to create');
-
-      const result = await adapter.updateThread(created.data.id, { b: 2 });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.metadata).toEqual({ a: 1, b: 2 });
-        expect(result.data.updatedAt.getTime()).toBeGreaterThanOrEqual(
-          created.data.createdAt.getTime()
-        );
-      }
-    });
-
-    it('returns error for updating non-existent thread', async () => {
-      const result = await adapter.updateThread('nonexistent', {});
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('not found');
-      }
-    });
-
-    it('deletes thread and its entries', async () => {
-      const created = await adapter.createThread('agent1');
-      if (!created.success) throw new Error('Failed to create');
-
-      const message: Message = { role: 'user', content: 'Hello' };
-      await adapter.addEntry({
-        threadId: created.data.id,
-        message,
-        tokenCount: 10,
-      });
-
-      await adapter.deleteThread(created.data.id);
-
-      const threadResult = await adapter.getThread(created.data.id);
-      expect(threadResult.success && threadResult.data).toBeNull();
-
-      expect(adapter.stats.entries).toBe(0);
-    });
-  });
-
-  describe('entry operations', () => {
-    let threadId: string;
-    const message: Message = { role: 'user', content: 'Hello' };
-
-    beforeEach(async () => {
-      const result = await adapter.createThread('agent1');
-      if (!result.success) throw new Error('Failed to create thread');
-      threadId = result.data.id;
-    });
-
-    it('adds an entry', async () => {
-      const result = await adapter.addEntry({
-        threadId,
-        message,
-        tokenCount: 10,
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^entry_/);
-        expect(result.data.message).toEqual(message);
-        expect(result.data.tokenCount).toBe(10);
-      }
-    });
-
-    it('gets entries for a thread', async () => {
-      await adapter.addEntry({
-        threadId,
-        message: { role: 'user', content: 'One' },
-        tokenCount: 5,
-      });
-      await adapter.addEntry({
-        threadId,
-        message: { role: 'assistant', content: 'Two' },
-        tokenCount: 5,
-      });
-
-      const result = await adapter.getEntries({ threadId });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(2);
-        expect(result.data[0].message.content).toBe('One');
-        expect(result.data[1].message.content).toBe('Two');
-      }
-    });
-
-    it('applies limit to entries', async () => {
-      for (let i = 0; i < 5; i++) {
+describe('InMemoryAdapter with maxEntries', () => {
+  async function limitedTo(maxEntries: number) {
+    const adapter = new InMemoryAdapter({ provider: 'memory', maxEntries });
+    unwrap(await adapter.createThread('agent', {}, 't'));
+    const add = async (content: string, parentId?: string) =>
+      unwrap(
         await adapter.addEntry({
-          threadId,
-          message: { role: 'user', content: `Message ${i}` },
-          tokenCount: 5,
-        });
-      }
-
-      const result = await adapter.getEntries({ threadId, limit: 2 });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(2);
-        expect(result.data[0].message.content).toBe('Message 3');
-        expect(result.data[1].message.content).toBe('Message 4');
-      }
-    });
-
-    it('filters by before/after dates', async () => {
-      const before = new Date();
-      await new Promise((r) => setTimeout(r, 10));
-      await adapter.addEntry({
-        threadId,
-        message: { role: 'user', content: 'After' },
-        tokenCount: 5,
-      });
-
-      const result = await adapter.getEntries({ threadId, before });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(0);
-      }
-
-      const after = new Date(before.getTime() - 1);
-      const result2 = await adapter.getEntries({ threadId, after });
-
-      expect(result2.success).toBe(true);
-      if (result2.success) {
-        expect(result2.data).toHaveLength(1);
-      }
-    });
-
-    it('excludes toolCalls when not requested', async () => {
-      await adapter.addEntry({
-        threadId,
-        message,
-        tokenCount: 10,
-        toolCalls: [{ id: 'tc1', name: 'tool', arguments: {} }],
-      });
-
-      const result = await adapter.getEntries({ threadId, includeToolCalls: false });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data[0].toolCalls).toBeUndefined();
-      }
-    });
-
-    it('includes toolCalls when requested', async () => {
-      await adapter.addEntry({
-        threadId,
-        message,
-        tokenCount: 10,
-        toolCalls: [{ id: 'tc1', name: 'tool', arguments: {} }],
-      });
-
-      const result = await adapter.getEntries({ threadId, includeToolCalls: true });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data[0].toolCalls).toHaveLength(1);
-      }
-    });
-
-    it('gets single entry by id', async () => {
-      const added = await adapter.addEntry({ threadId, message, tokenCount: 10 });
-      if (!added.success) throw new Error('Failed to add');
-
-      const result = await adapter.getEntry(added.data.id);
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.message).toEqual(message);
-      }
-    });
-
-    it('deletes an entry', async () => {
-      const added = await adapter.addEntry({ threadId, message, tokenCount: 10 });
-      if (!added.success) throw new Error('Failed to add');
-
-      await adapter.deleteEntry(added.data.id);
-
-      const result = await adapter.getEntry(added.data.id);
-      expect(result.success && result.data).toBeNull();
-    });
-
-    it('clears all entries in a thread', async () => {
-      await adapter.addEntry({ threadId, message, tokenCount: 10 });
-      await adapter.addEntry({ threadId, message, tokenCount: 10 });
-
-      await adapter.clearThread(threadId);
-
-      const result = await adapter.getEntries({ threadId });
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(0);
-      }
-    });
-  });
-
-  describe('max entries limit', () => {
-    it('evicts oldest entries when limit reached', async () => {
-      const limitedAdapter = new InMemoryAdapter({ provider: 'memory', maxEntries: 3 });
-      await limitedAdapter.connect();
-
-      const thread = await limitedAdapter.createThread('agent1');
-      if (!thread.success) throw new Error('Failed');
-      const threadId = thread.data.id;
-
-      for (let i = 0; i < 5; i++) {
-        await limitedAdapter.addEntry({
-          threadId,
-          message: { role: 'user', content: `Msg ${i}` },
-          tokenCount: 5,
-        });
-      }
-
-      expect(limitedAdapter.stats.entries).toBe(3);
-
-      const result = await limitedAdapter.getEntries({ threadId });
-      if (result.success) {
-        expect(result.data[0].message.content).toBe('Msg 2');
-        expect(result.data[2].message.content).toBe('Msg 4');
-      }
-
-      await limitedAdapter.disconnect();
-    });
-
-    it('stays at maxEntries under appends made at once', async () => {
-      const limited = new InMemoryAdapter({ provider: 'memory', maxEntries: 3 });
-      await limited.connect();
-      await limited.createThread('agent', {}, 't');
-
-      await Promise.all(
-        Array.from({ length: 8 }, (_, i) =>
-          limited.addEntry({
-            threadId: 't',
-            message: { role: 'user', content: `m${i}` },
-            tokenCount: 1,
-          })
-        )
-      );
-
-      const left = await limited.getEntries({ threadId: 't' });
-      expect(left.success && left.data.length).toBe(3);
-      const path = await limited.getPath!({ threadId: 't' });
-      expect(path.success && path.data.map((entry) => entry.message.content)).toEqual([
-        'm5',
-        'm6',
-        'm7',
-      ]);
-    });
-
-    it('keeps the entry a new one goes after, evicting another branch', async () => {
-      const limited = new InMemoryAdapter({ provider: 'memory', maxEntries: 3 });
-      await limited.connect();
-      await limited.createThread('agent', {}, 't');
-      const add = async (content: string, parentId?: string) => {
-        const added = await limited.addEntry({
           threadId: 't',
           message: { role: 'user', content },
           tokenCount: 1,
           ...(parentId !== undefined && { parentId }),
-        });
-        if (!added.success) throw new Error(added.error);
-        return added.data;
-      };
-      const a = await add('a');
-      const b = await add('b');
-      await add('c');
-      await limited.checkout!('t', a.id);
+        })
+      );
+    const contents = async () =>
+      unwrap(await adapter.getEntries({ threadId: 't' })).map((entry) => entry.message.content);
+    return { adapter, add, contents };
+  }
 
-      const d = await add('d', b.id);
-
-      expect(d.parentId).toBe(b.id);
-      const path = await limited.getPath!({ threadId: 't', leafId: d.id });
-      expect(path.success && path.data.map((entry) => entry.message.content)).toEqual([
-        'a',
-        'b',
-        'd',
-      ]);
-      const left = await limited.getEntries({ threadId: 't' });
-      expect(left.success && left.data.map((entry) => entry.message.content)).toEqual([
-        'a',
-        'b',
-        'd',
-      ]);
+  it('drops the oldest entries, also under appends made at once, and reports them', async () => {
+    const { adapter, add, contents } = await limitedTo(3);
+    const oldest = await add('m0');
+    const deleted: string[] = [];
+    adapter.onChange((change) => {
+      if (change.type === 'entry-deleted') deleted.push(change.entryId);
     });
+
+    await Promise.all(Array.from({ length: 7 }, (_, i) => add(`m${i + 1}`)));
+
+    expect(await contents()).toEqual(['m5', 'm6', 'm7']);
+    const path = unwrap(await adapter.getPath({ threadId: 't' }));
+    expect(path.map((entry) => entry.message.content)).toEqual(['m5', 'm6', 'm7']);
+    expect(path[0].parentId).toBeNull();
+    expect(deleted).toHaveLength(5);
+    expect(deleted[0]).toBe(oldest.id);
   });
 
-  describe('provider property', () => {
-    it('returns memory as provider', () => {
-      expect(adapter.provider).toBe('memory');
-    });
+  it('keeps the entry a new one goes after, evicting another branch', async () => {
+    const { adapter, add, contents } = await limitedTo(3);
+    const a = await add('a');
+    const b = await add('b');
+    await add('c');
+    unwrap(await adapter.checkout('t', a.id));
+
+    const d = await add('d', b.id);
+
+    expect(d.parentId).toBe(b.id);
+    const path = unwrap(await adapter.getPath({ threadId: 't', leafId: d.id }));
+    expect(path.map((entry) => entry.message.content)).toEqual(['a', 'b', 'd']);
+    expect(await contents()).toEqual(['a', 'b', 'd']);
   });
 
-  describe('healthCheck', () => {
-    it('returns success for in-memory adapter', async () => {
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(true);
-    });
+  it('evicts what lies off the active branch before what the conversation stands on', async () => {
+    const { adapter, add, contents } = await limitedTo(4);
+    const root = await add('root');
+    await add('left');
+    await add('left again');
+    unwrap(await adapter.checkout('t', root.id));
+    await add('right');
+
+    await add('right again');
+    await add('right at last');
+
+    expect(await contents()).toEqual(['root', 'right', 'right again', 'right at last']);
+    const path = unwrap(await adapter.getPath({ threadId: 't' }));
+    expect(path.map((entry) => entry.message.content)).toEqual(await contents());
+  });
+});
+
+describe('InMemoryAdapter', () => {
+  const file: MemoryFileVersion = {
+    id: 'v1',
+    scope: { agentId: 'agent' },
+    path: '/memories/a.md',
+    sequence: 1,
+    content: 'x',
+    sha256: 'hash',
+    previousId: null,
+    author: 'user',
+    createdAt: new Date(0),
+  };
+
+  it('forgets everything on disconnect', async () => {
+    const adapter = new InMemoryAdapter();
+    const seenAt = new Date(0);
+    unwrap(await adapter.createThread('agent', {}, 't'));
+    const { id } = unwrap(
+      await adapter.addEntry({
+        threadId: 't',
+        message: { role: 'user', content: 'x' },
+        tokenCount: 1,
+      })
+    );
+    unwrap(await adapter.putFileVersions([file]));
+    unwrap(
+      await adapter.putEntity({
+        id: 'e1',
+        scope: { agentId: 'agent' },
+        name: 'Ana',
+        aliases: [],
+        firstSeenAt: seenAt,
+        lastSeenAt: seenAt,
+      })
+    );
+    unwrap(
+      await adapter.putItem({
+        id: 'i1',
+        kind: 'fact',
+        content: 'x',
+        trust: 'user',
+        confidence: 1,
+        verified: true,
+        status: 'active',
+        scope: { agentId: 'agent' },
+        evidence: [],
+        saidAt: seenAt,
+        sessionAt: seenAt,
+        recordedAt: seenAt,
+      })
+    );
+
+    unwrap(await adapter.disconnect());
+
+    expect(adapter.stats).toEqual({ threads: 0, entries: 0 });
+    expect(unwrap(await adapter.getEntry(id))).toBeNull();
+    expect(unwrap(await adapter.getEntries({ threadId: 't' }))).toEqual([]);
+    expect(unwrap(await adapter.findFileVersions({ agentId: 'agent' }))).toEqual([]);
+    expect(unwrap(await adapter.findItems({ agentId: 'agent' }))).toEqual([]);
+    expect(unwrap(await adapter.findEntities({ agentId: 'agent' }))).toEqual([]);
+    expect((await adapter.putFileVersions([file])).success).toBe(true);
   });
 
-  describe('BaseMemoryAdapter without healthCheck', () => {
-    it('does not define healthCheck so custom adapters remain unchecked', () => {
-      class CustomBaseAdapter extends BaseMemoryAdapter {
-        readonly provider = 'memory' as const;
-        async connect() {
-          return this.success(undefined);
-        }
-        async disconnect() {
-          return this.success(undefined);
-        }
-        async createThread() {
-          return this.failure('not implemented');
-        }
-        async getThread() {
-          return this.failure('not implemented');
-        }
-        async updateThread() {
-          return this.failure('not implemented');
-        }
-        async deleteThread() {
-          return this.failure('not implemented');
-        }
-        async listThreads() {
-          return this.failure('not implemented');
-        }
-        async addEntry() {
-          return this.failure('not implemented');
-        }
-        async getEntries() {
-          return this.failure('not implemented');
-        }
-        async getEntry() {
-          return this.failure('not implemented');
-        }
-        async deleteEntry() {
-          return this.failure('not implemented');
-        }
-        async clearThread() {
-          return this.failure('not implemented');
-        }
+  it('fails a write of what cannot be stored, leaving what it holds as it was', async () => {
+    const adapter = new InMemoryAdapter();
+    const circular: Record<string, unknown> = { run: () => undefined };
+    circular.self = circular;
+    const message = { role: 'user' as const, content: 'x' };
+    unwrap(await adapter.createThread('agent', { kept: true }, 't'));
+
+    for (const result of [
+      await adapter.createThread('agent', circular, 't'),
+      await adapter.updateThread('t', circular),
+      await adapter.addEntry({ threadId: 't', message, tokenCount: 1, metadata: circular }),
+    ]) {
+      expect(result.success ? '' : result.error).toContain('Cannot store the');
+    }
+    expect(unwrap(await adapter.getThread('t'))?.metadata).toEqual({ kept: true });
+    expect(unwrap(await adapter.getEntries({ threadId: 't' }))).toEqual([]);
+  });
+
+  it('keeps the conversation of a thread created again', async () => {
+    const adapter = new InMemoryAdapter();
+    const first = unwrap(await adapter.createThread('agent', { a: 1 }, 't'));
+    const message = { role: 'user' as const, content: 'x' };
+    const { id } = unwrap(await adapter.addEntry({ threadId: 't', message, tokenCount: 1 }));
+
+    const again = unwrap(await adapter.createThread('agent', { b: 2 }, 't'));
+
+    expect(again).toMatchObject({
+      metadata: { b: 2 },
+      activeLeafId: id,
+      createdAt: first.createdAt,
+    });
+    expect(unwrap(await adapter.getPath({ threadId: 't' })).map((entry) => entry.id)).toEqual([id]);
+    expect(unwrap(await adapter.getEntries({ threadId: 't' }))).toHaveLength(1);
+  });
+
+  it('refuses two versions for one place in one change, keeping neither', async () => {
+    const adapter = new InMemoryAdapter();
+
+    expect(await adapter.putFileVersions([file, { ...file, id: 'v2' }])).toEqual({
+      success: false,
+      error: MEMORY_FILE_CONFLICT,
+    });
+    expect(unwrap(await adapter.findFileVersions({ agentId: 'agent' }))).toEqual([]);
+  });
+});
+
+describe('the order of entries', () => {
+  it('holds for entries saved in one millisecond, or after the clock went back', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 5_000 });
+    try {
+      const adapter = new InMemoryAdapter();
+      unwrap(await adapter.createThread('agent', {}, 't'));
+      unwrap(await adapter.createThread('agent', {}, 'other'));
+      const times: number[] = [];
+      const add = async (threadId: string) =>
+        unwrap(
+          await adapter.addEntry({
+            threadId,
+            message: { role: 'user', content: 'x' },
+            tokenCount: 1,
+          })
+        ).createdAt.getTime();
+      for (const now of [5_000, 5_000, 4_000, 9_000]) {
+        vi.setSystemTime(now);
+        times.push(await add('t'));
       }
 
-      const custom = new CustomBaseAdapter();
-      expect((custom as { healthCheck?: unknown }).healthCheck).toBeUndefined();
+      expect(times).toEqual([5_000, 5_001, 5_002, 9_000]);
+      vi.setSystemTime(6_000);
+      expect(await add('other')).toBe(6_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ends a path a damaged store leads round in a circle', async () => {
+    const adapter = new InMemoryAdapter();
+    unwrap(await adapter.createThread('agent', {}, 't'));
+    const message = { role: 'user' as const, content: 'x' };
+    const first = unwrap(await adapter.addEntry({ threadId: 't', message, tokenCount: 1 }));
+    const second = unwrap(await adapter.addEntry({ threadId: 't', message, tokenCount: 1 }));
+    const read = adapter.getEntry.bind(adapter);
+    vi.spyOn(adapter, 'getEntry').mockImplementation(async (id) => {
+      const entry = unwrap(await read(id));
+      return {
+        success: true,
+        data: entry && { ...entry, parentId: id === first.id ? second.id : first.id },
+      };
     });
+
+    const path = unwrap(await adapter.getPath({ threadId: 't' }));
+
+    expect(path.map((entry) => entry.id)).toEqual([first.id, second.id]);
+  });
+});
+
+describe('redactedEntry', () => {
+  const entry = (fields: Partial<MemoryEntry>): MemoryEntry => ({
+    id: 'e',
+    threadId: 't',
+    message: { role: 'user', content: 'SECRET' },
+    tokenCount: 100,
+    createdAt: new Date(0),
+    ...fields,
+  });
+  const redaction = { at: new Date('2026-01-01'), reason: 'asked to' };
+
+  it('keeps nothing a message, a tool call or a tool result said', () => {
+    const call = {
+      id: 'c1',
+      name: 'mail',
+      arguments: { to: 'SECRET' },
+      argumentsError: 'SECRET',
+      replay: { text: 'SECRET' },
+    } as unknown as NonNullable<MemoryEntry['toolCalls']>[number];
+    const redacted = redactedEntry(
+      entry({
+        message: { role: 'user', content: 'SECRET', name: 'SECRET' },
+        toolCalls: [call],
+        toolResults: [
+          { callId: 'c1', name: 'mail', result: 'SECRET', error: 'SECRET' },
+          { callId: 'c2', name: 'mail', result: 'SECRET' },
+        ],
+        metadata: { runId: 'r1' },
+      }),
+      redaction
+    );
+
+    expect(JSON.stringify(redacted)).not.toContain('SECRET');
+    expect(redacted).toMatchObject({
+      toolCalls: [{ id: 'c1', name: 'mail', arguments: {} }],
+      tokenCount: 4,
+      metadata: {
+        runId: 'r1',
+        redacted: { at: '2026-01-01T00:00:00.000Z', reason: 'asked to' },
+      },
+    });
+    expect(redacted?.toolResults?.[1]).not.toHaveProperty('error');
+  });
+
+  it('keeps calls inside the message and the name of the tool that answered readable', () => {
+    const assistant = {
+      role: 'assistant',
+      content: 'SECRET',
+      toolCalls: [{ id: 'c1', name: 'mail', arguments: { to: 'SECRET' } }],
+    } as MemoryEntry['message'];
+
+    expect(redactedEntry(entry({ message: assistant }), redaction)?.message).toEqual({
+      role: 'assistant',
+      content: '[redacted]',
+      toolCalls: [{ id: 'c1', name: 'mail', arguments: {} }],
+    });
+    expect(
+      redactedEntry(
+        entry({
+          type: 'tool_result',
+          message: { role: 'tool', content: 'SECRET', name: 'mail', toolCallId: 'c1' },
+          tokenCount: 2,
+        }),
+        { at: redaction.at }
+      )
+    ).toMatchObject({
+      message: { role: 'tool', content: '[redacted]', name: 'mail', toolCallId: 'c1' },
+      tokenCount: 2,
+      metadata: { redacted: { at: '2026-01-01T00:00:00.000Z' } },
+    });
+  });
+});
+
+describe('BaseMemoryAdapter', () => {
+  it('has no health check, so an adapter without one is not taken for a healthy one', () => {
+    expect('healthCheck' in BaseMemoryAdapter.prototype).toBe(false);
   });
 });

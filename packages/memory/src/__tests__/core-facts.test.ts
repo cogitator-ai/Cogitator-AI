@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import BetterSqlite3 from 'better-sqlite3';
 import { CoreFactsStore } from '../core-facts';
 import { sqliteMemoryItems } from '../adapters/sqlite-memory-items';
@@ -20,95 +23,14 @@ describe('CoreFactsStore', () => {
     await store.close();
   });
 
-  it('sets and gets a fact', async () => {
+  it('writes the facts for a prompt by key, nothing when there are none', async () => {
+    expect(await store.formatForPrompt()).toBe('');
+    await store.set('timezone', 'Europe/Lisbon');
     await store.set('name', 'El');
-    expect(await store.get('name')).toBe('El');
-  });
 
-  it('returns null for missing key', async () => {
-    expect(await store.get('nonexistent')).toBeNull();
-  });
-
-  it('updates existing fact', async () => {
-    await store.set('city', 'Moscow');
-    await store.set('city', 'Saint Petersburg');
-    expect(await store.get('city')).toBe('Saint Petersburg');
-  });
-
-  it('returns all facts', async () => {
-    await store.set('name', 'El');
-    await store.set('lang', 'Russian');
-    const all = await store.getAll();
-    expect(all).toEqual({ name: 'El', lang: 'Russian' });
-  });
-
-  it('deletes a fact', async () => {
-    await store.set('temp', 'value');
-    await store.delete('temp');
-    expect(await store.get('temp')).toBeNull();
-  });
-
-  it('formats facts for system prompt', async () => {
-    await store.set('name', 'El');
-    await store.set('timezone', 'Europe/Moscow');
-    const text = await store.formatForPrompt();
-    expect(text).toContain('name: El');
-    expect(text).toContain('timezone: Europe/Moscow');
-  });
-
-  it('returns empty string for prompt when no facts', async () => {
-    const text = await store.formatForPrompt();
-    expect(text).toBe('');
-  });
-
-  it('returns history for a key', async () => {
-    await store.set('city', 'Moscow');
-    await store.set('city', 'Saint Petersburg');
-    const history = await store.getHistory('city');
-    expect(history.length).toBe(2);
-    expect(history[0].value).toBe('Moscow');
-    expect(history[1].value).toBe('Saint Petersburg');
-  });
-
-  it('returns empty history for unknown key', async () => {
-    const history = await store.getHistory('nope');
-    expect(history).toEqual([]);
-  });
-
-  it('history entries have timestamps', async () => {
-    await store.set('key', 'val');
-    const history = await store.getHistory('key');
-    expect(history[0].setAt).toBeInstanceOf(Date);
-  });
-
-  it('accepts shared database instance', async () => {
-    const betterSqlite = await import('better-sqlite3');
-    const DatabaseCtor = betterSqlite.default as unknown as new (
-      path: string
-    ) => InstanceType<typeof betterSqlite.default>;
-    const sharedDb = new DatabaseCtor(':memory:');
-
-    const store2 = new CoreFactsStore({ db: sharedDb });
-    await store2.initialize();
-
-    await store2.set('shared', 'yes');
-    expect(await store2.get('shared')).toBe('yes');
-
-    sharedDb.close();
-  });
-
-  it('keeps every value of a key as history, oldest first, the last one current', async () => {
-    await store.set('city', 'Moscow');
-    await store.set('city', 'Saint Petersburg');
-    await store.set('city', 'Lisbon');
-
-    expect(await store.get('city')).toBe('Lisbon');
-    expect(await store.getAll()).toEqual({ city: 'Lisbon' });
-    const history = await store.getHistory('city');
-    expect(history.map((entry) => entry.value)).toEqual(['Moscow', 'Saint Petersburg', 'Lisbon']);
-    for (let i = 1; i < history.length; i++) {
-      expect(history[i].setAt.getTime()).toBeGreaterThanOrEqual(history[i - 1].setAt.getTime());
-    }
+    expect(await store.formatForPrompt()).toBe('name: El\ntimezone: Europe/Lisbon');
+    expect(await store.get('missing')).toBeNull();
+    expect(await store.getHistory('missing')).toEqual([]);
   });
 
   it('supersedes a value set in the same millisecond', async () => {
@@ -173,6 +95,47 @@ describe('CoreFactsStore', () => {
       'c',
       'd',
     ]);
+  });
+});
+
+describe('CoreFactsStore in a file', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'core-facts-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('finds its facts again after a restart, in a directory it made', async () => {
+    const path = join(dir, 'data', 'nested', 'facts.db');
+    const store = new CoreFactsStore({ path });
+    await store.initialize();
+    const written = store.set('city', 'Lisbon');
+    await store.close();
+    await written;
+    await expect(store.get('city')).rejects.toThrow('Not initialized');
+
+    await store.initialize();
+    expect(await store.get('city')).toBe('Lisbon');
+    await store.close();
+  });
+
+  it('can be opened again after it failed to open', async () => {
+    const path = join(dir, 'facts.db');
+    const taken = new BetterSqlite3(path);
+    taken.exec('CREATE TABLE memory_items (id TEXT)');
+    const store = new CoreFactsStore({ path });
+    await expect(store.initialize()).rejects.toThrow();
+
+    taken.exec('DROP TABLE memory_items');
+    taken.close();
+    await store.initialize();
+    await store.set('city', 'Lisbon');
+    expect(await store.get('city')).toBe('Lisbon');
+    await store.close();
   });
 });
 
@@ -292,6 +255,41 @@ describe('CoreFactsStore over memory items', () => {
       'Saint Petersburg',
       'Lisbon',
     ]);
+  });
+
+  it('leaves nothing of a write that failed half way, and goes on', async () => {
+    const store = new CoreFactsStore({ db });
+    await store.initialize();
+    await store.set('city', 'Moscow');
+    db.exec(`
+      CREATE TRIGGER refuse BEFORE UPDATE ON memory_items
+      BEGIN SELECT RAISE(ABORT, 'disk is full'); END;
+    `);
+
+    await expect(store.set('city', 'Lisbon')).rejects.toThrow('disk is full');
+    expect((await store.getHistory('city')).map((entry) => entry.value)).toEqual(['Moscow']);
+
+    db.exec('DROP TRIGGER refuse');
+    await store.set('city', 'Lisbon');
+    expect(await store.get('city')).toBe('Lisbon');
+    await store.close();
+    expect(db.open).toBe(true);
+  });
+
+  it('migrates facts kept without a history, past names already taken', async () => {
+    db.exec(`
+      CREATE TABLE core_facts (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE core_facts_legacy (key TEXT);
+      CREATE TABLE core_facts_legacy_2 (key TEXT);
+      INSERT INTO core_facts VALUES ('city', 'Moscow', '2026-01-01T00:00:00.000Z');
+    `);
+
+    const store = new CoreFactsStore({ db });
+    await store.initialize();
+
+    expect(await store.getAll()).toEqual({ city: 'Moscow' });
+    expect(tableNames(db)).toContain('core_facts_legacy_3');
+    expect(tableNames(db)).not.toContain('core_facts');
   });
 
   it('leaves the old tables alone when the scope has facts already', async () => {

@@ -1,7 +1,13 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { MemoryItemScope, NewMemoryItem } from '@cogitator-ai/types';
 import { InMemoryAdapter } from '../adapters/memory';
-import { MemoryItems, normalizeName, visibleIn } from '../memory-items';
+import {
+  isMemoryItemAdapter,
+  MemoryItems,
+  normalizeName,
+  onePerSlot,
+  visibleIn,
+} from '../memory-items';
 
 const day = (n: number) => new Date(Date.UTC(2026, 0, n));
 const scope: MemoryItemScope = { agentId: 'a', userId: 'u1' };
@@ -510,5 +516,245 @@ describe('MemoryItems retrieval counts', () => {
       timesRetrieved: 2,
       expiredAt: day(21),
     });
+  });
+});
+
+describe('MemoryItems upkeep', () => {
+  it('takes away the evidence that went and names the items it changed', async () => {
+    const { items } = memory();
+    const [both, gone, kept] = await items.write([
+      said({
+        content: 'Ana likes jazz',
+        evidence: [
+          { entryId: 'e1', quote: 'jazz' },
+          { entryId: 'e2', quote: 'jazz' },
+        ],
+      }),
+      said({ content: 'Ana plays chess', evidence: [{ entryId: 'e1', quote: 'chess' }] }),
+      said({ content: 'Ana sings', evidence: [{ entryId: 'e2', quote: 'sings' }] }),
+    ]);
+
+    const changed = await items.reviseEvidence(
+      [both!.id, gone!.id, kept!.id, 'missing'],
+      ({ entryId }) => entryId !== 'e1'
+    );
+
+    expect(changed.sort()).toEqual([both!.id, gone!.id].sort());
+    expect((await items.get(both!.id))?.evidence).toEqual([{ entryId: 'e2', quote: 'jazz' }]);
+    expect((await items.get(gone!.id))?.evidence).toEqual([]);
+  });
+
+  it('keeps an item said again apart from one already set to go', async () => {
+    const { items } = memory();
+    const [cat] = await items.write([said({ content: 'Ana has a cat' })]);
+    const end = new Date(Date.now() + 3_600_000);
+    await items.expire([cat!.id], end);
+
+    const [again] = await items.write([said({ content: 'Ana has a cat' })]);
+
+    expect(again?.id).not.toBe(cat!.id);
+    expect(again?.expiredAt).toBeUndefined();
+    expect((await items.get(cat!.id))?.expiredAt).toEqual(end);
+  });
+
+  it('activates an item once, noting when, and fails for one it does not have', async () => {
+    const { items } = memory(day(30));
+    const [guess] = await items.write([
+      said({ content: 'Ana is a pilot', trust: 'model', metadata: { source: 'chat' } }),
+    ]);
+
+    const active = await items.activate(guess!.id);
+    expect(active).toMatchObject({
+      status: 'active',
+      metadata: { source: 'chat', activatedAt: day(30).toISOString() },
+    });
+    expect(await items.activate(guess!.id)).toEqual(active);
+    await expect(items.activate('mem_missing')).rejects.toThrow('No memory item mem_missing');
+  });
+
+  it('counts retrievals on a storage that cannot count them itself', async () => {
+    const { adapter } = memory();
+    const plain = Object.assign(Object.create(adapter) as InMemoryAdapter, {
+      countRetrieved: undefined,
+    });
+    const items = new MemoryItems({ adapter: plain, now: () => day(30) });
+    const [jazz] = await items.write([said({ content: 'Ana likes jazz' })]);
+
+    await items.noteRetrieved([jazz!.id, jazz!.id]);
+    await items.noteRetrieved([jazz!.id], day(31));
+
+    expect(await items.get(jazz!.id)).toMatchObject({
+      timesRetrieved: 2,
+      lastRetrievedAt: day(31),
+    });
+  });
+
+  it('goes on writing after a write the storage refused, and says why it failed', async () => {
+    const { adapter, items } = memory();
+    vi.spyOn(adapter, 'putItem').mockResolvedValueOnce({ success: false, error: 'disk is full' });
+
+    const [failed, next] = await Promise.allSettled([
+      items.write([said({ content: 'Ana likes jazz' })]),
+      items.write([said({ content: 'Ana plays chess' })]),
+    ]);
+
+    expect(failed).toMatchObject({ status: 'rejected', reason: { message: 'disk is full' } });
+    expect(next.status).toBe('fulfilled');
+    adapter.findItems = async () => ({ success: false, error: 'connection lost' });
+    await expect(items.query({ scope })).rejects.toThrow('connection lost');
+    await expect(items.write([said({ content: 'x' })])).rejects.toThrow('connection lost');
+  });
+});
+
+describe('what a scope sees', () => {
+  it('gives the newest items up to a limit, of the kinds and words asked for', async () => {
+    const { items } = memory();
+    await items.write([
+      said({ content: 'Ana likes jazz', value: 'miles davis' }),
+      said({ content: 'Ana likes tea', kind: 'preference' }),
+      said({ content: 'Ana likes chess' }),
+    ]);
+    const found = async (query: object) =>
+      (await items.query({ scope, ...query })).map((item) => item.content);
+
+    expect(await found({ limit: 2 })).toEqual(['Ana likes tea', 'Ana likes chess']);
+    expect(await found({ kinds: ['preference'] })).toEqual(['Ana likes tea']);
+    expect(await found({ text: 'davis likes' })).toEqual(['Ana likes jazz']);
+    expect(await found({ text: 'davis tea' })).toEqual([]);
+  });
+
+  it('links a name to the entity of the user in a thread, never to one of another user', async () => {
+    const { adapter, items } = memory();
+    const mine = await items.link(scope, ' Ana ', day(5), 'person');
+    const inThread = await items.link({ ...scope, threadId: 't1' }, 'ana', day(3));
+    const theirs = await items.link({ agentId: 'a', userId: 'u2' }, 'Ana', day(1));
+
+    expect(mine).toMatchObject({ name: 'Ana', type: 'person', firstSeenAt: day(5) });
+    expect(inThread).toEqual(mine);
+    expect(theirs.id).not.toBe(mine.id);
+
+    const later = await items.link(scope, 'Ana', day(9), 'robot');
+    expect(later).toEqual({ ...mine, lastSeenAt: day(9) });
+    const typed = await items.link({ agentId: 'a', userId: 'u2' }, 'Ana', day(0), 'person');
+    expect(typed).toEqual({ ...theirs, type: 'person' });
+    const stored = await adapter.findEntities({ agentId: 'a' });
+    expect(stored.success && stored.data).toHaveLength(2);
+  });
+
+  it('takes the later state of a slot, and the narrower scope of two that start together', async () => {
+    const { items } = memory();
+    const state = (value: string, from: number, fields: Partial<MemoryItemScope> = {}) =>
+      said({
+        content: `Tone is ${value}`,
+        slot: 'tone',
+        value,
+        sessionAt: day(from),
+        scope: { agentId: 'a', ...fields },
+      });
+    const written = await items.write([
+      state('formal', 5),
+      state('casual', 5, { userId: 'u1' }),
+      state('brief', 5, { projectId: 'p' }),
+      state('silly', 5, { threadId: 't' }),
+      said({ content: 'no slot' }),
+    ]);
+    const value = (states: typeof written) => onePerSlot(states).map((item) => item.value);
+    const [formal, casual, brief, silly, plain] = written;
+
+    expect(value([formal!, casual!])).toEqual(['casual']);
+    expect(value([brief!, casual!])).toEqual(['brief']);
+    expect(value([casual!, silly!, brief!])).toEqual(['silly']);
+    expect(value([plain!, plain!, formal!])).toEqual([undefined, undefined, 'formal']);
+    const [late] = await items.write([state('late', 6)]);
+    expect(value([silly!, late!, casual!])).toEqual(['late']);
+  });
+
+  it('merges words said again only into an open item of the same kind and scope', async () => {
+    const { items } = memory();
+    const content = 'Ana likes jazz';
+    const [fact] = await items.write([said({ content })]);
+    const [stale, gone] = await items.write([
+      said({ content: 'Ana has a cat' }),
+      said({ content: 'Ana has a dog' }),
+    ]);
+    await items.markStale([stale!.id]);
+    await items.expire([gone!.id]);
+
+    const again = await items.write([
+      said({ content }),
+      said({ content, kind: 'event' }),
+      said({ content, scope: { ...scope, threadId: 't1' } }),
+      said({ content, scope: { agentId: 'a', userId: 'u2' } }),
+      said({ content: 'Ana has a cat' }),
+      said({ content: 'Ana has a dog' }),
+    ]);
+
+    expect(again.map((item) => item.id === fact!.id)).toEqual([
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(new Set([...again, stale!, gone!].map((item) => item.id)).size).toBe(8);
+  });
+
+  it('weakens only the opinions of the scope that a more trusted source holds', async () => {
+    const { items } = memory();
+    const rating = (value: string, fields: Partial<NewMemoryItem> = {}) =>
+      said({ kind: 'opinion', content: `Rated ${value}`, slot: 'rating', value, ...fields });
+    const [user, wide] = await items.write([
+      rating('great'),
+      rating('great', { scope: { agentId: 'a' } }),
+    ]);
+    const [fact] = await items.write([rating('good', { kind: 'fact', slot: 'grade' })]);
+
+    await items.write([
+      rating('dull', { verified: false }),
+      rating('bad', { trust: 'model', slot: 'grade' }),
+    ]);
+    const kept = async () =>
+      Promise.all([user!, wide!, fact!].map(async ({ id }) => (await items.get(id))?.confidence));
+    expect(await kept()).toEqual([0.9, 0.9, 0.9]);
+
+    await items.write([rating('poor', { trust: 'model' })]);
+    const [weakened, ...others] = await kept();
+    expect(weakened).toBeCloseTo(0.7);
+    expect(others).toEqual([0.9, 0.9]);
+  });
+
+  it('hides what belongs to a thread or project from every other one', () => {
+    const asked = { agentId: 'a', userId: 'u', projectId: 'p', threadId: 't' };
+    const sees = (own: Partial<MemoryItemScope>) =>
+      visibleIn({ scope: { agentId: 'a', ...own } }, asked);
+
+    expect([{}, { userId: 'u' }, { projectId: 'p' }, { threadId: 't' }].map(sees)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(
+      [{ agentId: 'b' }, { userId: 'x' }, { projectId: 'x' }, { threadId: 'x' }].map(sees)
+    ).toEqual([false, false, false, false]);
+  });
+
+  it('knows a storage of memory items by all it can do', () => {
+    const { adapter } = memory();
+    expect(isMemoryItemAdapter(adapter)).toBe(true);
+    for (const operation of [
+      'putItem',
+      'getItem',
+      'findItems',
+      'deleteItems',
+      'putEntity',
+      'findEntities',
+      'deleteEntities',
+    ]) {
+      expect(
+        isMemoryItemAdapter(Object.assign(Object.create(adapter) as object, { [operation]: 1 }))
+      ).toBe(false);
+    }
   });
 });

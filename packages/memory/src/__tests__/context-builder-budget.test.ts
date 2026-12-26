@@ -10,7 +10,7 @@ import type {
 } from '@cogitator-ai/types';
 import { ContextBuilder } from '../context-builder';
 import { InMemoryAdapter } from '../adapters/memory';
-import { countMessageTokens, countEntryTokens } from '../token-counter';
+import { countMessageTokens } from '../token-counter';
 
 function fakeEmbeddings(): EmbeddingService & {
   embed: ReturnType<typeof vi.fn>;
@@ -86,42 +86,6 @@ describe('ContextBuilder budget and failures', () => {
   });
 
   describe('token counting', () => {
-    it('counts tool call arguments and images', () => {
-      const write = {
-        role: 'assistant',
-        content: '',
-        toolCalls: [{ id: 'c1', name: 'write_file', arguments: { content: 'a'.repeat(80_000) } }],
-      } as Message;
-      expect(countMessageTokens(write)).toBeGreaterThan(20_000);
-
-      const image: Message = {
-        role: 'user',
-        content: [
-          { type: 'text', text: 'what is this?' },
-          { type: 'image_url', image_url: { url: 'https://example.com/a.png' } },
-        ],
-      };
-      expect(countMessageTokens(image)).toBeGreaterThan(500);
-
-      const lowDetail: Message = {
-        role: 'user',
-        content: [{ type: 'image_url', image_url: { url: 'https://x/a.png', detail: 'low' } }],
-      };
-      expect(countMessageTokens(lowDetail)).toBeLessThan(countMessageTokens(image));
-    });
-
-    it('recounts entries saved with a stale token count', () => {
-      const entry: MemoryEntry = {
-        id: 'e1',
-        threadId: 't',
-        message: { role: 'assistant', content: '' },
-        toolCalls: [{ id: 'c1', name: 'write_file', arguments: { content: 'a'.repeat(40_000) } }],
-        tokenCount: 4,
-        createdAt: new Date(),
-      };
-      expect(countEntryTokens(entry)).toBeGreaterThan(10_000);
-    });
-
     it('keeps the history within budget when entries carry large tool calls', async () => {
       await adapter.addEntry({
         threadId,

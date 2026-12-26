@@ -191,6 +191,9 @@ describe('ContextBuilder budget and what it leaves out', () => {
     const keptCount = result.metadata.includedMessageCount;
     expect(keptCount).toBeGreaterThan(0);
     expect(result.dropped.entries).toHaveLength(30 - keptCount);
+    expect(new Set(result.dropped.blocks.map((block) => block.reason))).toEqual(
+      new Set(['not-selected'])
+    );
     const kept = new Set(result.messages.map((m) => m.content));
     for (const entry of result.dropped.entries) {
       expect(kept.has(entry.message.content)).toBe(false);

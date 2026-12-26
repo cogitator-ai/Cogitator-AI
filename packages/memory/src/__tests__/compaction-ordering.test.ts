@@ -50,7 +50,6 @@ describe.each(adapters)('compaction on %s', (_name, create) => {
     const adapter = await create();
     await seed(adapter, 't1', ['q1', 'a1', 'q2', 'a2', 'q3', 'a3', 'q4']);
     const summarize: SummarizeFn = async () => {
-      await new Promise((resolve) => setTimeout(resolve, 5));
       await adapter.addEntry({
         threadId: 't1',
         message: { role: 'assistant', content: 'a4' },
