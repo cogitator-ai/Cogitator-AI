@@ -43,7 +43,7 @@ Re-run the wizard with `--edit` to modify an existing `cogitator.yml`:
 cogitator wizard --edit
 ```
 
-This loads the current config and pre-fills every prompt. Leaving a secret blank keeps the value already in `.env`; existing MCP servers and settings the wizard does not ask about (security, rate limits, stream tuning, compaction) are preserved. The wizard only sets up SQLite memory, but a `memory.adapter: postgres` config is kept as is (the SQLite path prompt is skipped). `channels.whatsapp` and `channels.webchat`, which the wizard does not ask about, are kept too.
+This loads the current config and pre-fills every prompt. Leaving a secret blank keeps the value already in `.env`; existing MCP servers and settings the wizard does not ask about (security, rate limits, stream tuning, compaction) are preserved. The wizard only sets up SQLite memory, but a `memory.adapter: postgres` config is kept as is (the SQLite path prompt is skipped). `channels.whatsapp` and `channels.webchat`, which the wizard does not ask about, are kept too. A config that is not valid is refused with what is wrong in it, and nothing is written.
 
 ## Generated Files
 

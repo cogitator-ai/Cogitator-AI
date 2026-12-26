@@ -234,6 +234,37 @@ describe('addToProject', () => {
     );
   });
 
+  it('keeps the edits of the user in the files it merged when something is added again', async () => {
+    const directory = await scaffolded();
+    const pkg = JSON.parse(read(directory, 'package.json'));
+    pkg.dependencies.lodash = '^4.17.21';
+    writeFileSync(join(directory, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
+    const edit = (path: string, change: (text: string) => string) =>
+      writeFileSync(join(directory, path), change(read(directory, path)));
+    edit('cogitator.yml', (text) => text.replace('gpt-6.1-sol', 'gpt-6.1-sol-mini'));
+    edit('.gitignore', (text) => `${text}secrets/\n`);
+    edit('AGENTS.md', (text) => `${text}\nAsk before you deploy.\n`);
+
+    await addToProject(
+      directory,
+      { memory: 'sqlite', features: ['workflows'] },
+      { install: false }
+    );
+    await addToProject(
+      directory,
+      { memory: 'postgres', deploy: 'docker', features: ['swarms'] },
+      { install: false }
+    );
+
+    const { dependencies } = manifest(directory);
+    expect(dependencies).toMatchObject({ lodash: '^4.17.21', pg: expect.any(String) });
+    expect(dependencies['better-sqlite3']).toBeUndefined();
+    expect(read(directory, 'cogitator.yml')).toContain('gpt-6.1-sol-mini');
+    expect(read(directory, 'cogitator.yml')).toContain('adapter: postgres');
+    expect(read(directory, '.gitignore')).toContain('secrets/');
+    expect(read(directory, 'AGENTS.md')).toContain('Ask before you deploy.');
+  });
+
   it('installs when the addition only removes dependencies', async () => {
     const directory = await scaffolded({ memory: 'postgres' });
     expect(manifest(directory).dependencies.pg).toBeDefined();

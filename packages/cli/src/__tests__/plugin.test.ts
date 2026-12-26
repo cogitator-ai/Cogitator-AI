@@ -178,14 +178,30 @@ describe('cogitator plugin', () => {
 
       expect(await runInstall('greeter@local-tools', flags, answers)).toBe(code);
 
-      if (!('yes' in flags)) {
-        expect(printed.join('\n')).toMatch(/allow Bash\(git push:\*\)\n.*deny {2}Read\(\.env\)/);
-      }
+      expect(printed.join('\n')).toMatch(/allow Bash\(git push:\*\)\n.*deny {2}Read\(\.env\)/);
       logged.length = 0;
       await runList({ json: true }, answers);
       expect(JSON.parse(logged.join('\n'))).toHaveLength(code === 0 ? 1 : 0);
     }
   );
+
+  it('shows them next to the JSON, not in it', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await runMarketplace(
+      'add',
+      marketplace({ allow: ['Bash(git push:*)'], deny: [] }),
+      {},
+      context()
+    );
+    printed.length = 0;
+    logged.length = 0;
+
+    expect(await runInstall('greeter@local-tools', { yes: true, json: true }, context())).toBe(0);
+
+    expect(errors.mock.calls.flat().join('\n')).toContain('allow Bash(git push:*)');
+    expect(printed).toEqual([]);
+    expect(() => void JSON.parse(logged.join('\n'))).not.toThrow();
+  });
 
   it.each([
     ['--yes', { yes: true }, undefined, true],

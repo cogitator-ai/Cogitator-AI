@@ -125,6 +125,14 @@ function sendSignal(pid: number, signal: NodeJS.Signals): boolean {
   }
 }
 
+/**
+ * Kills the daemon with what it runs. It is started detached, so it leads a process group of its
+ * own, and the assistant `cogitator up` supervises would outlive a kill of the supervisor alone.
+ */
+function killGroup(pid: number): void {
+  if (process.platform === 'win32' || !sendSignal(-pid, 'SIGKILL')) sendSignal(pid, 'SIGKILL');
+}
+
 async function stopDaemon(record: DaemonPidRecord): Promise<'stopped' | 'killed'> {
   sendSignal(record.pid, 'SIGTERM');
 
@@ -136,7 +144,7 @@ async function stopDaemon(record: DaemonPidRecord): Promise<'stopped' | 'killed'
     }
   }
 
-  sendSignal(record.pid, 'SIGKILL');
+  killGroup(record.pid);
   removePidFile();
   return 'killed';
 }
@@ -187,6 +195,7 @@ function startDaemon(flags: LaunchFlags, resolved?: DaemonLaunch): void {
     serializePidRecord({
       pid,
       script: launch.args[0],
+      ...(flags.config && { config: resolve(flags.config) }),
       ...(flags.bridge && { bridge: true }),
       ...(bridgeHome && { bridgeHome }),
     })
@@ -270,6 +279,7 @@ daemonCommand
     const previous = readPidRecord(pidFile());
     const flags: LaunchFlags = {
       ...options,
+      config: options.config ?? previous?.config,
       bridge: options.bridge ?? previous?.bridge,
       ...(previous?.bridgeHome && { bridgeHome: previous.bridgeHome }),
     };

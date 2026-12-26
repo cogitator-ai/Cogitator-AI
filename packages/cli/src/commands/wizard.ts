@@ -11,8 +11,13 @@ import {
   type AssistantConfigOutput,
 } from '@cogitator-ai/channels/assistant-config';
 import { printBanner } from '../utils/logger.js';
-import { examplesHelp } from '../utils/cli.js';
+import { CommandError, errorMessage, examplesHelp } from '../utils/cli.js';
 import { mergeEnvContent, parseDotenv } from '../utils/env.js';
+import {
+  describeConfigIssues,
+  detectConfigKind,
+  runtimeConfigMessage,
+} from '../utils/project-config.js';
 import { DEFAULT_OLLAMA_URL, resolveOllamaUrl } from '../utils/ollama.js';
 import {
   API_KEY_ENV,
@@ -232,18 +237,30 @@ function prompt<T>(result: T | typeof p.CANCEL_SYMBOL): T {
   return result;
 }
 
+/**
+ * The config to edit. Values may be missing, the wizard asks for them, but a config it cannot
+ * read is refused: written again, it would lose the security settings the wizard never shows.
+ */
 function loadExistingConfig(configPath: string): Partial<AssistantConfig> {
+  const refuse = (reason: string): CommandError =>
+    new CommandError(`Cannot edit ${configPath}: ${reason}`, {
+      hints: [
+        'Fix it and run "cogitator wizard --edit" again',
+        'Or run "cogitator wizard" to replace it with a new one',
+      ],
+    });
+  let raw: unknown;
   try {
-    const raw: unknown = parseYaml(readFileSync(configPath, 'utf-8'));
-    const parsed = AssistantConfigSchema.safeParse(raw);
-    if (parsed.success) return parsed.data;
-    p.log.warn('Existing config is not valid; known values will be pre-filled where possible');
-    const partial = AssistantConfigSchema.partial().safeParse(raw);
-    return partial.success ? partial.data : {};
-  } catch {
-    p.log.warn('Failed to parse existing config, starting fresh');
-    return {};
+    raw = parseYaml(readFileSync(configPath, 'utf-8'));
+  } catch (error) {
+    throw refuse(errorMessage(error));
   }
+  if (detectConfigKind(raw) === 'runtime') {
+    throw new CommandError(runtimeConfigMessage(configPath));
+  }
+  const parsed = AssistantConfigSchema.partial().safeParse(raw ?? {});
+  if (!parsed.success) throw refuse(`it is not valid:\n${describeConfigIssues(parsed.error)}`);
+  return parsed.data;
 }
 
 async function askSecret(opts: {

@@ -66,6 +66,10 @@ describe('generated calculator', () => {
     expect(evaluate('max(1, 5, 3) % (1 + 1)')).toBe(1);
   });
 
+  it('knows no name that only every object has', () => {
+    expect(() => evaluate('constructor ^ 0')).toThrow('Unknown name "constructor"');
+  });
+
   it('tells a model that wrote a percentage how to write it', () => {
     expect(() => evaluate('17.5% * 2480')).toThrow(
       '"%" is the remainder of a division and needs a number after it. For a percentage divide by 100: 17.5% is 17.5 / 100'
@@ -95,6 +99,16 @@ describe('generated fetch_url', () => {
     '2002:7f00:1::',
     '2001:0:4136:e378:8000:63bf:80ff:fffe',
     'fec0::1',
+    '192.0.0.1',
+    '192.0.2.1',
+    '198.51.100.1',
+    '203.0.113.1',
+    '255.255.255.255',
+    '64:ff9b::f000:1',
+    '100::1',
+    '2001:db8::1',
+    '3fff::1',
+    '5f00::1',
     'not an address',
   ])('does not reach %s', (address) => {
     expect(isPrivateAddress(address)).toBe(true);

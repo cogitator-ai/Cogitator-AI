@@ -2,6 +2,7 @@ import { beforeAll, describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { posix } from 'node:path';
 import { parseEnv } from 'node:util';
+import { parseDotenv } from '@cogitator-ai/config';
 import ts from 'typescript';
 import { parse } from 'yaml';
 import { parseCliArgs } from '../cli/args.js';
@@ -229,10 +230,15 @@ describe('generated configuration', () => {
       SPACED: 'two words # not a comment',
       DOLLAR: 'pa$$word',
       QUOTE: "it's",
+      DOUBLE: 'pa"ss',
+      BACKSLASH: 'back\\slash\\n',
+      TAB: 'tab\there',
+      MIXED: `it's "both" \\`,
       LINES: '-----BEGIN KEY-----\nabc\n',
     };
     const plan = planProject(specFor('basic', 'openai'), { secrets: { ...secrets, EMPTY: '' } });
     expect(parseEnv(file(plan, '.env'))).toEqual(secrets);
+    expect(parseDotenv(file(plan, '.env'))).toEqual(secrets);
     expect(plan.files.find((f) => f.path === '.env')?.mode).toBe(0o600);
     expect(file(plan, '.gitignore').split('\n')).toContain('.env');
     const without = planProject(specFor('basic', 'openai'), { secrets: { EMPTY: '' } });

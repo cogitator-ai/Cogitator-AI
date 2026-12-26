@@ -146,14 +146,22 @@ export function emitEnvFile(project: ProjectBuilder, secrets: Record<string, str
   project.files.set('.env', { path: '.env', content: lines.join('\n') + '\n', mode: 0o600 });
 }
 
+/**
+ * `value` as Node, dotenv, docker compose and Cogitator all read it back. None of them agrees on
+ * escapes in double quotes beyond `\n`, so the value goes as it is into the quotes it does not
+ * contain, single ones first: nothing is replaced inside them.
+ */
 export function formatEnvValue(value: string): string {
   if (/^[A-Za-z0-9_./:@+,=-]*$/.test(value)) return value;
+  const multiline = /[\r\n]/.test(value);
+  if (!multiline && !value.includes("'")) return `'${value}'`;
+  if (!/["\\\r]/.test(value)) return `"${value.replaceAll('\n', '\\n')}"`;
+  if (!multiline && !value.includes('`')) return `\`${value}\``;
   const escaped = value
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
     .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t');
+    .replace(/\r/g, '\\r');
   return `"${escaped}"`;
 }
 

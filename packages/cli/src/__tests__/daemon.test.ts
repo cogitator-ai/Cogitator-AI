@@ -116,7 +116,9 @@ describe('pid records', () => {
   );
 
   it('keeps only the fields of a record it can trust', () => {
-    expect(parsePidRecord('{"pid":42,"script":7,"bridge":"no","bridgeHome":false}')).toEqual({
+    expect(
+      parsePidRecord('{"pid":42,"script":7,"config":1,"bridge":"no","bridgeHome":false}')
+    ).toEqual({
       pid: 42,
     });
   });
@@ -155,7 +157,7 @@ describe('service definitions', () => {
     expect(unit).toContain(
       `ExecStart=${NODE} ${CLI} up --config "/home/me/My Bot & Co/cogitator.yml"`
     );
-    expect(unit).toContain('WorkingDirectory="/home/me/My Bot & Co"');
+    expect(unit).toMatch(/^WorkingDirectory=\/home\/me\/My Bot & Co$/m);
     expect(unit).toContain('Environment=PATH=/usr/local/bin:/usr/bin');
   });
 

@@ -19,8 +19,12 @@ const wait = (ms: number) => new Promise((resolve) => realSetTimeout(resolve, ms
 
 /** Stands in for the CLI the daemon launches: says how it was started, then runs until stopped. */
 const FAKE_CLI = `
+import { spawn } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 if (process.env.TEST_IGNORE_SIGTERM) process.on('SIGTERM', () => {});
+if (process.env.TEST_SUPERVISE && process.argv[2] !== 'supervised') {
+  spawn(process.execPath, [process.argv[1], 'supervised'], { stdio: 'inherit' });
+}
 appendFileSync(process.env.TEST_STARTS, JSON.stringify({
   pid: process.pid,
   args: process.argv.slice(2),
@@ -137,6 +141,29 @@ describe('cogitator daemon', () => {
 
     await until(() => !isProcessAlive(pid), 'the process to be gone');
     expect(existsSync(pidFile())).toBe(false);
+  });
+
+  it('kills the assistant too, not only the process that supervises it', async () => {
+    vi.stubEnv('TEST_IGNORE_SIGTERM', '1');
+    vi.stubEnv('TEST_SUPERVISE', '1');
+    await daemon('start');
+    await started(2);
+
+    await daemon('stop');
+
+    await until(() => starts().every(({ pid }) => !isProcessAlive(pid)), 'both to be gone');
+  });
+
+  it('restarts with the config it was started with, until told another', async () => {
+    writeFileSync(join(dir, 'other.yml'), 'name: friday\n');
+    const configOf = async (count: number) => (await started(count)).args.at(-1);
+
+    await daemon('start', '--config', 'other.yml');
+    expect(await configOf(1)).toBe(join(dir, 'other.yml'));
+    await daemon('restart');
+    expect(await configOf(2)).toBe(join(dir, 'other.yml'));
+    await daemon('restart', '--config', 'cogitator.yml');
+    expect(await configOf(3)).toBe(join(dir, 'cogitator.yml'));
   });
 
   it('restarts it, and leaves it running when there is nothing to start instead', async () => {
