@@ -127,6 +127,34 @@ describe('checkReadiness', () => {
     expect(healthCheck).toHaveBeenCalledTimes(2);
   });
 
+  it('asks anew after a health check that never answered, once and not twice', async () => {
+    let hangs = true;
+    const healthCheck = vi.fn(() =>
+      hangs ? never() : after(10, { success: true, data: undefined })
+    );
+    const target = serving(memoryWith(healthCheck));
+    const first = checkReadiness(target);
+    await vi.advanceTimersByTimeAsync(DEFAULT_READINESS_TIMEOUT_MS - 5);
+    const joined = checkReadiness(target);
+    await vi.advanceTimersByTimeAsync(5);
+    expect(await first).toEqual(NOT_READY);
+
+    hangs = false;
+    const recovered = checkReadiness(target);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await recovered).toEqual(READY);
+
+    hangs = true;
+    const again = checkReadiness(target);
+    await vi.advanceTimersByTimeAsync(DEFAULT_READINESS_TIMEOUT_MS - 15);
+    expect(await joined).toEqual(NOT_READY);
+    void checkReadiness(target);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(healthCheck).toHaveBeenCalledTimes(3);
+    await vi.runAllTimersAsync();
+    expect(await again).toEqual(NOT_READY);
+  });
+
   it('calls getMemory as a method of the server', async () => {
     const target = {
       memory: memoryWith(async () => ({ success: true, data: undefined })),

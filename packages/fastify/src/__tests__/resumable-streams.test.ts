@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { request as httpRequest } from 'node:http';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { Agent, request as httpRequest } from 'node:http';
 import Fastify, { type FastifyInstance } from 'fastify';
 import {
   ConformanceRuntime,
@@ -49,18 +49,26 @@ async function stream(server: FastifyInstance, headers: Record<string, string> =
   return parseSseFrames(res.body);
 }
 
-/** Starts a stream on a connection of its own, which closes with the response */
-function openStream(address: string): Promise<{ body: Promise<string>; leave: () => void }> {
+/** Starts a stream on a connection of its own, which closes with the response unless `agent` keeps it */
+function openStream(
+  address: string,
+  agent: Agent | false = false
+): Promise<{ body: Promise<string>; leave: () => void }> {
   return new Promise((resolve, reject) => {
     const req = httpRequest(`${address}/api/agents/assistant/stream`, {
       method: 'POST',
-      agent: false,
+      agent,
       headers: { 'content-type': 'application/json' },
     });
     req.on('error', reject);
     req.on('response', (res) => {
       let text = '';
-      const body = new Promise<string>((done) => res.on('close', () => done(text)));
+      const body = new Promise<string>((done, cut) =>
+        res.on('close', () =>
+          res.complete ? done(text) : cut(new Error('the answer was cut off'))
+        )
+      );
+      body.catch(() => undefined);
       res.on('error', () => undefined);
       res.on('data', (chunk: Buffer) => {
         text += chunk.toString();
@@ -116,9 +124,10 @@ describe('resumable streams', () => {
   });
 
   it.each([
-    ['that left', true],
-    ['that still reads, which does not hold the close', false],
-  ])('stops the run of a client %s when the server closes', async (_name, leaves) => {
+    ['that left', true, false],
+    ['that still reads, which does not hold the close', false, false],
+    ['that keeps its connection, which does not hold the close either', false, true],
+  ])('stops the run of a client %s when the server closes', async (_name, leaves, keepAlive) => {
     let signal: AbortSignal | undefined;
     const held = {
       run: (_agent: unknown, options: RunOptions) =>
@@ -130,7 +139,9 @@ describe('resumable streams', () => {
     const server = await register({
       cogitator: held as unknown as CogitatorPluginOptions['cogitator'],
     });
-    const client = await openStream(await server.listen({ port: 0, host: '127.0.0.1' }));
+    const agent = keepAlive && new Agent({ keepAlive });
+    if (agent) onTestFinished(() => agent.destroy());
+    const client = await openStream(await server.listen({ port: 0, host: '127.0.0.1' }), agent);
     if (leaves) client.leave();
 
     await server.close();

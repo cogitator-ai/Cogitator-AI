@@ -192,9 +192,20 @@ export class FastifyStreamWriter {
     this.closed = true;
     this.stopHeartbeat();
     if (!this.started || this.reply.raw.writableEnded) return;
+    this.reply.raw.once('finish', () => this.releaseConnection());
     try {
       this.reply.raw.end();
     } catch {}
+  }
+
+  /**
+   * Closes the connection of a stream that ended while the server closes. Its headers promised
+   * to keep it, and a server that closes drops only the connections that were idle at that
+   * moment, so `close()` would wait until the keep-alive timeout of this one
+   */
+  private releaseConnection(): void {
+    const { server } = this.reply.server;
+    if (!server.listening) server.closeIdleConnections?.();
   }
 
   get isClosed(): boolean {

@@ -24,24 +24,32 @@ export interface ReadinessOptions {
 
 export const DEFAULT_READINESS_TIMEOUT_MS = 3000;
 
-const inFlightHealthChecks = new WeakMap<object, Promise<MemoryResult<void>>>();
+interface HealthCheckRun {
+  result: Promise<MemoryResult<void>>;
+  /** Lets the next probe start a check of its own, unless a newer one runs already */
+  forget: () => void;
+}
+
+const inFlightHealthChecks = new WeakMap<object, HealthCheckRun>();
 
 function runSingleFlightHealthCheck(
   memory: MemoryAdapter & { healthCheck: () => Promise<MemoryResult<void>> }
-): Promise<MemoryResult<void>> {
+): HealthCheckRun {
   const existing = inFlightHealthChecks.get(memory);
   if (existing) {
     return existing;
   }
-  const promise = (async () => {
-    try {
-      return await memory.healthCheck();
-    } finally {
-      inFlightHealthChecks.delete(memory);
-    }
-  })();
-  inFlightHealthChecks.set(memory, promise);
-  return promise;
+  const forget = () => {
+    if (inFlightHealthChecks.get(memory) === run) inFlightHealthChecks.delete(memory);
+  };
+  const run: HealthCheckRun = {
+    result: Promise.resolve()
+      .then(() => memory.healthCheck())
+      .finally(forget),
+    forget,
+  };
+  inFlightHealthChecks.set(memory, run);
+  return run;
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
@@ -61,9 +69,10 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
  * Runs readiness checks for the server, verifying connectivity to configured dependencies.
  *
  * Enforces a single 3-second deadline for the entire memory readiness check. Adapters without
- * healthCheck() report 'unchecked' and do not fail readiness. Unconfigured memory is not
- * treated as a connection failure. Returns HTTP 200 when no checks fail, and 503 when any
- * check fails.
+ * healthCheck() report 'unchecked' and do not fail readiness. Probes at the same time share one
+ * health check, and one that missed the deadline is given up, so the next probe asks anew and
+ * sees a dependency that came back. Unconfigured memory is not treated as a connection failure.
+ * Returns HTTP 200 when no checks fail, and 503 when any check fails.
  */
 export async function checkReadiness(
   target?: ReadinessTarget | null,
@@ -74,6 +83,7 @@ export async function checkReadiness(
 
   const getMemory = target?.getMemory;
   if (getMemory) {
+    let running: HealthCheckRun | undefined;
     try {
       const memoryStatus = await withTimeout(
         (async (): Promise<ReadinessCheckStatus | undefined> => {
@@ -86,9 +96,10 @@ export async function checkReadiness(
             return undefined;
           }
           if (typeof memory.healthCheck === 'function') {
-            const result = await runSingleFlightHealthCheck(
+            running = runSingleFlightHealthCheck(
               memory as MemoryAdapter & { healthCheck: () => Promise<MemoryResult<void>> }
             );
+            const result = await running.result;
             if (result?.success) {
               return 'ok';
             }
@@ -107,6 +118,7 @@ export async function checkReadiness(
         checks.memory = memoryStatus;
       }
     } catch (err) {
+      running?.forget();
       console.error(
         '[readiness] Memory check error:',
         err instanceof Error ? err.message : String(err)

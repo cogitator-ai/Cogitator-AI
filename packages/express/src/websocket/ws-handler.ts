@@ -32,6 +32,8 @@ type WebSocketServerType = import('ws').WebSocketServer;
 const WS_OPEN = 1;
 const MAX_SUBSCRIPTIONS = 64;
 const MAX_CHANNEL_LENGTH = 256;
+/** How long a client may take to leave a server that closes, before it is cut off */
+const CLIENT_GOODBYE_MS = 1000;
 const MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'subscribe',
   'unsubscribe',
@@ -248,7 +250,19 @@ export async function setupWebSocket(
   const hub = new ChannelHub(ctx.config.authorizeThread);
   const path = config.path || `${ctx.config.basePath}/ws`;
 
-  const wss = new wsModule.WebSocketServer({
+  /** `close()` of `ws` waits for its clients without telling them, so this one sends them away */
+  class CogitatorWebSocketServer extends wsModule.WebSocketServer {
+    override close(callback?: (error?: Error) => void): void {
+      super.close(callback);
+      for (const client of this.clients) client.close(1001, 'Server is shutting down');
+      const cutOff = setTimeout(() => {
+        for (const client of this.clients) client.terminate();
+      }, CLIENT_GOODBYE_MS);
+      this.once('close', () => clearTimeout(cutOff));
+    }
+  }
+
+  const wss = new CogitatorWebSocketServer({
     server,
     path,
     maxPayload: config.maxPayloadSize || 1024 * 1024,
@@ -314,10 +328,6 @@ export async function setupWebSocket(
 
     ws.on('close', cleanup);
     ws.on('error', cleanup);
-  });
-
-  wss.on('close', () => {
-    for (const client of wss.clients) client.terminate();
   });
 
   getLogger().debug('[CogitatorServer] WebSocket enabled', { path });

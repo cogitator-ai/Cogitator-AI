@@ -85,6 +85,7 @@ interface CogitatorServerConfig {
     cors?: CorsConfig;
     swagger?: SwaggerConfig;
     websocket?: WebSocketConfig; // { path?, pingInterval? (ms, default 30000), maxPayloadSize? (bytes, default 1 MiB), deps? }
+    bodyLimit?: number; // max JSON body size in bytes, default 1 MiB, 413 above it
     sseHeartbeatMs?: number; // SSE heartbeat interval in ms, default 5000, 0 turns it off
     acceptContext?: boolean | string[]; // context keys clients may send: none by default, a list, or true for any
     threadMessageRoles?: ('user' | 'assistant' | 'system')[]; // roles of POST /threads/:id/messages, default user and assistant
@@ -262,7 +263,7 @@ await server.attachWebSocket(httpServer); // ws://host/cogitator/ws
 httpServer.listen(3000);
 ```
 
-`attachWebSocket()` returns the `WebSocketServer`, and throws when `enableWebSocket` is off, when `init()` has not run, or when `ws` is not installed. A `run` or `resume` on a thread `authorizeThread` refuses answers with an `error` frame and starts nothing. The path is `<basePath>/ws`, and `websocket.path` replaces it with a full path. The server pings every `pingInterval` ms and drops clients that stop answering.
+`attachWebSocket()` returns the `WebSocketServer`, and throws when `enableWebSocket` is off, when `init()` has not run, or when `ws` is not installed. A `run` or `resume` on a thread `authorizeThread` refuses answers with an `error` frame and starts nothing. The path is `<basePath>/ws`, and `websocket.path` replaces it with a full path. The server pings every `pingInterval` ms and drops clients that stop answering. On shutdown call `close()` of the `WebSocketServer`: it closes every connection with code `1001` and cuts off a client that has not left after a second.
 
 Run an agent (only agent runs are supported; `workflow` and `swarm` runs answer with an error):
 

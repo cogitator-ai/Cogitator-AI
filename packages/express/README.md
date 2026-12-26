@@ -341,7 +341,7 @@ await server.attachWebSocket(httpServer); // defaults to `${basePath}/ws`
 httpServer.listen(3000);
 ```
 
-`attachWebSocket` throws if `enableWebSocket` is off, `init()` has not run, or `ws` is not installed. The configured `auth` function runs on the upgrade request (rejected with 401 when it throws, or when it gives no `userId` under `anonymous: 'deny'`). A `run` or `resume` on a thread `authorizeThread` refuses answers `{ type: 'error', id, error }` without starting, and `websocket.deps` is called with the upgrade request. For custom setups, `setupWebSocket(httpServer, routeContext, config)` is also exported.
+`attachWebSocket` throws if `enableWebSocket` is off, `init()` has not run, or `ws` is not installed. The configured `auth` function runs on the upgrade request (rejected with 401 when it throws, or when it gives no `userId` under `anonymous: 'deny'`). A `run` or `resume` on a thread `authorizeThread` refuses answers `{ type: 'error', id, error }` without starting, and `websocket.deps` is called with the upgrade request. On shutdown call `close()` of the `WebSocketServer` it returns: it closes every connection with code `1001` and cuts off a client that has not left after a second. For custom setups, `setupWebSocket(httpServer, routeContext, config)` is also exported.
 
 Protocol:
 
@@ -478,6 +478,7 @@ interface CogitatorServerConfig {
     cors?: CorsConfig;
     swagger?: SwaggerConfig;
     websocket?: WebSocketConfig;
+    bodyLimit?: number; // largest JSON body in bytes, default: 1 MiB, 413 above it
     sseHeartbeatMs?: number; // Default: 5000, 0 turns SSE heartbeats off
     acceptContext?: boolean | string[]; // context keys clients may send: none by default, a list, or true for any
     threadMessageRoles?: ('user' | 'assistant' | 'system')[]; // roles of POST /threads/:id/messages, default user and assistant

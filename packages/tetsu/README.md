@@ -73,29 +73,30 @@ A Tetsu controller named `Cogitator`: `operationId`s in the OpenAPI document are
 
 ## Endpoints
 
-| Method   | Path                             | Description                                       |
-| -------- | -------------------------------- | ------------------------------------------------- |
-| `GET`    | `/health`, `/ready`              | Liveness and readiness, without `auth`            |
-| `GET`    | `/agents`                        | Agents with their description and tools           |
-| `POST`   | `/agents/:name/run`              | Run an agent and wait for the answer              |
-| `POST`   | `/agents/:name/stream`           | Run an agent over SSE                             |
-| `POST`   | `/agents/:name/resume`           | Resume a run paused for approvals                 |
-| `POST`   | `/agents/:name/resume/stream`    | Resume a paused run over SSE                      |
-| `POST`   | `/agents/:name/agui`             | Run or resume for an AG-UI client (AG-UI SSE)     |
-| `GET`    | `/tools`                         | Tools of every agent, as JSON Schema              |
-| `GET`    | `/threads/:id`                   | Messages of a thread, a page with `?limit&cursor` |
-| `POST`   | `/threads/:id/messages`          | Append a message                                  |
-| `DELETE` | `/threads/:id`                   | Delete a thread                                   |
-| `GET`    | `/workflows`                     | Workflows with their nodes                        |
-| `POST`   | `/workflows/:name/run`           | Run a workflow                                    |
-| `POST`   | `/workflows/:name/stream`        | Run a workflow over SSE                           |
-| `POST`   | `/workflows/:name/resume`        | Resume a workflow from a checkpoint               |
-| `POST`   | `/workflows/:name/resume/stream` | Resume a workflow over SSE                        |
-| `GET`    | `/swarms`                        | Swarms with their agents                          |
-| `POST`   | `/swarms/:name/run`              | Run a swarm                                       |
-| `POST`   | `/swarms/:name/stream`           | Run a swarm over SSE                              |
-| `GET`    | `/swarms/:name/blackboard`       | Configured blackboard sections                    |
-| `GET`    | `/ws`                            | WebSocket, when `websocket` is set                |
+| Method   | Path                             | Description                                                         |
+| -------- | -------------------------------- | ------------------------------------------------------------------- |
+| `GET`    | `/health`                        | Liveness, without `auth`                                            |
+| `GET`    | `/ready`                         | `{ status, checks }`, `503` when the memory is down, without `auth` |
+| `GET`    | `/agents`                        | Agents with their description and tools                             |
+| `POST`   | `/agents/:name/run`              | Run an agent and wait for the answer                                |
+| `POST`   | `/agents/:name/stream`           | Run an agent over SSE                                               |
+| `POST`   | `/agents/:name/resume`           | Resume a run paused for approvals                                   |
+| `POST`   | `/agents/:name/resume/stream`    | Resume a paused run over SSE                                        |
+| `POST`   | `/agents/:name/agui`             | Run or resume for an AG-UI client (AG-UI SSE)                       |
+| `GET`    | `/tools`                         | Tools of every agent, as JSON Schema                                |
+| `GET`    | `/threads/:id`                   | Messages of a thread, a page with `?limit&cursor`                   |
+| `POST`   | `/threads/:id/messages`          | Append a message                                                    |
+| `DELETE` | `/threads/:id`                   | Delete a thread                                                     |
+| `GET`    | `/workflows`                     | Workflows with their nodes                                          |
+| `POST`   | `/workflows/:name/run`           | Run a workflow                                                      |
+| `POST`   | `/workflows/:name/stream`        | Run a workflow over SSE                                             |
+| `POST`   | `/workflows/:name/resume`        | Resume a workflow from a checkpoint                                 |
+| `POST`   | `/workflows/:name/resume/stream` | Resume a workflow over SSE                                          |
+| `GET`    | `/swarms`                        | Swarms with their agents                                            |
+| `POST`   | `/swarms/:name/run`              | Run a swarm                                                         |
+| `POST`   | `/swarms/:name/stream`           | Run a swarm over SSE                                                |
+| `GET`    | `/swarms/:name/blackboard`       | Configured blackboard sections                                      |
+| `GET`    | `/ws`                            | WebSocket, when `websocket` is set                                  |
 
 Request bodies:
 

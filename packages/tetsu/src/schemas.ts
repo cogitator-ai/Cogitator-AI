@@ -303,7 +303,15 @@ export const HealthResponse = z.object({
   timestamp: z.number(),
 });
 
-export const ReadyResponse = z.object({ status: z.literal('ok') });
+const ReadinessChecks = z
+  .record(z.string(), z.enum(['ok', 'error', 'unchecked']))
+  .describe('What was checked, such as `memory`. `unchecked` for one that cannot tell');
+
+export const ReadyResponse = z.object({ status: z.literal('ok'), checks: ReadinessChecks });
+
+export const NotReadyResponse = z
+  .object({ status: z.literal('error'), checks: ReadinessChecks })
+  .describe('A dependency is down');
 
 export const AgentListResponse = z.object({
   agents: z.array(

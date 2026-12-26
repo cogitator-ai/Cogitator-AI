@@ -278,10 +278,10 @@ Paused runs are kept in the memory adapter's threads by default (process memory 
 
 Express, Fastify, Hono, Koa and Tetsu adapters, under the adapter's base path:
 
-| Endpoint  | Response                                                             |
-| --------- | -------------------------------------------------------------------- |
-| `/health` | `200` with `{ status: 'ok', uptime, timestamp }`                     |
-| `/ready`  | `200` with `{ status: 'ok' }`; it does not check memory or providers |
+| Endpoint  | Response                                                                                                                                       |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/health` | `200` with `{ status: 'ok', uptime, timestamp }`                                                                                               |
+| `/ready`  | `200` with `{ status: 'ok', checks }`, or `503` when the memory does not answer its health check within 3 seconds. It does not check providers |
 
 In Express, Fastify, Hono and Koa both pass through the adapter's `auth` function when one is set; Tetsu's health routes skip it.
 

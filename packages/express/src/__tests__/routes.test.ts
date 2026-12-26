@@ -8,7 +8,8 @@ import { serve } from './local-server.js';
 
 type Cogitator = CogitatorServerConfig['cogitator'];
 type Config = NonNullable<CogitatorServerConfig['config']>;
-type Overrides = Partial<CogitatorServerConfig> & Pick<Config, 'auth' | 'authorizeThread' | 'deps'>;
+type Overrides = Partial<CogitatorServerConfig> &
+  Pick<Config, 'auth' | 'authorizeThread' | 'deps' | 'bodyLimit'>;
 
 type Agents = NonNullable<Overrides['agents']>;
 
@@ -39,13 +40,13 @@ function runtimeWith(memory?: object) {
 }
 
 async function start(runtime: object, overrides: Overrides = {}) {
-  const { auth, authorizeThread, deps, ...options } = overrides;
+  const { auth, authorizeThread, deps, bodyLimit, ...options } = overrides;
   const app = express();
   await new CogitatorServer({
     app,
     cogitator: runtime as Cogitator,
     ...options,
-    config: { basePath: '/api', auth, authorizeThread, deps },
+    config: { basePath: '/api', auth, authorizeThread, deps, bodyLimit },
   }).init();
   const { port } = (await serve(app)).address() as AddressInfo;
   return (path: string, init?: RequestInit) => fetch(`http://127.0.0.1:${port}/api${path}`, init);
@@ -170,6 +171,30 @@ describe('request bodies', () => {
       expect(await res.json()).toMatchObject({ error });
     }
     expect(runtime.run).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['up to 1 MiB by default', undefined, 1024 * 1024],
+    ['up to the bodyLimit of the server', 200, 200],
+  ])('are read %s', async (_name, bodyLimit, limit) => {
+    const request = await start(runtimeWith(), { agents, bodyLimit });
+    const bodyOf = (bytes: number) => {
+      const empty = JSON.stringify({ input: '' }).length;
+      return post({ input: 'x'.repeat(bytes - empty) });
+    };
+    expect((await request('/agents/bot/run', bodyOf(limit))).status).toBe(200);
+    expect((await request('/agents/bot/run', bodyOf(limit + 1))).status).toBe(413);
+  });
+
+  it('are read as any JSON media type', async () => {
+    const runtime = runtimeWith();
+    const request = await start(runtime, { agents });
+    const res = await request(
+      '/agents/bot/run',
+      post({ input: 'hi' }, { 'content-type': 'application/vnd.api+json' })
+    );
+    expect(res.status).toBe(200);
+    expect(runtime.run.mock.calls[0]![1].input).toBe('hi');
   });
 
   it.each(['/agents/bot/run', '/agents/bot/stream', '/swarms/team/run', '/swarms/team/stream'])(

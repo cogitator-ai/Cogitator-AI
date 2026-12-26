@@ -1,9 +1,11 @@
 import { Router, json } from 'express';
 import { getLogger } from '@cogitator-ai/core';
 import {
+  DEFAULT_JSON_BODY_LIMIT,
   DEFAULT_THREAD_MESSAGE_ROLES,
   ResumableStreams,
   checkRunLimits,
+  isJsonMediaType,
   resolveSseHeartbeatMs,
   type AnonymousPolicy,
 } from '@cogitator-ai/server-shared';
@@ -98,7 +100,12 @@ export class CogitatorServer {
     if (this.triggers) router.use(createTriggerRoutes(this.triggers));
 
     router.use(createJsonBodyGuard());
-    router.use(json());
+    router.use(
+      json({
+        limit: this.config.bodyLimit ?? DEFAULT_JSON_BODY_LIMIT,
+        type: (req) => isJsonMediaType(req.headers['content-type']),
+      })
+    );
 
     router.use(createAuthMiddleware(this.config.auth));
 
