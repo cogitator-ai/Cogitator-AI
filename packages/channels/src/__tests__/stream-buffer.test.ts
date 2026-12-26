@@ -1,790 +1,463 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StreamBuffer } from '../stream-buffer';
-import type { Channel } from '@cogitator-ai/types';
+import type { Channel, StreamConfig } from '@cogitator-ai/types';
 
-function createMockChannel(): Channel & { deleteMessage: ReturnType<typeof vi.fn> } {
-  return {
+function createChannel(options: { draft?: boolean } = {}) {
+  const messages = new Map<string, string>();
+  const channel = {
     type: 'test',
-    start: vi.fn().mockResolvedValue(undefined),
-    stop: vi.fn().mockResolvedValue(undefined),
+    start: vi.fn(),
+    stop: vi.fn(),
     onMessage: vi.fn(),
-    sendText: vi.fn().mockResolvedValue('msg_001'),
-    editText: vi.fn().mockResolvedValue(undefined),
-    sendFile: vi.fn().mockResolvedValue(undefined),
-    sendTyping: vi.fn().mockResolvedValue(undefined),
-    deleteMessage: vi.fn().mockResolvedValue(undefined),
+    sendText: vi.fn<Channel['sendText']>(async (_chat, text) => {
+      const id = `m${messages.size + 1}`;
+      messages.set(id, text);
+      return id;
+    }),
+    editText: vi.fn<Channel['editText']>(async (_chat, id, text) => {
+      messages.set(id, text);
+    }),
+    deleteMessage: vi.fn(async (_chat: string, id: string) => {
+      messages.delete(id);
+    }),
+    sendFile: vi.fn(),
+    sendTyping: vi.fn(),
   };
-}
-
-function createDraftChannel(): Channel & { sendDraft: ReturnType<typeof vi.fn> } {
+  const sendDraft = vi.fn<NonNullable<Channel['sendDraft']>>(async () => {});
   return {
-    type: 'telegram',
-    start: vi.fn().mockResolvedValue(undefined),
-    stop: vi.fn().mockResolvedValue(undefined),
-    onMessage: vi.fn(),
-    sendText: vi.fn().mockResolvedValue('msg_final'),
-    editText: vi.fn().mockResolvedValue(undefined),
-    sendFile: vi.fn().mockResolvedValue(undefined),
-    sendTyping: vi.fn().mockResolvedValue(undefined),
-    sendDraft: vi.fn().mockResolvedValue(undefined),
+    ...channel,
+    ...(options.draft && { sendDraft }),
+    drafts: sendDraft,
+    shown: () => [...messages.values()],
   };
 }
 
-function wait(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
+const EVERY_100MS = { flushInterval: 100, minChunkSize: 1 };
+const ONLY_ON_FINISH = { flushInterval: 1_000_000, minChunkSize: 1 };
 
 describe('StreamBuffer', () => {
-  it('sends first chunk via sendText on flush', async () => {
-    const channel = createMockChannel();
-    const buffer = new StreamBuffer(channel, 'ch1', {
-      flushInterval: 50,
-      minChunkSize: 1,
-    });
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('sends the first text as a message and later text as edits of it', async () => {
+    const channel = createChannel();
+    const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
 
     buffer.start();
-    buffer.append('Hello world');
-
-    await wait(100);
-
-    expect(channel.sendText).toHaveBeenCalledWith('ch1', 'Hello world', {
+    buffer.append('Hello');
+    await vi.advanceTimersByTimeAsync(99);
+    expect(channel.sendText).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(channel.sendText).toHaveBeenCalledWith('ch1', 'Hello', {
       replyTo: undefined,
       format: 'markdown',
     });
 
-    await buffer.abort();
-  });
+    buffer.append(' wor');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(channel.editText).toHaveBeenLastCalledWith('ch1', 'm1', 'Hello wor');
 
-  it('uses editText for subsequent flushes', async () => {
-    const channel = createMockChannel();
-    const buffer = new StreamBuffer(channel, 'ch1', {
-      flushInterval: 50,
-      minChunkSize: 1,
-    });
-
-    buffer.start();
-    buffer.append('Hello');
-
-    await wait(80);
-
-    buffer.append(' world');
-
-    await wait(80);
-
+    buffer.append('ld');
+    expect(await buffer.finish()).toBe('m1');
+    expect(channel.shown()).toEqual(['Hello world']);
     expect(channel.sendText).toHaveBeenCalledTimes(1);
-    expect(channel.editText).toHaveBeenCalledWith('ch1', 'msg_001', 'Hello world');
-
-    await buffer.abort();
   });
 
-  it('skips flush when buffer is below minChunkSize', async () => {
-    const channel = createMockChannel();
-    const buffer = new StreamBuffer(channel, 'ch1', {
-      flushInterval: 50,
-      minChunkSize: 100,
-    });
-
-    buffer.start();
-    buffer.append('Hi');
-
-    await wait(80);
-
-    expect(channel.sendText).not.toHaveBeenCalled();
-
-    await buffer.abort();
-  });
-
-  it('finish() forces final flush regardless of minChunkSize', async () => {
-    const channel = createMockChannel();
-    const buffer = new StreamBuffer(channel, 'ch1', {
-      flushInterval: 10000,
-      minChunkSize: 1000,
-    });
-
-    buffer.append('Short');
-    const msgId = await buffer.finish();
-
-    expect(channel.sendText).toHaveBeenCalledTimes(1);
-    expect(msgId).toBe('msg_001');
-  });
-
-  it('abort() stops interval without final flush', async () => {
-    const channel = createMockChannel();
-    const buffer = new StreamBuffer(channel, 'ch1', {
-      flushInterval: 50,
-      minChunkSize: 1,
-    });
+  it('does not edit a message whose text did not change', async () => {
+    const channel = createChannel();
+    const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
 
     buffer.start();
     buffer.append('Hello');
-    await buffer.abort();
-
-    await wait(100);
-
-    expect(channel.sendText).not.toHaveBeenCalled();
-  });
-
-  it('passes replyTo to sendText', async () => {
-    const channel = createMockChannel();
-    const buffer = new StreamBuffer(
-      channel,
-      'ch1',
-      {
-        flushInterval: 100,
-        minChunkSize: 1,
-      },
-      'reply_123'
-    );
-
-    buffer.append('Hello');
+    await vi.advanceTimersByTimeAsync(300);
     await buffer.finish();
 
-    expect(channel.sendText).toHaveBeenCalledWith('ch1', 'Hello', {
-      replyTo: 'reply_123',
-      format: 'markdown',
-    });
+    expect(channel.sendText).toHaveBeenCalledTimes(1);
+    expect(channel.editText).not.toHaveBeenCalled();
   });
 
-  it('finish returns empty string when buffer is empty', async () => {
-    const channel = createMockChannel();
-    const buffer = new StreamBuffer(channel, 'ch1', {
-      flushInterval: 100,
-      minChunkSize: 1,
-    });
+  it('holds text shorter than minChunkSize until finish', async () => {
+    const channel = createChannel();
+    const buffer = new StreamBuffer(channel, 'ch1', { flushInterval: 100, minChunkSize: 10 });
 
-    const msgId = await buffer.finish();
+    buffer.start();
+    buffer.append('Short');
+    await vi.advanceTimersByTimeAsync(300);
+    expect(channel.sendText).not.toHaveBeenCalled();
 
-    expect(msgId).toBe('');
+    await buffer.finish();
+    expect(channel.shown()).toEqual(['Short']);
+  });
+
+  it('holds only the first message until it has minInitialChars, and finish does not wait', async () => {
+    const channel = createChannel();
+    const config = { ...EVERY_100MS, minInitialChars: 5 };
+    const buffer = new StreamBuffer(channel, 'ch1', config);
+
+    buffer.start();
+    buffer.append('Hey');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(channel.sendText).not.toHaveBeenCalled();
+    buffer.append(' you');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(channel.shown()).toEqual(['Hey you']);
+    await buffer.finish();
+
+    const short = new StreamBuffer(channel, 'ch1', config);
+    short.append('Ok');
+    await short.finish();
+    expect(channel.shown()).toEqual(['Hey you', 'Ok']);
+  });
+
+  it('sends nothing after abort, not even text appended later', async () => {
+    const channel = createChannel();
+    const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
+
+    buffer.start();
+    buffer.append('Hello');
+    await buffer.abort();
+    buffer.append(' again');
+    await vi.advanceTimersByTimeAsync(1000);
+
     expect(channel.sendText).not.toHaveBeenCalled();
   });
 
-  describe('draft mode', () => {
-    it('uses sendDraft instead of sendText during streaming', async () => {
-      const channel = createDraftChannel();
-      const buffer = new StreamBuffer(
-        channel,
-        'ch1',
-        { flushInterval: 50, minChunkSize: 1 },
-        undefined,
-        true
-      );
+  it('sends nothing and names no message when it finishes empty', async () => {
+    const channel = createChannel();
+    const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
 
-      buffer.start();
-      buffer.append('Hello');
-      await wait(80);
+    expect(await buffer.finish()).toBe('');
+    expect(channel.sendText).not.toHaveBeenCalled();
+    expect(buffer.getMessageIds()).toEqual([]);
+  });
 
-      expect(channel.sendDraft).toHaveBeenCalledTimes(1);
-      const [chId, draftId, text] = channel.sendDraft.mock.calls[0];
-      expect(chId).toBe('ch1');
-      expect(draftId).toBeGreaterThan(0);
-      expect(text).toBe('Hello');
-      expect(channel.sendText).not.toHaveBeenCalled();
-      expect(channel.editText).not.toHaveBeenCalled();
+  it('formats every outgoing text while deduplicating on raw text', async () => {
+    const channel = createChannel();
+    const buffer = new StreamBuffer(channel, 'c', EVERY_100MS, undefined, false, (text) =>
+      text.toUpperCase()
+    );
 
-      await buffer.abort();
-    });
+    buffer.start();
+    buffer.append('hello');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(channel.shown()).toEqual(['HELLO']);
+    expect(channel.editText).not.toHaveBeenCalled();
+    buffer.append(' world');
+    await buffer.finish();
 
-    it('sends final message via sendText on finish', async () => {
-      const channel = createDraftChannel();
-      const buffer = new StreamBuffer(
-        channel,
-        'ch1',
-        { flushInterval: 10000, minChunkSize: 1 },
-        'reply_1',
-        true
-      );
+    expect(channel.shown()).toEqual(['HELLO WORLD']);
+  });
 
-      buffer.append('Full response');
-      const msgId = await buffer.finish();
-
-      expect(msgId).toBe('msg_final');
-      expect(channel.sendText).toHaveBeenCalledWith('ch1', 'Full response', {
-        replyTo: 'reply_1',
-        format: 'markdown',
+  describe('rate of updates', () => {
+    it('waits flushInterval after a slow call ends before the next one', async () => {
+      const channel = createChannel();
+      const edits: number[] = [];
+      channel.sendText.mockImplementation(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return 'm1';
       });
-    });
-
-    it('keeps same draftId across flushes', async () => {
-      const channel = createDraftChannel();
-      const buffer = new StreamBuffer(
-        channel,
-        'ch1',
-        { flushInterval: 50, minChunkSize: 1 },
-        undefined,
-        true
-      );
+      channel.editText.mockImplementation(async () => {
+        edits.push(Date.now());
+      });
+      const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
+      const started = Date.now();
 
       buffer.start();
-      buffer.append('Hi');
-      await wait(80);
-      buffer.append(' there');
-      await wait(80);
-
-      const calls = channel.sendDraft.mock.calls;
-      expect(calls.length).toBeGreaterThanOrEqual(2);
-      const ids = calls.map((c: unknown[]) => c[1]);
-      const allSame = ids.every((id) => id === ids[0]);
-      expect(allSame).toBe(true);
-
+      for (let i = 0; i < 6; i++) {
+        buffer.append('more ');
+        await vi.advanceTimersByTimeAsync(100);
+      }
       await buffer.abort();
+
+      expect(channel.sendText).toHaveBeenCalledTimes(1);
+      expect(edits.map((at) => at - started)).toEqual([450, 550]);
     });
 
-    it('falls back to edit mode if sendDraft fails', async () => {
-      const channel = createDraftChannel();
-      channel.sendDraft.mockRejectedValueOnce(new Error('draft not supported'));
-      const buffer = new StreamBuffer(
-        channel,
-        'ch1',
-        { flushInterval: 50, minChunkSize: 1 },
-        undefined,
-        true
+    it('waits for the call in flight before it finishes with the complete text', async () => {
+      const channel = createChannel();
+      let delivered = () => {};
+      channel.sendText.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            delivered = () => resolve('m1');
+          })
       );
+      const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
 
       buffer.start();
       buffer.append('Hello');
-      await wait(80);
-
+      await vi.advanceTimersByTimeAsync(100);
       buffer.append(' world');
-      await wait(80);
+      const finished = buffer.finish();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(channel.editText).not.toHaveBeenCalled();
+      delivered();
 
-      expect(channel.sendDraft).toHaveBeenCalledTimes(1);
+      expect(await finished).toBe('m1');
       expect(channel.sendText).toHaveBeenCalledTimes(1);
-
-      await buffer.abort();
+      expect(channel.editText.mock.calls).toEqual([['ch1', 'm1', 'Hello world']]);
     });
+  });
 
-    it('does not use draft mode if channel lacks sendDraft', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(
-        channel,
-        'ch1',
-        { flushInterval: 50, minChunkSize: 1 },
-        undefined,
-        true
-      );
+  describe('failed deliveries', () => {
+    it('sends the text again after a failed first message', async () => {
+      const channel = createChannel();
+      channel.sendText.mockRejectedValueOnce(new Error('429'));
+      const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
 
       buffer.start();
       buffer.append('Hello');
-      await wait(80);
+      await vi.advanceTimersByTimeAsync(200);
 
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
+      expect(channel.shown()).toEqual(['Hello']);
+      await buffer.finish();
+      expect(channel.sendText).toHaveBeenCalledTimes(2);
+    });
 
-      await buffer.abort();
+    it('catches up with the complete text after a failed edit', async () => {
+      const channel = createChannel();
+      channel.editText.mockRejectedValueOnce(new Error('429'));
+      const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
+
+      buffer.start();
+      buffer.append('Hello');
+      await vi.advanceTimersByTimeAsync(100);
+      buffer.append(' world');
+      await vi.advanceTimersByTimeAsync(100);
+      await buffer.finish();
+
+      expect(channel.shown()).toEqual(['Hello world']);
+    });
+
+    it('throws from finish when the final text was not delivered', async () => {
+      const channel = createChannel();
+      channel.sendText.mockRejectedValueOnce(new Error('network down'));
+      const buffer = new StreamBuffer(channel, 'c', ONLY_ON_FINISH);
+
+      buffer.append('hello');
+      await expect(buffer.finish()).rejects.toThrow('network down');
     });
   });
 
-  describe('minInitialChars', () => {
-    it('suppresses first flush until buffer reaches threshold', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-        minInitialChars: 20,
-      });
+  describe('drafts', () => {
+    const drafting = (channel: Channel, config: StreamConfig = EVERY_100MS, replyTo?: string) =>
+      new StreamBuffer(channel, 'ch1', config, replyTo, true);
+
+    it('streams into one draft and sends only the finished text as a message', async () => {
+      const channel = createChannel({ draft: true });
+      const buffer = drafting(channel, EVERY_100MS, 'q1');
 
       buffer.start();
       buffer.append('Hi');
-
-      await wait(80);
-
+      await vi.advanceTimersByTimeAsync(100);
+      buffer.append(' there');
+      await vi.advanceTimersByTimeAsync(100);
       expect(channel.sendText).not.toHaveBeenCalled();
+      await buffer.finish();
 
-      buffer.append(' there, this is a longer message now');
-
-      await wait(80);
-
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
-
-      await buffer.abort();
+      expect(buffer.draftId).toBeGreaterThan(0);
+      expect(channel.drafts.mock.calls).toEqual([
+        ['ch1', buffer.draftId, 'Hi', { format: 'markdown' }],
+        ['ch1', buffer.draftId, 'Hi there', { format: 'markdown' }],
+      ]);
+      expect(channel.sendText.mock.calls).toEqual([
+        ['ch1', 'Hi there', { replyTo: 'q1', format: 'markdown' }],
+      ]);
+      expect(channel.editText).not.toHaveBeenCalled();
     });
 
-    it('finish() bypasses minInitialChars', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 10000,
-        minChunkSize: 1,
-        minInitialChars: 100,
-      });
-
-      buffer.append('Short');
-      const msgId = await buffer.finish();
-
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
-      expect(msgId).toBe('msg_001');
-    });
-
-    it('does not suppress edits after initial send', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-        minInitialChars: 5,
-      });
+    it('streams by editing a message once a draft fails', async () => {
+      const channel = createChannel({ draft: true });
+      channel.drafts.mockRejectedValueOnce(new Error('draft not supported'));
+      const buffer = drafting(channel);
 
       buffer.start();
-      buffer.append('Hello World');
-      await wait(80);
-
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
-
+      buffer.append('Hello');
+      await vi.advanceTimersByTimeAsync(100);
+      buffer.append(' world');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(channel.shown()).toEqual(['Hello world']);
+      expect(buffer.draftId).toBeNull();
       buffer.append('!');
-      await wait(80);
+      await buffer.finish();
 
-      expect(channel.editText).toHaveBeenCalled();
+      expect(channel.shown()).toEqual(['Hello world!']);
+      expect(channel.drafts).toHaveBeenCalledTimes(1);
+    });
 
+    it('streams by editing a message when the channel has no drafts', async () => {
+      const channel = createChannel();
+      const buffer = drafting(channel);
+
+      buffer.start();
+      buffer.append('Hello');
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(buffer.draftId).toBeNull();
+      expect(channel.shown()).toEqual(['Hello']);
       await buffer.abort();
+    });
+
+    it('sends text past the limit as real messages', async () => {
+      const channel = createChannel({ draft: true });
+      const buffer = drafting(channel, { ...ONLY_ON_FINISH, maxMessageChars: 10 });
+
+      buffer.append('alpha beta gamma delta');
+      await buffer.finish();
+
+      expect(channel.shown()).toEqual(['alpha beta', 'gamma', 'delta']);
     });
   });
 
-  describe('forceNewMessage', () => {
-    it('creates a new message after forceNewMessage', async () => {
-      const channel = createMockChannel();
-      let msgCounter = 0;
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(() =>
-        Promise.resolve(`msg_${++msgCounter}`)
-      );
-
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-      });
-
-      buffer.start();
-      buffer.append('First message');
-      await wait(80);
-
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
-
-      buffer.forceNewMessage();
-      buffer.append('Second message');
-      await wait(80);
-
-      expect(channel.sendText).toHaveBeenCalledTimes(2);
-      expect(buffer.getMessageIds()).toEqual(['msg_1', 'msg_2']);
-
-      await buffer.abort();
-    });
-
-    it('resets buffer on forceNewMessage so old text is not re-sent', async () => {
-      const channel = createMockChannel();
-      let msgCounter = 0;
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(() =>
-        Promise.resolve(`msg_${++msgCounter}`)
-      );
-
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-      });
+  describe('several messages', () => {
+    it('starts a new message on forceNewMessage and never sends the old text again', async () => {
+      const channel = createChannel();
+      const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
 
       buffer.start();
       buffer.append('First');
-      await wait(80);
-
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
-      expect((channel.sendText as ReturnType<typeof vi.fn>).mock.calls[0][1]).toBe('First');
-
+      await vi.advanceTimersByTimeAsync(100);
+      buffer.append(' part');
       buffer.forceNewMessage();
       buffer.append('Second');
-      await wait(80);
+      await vi.advanceTimersByTimeAsync(100);
+      await buffer.finish();
 
-      expect(channel.sendText).toHaveBeenCalledTimes(2);
-      expect((channel.sendText as ReturnType<typeof vi.fn>).mock.calls[1][1]).toBe('Second');
-
-      await buffer.abort();
+      expect(channel.shown()).toEqual(['First part', 'Second']);
+      expect(buffer.getMessageIds()).toEqual(['m1', 'm2']);
     });
-  });
 
-  describe('maxMessageChars', () => {
-    it('auto-splits into messages that respect the limit without losing text', async () => {
-      const channel = createMockChannel();
-      let msgCounter = 0;
-      const sent = new Map<string, string>();
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(
-        (_ch: string, text: string) => {
-          const id = `msg_${++msgCounter}`;
-          sent.set(id, text);
-          return Promise.resolve(id);
-        }
-      );
-      (channel.editText as ReturnType<typeof vi.fn>).mockImplementation(
-        (_ch: string, id: string, text: string) => {
-          sent.set(id, text);
-          return Promise.resolve();
-        }
-      );
-
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-        maxMessageChars: 10,
+    it('keeps the id of a message whose send ends after the next one was started', async () => {
+      const channel = createChannel();
+      channel.sendText.mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        return 'late';
       });
+      const buffer = new StreamBuffer(channel, 'ch1', EVERY_100MS);
+
+      buffer.start();
+      buffer.append('First');
+      await vi.advanceTimersByTimeAsync(100);
+      buffer.forceNewMessage();
+      buffer.append('Second');
+      await vi.advanceTimersByTimeAsync(1000);
+      await buffer.finish();
+
+      expect(buffer.getMessageIds()).toEqual(['late', 'm1']);
+      expect(channel.shown()).toEqual(['Second']);
+      expect(channel.editText).not.toHaveBeenCalled();
+    });
+
+    it('splits past the limit without losing text, editing what was already shown', async () => {
+      const channel = createChannel();
+      const buffer = new StreamBuffer(channel, 'ch1', { ...EVERY_100MS, maxMessageChars: 10 });
 
       buffer.start();
       buffer.append('Short');
-      await wait(80);
-
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
-
+      await vi.advanceTimersByTimeAsync(100);
       buffer.append(' and now exceeding the limit heavily');
       await buffer.finish();
 
-      const messages = buffer.getMessageIds().map((id) => sent.get(id) ?? '');
-      expect(messages.length).toBeGreaterThan(1);
-      for (const text of messages) {
-        expect(text.length).toBeLessThanOrEqual(10);
-      }
-      expect(messages.join(' ').replace(/\s+/g, ' ')).toBe(
-        'Short and now exceeding the limit heavily'
-      );
+      expect(channel.shown()).toEqual(['Short and', 'now', 'exceeding', 'the limit', 'heavily']);
+      expect(channel.editText).toHaveBeenCalledWith('ch1', 'm1', 'Short and');
     });
 
-    it('commits the pending text of the first message before splitting', async () => {
-      const channel = createMockChannel();
-      let msgCounter = 0;
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(() =>
-        Promise.resolve(`msg_${++msgCounter}`)
-      );
+    it.each([
+      [
+        'a line end in the second half of the limit',
+        'one two\nthree four',
+        ['one two', 'three four'],
+      ],
+      ['a space before an early line end', 'a\nbcd efghijk', ['a\nbcd', 'efghijk']],
+      ['an early line end when there is no space', 'ab\ncdefghijkl', ['ab', 'cdefghijkl']],
+      ['the limit when the text has no break', 'abcdefghijklmno', ['abcdefghij', 'klmno']],
+    ])('splits at %s', async (_name, text, expected) => {
+      const channel = createChannel();
+      const buffer = new StreamBuffer(channel, 'c', { ...ONLY_ON_FINISH, maxMessageChars: 10 });
 
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 10_000,
-        minChunkSize: 1,
-        maxMessageChars: 12,
-      });
-
-      buffer.append('hello world and more');
+      buffer.append(text);
       await buffer.finish();
 
-      const texts = (channel.sendText as ReturnType<typeof vi.fn>).mock.calls.map(
-        (c: unknown[]) => c[1]
+      expect(channel.shown()).toEqual(expected);
+    });
+
+    it('quotes the question only in the first message', async () => {
+      const channel = createChannel();
+      const buffer = new StreamBuffer(
+        channel,
+        'c',
+        { ...ONLY_ON_FINISH, maxMessageChars: 6 },
+        'orig'
       );
-      expect(texts).toEqual(['hello world', 'and more']);
+
+      buffer.append('aaaa bbbb cccc');
+      await buffer.finish();
+
+      expect(channel.sendText.mock.calls.map(([, , options]) => options?.replyTo)).toEqual([
+        'orig',
+        undefined,
+        undefined,
+      ]);
     });
   });
 
-  describe('deleteOnAbort', () => {
-    it('deletes messages on abort when deleteOnAbort is true', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-        deleteOnAbort: true,
-      });
-
-      buffer.start();
-      buffer.append('Hello');
-      await wait(80);
-
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
-
-      await buffer.abort();
-
-      expect(channel.deleteMessage).toHaveBeenCalledWith('ch1', 'msg_001');
-    });
-
-    it('does not delete on abort when deleteOnAbort is false', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-      });
-
-      buffer.start();
-      buffer.append('Hello');
-      await wait(80);
-
-      await buffer.abort();
-
-      expect(channel.deleteMessage).not.toHaveBeenCalled();
-    });
-
-    it('does not delete if no messages were sent', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 100,
-        deleteOnAbort: true,
-      });
-
-      buffer.start();
-      buffer.append('Hi');
-
-      await buffer.abort();
-
-      expect(channel.deleteMessage).not.toHaveBeenCalled();
-    });
-
-    it('deletes all messages when multiple were created via forceNewMessage', async () => {
-      const channel = createMockChannel();
-      let msgCounter = 0;
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(() =>
-        Promise.resolve(`msg_${++msgCounter}`)
-      );
-
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-        deleteOnAbort: true,
-      });
+  describe('abort', () => {
+    it.each([
+      [true, []],
+      [false, ['First', 'Second']],
+    ])('with deleteOnAbort %s leaves %j in the chat', async (deleteOnAbort, left) => {
+      const channel = createChannel();
+      const buffer = new StreamBuffer(channel, 'ch1', { ...EVERY_100MS, deleteOnAbort });
 
       buffer.start();
       buffer.append('First');
-      await wait(80);
-
+      await vi.advanceTimersByTimeAsync(100);
       buffer.forceNewMessage();
       buffer.append('Second');
-      await wait(80);
-
+      await vi.advanceTimersByTimeAsync(100);
       await buffer.abort();
 
-      expect(channel.deleteMessage).toHaveBeenCalledWith('ch1', 'msg_1');
-      expect(channel.deleteMessage).toHaveBeenCalledWith('ch1', 'msg_2');
-    });
-  });
-
-  describe('messageIds tracking', () => {
-    it('tracks all created message IDs', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 10000,
-        minChunkSize: 1,
-      });
-
-      buffer.append('Hello');
-      await buffer.finish();
-
-      expect(buffer.getMessageIds()).toEqual(['msg_001']);
+      expect(channel.shown()).toEqual(left);
     });
 
-    it('returns empty array when no messages sent', () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 100,
-        minChunkSize: 1,
-      });
-
-      expect(buffer.getMessageIds()).toEqual([]);
-    });
-  });
-
-  describe('duplicate suppression', () => {
-    it('skips editText when buffer unchanged between flushes', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-      });
-
-      buffer.start();
-      buffer.append('Hello');
-      await wait(80);
-
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
-
-      await wait(80);
-
-      expect(channel.editText).not.toHaveBeenCalled();
-
-      await buffer.abort();
-    });
-
-    it('sends editText when buffer has changed', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 50,
-        minChunkSize: 1,
-      });
-
-      buffer.start();
-      buffer.append('Hello');
-      await wait(80);
-
-      buffer.append(' world');
-      await wait(80);
-
-      expect(channel.editText).toHaveBeenCalledWith('ch1', 'msg_001', 'Hello world');
-
-      await buffer.abort();
-    });
-
-    it('force flush bypasses dedup', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 10000,
-        minChunkSize: 1,
-      });
-
-      buffer.append('Hello');
-      await buffer.finish();
-
-      expect(channel.sendText).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('in-flight awareness', () => {
-    it('does not run concurrent flushes', async () => {
-      const channel = createMockChannel();
-      let concurrent = 0;
-      let maxConcurrent = 0;
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-        concurrent++;
-        maxConcurrent = Math.max(maxConcurrent, concurrent);
-        await wait(60);
-        concurrent--;
-        return 'msg_001';
-      });
-
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 20,
-        minChunkSize: 1,
-      });
-
-      buffer.start();
-      buffer.append('Hello');
-
-      await wait(200);
-      await buffer.abort();
-
-      expect(maxConcurrent).toBe(1);
-    });
-
-    it('finish() waits for in-flight flush', async () => {
-      const channel = createMockChannel();
-      let sendResolved = false;
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-        await wait(80);
-        sendResolved = true;
-        return 'msg_001';
-      });
-
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 20,
-        minChunkSize: 1,
-      });
-
-      buffer.start();
-      buffer.append('Hello');
-
-      await wait(30);
-      await buffer.finish();
-
-      expect(sendResolved).toBe(true);
-    });
-  });
-
-  describe('generation counter', () => {
-    it('tracks a late sendText result of the previous message', async () => {
-      const channel = createMockChannel();
-      let callCount = 0;
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-        callCount++;
-        if (callCount === 1) {
-          await wait(100);
-          return 'msg_stale';
-        }
-        return 'msg_fresh';
-      });
-
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 20,
-        minChunkSize: 1,
-      });
+    it('deletes the other messages when one cannot be deleted', async () => {
+      const channel = createChannel();
+      channel.deleteMessage.mockRejectedValueOnce(new Error('too old'));
+      const buffer = new StreamBuffer(channel, 'ch1', { ...EVERY_100MS, deleteOnAbort: true });
 
       buffer.start();
       buffer.append('First');
-      await wait(30);
-
       buffer.forceNewMessage();
       buffer.append('Second');
-
-      await wait(200);
-      await buffer.finish();
-
-      expect(buffer.getMessageIds()).toEqual(['msg_stale', 'msg_fresh']);
-
+      await vi.advanceTimersByTimeAsync(100);
       await buffer.abort();
-    });
 
-    it('skips stale editText after generation change', async () => {
-      const channel = createMockChannel();
-      let sendCount = 0;
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-        sendCount++;
-        return `msg_${sendCount}`;
-      });
-
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 30,
-        minChunkSize: 1,
-      });
-
-      buffer.start();
-      buffer.append('Hello');
-      await wait(50);
-
-      buffer.forceNewMessage();
-      buffer.append('New message');
-      await wait(50);
-
-      const editCalls = (channel.editText as ReturnType<typeof vi.fn>).mock.calls;
-      const staleEdits = editCalls.filter(
-        (c: unknown[]) => c[1] === 'msg_1' && (c[2] as string).startsWith('New')
-      );
-      expect(staleEdits).toHaveLength(0);
-
-      await buffer.abort();
+      expect(channel.shown()).toEqual(['First']);
     });
   });
 
-  describe('smart throttle', () => {
-    it('schedules next flush accounting for elapsed API time', async () => {
-      const channel = createMockChannel();
-      const timestamps: number[] = [];
-      (channel.sendText as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-        timestamps.push(Date.now());
-        await wait(30);
-        return 'msg_001';
-      });
-      (channel.editText as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-        timestamps.push(Date.now());
-      });
-
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 60,
-        minChunkSize: 1,
-      });
-
-      buffer.start();
-      buffer.append('Hello');
-      await wait(50);
-      buffer.append(' world');
-      await wait(120);
-
-      await buffer.abort();
-
-      if (timestamps.length >= 2) {
-        const gap = timestamps[1] - timestamps[0];
-        expect(gap).toBeLessThan(100);
-      }
+  it('streams into the topic and marks the draft as one that can be stopped', async () => {
+    const channel = createChannel({ draft: true });
+    const buffer = new StreamBuffer(channel, 'c', EVERY_100MS, undefined, true, undefined, {
+      topicId: '7',
+      canStop: true,
     });
 
-    it('does not schedule after stop', async () => {
-      const channel = createMockChannel();
-      const buffer = new StreamBuffer(channel, 'ch1', {
-        flushInterval: 30,
-        minChunkSize: 1,
-      });
+    buffer.start();
+    buffer.append('Hello');
+    await vi.advanceTimersByTimeAsync(100);
+    await buffer.finish();
 
-      buffer.start();
-      buffer.append('Hello');
-      await buffer.abort();
-
-      const callsBefore = (channel.sendText as ReturnType<typeof vi.fn>).mock.calls.length;
-      buffer.append('More');
-      await wait(100);
-      const callsAfter = (channel.sendText as ReturnType<typeof vi.fn>).mock.calls.length;
-
-      expect(callsAfter).toBe(callsBefore);
+    expect(channel.drafts.mock.calls[0]?.[3]).toEqual({
+      format: 'markdown',
+      topicId: '7',
+      canStop: true,
     });
+    expect(channel.sendText.mock.calls[0]?.[2]).toMatchObject({ topicId: '7' });
   });
 });

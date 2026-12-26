@@ -14,10 +14,14 @@ const state = vi.hoisted(() => ({
     start: ReturnType<typeof import('vitest').vi.fn>;
     stop: ReturnType<typeof import('vitest').vi.fn>;
     init: ReturnType<typeof import('vitest').vi.fn>;
+    updates: unknown[];
+    handleUpdate: (update: unknown) => Promise<void>;
   }>,
+  refuseWebhook: false,
 }));
 
-vi.mock('grammy', () => {
+vi.mock('grammy', async (importOriginal) => {
+  const { webhookCallback } = await importOriginal<typeof import('grammy')>();
   class Bot {
     handlers = new Map<string, Handler>();
     middleware: Middleware[] = [];
@@ -25,6 +29,9 @@ vi.mock('grammy', () => {
     api = {
       raw: new Proxy(this.raw, {
         get: (target, method: string) => {
+          if (method === 'setWebhook' && state.refuseWebhook) {
+            return () => Promise.reject(new Error('bad webhook'));
+          }
           target[method] ??= vi
             .fn()
             .mockResolvedValue(method.startsWith('send') ? { message_id: 7 } : true);
@@ -38,6 +45,9 @@ vi.mock('grammy', () => {
     });
     stop = vi.fn().mockResolvedValue(undefined);
     init = vi.fn().mockResolvedValue(undefined);
+    updates: unknown[] = [];
+    isRunning = () => false;
+    handleUpdate = async (update: unknown) => void this.updates.push(update);
     constructor(_token: string) {
       state.bots.push(this);
     }
@@ -55,12 +65,6 @@ vi.mock('grammy', () => {
       public filename?: string
     ) {}
   }
-  const webhookCallback = vi.fn(() => {
-    return async (_req: unknown, res: { end(): void; statusCode: number }) => {
-      res.statusCode = 200;
-      res.end();
-    };
-  });
   return { Bot, InputFile, webhookCallback };
 });
 
@@ -141,26 +145,49 @@ describe('TelegramChannel', () => {
       );
     });
 
-    it('downloads voice and audio files as attachments', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi
-          .fn()
-          .mockResolvedValue({ ok: true, arrayBuffer: () => Promise.resolve(new ArrayBuffer(3)) })
-      );
-      const { channel, bot, raw } = await started({ token: 'secret' });
-      raw('getFile').mockResolvedValue({ file_path: 'music/a.mp3' });
+    it.each([
+      ['photo', [{ file_id: 'small' }, { file_id: 'f' }], ['image', 'image/jpeg', undefined]],
+      ['voice', { file_id: 'f' }, ['audio', 'audio/ogg', 'voice.ogg']],
+      [
+        'audio',
+        { file_id: 'f', mime_type: 'audio/mp4', file_name: 'a.m4a' },
+        ['audio', 'audio/mp4', 'a.m4a'],
+      ],
+      ['video', { file_id: 'f' }, ['video', 'video/mp4', undefined]],
+      ['video_note', { file_id: 'f' }, ['video', 'video/mp4', 'video_note.mp4']],
+      ['animation', { file_id: 'f', file_name: 'a.mp4' }, ['video', 'video/mp4', 'a.mp4']],
+      ['document', { file_id: 'f', mime_type: 'image/png' }, ['image', 'image/png', undefined]],
+      [
+        'document',
+        { file_id: 'f', file_name: 'a.bin' },
+        ['file', 'application/octet-stream', 'a.bin'],
+      ],
+    ])('downloads a %s of %j', async (kind, file, [type, mimeType, filename]) => {
+      const download = vi.fn(async (_url: string) => new Response(new Uint8Array([1, 2, 3])));
+      vi.stubGlobal('fetch', download);
+      const { channel, bot, raw } = await started();
+      raw('getFile').mockResolvedValue({ file_path: 'dir/a' });
       const handler = vi.fn().mockResolvedValue(undefined);
       channel.onMessage(handler);
 
-      await bot.handlers.get('message:audio')!(
-        ctx({ audio: { file_id: 'f', duration: 3, mime_type: 'audio/mpeg', file_name: 'a.mp3' } })
-      );
+      await bot.handlers.get(`message:${kind}`)!(ctx({ [kind]: file, caption: 'look' }));
 
       expect(raw('getFile')).toHaveBeenCalledWith({ file_id: 'f' });
-      expect((handler.mock.calls[0][0] as ChannelMessage).attachments?.[0]).toEqual(
-        expect.objectContaining({ type: 'audio', mimeType: 'audio/mpeg', filename: 'a.mp3' })
-      );
+      expect(download).toHaveBeenCalledWith('https://api.telegram.org/file/bott/dir/a');
+      const msg = handler.mock.calls[0][0] as ChannelMessage;
+      expect(msg.text).toBe('look');
+      expect(msg.attachments).toEqual([
+        { type, mimeType, filename, buffer: Buffer.from([1, 2, 3]) },
+      ]);
+    });
+
+    it('takes a GIF once, though Telegram sends it as a document too', async () => {
+      const { channel, bot } = await started();
+      const handler = vi.fn().mockResolvedValue(undefined);
+      channel.onMessage(handler);
+      const file = { file_id: 'f' };
+      await bot.handlers.get('message:document')!(ctx({ document: file, animation: file }));
+      expect(handler).not.toHaveBeenCalled();
     });
 
     it('turns a button press into an action, and answers presses nobody handles', async () => {
@@ -348,6 +375,31 @@ describe('TelegramChannel', () => {
       expect(String(calls[0]!.text).length).toBeLessThanOrEqual(4096);
     });
 
+    it('splits a classic message between lines or words and loses none of it', async () => {
+      const { channel, raw } = await started();
+      const lines = Array.from({ length: 300 }, (_, i) => `line ${i} of the long answer`);
+      await channel.sendText('100', lines.join('\n'));
+      await channel.sendText('100', `${'x'.repeat(5000)} end`);
+
+      const texts = raw('sendMessage').mock.calls.map(([sent]) => (sent as { text: string }).text);
+      const end = texts.findIndex((text) => text.startsWith('x'));
+      expect(end).toBeGreaterThan(1);
+      expect(texts.slice(0, end).join('\n').split('\n')).toEqual(lines);
+      expect(texts.slice(end)).toEqual(['x'.repeat(4096), `${'x'.repeat(904)} end`]);
+      for (const text of texts) expect(text.length).toBeLessThanOrEqual(4096);
+    });
+
+    it('reports an error a simpler message would not get past', async () => {
+      const { channel, raw } = await started();
+      raw('sendRichMessage').mockRejectedValueOnce(apiError(403, 'Forbidden: bot was blocked'));
+      raw('sendMessage').mockRejectedValueOnce(apiError(403, 'Forbidden: bot was blocked'));
+
+      await expect(channel.sendText('100', 'x', { format: 'markdown' })).rejects.toThrow('blocked');
+      expect(raw('sendMessage')).not.toHaveBeenCalled();
+      await expect(channel.sendText('100', 'x', { format: 'html' })).rejects.toThrow('blocked');
+      expect(raw('sendMessage')).toHaveBeenCalledTimes(1);
+    });
+
     it('stops trying rich messages on a Bot API server that does not know them', async () => {
       const { channel, raw } = await started();
       raw('sendRichMessage').mockRejectedValueOnce(apiError(404, 'Not Found: method not found'));
@@ -427,6 +479,38 @@ describe('TelegramChannel', () => {
       await expect(channel.editText('1', '2', 'y')).rejects.toThrow('Too Many Requests');
     });
 
+    it('edits as plain text what Telegram cannot parse', async () => {
+      const { channel, raw } = await started({ richMessages: false });
+      raw('editMessageText').mockRejectedValueOnce(new Error("Bad Request: can't parse entities"));
+      await channel.editText('1', '2', 'a *b');
+      expect(raw('editMessageText').mock.calls.map(([sent]) => sent)).toEqual([
+        { chat_id: 1, message_id: 2, text: 'a *b', parse_mode: 'Markdown' },
+        { chat_id: 1, message_id: 2, text: 'a *b' },
+      ]);
+
+      raw('editMessageText').mockRejectedValueOnce(apiError(400, 'message to edit not found'));
+      await expect(channel.editText('1', '2', 'x')).rejects.toThrow('not found');
+    });
+
+    it('takes an edit that changes nothing for done, however the message is formatted', async () => {
+      const unchanged = apiError(400, 'Bad Request: message is not modified');
+      const { channel, raw } = await started({ richMessages: false });
+      raw('editMessageText').mockRejectedValueOnce(unchanged);
+      await channel.editText('1', '2', 'same');
+      expect(raw('editMessageText')).toHaveBeenCalledTimes(1);
+
+      raw('editMessageText')
+        .mockRejectedValueOnce(new Error("Bad Request: can't parse entities"))
+        .mockRejectedValueOnce(unchanged);
+      await channel.editText('1', '2', 'a *b');
+      expect(raw('editMessageText')).toHaveBeenCalledTimes(3);
+
+      raw('editMessageReplyMarkup').mockRejectedValueOnce(unchanged);
+      await channel.editButtons('1', '2', null);
+      raw('editMessageReplyMarkup').mockRejectedValueOnce(apiError(429, 'Too Many Requests'));
+      await expect(channel.editButtons('1', '2', null)).rejects.toThrow('Too Many Requests');
+    });
+
     it('replaces and removes buttons', async () => {
       const { channel, raw } = await started();
       await channel.editButtons('1', '2', [[{ text: 'Done', disabled: true, style: 'success' }]]);
@@ -478,6 +562,21 @@ describe('TelegramChannel', () => {
       await expect(channel.sendFile('1', { type: 'file', mimeType: 'x/y' })).rejects.toThrow(
         'buffer or a url'
       );
+    });
+
+    it('sends a file whose caption Telegram cannot parse with the caption as written', async () => {
+      const { channel, raw } = await started();
+      raw('sendPhoto').mockRejectedValueOnce(apiError(400, "can't parse entities"));
+      const image = { type: 'image', mimeType: 'image/png', url: 'https://x/a.png' } as const;
+      const send = () =>
+        channel.sendFile('1', { ...image, caption: 'a **bold_ claim' }, { format: 'markdown' });
+      expect(await send()).toBe('7');
+      expect(raw('sendPhoto').mock.calls[1]).toEqual([
+        { chat_id: 1, photo: 'https://x/a.png', caption: 'a **bold_ claim' },
+      ]);
+
+      raw('sendPhoto').mockRejectedValueOnce(apiError(400, 'wrong file identifier'));
+      await expect(send()).rejects.toThrow('wrong file identifier');
     });
 
     it('sends a caption too long for the file as its own message after it', async () => {
@@ -592,6 +691,16 @@ describe('TelegramChannel', () => {
       });
     });
 
+    it('streams as plain text what Telegram cannot parse yet', async () => {
+      const { channel, raw } = await started({ richMessages: false });
+      raw('sendMessageDraft').mockRejectedValueOnce(apiError(400, "can't parse entities"));
+      await channel.sendDraft('100', 3, 'half a *bo', { format: 'markdown' });
+      expect(raw('sendMessageDraft').mock.calls.map(([sent]) => sent)).toEqual([
+        { chat_id: 100, draft_id: 3, text: 'half a *bo', parse_mode: 'Markdown' },
+        { chat_id: 100, draft_id: 3, text: 'half a *bo' },
+      ]);
+    });
+
     it('falls back to a classic draft, and refuses groups', async () => {
       const { channel, raw } = await started();
       raw('sendRichMessageDraft').mockRejectedValueOnce(apiError(400, 'Bad Request: RICH_INVALID'));
@@ -649,29 +758,107 @@ describe('TelegramChannel', () => {
     });
   });
 
+  it('names the topic it types in, the message it deletes and reacts to', async () => {
+    const { channel, raw } = await started();
+    await channel.sendTyping('-100', { topicId: '9' });
+    await channel.deleteMessage('-100', '5');
+    await channel.setReaction('-100', '5', '\u{1F440}');
+    expect(raw('sendChatAction')).toHaveBeenCalledWith({
+      chat_id: -100,
+      action: 'typing',
+      message_thread_id: 9,
+    });
+    expect(raw('deleteMessage')).toHaveBeenCalledWith({ chat_id: -100, message_id: 5 });
+    expect(raw('setMessageReaction')).toHaveBeenCalledWith({
+      chat_id: -100,
+      message_id: 5,
+      reaction: [{ type: 'emoji', emoji: '\u{1F440}' }],
+    });
+  });
+
   it('throws when used before start', async () => {
     const channel = new TelegramChannel({ token: 't' });
     await expect(channel.sendText('1', 'x')).rejects.toThrow('not started');
   });
 
-  it('webhook mode serves updates over HTTP and registers the webhook', async () => {
-    const port = await freePort();
-    const { channel, bot, raw } = await started({
-      webhook: { url: 'https://bot.example.com/tg/hook', port, secretToken: 's3cret' },
+  describe('webhook', () => {
+    async function listening() {
+      const port = await freePort();
+      const { channel, bot, raw } = await started({
+        webhook: { url: 'https://bot.example.com/tg/hook', port, secretToken: 's3cret' },
+      });
+      const post = (path: string, secret?: string, method = 'POST') =>
+        fetch(`http://127.0.0.1:${port}${path}`, {
+          method,
+          ...(method === 'POST' ? { body: '{"update_id":1}' } : {}),
+          headers: secret ? { 'X-Telegram-Bot-Api-Secret-Token': secret } : {},
+        });
+      return { channel, bot, raw, post };
+    }
+
+    it('registers itself and takes updates only with its secret, on its path', async () => {
+      const { channel, bot, raw, post } = await listening();
+      try {
+        expect(raw('setWebhook')).toHaveBeenCalledWith(
+          expect.objectContaining({
+            url: 'https://bot.example.com/tg/hook',
+            secret_token: 's3cret',
+          })
+        );
+
+        expect((await post('/tg/hook')).status).toBe(401);
+        expect((await post('/tg/hook', 'wrong!')).status).toBe(401);
+        expect((await post('/other', 's3cret')).status).toBe(404);
+        expect((await post('/tg/hook', 's3cret', 'GET')).status).toBe(404);
+        expect(bot.updates).toEqual([]);
+
+        expect((await post('/tg/hook', 's3cret')).status).toBe(200);
+        expect(bot.updates).toEqual([{ update_id: 1 }]);
+      } finally {
+        await channel.stop();
+      }
+      await expect(post('/tg/hook', 's3cret')).rejects.toThrow();
     });
 
-    expect(bot.init).toHaveBeenCalled();
-    expect(bot.start).not.toHaveBeenCalled();
-    expect(raw('setWebhook')).toHaveBeenCalledWith(
-      expect.objectContaining({ url: 'https://bot.example.com/tg/hook', secret_token: 's3cret' })
-    );
+    it('answers 500 to an update it failed on, so Telegram sends it again', async () => {
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { channel, bot, post } = await listening();
+      try {
+        bot.handleUpdate = () => Promise.reject(new Error('handler failed'));
+        expect((await post('/tg/hook', 's3cret')).status).toBe(500);
+      } finally {
+        await channel.stop();
+        log.mockRestore();
+      }
+    });
 
-    const hit = await fetch(`http://127.0.0.1:${port}/tg/hook`, { method: 'POST', body: '{}' });
-    expect(hit.status).toBe(200);
-    const miss = await fetch(`http://127.0.0.1:${port}/other`, { method: 'POST', body: '{}' });
-    expect(miss.status).toBe(404);
+    it('does not start on a port that is taken', async () => {
+      const other = createServer();
+      const port = await freePort();
+      await new Promise<void>((resolve) => other.listen(port, resolve));
+      try {
+        await expect(
+          started({ webhook: { url: 'https://bot.example.com/', port } })
+        ).rejects.toThrow('EADDRINUSE');
+      } finally {
+        await new Promise((resolve) => other.close(resolve));
+      }
+    });
 
-    await channel.stop();
-    await expect(fetch(`http://127.0.0.1:${port}/tg/hook`, { method: 'POST' })).rejects.toThrow();
+    it('frees the port when Telegram refuses the webhook', async () => {
+      const port = await freePort();
+      const channel = new TelegramChannel({
+        token: 't',
+        webhook: { url: 'https://bot.example.com/', port },
+      });
+      state.refuseWebhook = true;
+      await expect(channel.start()).rejects.toThrow('bad webhook');
+      await expect(fetch(`http://127.0.0.1:${port}/`, { method: 'POST' })).rejects.toThrow();
+
+      state.refuseWebhook = false;
+      await channel.start();
+      expect(state.bots).toHaveLength(2);
+      await channel.stop();
+    });
   });
 });

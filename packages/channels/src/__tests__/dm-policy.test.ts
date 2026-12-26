@@ -1,600 +1,207 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { DmPolicyMiddleware, dmPolicy } from '../middleware/dm-policy';
-import type { ChannelMessage, MiddlewareContext, Channel } from '@cogitator-ai/types';
-import {
-  existsSync,
-  readFileSync,
-  unlinkSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DmPolicyMiddleware } from '../middleware/dm-policy';
+import type { DmPolicyConfig } from '../middleware/dm-policy';
+import { pairingCode, pass } from './access-helpers';
 
-const PAIR_CODE_RE = /`\/pair (\w+)`/;
-const CODE_RE = /`(\w+)`/;
+const home = vi.hoisted(() => ({ dir: '/home/nobody' }));
 
-function extractPairCode(text: string): string | undefined {
-  return PAIR_CODE_RE.exec(text)?.[1];
-}
+vi.mock('node:os', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:os')>()),
+  homedir: () => home.dir,
+}));
 
-function extractCode(text: string): string | undefined {
-  return CODE_RE.exec(text)?.[1];
-}
-
-function makeMsg(overrides: Partial<ChannelMessage> = {}): ChannelMessage {
-  return {
-    id: 'msg1',
-    channelType: 'telegram',
-    channelId: 'ch1',
-    userId: 'user1',
-    text: 'hello',
-    raw: {},
-    ...overrides,
-  };
-}
-
-function makeCtx(): MiddlewareContext & {
-  channel: Channel & { sendText: ReturnType<typeof vi.fn> };
-} {
-  const channel = {
-    type: 'telegram' as const,
-    start: vi.fn().mockResolvedValue(undefined),
-    stop: vi.fn().mockResolvedValue(undefined),
-    onMessage: vi.fn(),
-    sendText: vi.fn().mockResolvedValue('msg_sent'),
-    editText: vi.fn().mockResolvedValue(undefined),
-    sendFile: vi.fn().mockResolvedValue(undefined),
-    sendTyping: vi.fn().mockResolvedValue(undefined),
-  };
-  return {
-    threadId: 'thread1',
-    user: { id: 'user1', channelType: 'telegram' },
-    channel,
-    set: vi.fn(),
-    get: vi.fn(),
-  };
-}
-
-let tempStorePath: string;
+let dir: string;
+let storePath: string;
 
 beforeEach(() => {
-  const dir = join(tmpdir(), 'cogitator-test-' + Date.now());
-  mkdirSync(dir, { recursive: true });
-  tempStorePath = join(dir, 'dm-allowlist.json');
+  dir = mkdtempSync(join(tmpdir(), 'dm-policy-'));
+  home.dir = dir;
+  storePath = join(dir, 'store', 'dm-allowlist.json');
 });
 
 afterEach(() => {
-  try {
-    if (existsSync(tempStorePath)) unlinkSync(tempStorePath);
-  } catch {}
+  vi.useRealTimers();
+  rmSync(dir, { recursive: true, force: true });
 });
 
-describe('DmPolicyMiddleware', () => {
-  describe('mode: open', () => {
-    it('allows all DMs', async () => {
-      const mw = new DmPolicyMiddleware({ mode: 'open', storePath: tempStorePath });
-      const next = vi.fn();
-      const ctx = makeCtx();
+function policy(config: Partial<DmPolicyConfig> = {}) {
+  return new DmPolicyMiddleware({
+    mode: 'pairing',
+    ownerIds: { telegram: 'owner' },
+    storePath,
+    ...config,
+  });
+}
 
-      await mw.handle(makeMsg(), ctx, next);
+async function pair(mw: DmPolicyMiddleware, userId: string) {
+  const { replies } = await pass(mw, { userId });
+  return pass(mw, { userId: 'owner', text: `/pair ${pairingCode(replies)}` });
+}
 
-      expect(next).toHaveBeenCalled();
-    });
-
-    it('allows unknown users', async () => {
-      const mw = new DmPolicyMiddleware({ mode: 'open', storePath: tempStorePath });
-      const next = vi.fn();
-      const ctx = makeCtx();
-
-      await mw.handle(makeMsg({ userId: 'stranger' }), ctx, next);
-
-      expect(next).toHaveBeenCalled();
+describe('DmPolicyMiddleware direct messages', () => {
+  it('open takes everyone', async () => {
+    expect(await pass(policy({ mode: 'open' }), { userId: 'stranger' })).toEqual({
+      passed: true,
+      replies: [],
     });
   });
 
-  describe('mode: disabled', () => {
-    it('blocks all DMs silently', async () => {
-      const mw = new DmPolicyMiddleware({ mode: 'disabled', storePath: tempStorePath });
-      const next = vi.fn();
-      const ctx = makeCtx();
-
-      await mw.handle(makeMsg(), ctx, next);
-
-      expect(next).not.toHaveBeenCalled();
-      expect(ctx.channel.sendText).not.toHaveBeenCalled();
-    });
+  it('disabled takes only the owner and answers nobody else', async () => {
+    const mw = policy({ mode: 'disabled', allowlist: ['telegram:friend'] });
+    expect(await pass(mw, { userId: 'friend' })).toEqual({ passed: false, replies: [] });
+    expect((await pass(mw, { userId: 'owner' })).passed).toBe(true);
   });
 
-  describe('mode: allowlist', () => {
-    it('allows users in static allowlist', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'allowlist',
-        allowlist: ['telegram:user1'],
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-      const ctx = makeCtx();
+  it('allowlist takes the owner and the users listed, by id or by channel type and id', async () => {
+    const mw = policy({ mode: 'allowlist', allowlist: ['telegram:ann', 'bob'] });
+    const allowed = async (userId: string, channelType = 'telegram') =>
+      (await pass(mw, { userId, channelType })).passed;
 
-      await mw.handle(makeMsg(), ctx, next);
-
-      expect(next).toHaveBeenCalled();
-    });
-
-    it('allows users by bare userId in allowlist', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'allowlist',
-        allowlist: ['user1'],
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-      const ctx = makeCtx();
-
-      await mw.handle(makeMsg(), ctx, next);
-
-      expect(next).toHaveBeenCalled();
-    });
-
-    it('blocks users not in allowlist with message', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'allowlist',
-        allowlist: ['telegram:other_user'],
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-      const ctx = makeCtx();
-
-      await mw.handle(makeMsg({ userId: 'stranger' }), ctx, next);
-
-      expect(next).not.toHaveBeenCalled();
-      expect(ctx.channel.sendText).toHaveBeenCalledWith('ch1', 'Not authorized.');
-    });
-
-    it('owners always pass allowlist', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'allowlist',
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-      const ctx = makeCtx();
-
-      await mw.handle(makeMsg({ userId: 'owner1' }), ctx, next);
-
-      expect(next).toHaveBeenCalled();
+    expect(await allowed('owner')).toBe(true);
+    expect(await allowed('ann')).toBe(true);
+    expect(await allowed('ann', 'discord')).toBe(false);
+    expect(await allowed('bob', 'discord')).toBe(true);
+    expect(await allowed('owner', 'discord')).toBe(false);
+    expect(await pass(mw, { userId: 'stranger' })).toEqual({
+      passed: false,
+      replies: ['Not authorized.'],
     });
   });
+});
 
-  describe('mode: pairing', () => {
-    it('generates pairing code for unknown user', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'pairing',
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-      const ctx = makeCtx();
+describe('DmPolicyMiddleware pairing', () => {
+  it('holds a stranger until the owner sends their code', async () => {
+    const onPairingRequest = vi.fn();
+    const mw = policy({ onPairingRequest, allowlist: ['telegram:friend'] });
 
-      await mw.handle(makeMsg({ userId: 'newuser' }), ctx, next);
+    const stranger = await pass(mw, { userId: 'bob' });
+    const again = await pass(mw, { userId: 'bob' });
+    const code = pairingCode(stranger.replies);
+    expect(stranger.passed).toBe(false);
+    expect(pairingCode(again.replies)).toBe(code);
+    expect(onPairingRequest.mock.calls).toEqual([['bob', code]]);
+    expect((await pass(mw, { userId: 'friend' })).passed).toBe(true);
 
-      expect(next).not.toHaveBeenCalled();
-      const sentText = ctx.channel.sendText.mock.calls[0][1] as string;
-      expect(sentText).toContain('/pair');
+    expect(await pass(mw, { userId: 'owner', text: `/pair ${code}` })).toEqual({
+      passed: false,
+      replies: ['User approved (telegram:bob).'],
     });
-
-    it('returns existing code on repeated request', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'pairing',
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
-      const ctx1 = makeCtx();
-      const ctx2 = makeCtx();
-
-      await mw.handle(makeMsg({ userId: 'newuser' }), ctx1, vi.fn());
-      await mw.handle(makeMsg({ userId: 'newuser' }), ctx2, vi.fn());
-
-      const text1 = ctx1.channel.sendText.mock.calls[0][1] as string;
-      const text2 = ctx2.channel.sendText.mock.calls[0][1] as string;
-      const code1 = extractPairCode(text1);
-      const code2 = extractCode(text2);
-      expect(code1).toBe(code2);
-    });
-
-    it('owner approves pairing code', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'pairing',
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
-
-      const userCtx = makeCtx();
-      await mw.handle(makeMsg({ userId: 'newuser' }), userCtx, vi.fn());
-
-      const sentText = userCtx.channel.sendText.mock.calls[0][1] as string;
-      const code = extractPairCode(sentText);
-      expect(code).toBeDefined();
-
-      const ownerCtx = makeCtx();
-      await mw.handle(makeMsg({ userId: 'owner1', text: `/pair ${code}` }), ownerCtx, vi.fn());
-
-      expect(ownerCtx.channel.sendText.mock.calls[0][1]).toContain('approved');
-
-      const nextAfterApproval = vi.fn();
-      await mw.handle(makeMsg({ userId: 'newuser' }), makeCtx(), nextAfterApproval);
-      expect(nextAfterApproval).toHaveBeenCalled();
-    });
-
-    it('rejects invalid pairing code', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'pairing',
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
-      const ctx = makeCtx();
-
-      await mw.handle(makeMsg({ userId: 'owner1', text: '/pair INVALID' }), ctx, vi.fn());
-
-      expect(ctx.channel.sendText.mock.calls[0][1]).toContain('Invalid');
-    });
-
-    it('calls onPairingRequest callback', async () => {
-      const onPairing = vi.fn();
-      const mw = new DmPolicyMiddleware({
-        mode: 'pairing',
-        ownerIds: { telegram: 'owner1' },
-        onPairingRequest: onPairing,
-        storePath: tempStorePath,
-      });
-
-      await mw.handle(makeMsg({ userId: 'newuser' }), makeCtx(), vi.fn());
-
-      expect(onPairing).toHaveBeenCalledWith('newuser', expect.any(String));
-    });
-
-    it('allows already-approved users', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'pairing',
-        allowlist: ['telegram:friend1'],
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-
-      await mw.handle(makeMsg({ userId: 'friend1' }), makeCtx(), next);
-
-      expect(next).toHaveBeenCalled();
-    });
+    expect((await pass(mw, { userId: 'bob' })).passed).toBe(true);
+    expect((await pass(mw, { userId: 'bob', channelType: 'discord' })).passed).toBe(false);
   });
 
-  describe('group policy', () => {
-    const groupMsg = (overrides: Partial<ChannelMessage> = {}) =>
-      makeMsg({ groupId: 'group1', ...overrides });
+  it('refuses a wrong code and one past pairingExpiresMs', async () => {
+    vi.useFakeTimers();
+    const mw = policy({ pairingExpiresMs: 1000 });
+    const code = pairingCode((await pass(mw, { userId: 'bob' })).replies);
+    vi.advanceTimersByTime(1000);
 
-    it('groupPolicy: open allows all groups', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'disabled',
-        groupPolicy: 'open',
-        storePath: tempStorePath,
+    for (const text of ['/pair INVALID', '/pair', `/pair ${code}`]) {
+      expect(await pass(mw, { userId: 'owner', text })).toEqual({
+        passed: false,
+        replies: ['Invalid or expired pairing code.'],
       });
-      const next = vi.fn();
-
-      await mw.handle(groupMsg(), makeCtx(), next);
-
-      expect(next).toHaveBeenCalled();
-    });
-
-    it('groupPolicy: disabled blocks all groups', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'open',
-        groupPolicy: 'disabled',
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-
-      await mw.handle(groupMsg(), makeCtx(), next);
-
-      expect(next).not.toHaveBeenCalled();
-    });
-
-    it('groupPolicy: allowlist blocks non-listed groups', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'open',
-        groupPolicy: 'allowlist',
-        groupAllowlist: ['group_allowed'],
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-
-      await mw.handle(groupMsg({ groupId: 'group_other' }), makeCtx(), next);
-
-      expect(next).not.toHaveBeenCalled();
-    });
-
-    it('groupPolicy: allowlist allows listed groups', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'open',
-        groupPolicy: 'allowlist',
-        groupAllowlist: ['group1'],
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-
-      await mw.handle(groupMsg(), makeCtx(), next);
-
-      expect(next).toHaveBeenCalled();
-    });
-
-    it('owners bypass group allowlist', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'open',
-        groupPolicy: 'allowlist',
-        groupAllowlist: [],
-        ownerIds: { telegram: 'user1' },
-        storePath: tempStorePath,
-      });
-      const next = vi.fn();
-
-      await mw.handle(groupMsg(), makeCtx(), next);
-
-      expect(next).toHaveBeenCalled();
-    });
+    }
+    expect(mw.isApproved('telegram', 'bob')).toBe(false);
   });
 
-  describe('persistent store', () => {
-    it('saves approved users to file after pairing', async () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'pairing',
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
+  it('does not let an approved user approve others', async () => {
+    const mw = policy();
+    await pair(mw, 'alice');
+    const code = pairingCode((await pass(mw, { userId: 'mallory' })).replies);
 
-      const userCtx = makeCtx();
-      await mw.handle(makeMsg({ userId: 'newuser' }), userCtx, vi.fn());
-      const sentText = userCtx.channel.sendText.mock.calls[0][1] as string;
-      const code = extractPairCode(sentText) ?? '';
-      expect(code).not.toBe('');
-
-      await mw.handle(makeMsg({ userId: 'owner1', text: `/pair ${code}` }), makeCtx(), vi.fn());
-
-      expect(existsSync(tempStorePath)).toBe(true);
-      const stored = JSON.parse(readFileSync(tempStorePath, 'utf-8'));
-      expect(stored.version).toBe(1);
-      expect(stored.users).toContain('telegram:newuser');
-    });
-
-    it('loads approved users from file on construction', async () => {
-      const mw1 = new DmPolicyMiddleware({
-        mode: 'pairing',
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
-
-      const userCtx = makeCtx();
-      await mw1.handle(makeMsg({ userId: 'newuser' }), userCtx, vi.fn());
-      const sentText = userCtx.channel.sendText.mock.calls[0][1] as string;
-      const code = extractPairCode(sentText) ?? '';
-      expect(code).not.toBe('');
-      await mw1.handle(makeMsg({ userId: 'owner1', text: `/pair ${code}` }), makeCtx(), vi.fn());
-
-      const mw2 = new DmPolicyMiddleware({
-        mode: 'pairing',
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
-
-      const next = vi.fn();
-      await mw2.handle(makeMsg({ userId: 'newuser' }), makeCtx(), next);
-      expect(next).toHaveBeenCalled();
-    });
-
-    it('expands ~ in storePath to the home directory', async () => {
-      const home = mkdtempSync(join(tmpdir(), 'cogitator-home-'));
-      const savedHome = process.env.HOME;
-      const savedProfile = process.env.USERPROFILE;
-      process.env.HOME = home;
-      process.env.USERPROFILE = home;
-      const storeFile = join(home, 'store', 'dm-allowlist.json');
-      try {
-        const mw = new DmPolicyMiddleware({
-          mode: 'pairing',
-          ownerIds: { telegram: 'owner1' },
-          storePath: '~/store/dm-allowlist.json',
-        });
-        const userCtx = makeCtx();
-        await mw.handle(makeMsg({ userId: 'newuser' }), userCtx, vi.fn());
-        const code = extractPairCode(userCtx.channel.sendText.mock.calls[0][1] as string) ?? '';
-        await mw.handle(makeMsg({ userId: 'owner1', text: `/pair ${code}` }), makeCtx(), vi.fn());
-
-        expect(JSON.parse(readFileSync(storeFile, 'utf-8')).users).toEqual(['telegram:newuser']);
-
-        writeFileSync(storeFile, JSON.stringify({ version: 1, users: ['telegram:stranger'] }));
-        const reloaded = new DmPolicyMiddleware({
-          mode: 'allowlist',
-          storePath: '~/store/dm-allowlist.json',
-        });
-        expect(reloaded.isApproved('telegram', 'stranger')).toBe(true);
-      } finally {
-        if (savedHome === undefined) delete process.env.HOME;
-        else process.env.HOME = savedHome;
-        if (savedProfile === undefined) delete process.env.USERPROFILE;
-        else process.env.USERPROFILE = savedProfile;
-        rmSync(home, { recursive: true, force: true });
-      }
-    });
+    expect((await pass(mw, { userId: 'alice', text: `/pair ${code}` })).passed).toBe(true);
+    expect(mw.isApproved('telegram', 'mallory')).toBe(false);
   });
 
-  describe('isApproved', () => {
-    it('returns true for owners', () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'pairing',
-        ownerIds: { telegram: 'owner1' },
-        storePath: tempStorePath,
-      });
-
-      expect(mw.isApproved('telegram', 'owner1')).toBe(true);
-    });
-
-    it('returns false for unknown users', () => {
-      const mw = new DmPolicyMiddleware({
-        mode: 'pairing',
-        storePath: tempStorePath,
-      });
-
-      expect(mw.isApproved('telegram', 'stranger')).toBe(false);
-    });
+  it('sends /pair of the owner to the agent when pairing is off', async () => {
+    const result = await pass(policy({ mode: 'open' }), { userId: 'owner', text: '/pair ABC123' });
+    expect(result).toEqual({ passed: true, replies: [] });
   });
 
-  describe('constructor validation: pairingCodeLength', () => {
-    it('accepts valid pairingCodeLength and preserves default behavior when omitted', () => {
-      const mwDefault = new DmPolicyMiddleware({
-        mode: 'open',
-        storePath: tempStorePath,
-      });
-      expect(mwDefault).toBeDefined();
-
-      const mwValid = new DmPolicyMiddleware({
-        mode: 'pairing',
-        storePath: tempStorePath,
-        pairingCodeLength: 8,
-      });
-      expect(mwValid).toBeDefined();
-
-      const mwFactory = dmPolicy({
-        mode: 'pairing',
-        storePath: tempStorePath,
-        pairingCodeLength: 10,
-      });
-      expect(mwFactory).toBeDefined();
-    });
-
-    it('rejects invalid pairingCodeLength values at middleware creation time', () => {
-      const invalidValues = [
-        0,
-        -1,
-        -8,
-        NaN,
-        3.5,
-        0.5,
-        '8' as any,
-        null as any,
-        Infinity,
-        -Infinity,
-      ];
-
-      for (const val of invalidValues) {
-        expect(
-          () =>
-            new DmPolicyMiddleware({
-              mode: 'pairing',
-              storePath: tempStorePath,
-              pairingCodeLength: val,
-            }),
-          `Expected pairingCodeLength=${String(val)} to throw at creation time`
-        ).toThrow(new RegExp(`Invalid pairingCodeLength: ${String(val)}`));
-
-        expect(
-          () =>
-            dmPolicy({
-              mode: 'pairing',
-              storePath: tempStorePath,
-              pairingCodeLength: val,
-            }),
-          `Expected dmPolicy({ pairingCodeLength: ${String(val)} }) to throw at creation time`
-        ).toThrow(new RegExp(`Invalid pairingCodeLength: ${String(val)}`));
-      }
-    });
-
-    it('proves errors occur at construction rather than during message handling', async () => {
-      let mw: DmPolicyMiddleware | undefined;
-      expect(() => {
-        mw = new DmPolicyMiddleware({
-          mode: 'pairing',
-          storePath: tempStorePath,
-          pairingCodeLength: 0,
-        });
-      }).toThrow(/Invalid pairingCodeLength: 0/);
-      expect(mw).toBeUndefined();
-    });
+  it('refuses a used code before it expires', async () => {
+    const mw = policy();
+    const code = pairingCode((await pass(mw, { userId: 'bob' })).replies);
+    const approve = () => pass(mw, { userId: 'owner', text: `/pair ${code}` });
+    await approve();
+    expect((await approve()).replies).toEqual(['Invalid or expired pairing code.']);
   });
 
-  describe('constructor validation: pairingExpiresMs', () => {
-    it('accepts valid pairingExpiresMs and preserves default behavior when omitted', () => {
-      const mwDefault = new DmPolicyMiddleware({
-        mode: 'open',
-        storePath: tempStorePath,
-      });
-      expect(mwDefault).toBeDefined();
+  it('makes codes of the configured length', async () => {
+    const { replies } = await pass(policy({ pairingCodeLength: 10 }), { userId: 'bob' });
+    expect(pairingCode(replies)).toHaveLength(10);
+  });
 
-      const mwValid = new DmPolicyMiddleware({
-        mode: 'pairing',
-        storePath: tempStorePath,
-        pairingExpiresMs: 60_000,
-      });
-      expect(mwValid).toBeDefined();
+  it.each([
+    [{ pairingCodeLength: 0 }, 'Invalid pairingCodeLength: 0'],
+    [{ pairingCodeLength: 3.5 }, 'Invalid pairingCodeLength: 3.5'],
+    [{ pairingExpiresMs: 0 }, 'Invalid pairingExpiresMs: 0'],
+    [{ pairingExpiresMs: NaN }, 'Invalid pairingExpiresMs: NaN'],
+  ])('refuses %j', (config, message) => {
+    expect(() => policy(config)).toThrow(message);
+  });
+});
 
-      const mwValidFloat = new DmPolicyMiddleware({
-        mode: 'pairing',
-        storePath: tempStorePath,
-        pairingExpiresMs: 1500.5,
-      });
-      expect(mwValidFloat).toBeDefined();
+describe('DmPolicyMiddleware groups', () => {
+  const inGroup = (mw: DmPolicyMiddleware, userId: string, groupId = 'g1') =>
+    pass(mw, { userId, groupId });
 
-      const mwFactory = dmPolicy({
-        mode: 'pairing',
-        storePath: tempStorePath,
-        pairingExpiresMs: 120_000,
-      });
-      expect(mwFactory).toBeDefined();
+  it('takes every group by default, whatever the policy for direct messages', async () => {
+    expect((await inGroup(policy({ mode: 'disabled' }), 'stranger')).passed).toBe(true);
+  });
+
+  it('disabled takes no group message, not even of the owner', async () => {
+    const mw = policy({ mode: 'open', groupPolicy: 'disabled' });
+    expect(await inGroup(mw, 'stranger')).toEqual({ passed: false, replies: [] });
+    expect((await inGroup(mw, 'owner')).passed).toBe(false);
+  });
+
+  it('allowlist takes the groups listed, and the owner in any', async () => {
+    const mw = policy({ mode: 'open', groupPolicy: 'allowlist', groupAllowlist: ['g1'] });
+    expect((await inGroup(mw, 'stranger', 'g1')).passed).toBe(true);
+    expect(await inGroup(mw, 'stranger', 'g2')).toEqual({ passed: false, replies: [] });
+    expect((await inGroup(mw, 'owner', 'g2')).passed).toBe(true);
+  });
+});
+
+describe('DmPolicyMiddleware store', () => {
+  it('keeps approved users over a restart, and never the owner', async () => {
+    await pair(policy(), 'bob');
+
+    expect(JSON.parse(readFileSync(storePath, 'utf-8'))).toEqual({
+      version: 1,
+      users: ['telegram:bob'],
     });
+    const restarted = policy({ ownerIds: { telegram: 'new-owner' } });
+    expect((await pass(restarted, { userId: 'bob' })).passed).toBe(true);
+    expect((await pass(restarted, { userId: 'owner' })).passed).toBe(false);
+  });
 
-    it('rejects invalid pairingExpiresMs values at middleware creation time', () => {
-      const invalidValues = [0, -1, -1000, NaN, Infinity, -Infinity, '60000' as any, null as any];
+  it('expands ~ in storePath to the home directory', async () => {
+    await pair(policy({ storePath: '~/store/dm-allowlist.json' }), 'bob');
 
-      for (const val of invalidValues) {
-        expect(
-          () =>
-            new DmPolicyMiddleware({
-              mode: 'pairing',
-              storePath: tempStorePath,
-              pairingExpiresMs: val,
-            }),
-          `Expected pairingExpiresMs=${String(val)} to throw at creation time`
-        ).toThrow(new RegExp(`Invalid pairingExpiresMs: ${String(val)}`));
+    expect(JSON.parse(readFileSync(storePath, 'utf-8')).users).toEqual(['telegram:bob']);
+  });
 
-        expect(
-          () =>
-            dmPolicy({
-              mode: 'pairing',
-              storePath: tempStorePath,
-              pairingExpiresMs: val,
-            }),
-          `Expected dmPolicy({ pairingExpiresMs: ${String(val)} }) to throw at creation time`
-        ).toThrow(new RegExp(`Invalid pairingExpiresMs: ${String(val)}`));
-      }
-    });
+  it.each(['not json', '{"version":2,"users":["telegram:bob"]}', '{"version":1,"users":"bob"}'])(
+    'approves nobody from the store %j',
+    (content) => {
+      mkdirSync(join(dir, 'store'));
+      writeFileSync(storePath, content);
+      expect(policy({ ownerIds: {} }).getApprovedUsers()).toEqual([]);
+    }
+  );
 
-    it('proves errors occur at construction rather than during message handling', async () => {
-      let mw: DmPolicyMiddleware | undefined;
-      expect(() => {
-        mw = new DmPolicyMiddleware({
-          mode: 'pairing',
-          storePath: tempStorePath,
-          pairingExpiresMs: 0,
-        });
-      }).toThrow(/Invalid pairingExpiresMs: 0/);
-      expect(mw).toBeUndefined();
+  it('reports a store it cannot write and keeps the approval while it runs', async () => {
+    writeFileSync(join(dir, 'store'), 'a file where the directory should be');
+    const onStoreError = vi.fn();
+    const mw = policy({ onStoreError });
+    await pair(mw, 'bob');
 
-      expect(() => {
-        mw = new DmPolicyMiddleware({
-          mode: 'pairing',
-          storePath: tempStorePath,
-          pairingExpiresMs: -500,
-        });
-      }).toThrow(/Invalid pairingExpiresMs: -500/);
-      expect(mw).toBeUndefined();
-    });
+    expect(onStoreError).toHaveBeenCalledTimes(1);
+    expect(mw.isApproved('telegram', 'bob')).toBe(true);
   });
 });

@@ -279,6 +279,15 @@ describe('GitHubChannel webhooks', () => {
     expect(received).toHaveLength(1);
   });
 
+  it('fails to start on a port that is taken, and frees its port when it stops', async () => {
+    const port = await freePort();
+    const { channel } = await started(github(), { port });
+    const second = created(github(), { port }).channel;
+    await expect(second.start()).rejects.toThrow('EADDRINUSE');
+    await channel.stop();
+    await started(github(), { port });
+  });
+
   it('cannot be created without the webhook secret', () => {
     expect(
       () => new GitHubChannel({ token: 't', webhook: { secret: '' }, fetch: github().fetch })
@@ -400,12 +409,18 @@ describe('GitHubChannel events', () => {
       '```\n@mybot inside a fence\n```',
       'ping @mybot-two please',
       'mail me at me@mybot.dev',
+      '~~~\n```\n@mybot in a fence of the other kind\n~~~',
+      '```\nsome code\n```\n@mybot after the fence',
     ];
     for (const [index, text] of texts.entries()) {
       await channel.handleWebhook(signed('issue_comment', issueComment(text, person, 600 + index)));
     }
     await settle();
-    expect(received.map((m) => m.text)).toEqual(['can you review this?', 'cc @MyBot, thoughts?']);
+    expect(received.map((m) => m.text)).toEqual([
+      'can you review this?',
+      'cc @MyBot, thoughts?',
+      '```\nsome code\n```\n@mybot after the fence',
+    ]);
   });
 
   it('skips code spans of any backtick length, also across lines, but not unclosed backticks', async () => {
@@ -530,7 +545,10 @@ describe('GitHubChannel events', () => {
   });
 
   it('answers the repository owner, members and collaborators unless told otherwise', async () => {
-    const strict = await started(github(), { trigger: 'all', authors: ['Friendly-Dev'] });
+    const strict = await started(github(), {
+      trigger: 'all',
+      authors: ['maintainer', 'Friendly-Dev'],
+    });
     const stranger = { login: 'stranger', id: 7, type: 'User' };
     const friend = { login: 'friendly-dev', id: 8, type: 'User' };
     await strict.channel.handleWebhook(

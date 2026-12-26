@@ -89,6 +89,58 @@ describe('MediaProcessor', () => {
     expect(result.systemNotes[0]).toContain('could not be downloaded');
   });
 
+  it('tells the agent when a voice message could not be transcribed, and goes on', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const voice = { type: 'audio', mimeType: 'audio/ogg', buffer: new Uint8Array([1]) } as const;
+    const transcribe = vi.fn().mockRejectedValueOnce(new Error('401')).mockResolvedValueOnce('two');
+    const failing = await new MediaProcessor(null, () => true, { transcribe }).process(
+      [voice, voice],
+      'm'
+    );
+    expect(failing.transcribedText).toBe('two');
+    expect(failing.systemNotes).toEqual([expect.stringContaining('transcription failed')]);
+
+    const without = await new MediaProcessor(new LocalWhisper('/nonexistent'), () => true).process(
+      [voice],
+      'm'
+    );
+    expect(without.transcribedText).toBeNull();
+    expect(without.systemNotes).toEqual([expect.stringContaining('download_stt_model')]);
+    log.mockRestore();
+  });
+
+  it('does not take an error page for the file it asked for', async () => {
+    vi.stubGlobal('fetch', fetchMock);
+    fetchMock.mockResolvedValue(new Response('<h1>Not found</h1>', { status: 404 }));
+    const { systemNotes } = await new MediaProcessor(null, () => true).process(
+      [{ type: 'file', mimeType: 'text/plain', url: 'https://gone' }],
+      'm'
+    );
+    expect(systemNotes).toEqual([expect.stringContaining('could not be downloaded: HTTP 404')]);
+  });
+
+  it('refuses a file declared too large before it reads it', async () => {
+    vi.stubGlobal('fetch', fetchMock);
+    const big = okResponse('x', { 'content-length': '50' });
+    const read = vi.spyOn(big, 'arrayBuffer');
+    fetchMock.mockResolvedValue(big);
+    const processor = new MediaProcessor(null, () => true, null, { maxDownloadBytes: 10 });
+    const result = await processor.process(
+      [{ type: 'file', mimeType: 'text/plain', url: 'https://big' }],
+      'm'
+    );
+    expect(result.systemNotes[0]).toContain('exceeds 10 bytes');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('passes an image it only has a URL of to the model as that URL', async () => {
+    const result = await new MediaProcessor(null, () => true).process(
+      [{ type: 'image', mimeType: 'image/png', url: 'https://cdn/a.png' }],
+      'm'
+    );
+    expect(result.images).toEqual(['https://cdn/a.png']);
+  });
+
   it('normalizes image mime types with parameters', async () => {
     const processor = new MediaProcessor(null, () => true);
     const result = await processor.process(
@@ -118,47 +170,62 @@ describe('STT providers', () => {
     expect(audioExtension('audio/ogg')).toBe('ogg');
   });
 
+  const groq = () => new GroqSttProvider({ apiKey: 'k' });
+  const openai = () => new OpenAISttProvider({ apiKey: 'k' });
+  const deepgram = () => new DeepgramSttProvider({ apiKey: 'k', language: 'ru' });
+
   it.each([
-    ['Groq', () => new GroqSttProvider({ apiKey: 'k' }), 'api.groq.com'],
-    ['OpenAI', () => new OpenAISttProvider({ apiKey: 'k' }), 'api.openai.com'],
-  ])('%s uploads with the right filename', async (_name, create, host) => {
+    ['Groq', groq, 'https://api.groq.com/openai/v1/audio/transcriptions', 'whisper-large-v3'],
+    ['OpenAI', openai, 'https://api.openai.com/v1/audio/transcriptions', 'gpt-transcribe'],
+  ])('%s uploads the audio as a file of its format', async (_name, create, endpoint, model) => {
     vi.stubGlobal('fetch', fetchMock);
-    fetchMock.mockResolvedValue({ ok: true, json: () => Promise.resolve({ text: ' hi ' }) });
+    fetchMock.mockResolvedValue(Response.json({ text: ' hi ' }));
 
-    const text = await create().transcribe(Buffer.from('x'), 'audio/mpeg');
+    expect(await create().transcribe(Buffer.from('x'), 'audio/mpeg')).toBe('hi');
 
-    expect(text).toBe('hi');
-    const [url, init] = fetchMock.mock.calls[0] as [string, { body: FormData }];
-    expect(url).toContain(host);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit & { body: FormData }];
+    expect(url).toBe(endpoint);
+    expect(init).toMatchObject({ method: 'POST', headers: { Authorization: 'Bearer k' } });
     expect((init.body.get('file') as File).name).toBe('audio.mp3');
-  });
-
-  it.each([
-    ['Groq', () => new GroqSttProvider({ apiKey: 'k' }), 'whisper-large-v3'],
-    ['OpenAI', () => new OpenAISttProvider({ apiKey: 'k' }), 'gpt-transcribe'],
-  ])('%s uses %s by default', async (_name, create, model) => {
-    vi.stubGlobal('fetch', fetchMock);
-    fetchMock.mockResolvedValue({ ok: true, json: () => Promise.resolve({ text: 'hi' }) });
-
-    await create().transcribe(Buffer.from('x'), 'audio/mpeg');
-
-    const [, init] = fetchMock.mock.calls[0] as [string, { body: FormData }];
     expect(init.body.get('model')).toBe(model);
   });
 
-  it('Deepgram sends the real content type', async () => {
+  it('Deepgram gets the audio as the body with its content type', async () => {
     vi.stubGlobal('fetch', fetchMock);
-    fetchMock.mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
+    const alternatives = [{ transcript: ' hello world ' }];
+    fetchMock.mockResolvedValue(Response.json({ results: { channels: [{ alternatives }] } }));
 
-    const text = await new DeepgramSttProvider({ apiKey: 'k' }).transcribe(
-      Buffer.from('x'),
-      'audio/mpeg; foo=bar'
+    expect(await deepgram().transcribe(Buffer.from('x'), 'audio/mpeg; foo=bar')).toBe(
+      'hello world'
     );
-
-    expect(text).toBe('');
-    const init = fetchMock.mock.calls[0][1] as { headers: Record<string, string> };
-    expect(init.headers['Content-Type']).toBe('audio/mpeg');
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.deepgram.com/v1/listen?model=nova-3&language=ru',
+      {
+        method: 'POST',
+        headers: { Authorization: 'Token k', 'Content-Type': 'audio/mpeg' },
+        body: new Uint8Array(Buffer.from('x')),
+      }
+    );
   });
+
+  it.each([
+    ['Groq', groq, {}],
+    ['OpenAI', openai, { text: 1 }],
+    ['Deepgram', deepgram, { results: { channels: [{ alternatives: [] }] } }],
+  ])(
+    '%s hears nothing in an answer without text, and reports a refusal',
+    async (name, create, answer) => {
+      const provider = create();
+      vi.stubGlobal('fetch', fetchMock);
+      fetchMock.mockResolvedValueOnce(Response.json(answer));
+      expect(await provider.transcribe(Buffer.from('x'), 'audio/ogg')).toBe('');
+
+      fetchMock.mockResolvedValueOnce(new Response('bad key', { status: 401 }));
+      await expect(provider.transcribe(Buffer.from('x'), 'audio/ogg')).rejects.toThrow(
+        `${name} STT failed (401): bad key`
+      );
+    }
+  );
 });
 
 function wav(opts: { bits: number; channels: number; rate: number; frames: number[][] }): Buffer {

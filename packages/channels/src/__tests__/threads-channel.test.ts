@@ -91,6 +91,7 @@ function graph(
 const channels: ThreadsChannel[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const channel of channels.splice(0)) await channel.stop();
 });
 
@@ -140,6 +141,16 @@ const reply = (
   root_post: { id: 'root-post', owner_id: '1', username: 'mybot' },
   ...extra,
 });
+
+function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const probe = createServer();
+    probe.listen(0, () => {
+      const address = probe.address();
+      probe.close(() => resolve(typeof address === 'object' && address ? address.port : 0));
+    });
+  });
+}
 
 async function settle() {
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -232,13 +243,7 @@ describe('ThreadsChannel webhooks', () => {
   });
 
   it('runs its own webhook server when given a port', async () => {
-    const port = await new Promise<number>((resolve) => {
-      const probe = createServer();
-      probe.listen(0, () => {
-        const address = probe.address();
-        probe.close(() => resolve(typeof address === 'object' && address ? address.port : 0));
-      });
-    });
+    const port = await freePort();
     const { received } = await started(graph(), { port });
     const base = `http://127.0.0.1:${port}/threads/webhook`;
     const verify = await fetch(
@@ -255,6 +260,57 @@ describe('ThreadsChannel webhooks', () => {
     await settle();
     expect(received.map((m) => m.text)).toEqual(['over HTTP']);
     expect((await fetch(`http://127.0.0.1:${port}/elsewhere`)).status).toBe(404);
+  });
+
+  it('drops a delivery over 1 MB, and answers the next', async () => {
+    const port = await freePort();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { received } = await started(graph(), { port });
+    const post = ({ headers, rawBody }: ReturnType<typeof signed>) =>
+      fetch(`http://127.0.0.1:${port}/threads/webhook`, { method: 'POST', headers, body: rawBody });
+    const huge = signed({ values: { value: reply('big', 'x'.repeat(1024 * 1024)) } });
+    await expect(post(huge)).rejects.toThrow();
+    expect((await post(signed({ values: { value: reply('w1', 'next') } }))).status).toBe(200);
+    await settle();
+    expect(received.map((m) => m.text)).toEqual(['next']);
+  });
+
+  it('fails to start on a port that is taken, and frees its port when it stops', async () => {
+    const port = await freePort();
+    const { channel } = await started(graph(), { port });
+    await expect(created(graph(), { port }).channel.start()).rejects.toThrow('EADDRINUSE');
+    await channel.stop();
+    await started(graph(), { port });
+  });
+
+  it.each([
+    ['is not JSON', 'not json', 400],
+    ['holds no posts', 'null', 200],
+    ['holds something else', '{"entry":[null,{"changes":[7]}],"values":["x",{"value":{}}]}', 200],
+  ])('hands nothing over for a signed delivery that %s', async (_name, rawBody, status) => {
+    const { channel, received } = await started(graph(), {});
+    const signature = createHmac('sha256', SECRET).update(rawBody).digest('hex');
+    const response = await channel.handleWebhook({
+      method: 'POST',
+      query: {},
+      headers: { 'x-hub-signature-256': `sha256=${signature}` },
+      rawBody,
+    });
+    expect(response.status).toBe(status);
+    await settle();
+    expect(received).toEqual([]);
+  });
+
+  it('goes on to the next post when one could not be handled', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { channel } = await started(graph(), {});
+    const handled = vi.fn().mockRejectedValueOnce(new Error('LLM down')).mockResolvedValue(null);
+    channel.onMessage(handled);
+    await channel.handleWebhook(
+      signed({ values: [{ value: reply('r1', 'one') }, { value: reply('r2', 'two') }] })
+    );
+    await settle();
+    expect(handled).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -418,6 +474,7 @@ describe('ThreadsChannel without webhooks', () => {
       api.calls.filter((c) => c.path === 'me/threads' && c.method === 'POST').at(-1)?.params
         .reply_to_id
     ).toBeUndefined();
+    await expect(channel.sendText('feed', '')).rejects.toThrow('Nothing to send');
     await expect(channel.editText()).rejects.toThrow('cannot be edited');
     await expect(channel.sendText('dm:1', 'x')).rejects.toThrow('Unknown channel id');
   });

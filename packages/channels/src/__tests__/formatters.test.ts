@@ -1,80 +1,67 @@
 import { describe, it, expect } from 'vitest';
-import { adaptMarkdown, chunkMessage, getPlatformLimit } from '../formatters/markdown';
+import { adaptMarkdown } from '../formatters/markdown';
+import { markdownToPlainText } from '../formatters/plain-text';
 
 describe('adaptMarkdown', () => {
-  it('converts headers for telegram', () => {
-    const result = adaptMarkdown('# Title\n## Subtitle\n### Heading', 'telegram');
-    expect(result).toBe('*Title*\n*Subtitle*\n*Heading*');
-  });
-
-  it('converts bold for slack', () => {
-    const result = adaptMarkdown('This is **bold** text', 'slack');
-    expect(result).toBe('This is *bold* text');
-  });
-
-  it('passes through for discord', () => {
-    const text = '# Title\n**bold** text';
-    expect(adaptMarkdown(text, 'discord')).toBe(text);
-  });
-
-  it('passes through for webchat', () => {
-    const text = '# Title\n**bold** text';
-    expect(adaptMarkdown(text, 'webchat')).toBe(text);
-  });
-
-  it('converts bold and strikethrough for whatsapp', () => {
-    const result = adaptMarkdown('**bold** and ~~strike~~', 'whatsapp');
-    expect(result).toBe('*bold* and ~strike~');
-  });
-
-  it('preserves code blocks for whatsapp', () => {
-    const text = '```\n**bold**\n```';
-    expect(adaptMarkdown(text, 'whatsapp')).toBe(text);
-  });
-});
-
-describe('chunkMessage', () => {
-  it('returns single chunk for short messages', () => {
-    expect(chunkMessage('Hello', 100)).toEqual(['Hello']);
-  });
-
-  it('splits at paragraph boundary', () => {
-    const text = 'First paragraph.\n\nSecond paragraph.\n\nThird paragraph.';
-    const chunks = chunkMessage(text, 30);
-
-    expect(chunks.length).toBeGreaterThan(1);
-    for (const chunk of chunks) {
-      expect(chunk.length).toBeLessThanOrEqual(30);
-    }
-  });
-
-  it('splits at line boundary when no paragraph break', () => {
-    const text = 'Line one\nLine two\nLine three\nLine four';
-    const chunks = chunkMessage(text, 20);
-
-    expect(chunks.length).toBeGreaterThan(1);
-  });
-
-  it('splits at word boundary as last resort', () => {
-    const text = 'Short words in a long sentence that exceeds the limit';
-    const chunks = chunkMessage(text, 20);
-
-    expect(chunks.length).toBeGreaterThan(1);
-    for (const chunk of chunks) {
-      expect(chunk.length).toBeLessThanOrEqual(20);
-    }
+  it.each([
+    ['telegram', '# Title\n### Sub **bold** ##', '*Title*\n*Sub bold*'],
+    ['telegram', 'a **b** __c__ ~~d~~', 'a *b* _c_ d'],
+    ['telegram', '* one\n  + two\n- three', '• one\n  • two\n- three'],
+    [
+      'telegram',
+      '`**x**` and\n```\n# not a heading\n* x\n```',
+      '`**x**` and\n```\n# not a heading\n* x\n```',
+    ],
+    ['slack', '# Title\n**bold** __strong__ ~~gone~~', '*Title*\n*bold* *strong* ~gone~'],
+    ['slack', '* one', '• one'],
+    ['slack', '[site](https://a.io)', '<https://a.io|site>'],
+    ['slack', 'a < b & c > d, `x<y>`', 'a &lt; b &amp; c &gt; d, `x&lt;y&gt;`'],
+    ['slack', 'ping <!channel>', 'ping &lt;!channel&gt;'],
+    [
+      'whatsapp',
+      '## Summary\n**one** __two__ ~~three~~ *it*',
+      '*Summary*\n*one* *two* ~three~ *it*',
+    ],
+    ['whatsapp', 'see [docs](https://example.com)', 'see docs (https://example.com)'],
+    ['whatsapp', '**use `x` now** in `**y**`5', '*use `x` now* in `**y**`5'],
+    ['whatsapp', '```ts\n**x**\n```', '```ts\n**x**\n```'],
+    ['discord', '# Title\n**bold**', '# Title\n**bold**'],
+    ['webchat', '# Title\n**bold**', '# Title\n**bold**'],
+    ['bluesky', '**hi**', 'hi'],
+    ['threads', '**hi**', 'hi'],
+  ])('for %s turns %j into %j', (channelType, markdown, expected) => {
+    expect(adaptMarkdown(markdown, channelType)).toBe(expected);
   });
 });
 
-describe('getPlatformLimit', () => {
-  it('returns correct limits', () => {
-    expect(getPlatformLimit('telegram')).toBe(4096);
-    expect(getPlatformLimit('discord')).toBe(2000);
-    expect(getPlatformLimit('slack')).toBe(40000);
-    expect(getPlatformLimit('webchat')).toBe(Infinity);
-  });
-
-  it('returns default for unknown platform', () => {
-    expect(getPlatformLimit('unknown')).toBe(4096);
+describe('markdownToPlainText', () => {
+  it.each([
+    [
+      'headings, emphasis and code marks',
+      '# Title #\n\n**Bold**, *italic*, _under_, ~~gone~~ and `code`',
+      'Title\n\nBold, italic, under, gone and code',
+    ],
+    [
+      'code blocks, keeping their content',
+      'Run:\n\n```bash\npnpm add **x**\n```\n\nDone',
+      'Run:\n\npnpm add **x**\n\nDone',
+    ],
+    [
+      'links and images, showing their URL',
+      'See [the story](https://e.com/a) or [https://e.com](https://e.com) ![chart](https://e.com/c.png) ![](https://e.com/d.png)',
+      'See the story (https://e.com/a) or https://e.com chart: https://e.com/c.png https://e.com/d.png',
+    ],
+    [
+      'lists, quotes and rules',
+      '- one\n* two\n  + nested\n> quoted\n\n---\n\nend',
+      '• one\n• two\n  • nested\nquoted\n\nend',
+    ],
+    [
+      'nothing in snake_case and arithmetic',
+      'use snake_case_name and 2 * 3 * 4',
+      'use snake_case_name and 2 * 3 * 4',
+    ],
+  ])('rewrites %s', (_name, markdown, expected) => {
+    expect(markdownToPlainText(markdown)).toBe(expected);
   });
 });

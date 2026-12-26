@@ -179,6 +179,21 @@ describe('FeedPublisher', () => {
     expect(bluesky.sent).toHaveLength(1);
   });
 
+  it('leaves a new post to another worker that took it first', async () => {
+    const store = new MemoryPublishStore();
+    const bluesky = fakeFeed('bluesky');
+    const worker = new FeedPublisher({ feeds: [bluesky], store });
+    const add = store.add.bind(store);
+    vi.spyOn(store, 'add').mockImplementation(async (job) => {
+      const stored = await add(job);
+      await store.claimNext(Date.now(), { owner: 'another worker', ttl: 60_000 });
+      return stored;
+    });
+    const outcome = await worker.publish({ text: 'Once' });
+    expect(outcome).toMatchObject({ pending: true, duplicate: false });
+    expect(bluesky.sent).toEqual([]);
+  });
+
   it('schedules a post for later and publishes it when it is due', async () => {
     const { publisher, bluesky, advance, now } = setup();
     const outcome = await publisher.publish({ text: 'Later' }, { publishAt: now() + 60_000 });

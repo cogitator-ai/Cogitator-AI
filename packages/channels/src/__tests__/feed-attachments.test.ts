@@ -12,9 +12,47 @@ function download(fetchImpl: () => Promise<Response>) {
 }
 
 describe('attachmentBytes', () => {
-  it('downloads an image within the limit', async () => {
-    const bytes = await download(async () => new Response(new Uint8Array(10)));
-    expect(bytes.byteLength).toBe(10);
+  const inChunks = (...sizes: number[]) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          sizes.forEach((size, i) => controller.enqueue(new Uint8Array(size).fill(i + 1)));
+          controller.close();
+        },
+      })
+    );
+
+  it('downloads an image that comes in chunks, up to the limit', async () => {
+    const bytes = await download(async () => inChunks(400, 600));
+    expect(bytes).toEqual(new Uint8Array(1_000).fill(1, 0, 400).fill(2, 400));
+  });
+
+  it.each([
+    ['says it is', () => new Response('x', { headers: { 'content-length': '1001' } })],
+    ['turns out to be', () => inChunks(600, 401)],
+  ])('refuses a download that %s over the limit, for good', async (_name, answer) => {
+    await expect(download(async () => answer())).rejects.toMatchObject({
+      code: 'invalid_post',
+      retryable: false,
+    });
+  });
+
+  it('takes the bytes of a buffer within the limit, and refuses one over it or an empty file', async () => {
+    const read = (file: { buffer?: Uint8Array }) =>
+      attachmentBytes(
+        'bluesky',
+        { type: 'image', mimeType: 'image/png', ...file },
+        {
+          maxBytes: 3,
+          what: 'The image',
+        }
+      );
+    const buffer = new Uint8Array([1, 2, 3]);
+    expect(await read({ buffer })).toBe(buffer);
+    await expect(read({ buffer: new Uint8Array(4) })).rejects.toMatchObject({
+      code: 'invalid_post',
+    });
+    await expect(read({})).rejects.toMatchObject({ code: 'invalid_post' });
   });
 
   it.each([
