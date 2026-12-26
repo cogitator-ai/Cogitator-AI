@@ -45,7 +45,7 @@ export function noRegression(baselinePath: string, opts?: { tolerance?: number }
           passed: false,
           message:
             agg.count === 0
-              ? `'${metric}' has no scored cases, every case errored (baseline ${baselineValue})`
+              ? `'${metric}' has no scored cases, every case errored or none reported what it measures (baseline ${baselineValue})`
               : `'${metric}' = ${actual} is not a finite number (baseline ${baselineValue})`,
           actual,
           expected: baselineValue,

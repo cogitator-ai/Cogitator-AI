@@ -124,7 +124,8 @@ export type MetricFn = ((result: EvalCaseResult) => Promise<MetricScore>) & {
 export interface StatisticalScore extends MetricScore {
   /**
    * One value per case; the suite aggregates them into mean, percentiles and so
-   * on. Without it the suite aggregates `score` alone.
+   * on. Without it the suite aggregates `score` alone. Empty means nothing was measured, which
+   * fails a threshold over the metric.
    */
   values?: number[];
 }

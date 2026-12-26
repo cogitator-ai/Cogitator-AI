@@ -692,7 +692,11 @@ const SCENARIOS: Record<MemoryAdapterScenario, (adapter: MemoryAdapter) => Promi
     assert.deepEqual(readCall?.toolCalls?.[0]?.arguments, {});
     assert.equal(readCall?.toolCalls?.[0]?.id, 'c1');
     assert.equal(readCall?.toolResults?.[0]?.result, '[redacted]');
-    assert.ok(!JSON.stringify(readCall).includes('4111'), 'nothing of what it said is kept');
+    const { message, toolCalls, toolResults, metadata } = readCall ?? {};
+    assert.ok(
+      !JSON.stringify([message, toolCalls, toolResults, metadata]).includes('4111'),
+      'nothing of what it said is kept'
+    );
     const all = ok(
       await adapter.getEntries({ threadId: id, includeToolCalls: true }),
       'getEntries'

@@ -401,7 +401,7 @@ Reports execution time distribution across all cases, in milliseconds.
 
 ### cost
 
-Reports cost distribution in USD. Only cases with `usage` count — that is, agent targets (a `fn` target records no usage).
+Reports cost distribution in USD. Only cases with `usage` count, which agent targets report and a `fn` target does not. When no run reports any, the mean is `NaN` with a `count` of 0, so `threshold('cost', 0.01)` fails instead of taking the runs for free.
 
 ```typescript
 // result.aggregated.cost.metadata:
@@ -424,7 +424,7 @@ const suite = new EvalSuite({
 
 ### tokenUsage
 
-Reports token consumption per case (input plus output). Like `cost`, it only counts cases with `usage`. Assertions treat it as lower-is-better, so `threshold('tokenUsage', n)` caps the mean at `n` — see [Direction Detection](/docs/evals/assertions#direction-detection).
+Reports token consumption per case (input plus output). Like `cost`, it only counts cases with `usage` and is `NaN` when there are none. Assertions treat it as lower-is-better, so `threshold('tokenUsage', n)` caps the mean at `n` — see [Direction Detection](/docs/evals/assertions#direction-detection).
 
 ```typescript
 // result.aggregated.tokenUsage.metadata:

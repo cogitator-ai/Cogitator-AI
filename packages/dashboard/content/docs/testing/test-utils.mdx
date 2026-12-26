@@ -186,7 +186,7 @@ Copy `messages` on the way in, as `MockLLMBackend` does, so each recorded reques
 
 ## MockMemoryAdapter
 
-An in-process `MemoryAdapter` (`provider: 'memory'`) that keeps threads and entries in maps and records every call. Hand it to a `Cogitator` through the `memory` setter:
+An in-process `MemoryAdapter` (`provider: 'memory'`) that keeps threads and entries in maps and records every call. It keeps the contract of the built-in adapters (it passes `memoryAdapterConformanceCases()`) without the optional branches of a thread: entries need a thread that exists, what you read is a copy, and tool calls come back only with `includeToolCalls`. Hand it to a `Cogitator` through the `memory` setter:
 
 ```typescript
 import { MockMemoryAdapter, MockLLMBackend } from '@cogitator-ai/test-utils';

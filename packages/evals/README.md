@@ -321,6 +321,8 @@ const suite = new EvalSuite({
 });
 ```
 
+`cost()` and `tokenUsage()` read the usage an agent target reports. When no run reports any, their mean is `NaN` and `count` is 0, so a threshold over them fails instead of passing on nothing.
+
 ### Custom
 
 Build domain-specific metrics with the `metric()` factory. `evaluate` gets `input`, `output`, `expected` and `context`, the run's `toolCalls`, `toolResults`, `retrieved` and `turns`, and the whole case result as `result`.
@@ -580,7 +582,7 @@ Call `result.report()` after a suite run to output results.
 | ---------- | --------------------------------------------------------------------- |
 | `console`  | Colored table with metrics, assertions, summary                       |
 | `json`     | Writes `eval-report.json` (configurable path)                         |
-| `csv`      | Writes `eval-report.csv` (configurable path)                          |
+| `csv`      | Writes `eval-report.csv` with an `error` column when a case failed    |
 | `junit`    | Writes `eval-report.xml`, a JUnit report (configurable path)          |
 | `github`   | GitHub Actions annotations, plus a job summary in Actions             |
 | `ci`       | Compact verdict, sets `process.exitCode = 1` when an assertion fails  |
