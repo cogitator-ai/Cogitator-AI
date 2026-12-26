@@ -24,57 +24,12 @@ afterEach(() => {
 });
 
 describe('loadCsv', () => {
-  it('loads valid CSV with input and expected columns', async () => {
-    const content = [
-      'input,expected',
-      'What is 2+2?,4',
-      'Capital of France?,Paris',
-      'Hello in Spanish?,Hola',
-    ].join('\n');
-
-    const filePath = writeTmpFile('valid.csv', content);
-    const cases = await loadCsv(filePath);
-
-    expect(cases).toHaveLength(3);
-    expect(cases[0]).toEqual({ input: 'What is 2+2?', expected: '4' });
-    expect(cases[1]).toEqual({ input: 'Capital of France?', expected: 'Paris' });
-    expect(cases[2]).toEqual({ input: 'Hello in Spanish?', expected: 'Hola' });
-  });
-
-  it('maps metadata.* columns to nested metadata object', async () => {
-    const content = [
-      'input,expected,metadata.difficulty,metadata.category',
-      'Question 1,Answer 1,easy,math',
-      'Question 2,Answer 2,hard,science',
-    ].join('\n');
-
-    const filePath = writeTmpFile('metadata.csv', content);
-    const cases = await loadCsv(filePath);
-
-    expect(cases).toHaveLength(2);
-    expect(cases[0].metadata).toEqual({ difficulty: 'easy', category: 'math' });
-    expect(cases[1].metadata).toEqual({ difficulty: 'hard', category: 'science' });
-  });
-
-  it('maps context.* columns to nested context object', async () => {
-    const content = [
-      'input,expected,context.topic,context.language',
-      'Translate hello,Hola,translation,spanish',
-    ].join('\n');
-
-    const filePath = writeTmpFile('context.csv', content);
-    const cases = await loadCsv(filePath);
-
-    expect(cases).toHaveLength(1);
-    expect(cases[0].context).toEqual({ topic: 'translation', language: 'spanish' });
-  });
-
   it('throws if input column is missing', async () => {
     const content = ['expected,metadata.difficulty', 'Answer 1,easy'].join('\n');
 
     const filePath = writeTmpFile('no-input.csv', content);
 
-    await expect(loadCsv(filePath)).rejects.toThrow(/input/i);
+    await expect(loadCsv(filePath)).rejects.toThrow('CSV must have an "input" column');
   });
 
   it('handles quoted fields', async () => {
@@ -92,33 +47,28 @@ describe('loadCsv', () => {
     expect(cases[1].input).toBe('A, B, or C?');
   });
 
-  it('handles input-only CSV without expected column', async () => {
-    const content = ['input', 'Question 1', 'Question 2'].join('\n');
-
-    const filePath = writeTmpFile('input-only.csv', content);
-    const cases = await loadCsv(filePath);
-
-    expect(cases).toHaveLength(2);
-    expect(cases[0]).toEqual({ input: 'Question 1' });
-    expect(cases[1]).toEqual({ input: 'Question 2' });
-  });
-
-  it('handles metadata and context together', async () => {
+  it('maps metadata.* and context.* columns, leaving empty and unknown ones out', async () => {
     const content = [
-      'input,expected,metadata.source,context.domain',
-      'Test question,Test answer,manual,general',
+      'input,expected,metadata.source,metadata.level,context.domain,note',
+      'Test question,Test answer,manual,easy,general,ignored',
+      'No answer,,manual,,,',
+      'Short row',
     ].join('\n');
 
-    const filePath = writeTmpFile('combined.csv', content);
-    const cases = await loadCsv(filePath);
-
-    expect(cases).toHaveLength(1);
-    expect(cases[0]).toEqual({
-      input: 'Test question',
-      expected: 'Test answer',
-      metadata: { source: 'manual' },
-      context: { domain: 'general' },
-    });
+    expect(await loadCsv(writeTmpFile('combined.csv', content))).toEqual([
+      {
+        input: 'Test question',
+        expected: 'Test answer',
+        metadata: { source: 'manual', level: 'easy' },
+        context: { domain: 'general' },
+      },
+      {
+        input: 'No answer',
+        metadata: { source: 'manual', level: '' },
+        context: { domain: '' },
+      },
+      { input: 'Short row' },
+    ]);
   });
 
   it('names the line of a row the case schema refuses, past multi-line fields and blank lines', async () => {

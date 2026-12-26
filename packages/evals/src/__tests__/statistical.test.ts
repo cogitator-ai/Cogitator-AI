@@ -2,190 +2,78 @@ import { describe, it, expect } from 'vitest';
 import { latency, cost, tokenUsage } from '../metrics/statistical';
 import type { EvalCaseResult } from '../metrics/types';
 
-function makeResult(duration: number, usage?: EvalCaseResult['usage']): EvalCaseResult {
+function makeResult(duration: number, usage?: Partial<EvalCaseResult['usage']>): EvalCaseResult {
   return {
     case: { input: 'test' },
     output: 'output',
     duration,
-    usage,
+    ...(usage && {
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, duration, ...usage },
+    }),
   };
 }
 
 describe('latency', () => {
-  it('aggregates durations with p50/p95/p99', () => {
-    const durations = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000];
-    const results = durations.map((d) => makeResult(d));
-    const score = latency()(results);
+  it('aggregates durations with their percentiles', () => {
+    const durations = [1000, 100, 200, 300, 400, 500, 600, 700, 800, 900];
+    const score = latency()(durations.map((duration) => makeResult(duration)));
 
-    expect(score.name).toBe('latency');
-    expect(score.score).toBe(550);
-    expect(score.values).toEqual(durations);
-    expect(score.metadata).toBeDefined();
-
-    const meta = score.metadata as Record<string, number>;
-    expect(meta.mean).toBe(550);
-    expect(meta.median).toBe(550);
-    expect(meta.p50).toBe(550);
-    expect(meta.min).toBe(100);
-    expect(meta.max).toBe(1000);
-    expect(meta.p95).toBeCloseTo(955, 0);
-    expect(meta.p99).toBeCloseTo(991, 0);
+    expect(score).toMatchObject({ name: 'latency', score: 550, values: durations });
+    expect(score.metadata).toMatchObject({ mean: 550, median: 550, p50: 550, min: 100, max: 1000 });
+    expect(score.metadata?.p95).toBeCloseTo(955);
+    expect(score.metadata?.p99).toBeCloseTo(991);
   });
 
-  it('returns all zeros for empty results', () => {
+  it('is 0 without results', () => {
     const score = latency()([]);
 
     expect(score.score).toBe(0);
-    const meta = score.metadata as Record<string, number>;
-    expect(meta.p50).toBe(0);
-    expect(meta.p95).toBe(0);
-    expect(meta.p99).toBe(0);
-    expect(meta.mean).toBe(0);
-    expect(meta.median).toBe(0);
-    expect(meta.min).toBe(0);
-    expect(meta.max).toBe(0);
-  });
-
-  it('has correct metricName', () => {
-    expect(latency().metricName).toBe('latency');
+    expect(new Set(Object.values(score.metadata ?? {}))).toEqual(new Set([0]));
   });
 });
 
 describe('cost', () => {
-  it('aggregates cost from results with usage', () => {
-    const results = [
-      makeResult(100, {
-        inputTokens: 10,
-        outputTokens: 5,
-        totalTokens: 15,
-        cost: 0.01,
-        duration: 90,
-      }),
-      makeResult(200, {
-        inputTokens: 20,
-        outputTokens: 10,
-        totalTokens: 30,
-        cost: 0.02,
-        duration: 180,
-      }),
-      makeResult(300, {
-        inputTokens: 30,
-        outputTokens: 15,
-        totalTokens: 45,
-        cost: 0.03,
-        duration: 270,
-      }),
-    ];
-    const score = cost()(results);
-
-    expect(score.name).toBe('cost');
-    expect(score.score).toBeCloseTo(0.02, 10);
-    expect(score.values).toEqual([0.01, 0.02, 0.03]);
-
-    const meta = score.metadata as Record<string, number>;
-    expect(meta.total).toBeCloseTo(0.06, 10);
-    expect(meta.mean).toBeCloseTo(0.02, 10);
-    expect(meta.median).toBeCloseTo(0.02, 10);
-    expect(meta.min).toBeCloseTo(0.01, 10);
-    expect(meta.max).toBeCloseTo(0.03, 10);
-  });
-
-  it('returns zeros when no results have usage', () => {
-    const results = [makeResult(100), makeResult(200)];
-    const score = cost()(results);
-
-    const meta = score.metadata as Record<string, number>;
-    expect(meta.total).toBe(0);
-    expect(meta.mean).toBe(0);
-    expect(meta.median).toBe(0);
-    expect(meta.min).toBe(0);
-    expect(meta.max).toBe(0);
-  });
-
-  it('handles mixed results (some with, some without usage)', () => {
-    const results = [
-      makeResult(100, {
-        inputTokens: 10,
-        outputTokens: 5,
-        totalTokens: 15,
-        cost: 0.01,
-        duration: 90,
-      }),
+  it('aggregates what the runs that report usage cost', () => {
+    const score = cost()([
+      makeResult(100, { cost: 0.01 }),
       makeResult(200),
-      makeResult(300, {
-        inputTokens: 30,
-        outputTokens: 15,
-        totalTokens: 45,
-        cost: 0.03,
-        duration: 270,
-      }),
-    ];
-    const score = cost()(results);
+      makeResult(300, { cost: 0.02 }),
+      makeResult(300, { cost: 0.06 }),
+    ]);
 
-    const meta = score.metadata as Record<string, number>;
-    expect(meta.total).toBeCloseTo(0.04, 10);
-    expect(meta.mean).toBeCloseTo(0.02, 10);
-    expect(meta.min).toBeCloseTo(0.01, 10);
-    expect(meta.max).toBeCloseTo(0.03, 10);
-  });
-
-  it('has correct metricName', () => {
-    expect(cost().metricName).toBe('cost');
+    expect(score).toMatchObject({ name: 'cost', values: [0.01, 0.02, 0.06] });
+    expect(score.score).toBeCloseTo(0.03, 10);
+    expect(score.metadata).toMatchObject({ median: 0.02, min: 0.01, max: 0.06 });
+    expect(score.metadata?.total).toBeCloseTo(0.09, 10);
+    expect(score.metadata?.mean).toBeCloseTo(0.03, 10);
   });
 });
 
 describe('tokenUsage', () => {
-  it('aggregates token counts from results with usage', () => {
-    const results = [
-      makeResult(100, {
-        inputTokens: 100,
-        outputTokens: 50,
-        totalTokens: 150,
-        cost: 0.01,
-        duration: 90,
-      }),
-      makeResult(200, {
-        inputTokens: 200,
-        outputTokens: 100,
-        totalTokens: 300,
-        cost: 0.02,
-        duration: 180,
-      }),
-      makeResult(300, {
-        inputTokens: 300,
-        outputTokens: 150,
-        totalTokens: 450,
-        cost: 0.03,
-        duration: 270,
-      }),
-    ];
-    const score = tokenUsage()(results);
+  it('aggregates the tokens of the runs that report usage', () => {
+    const score = tokenUsage()([
+      makeResult(100, { inputTokens: 100, outputTokens: 50, totalTokens: 150 }),
+      makeResult(200),
+      makeResult(300, { inputTokens: 300, outputTokens: 250, totalTokens: 550 }),
+    ]);
 
-    expect(score.name).toBe('tokenUsage');
-    expect(score.score).toBe(300);
-    expect(score.values).toEqual([150, 300, 450]);
-
-    const meta = score.metadata as Record<string, number>;
-    expect(meta.totalInput).toBe(600);
-    expect(meta.totalOutput).toBe(300);
-    expect(meta.totalTokens).toBe(900);
-    expect(meta.meanInput).toBe(200);
-    expect(meta.meanOutput).toBe(100);
+    expect(score).toMatchObject({ name: 'tokenUsage', score: 350, values: [150, 550] });
+    expect(score.metadata).toMatchObject({
+      totalInput: 400,
+      totalOutput: 300,
+      totalTokens: 700,
+      meanInput: 200,
+      meanOutput: 150,
+    });
   });
+});
 
-  it('returns zeros when no results have usage', () => {
-    const results = [makeResult(100), makeResult(200)];
-    const score = tokenUsage()(results);
+it.each([
+  ['cost', cost],
+  ['tokenUsage', tokenUsage],
+])('%s is 0 when no run reports usage', (_, create) => {
+  const score = create()([makeResult(100), makeResult(200)]);
 
-    const meta = score.metadata as Record<string, number>;
-    expect(meta.totalInput).toBe(0);
-    expect(meta.totalOutput).toBe(0);
-    expect(meta.totalTokens).toBe(0);
-    expect(meta.meanInput).toBe(0);
-    expect(meta.meanOutput).toBe(0);
-  });
-
-  it('has correct metricName', () => {
-    expect(tokenUsage().metricName).toBe('tokenUsage');
-  });
+  expect(score.score).toBe(0);
+  expect(new Set(Object.values(score.metadata ?? {}))).toEqual(new Set([0]));
 });

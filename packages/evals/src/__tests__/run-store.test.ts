@@ -54,7 +54,7 @@ describe('RunStore', () => {
     const store = new RunStore(dir);
     const run = (await suite('qa', 'no').run()).toRun();
     store.save(at(run, 'old', '2026-01-01T00:00:00Z'));
-    store.save(at(run, 'new', '2026-03-01T00:00:00.000Z'));
+    store.save({ ...at(run, 'new', '2026-03-01T00:00:00.000Z'), metadata: { pr: 12 } });
     store.save(at(run, 'mid', '2026-02-01T00:00:00.000Z'));
 
     const list = store.list();
@@ -63,6 +63,7 @@ describe('RunStore', () => {
     expect(list[0]).toEqual({
       id: 'new',
       name: 'qa',
+      metadata: { pr: 12 },
       startedAt: '2026-03-01T00:00:00.000Z',
       finishedAt: '2026-03-01T00:00:00.000Z',
       cases: 2,
@@ -92,6 +93,7 @@ describe('RunStore', () => {
     const run = (await suite('qa', 'yes').run()).toRun();
     store.save(run);
     writeFileSync(join(dir, 'baseline.json'), '{"exactMatch": 1}');
+    writeFileSync(join(dir, 'null.json'), 'null');
     writeFileSync(join(dir, 'notes.txt'), 'hello');
     writeFileSync(join(dir, 'broken.json'), '{nope');
     writeFileSync(join(dir, 'edited.json'), JSON.stringify({ ...run, runId: 'edited', stats: 1 }));

@@ -8,7 +8,7 @@ const answerOf = (prompt: string, tag: string) =>
   new RegExp(`<${tag}>\\n([\\s\\S]*?)\\n</${tag}>`).exec(prompt)?.[1] ?? '';
 
 /** A judge that prefers the answer saying "good", or a judge with a bias of its own */
-function judgeRuntime(decide?: (prompt: string) => number | Error) {
+function judgeRuntime(decide?: (prompt: string) => number | string | Error) {
   const run = vi.fn(async (_agent: unknown, { input }: { input: string }) => {
     const fair = () => {
       const a = answerOf(input, 'answer_a').includes('good');
@@ -18,7 +18,8 @@ function judgeRuntime(decide?: (prompt: string) => number | Error) {
     const score = decide ? decide(input) : fair();
     if (score instanceof Error) throw score;
     return {
-      output: JSON.stringify({ score, reasoning: `picked ${score}` }),
+      output:
+        typeof score === 'string' ? score : JSON.stringify({ score, reasoning: `picked ${score}` }),
       usage: { cost: 0.01 },
     };
   });
@@ -70,7 +71,10 @@ describe('EvalComparison pairwise judging', () => {
         { first: 'challenger', preferred: 'challenger', reasoning: 'picked 0' },
       ],
     });
-    expect(pairwise.perCase[0].winner).toBe('tie');
+    expect(pairwise.perCase[0]).toMatchObject({
+      winner: 'tie',
+      verdicts: [{ preferred: 'tie' }, { preferred: 'tie' }],
+    });
   });
 
   it('makes a case a tie when the verdicts follow the order instead of the answers', async () => {
@@ -120,10 +124,11 @@ describe('EvalComparison pairwise judging', () => {
     expect(judge.run).toHaveBeenCalledTimes(6);
   });
 
-  it('counts a judge failure as a tie and reports it', async () => {
+  it('counts a failed or unreadable verdict as a tie, reports it and what it cost', async () => {
     const judge = judgeRuntime((prompt) => {
       if (prompt.includes('<input>\nq3\n</input>')) return new Error('rate limited');
-      return answerOf(prompt, 'answer_a').includes('good') ? 0 : 1;
+      if (prompt.includes('<input>\nq4\n</input>')) return 'Both are fine.';
+      return answerOf(prompt, 'answer_a').includes('good') ? 'score: 1/5' : 'score: 4/5';
     });
     const result = await new EvalComparison({
       dataset,
@@ -133,12 +138,17 @@ describe('EvalComparison pairwise judging', () => {
     }).run();
 
     const pairwise = result.pairwise!;
-    expect(pairwise.judgeErrors).toBe(1);
-    expect(pairwise.wins.challenger).toBe(5);
+    expect(pairwise.judgeErrors).toBe(2);
+    expect(pairwise.wins.challenger).toBe(4);
+    expect(pairwise.cost).toBeCloseTo(0.1);
     expect(pairwise.perCase[3]).toMatchObject({
       winner: 'tie',
       error: 'rate limited, rate limited',
       verdicts: [],
+    });
+    expect(pairwise.perCase[4]).toMatchObject({
+      winner: 'tie',
+      error: 'could not parse judge response, could not parse judge response',
     });
   });
 

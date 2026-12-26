@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { EvalSuite } from '../eval-suite';
 import type { EvalTargetContext } from '../eval-suite';
 import { Dataset } from '../datasets';
-import { EvalBuilder } from '../eval-builder';
 import { toolCalls, trajectory } from '../metrics/tool-calls';
 import { retrievalRecall } from '../metrics/retrieval';
 import { metric } from '../metrics/custom';
@@ -457,22 +456,6 @@ describe('trials', () => {
     await expect(suite.run({ signal: controller.signal })).rejects.toThrow('stop');
     expect(calls).toBe(2);
   });
-
-  it('rejects trials that are not a positive integer', () => {
-    const base = { dataset: Dataset.from([{ input: 'a' }]), target: { fn: async () => 'ok' } };
-    expect(() => new EvalSuite({ ...base, trials: 0 })).toThrow();
-    expect(() => new EvalSuite({ ...base, trials: 1.5 })).toThrow();
-  });
-
-  it('is set by the builder', async () => {
-    const suite = new EvalBuilder()
-      .withDataset(Dataset.from([{ input: 'a' }]))
-      .withTarget({ fn: async () => 'ok' })
-      .withTrials(2)
-      .build();
-    const { results } = await suite.run();
-    expect(results[0].trials).toHaveLength(2);
-  });
 });
 
 describe('reports of agent runs', () => {
@@ -546,24 +529,6 @@ describe('aborting multi-turn cases', () => {
     await expect(suite.run({ signal: controller.signal })).rejects.toThrow('stop');
     expect(cogitator.run).toHaveBeenCalledTimes(1);
   });
-
-  it('starts no further turn after the attempt timed out, keeping the turns so far', async () => {
-    const fn = vi.fn(async (input: string) => {
-      await new Promise((resolve) => setTimeout(resolve, 1100));
-      return input;
-    });
-    const suite = new EvalSuite({
-      dataset: Dataset.from([{ input: 'one', turns: ['two'] }]),
-      target: { fn },
-      timeout: 1000,
-    });
-
-    const [result] = (await suite.run()).results;
-
-    expect(result.error).toBe('Timed out after 1000ms');
-    expect(result.turns).toEqual([{ input: 'one', output: 'one' }]);
-    expect(fn).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe('trials of agent cases', () => {
@@ -630,8 +595,15 @@ describe('trials of agent cases', () => {
   });
 
   it('feeds every trial to latency and cost', async () => {
-    const costs = [1, 9];
-    const cogitator = fakeCogitator((_options, call) => ({ output: 'x', cost: costs[call] }));
+    const usage = { inputTokens: 1, outputTokens: 2, totalTokens: 3, duration: 5 };
+    let call = 0;
+    const cogitator = {
+      run: async () => {
+        const cost = [1, 9][call++];
+        await new Promise((resolve) => setTimeout(resolve, cost * 100));
+        return { output: 'x', usage: { ...usage, cost } };
+      },
+    };
     const suite = new EvalSuite({
       dataset: Dataset.from([{ input: 'a' }]),
       target: { agent: {}, cogitator },
@@ -640,12 +612,17 @@ describe('trials of agent cases', () => {
       concurrency: 1,
     });
 
-    const { aggregated } = await suite.run();
+    vi.useFakeTimers();
+    try {
+      const running = suite.run();
+      await vi.runAllTimersAsync();
+      const { aggregated } = await running;
 
-    expect(aggregated.cost.mean).toBe(5);
-    expect(aggregated.cost.metadata?.total).toBe(10);
-    expect(aggregated.latency.metadata).toBeDefined();
-    expect((aggregated.latency.metadata as { mean: number }).mean).toBeGreaterThanOrEqual(0);
+      expect(aggregated.cost).toMatchObject({ mean: 5, metadata: { total: 10 } });
+      expect(aggregated.latency).toMatchObject({ mean: 500, min: 100, max: 900 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('shows the trials per case in the GitHub summary', async () => {

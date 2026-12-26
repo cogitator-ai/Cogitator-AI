@@ -105,17 +105,37 @@ describe('githubAnnotations', () => {
 
 describe('githubSummary', () => {
   it('lists the totals, the aggregated metrics and every assertion', () => {
-    const summary = githubSummary(makeResult());
-
-    expect(summary).toContain('## Eval results');
-    expect(summary).toContain(
-      '**2** cases | **1** errored | **1** metric errors | 2620 ms | 0.0012 USD | assertions: **1** passed, **1** failed'
+    expect(githubSummary(makeResult())).toBe(
+      [
+        '## Eval results',
+        '',
+        '**2** cases | **1** errored | **1** metric errors | 2620 ms | 0.0012 USD | assertions: **1** passed, **1** failed',
+        '',
+        '### Metrics',
+        '',
+        '| Metric | Mean | P50 | P95 | Cases |',
+        '| --- | ---: | ---: | ---: | ---: |',
+        '| exactMatch | 1 | 1 | 1 | 1 |',
+        '| rel\\|evance | 0.1235 | 0.1000 | 0.4500 | - |',
+        '',
+        '### Assertions',
+        '',
+        '| Result | Assertion | Details |',
+        '| --- | --- | --- |',
+        '| pass | exactMatch >= 0.8 | exactMatch mean 1 >= 0.8 |',
+        '| **fail** | maxErrorRate(0) | error rate 50% > 0%<br>see case 2 |',
+        '',
+        '',
+      ].join('\n')
     );
-    expect(summary).toContain('| Metric | Mean | P50 | P95 | Cases |');
-    expect(summary).toContain('| exactMatch | 1 | 1 | 1 | 1 |');
-    expect(summary).toContain('| rel\\|evance | 0.1235 | 0.1000 | 0.4500 | - |');
-    expect(summary).toContain('| pass | exactMatch >= 0.8 | exactMatch mean 1 >= 0.8 |');
-    expect(summary).toContain('| **fail** | maxErrorRate(0) | error rate 50% > 0%<br>see case 2 |');
+  });
+
+  it('leaves out the tables a run has nothing for', () => {
+    const stats = { total: 1, duration: 10, cost: 0 };
+
+    expect(githubSummary(makeResult({ aggregated: {}, assertions: [], stats }))).toBe(
+      '## Eval results\n\n**1** cases | **0** errored | 10 ms | 0 USD | assertions: **0** passed, **0** failed\n\n'
+    );
   });
 
   it('counts the cases that carry a run flag', () => {

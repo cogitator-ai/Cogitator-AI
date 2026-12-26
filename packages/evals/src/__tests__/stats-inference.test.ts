@@ -26,6 +26,14 @@ describe('bootstrapCI', () => {
     expect(first.high).toBeLessThan(0.9);
   });
 
+  it('spans about 1.96 standard errors to each side at the default confidence', () => {
+    const { low, high, mean } = bootstrapCI(values, { seed: 7 });
+    const variance = values.reduce((sum, v) => sum + (v - mean) ** 2, 0) / values.length;
+    const reach = 1.96 * Math.sqrt(variance / values.length);
+    expect(Math.abs(mean - low - reach)).toBeLessThan(0.01);
+    expect(Math.abs(high - mean - reach)).toBeLessThan(0.01);
+  });
+
   it('narrows with a lower confidence and differs with another seed', () => {
     const wide = bootstrapCI(values, { seed: 'a', confidence: 0.99 });
     const narrow = bootstrapCI(values, { seed: 'a', confidence: 0.5 });
@@ -40,9 +48,9 @@ describe('bootstrapCI', () => {
   });
 
   it('refuses a confidence outside (0, 1) and resamples that are not a positive integer', () => {
-    expect(() => bootstrapCI(values, { confidence: 1 })).toThrow();
-    expect(() => bootstrapCI(values, { resamples: 0 })).toThrow();
-    expect(() => bootstrapCI(values, { resamples: 1.5 })).toThrow();
+    expect(() => bootstrapCI(values, { confidence: 1 })).toThrow('confidence');
+    expect(() => bootstrapCI(values, { resamples: 0 })).toThrow('resamples');
+    expect(() => bootstrapCI(values, { resamples: 1.5 })).toThrow('resamples');
   });
 });
 
@@ -84,7 +92,7 @@ describe('wilsonCI', () => {
     expect(() => wilsonCI(3, 2)).toThrow(/cannot exceed/);
     expect(() => wilsonCI(-1, 2)).toThrow(/non-negative integer/);
     expect(() => wilsonCI(1.5, 2)).toThrow(/non-negative integer/);
-    expect(() => wilsonCI(1, 2, { confidence: 1 })).toThrow();
+    expect(() => wilsonCI(1, 2, { confidence: 1 })).toThrow('confidence');
   });
 });
 
@@ -128,7 +136,8 @@ describe('holm', () => {
 
   it('refuses values that are not p-values', () => {
     expect(() => holm([0.1, Number.NaN])).toThrow('p-values must be between 0 and 1');
-    expect(() => holm([1.2])).toThrow();
+    expect(() => holm([1.2])).toThrow('got 1.2');
+    expect(() => holm([-0.1])).toThrow('got -0.1');
   });
 });
 
@@ -137,7 +146,7 @@ describe('mcnemarExact', () => {
     expect(mcnemarExact(0, 6).pValue).toBeCloseTo(0.03125, 10);
     expect(mcnemarExact(3, 12).pValue).toBeCloseTo(0.03515625, 10);
     expect(mcnemarExact(12, 3).pValue).toBeCloseTo(0.03515625, 10);
-    expect(mcnemarExact(5, 5).pValue).toBe(1);
+    expect(mcnemarExact(5, 5)).toEqual({ pValue: 1, significant: false });
     expect(mcnemarExact(0, 0)).toEqual({ pValue: 1, significant: false });
     expect(mcnemarExact(0, 6).significant).toBe(true);
   });
@@ -191,12 +200,23 @@ describe('wilcoxonSignedRank', () => {
     expect(result.pValue).toBeCloseTo(bruteForceP(differences), 12);
   });
 
-  it('uses the normal approximation above 20 pairs', () => {
-    const a = Array.from({ length: 25 }, (_, i) => i + 1);
-    const result = wilcoxonSignedRank(a, Array(25).fill(0));
-    expect(result).toMatchObject({ statistic: 325, n: 25, method: 'normal' });
-    expect(result.pValue).toBeLessThan(0.001);
-    expect(result.significant).toBe(true);
+  it('is exact up to 20 pairs and takes the normal approximation above', () => {
+    const ofPairs = (n: number) =>
+      wilcoxonSignedRank(
+        Array.from({ length: n }, (_, i) => i + 1),
+        Array(n).fill(0)
+      );
+    expect(ofPairs(20)).toMatchObject({ statistic: 210, method: 'exact', significant: true });
+    expect(ofPairs(20).pValue).toBeCloseTo(2 / 2 ** 20, 12);
+    expect(ofPairs(21)).toMatchObject({ statistic: 231, method: 'normal', significant: true });
+    expect(ofPairs(21).pValue).toBeCloseTo(6.4115e-5, 6);
+  });
+
+  it('corrects the normal approximation for ties', () => {
+    const differences = Array.from({ length: 24 }, (_, i) => (i < 16 ? 1 : -1));
+    const result = wilcoxonSignedRank(differences, Array(24).fill(0));
+    expect(result).toMatchObject({ statistic: 200, n: 24, method: 'normal', significant: false });
+    expect(result.pValue).toBeCloseTo(0.105951, 6);
   });
 
   it('is 1 when every difference is 0, and refuses samples of different lengths', () => {
@@ -212,7 +232,7 @@ describe('wilcoxonSignedRank', () => {
 describe('pearson and spearman', () => {
   it('measure linear and rank agreement', () => {
     expect(pearson([1, 2, 3], [2, 4, 6])).toBeCloseTo(1);
-    expect(pearson([1, 2, 3], [3, 2, 1])).toBeCloseTo(-1);
+    expect(pearson([1, 2], [2, 1])).toBeCloseTo(-1);
     expect(pearson([1, 2, 3, 4], [1, 4, 9, 16])).toBeLessThan(1);
     expect(spearman([1, 2, 3, 4], [1, 4, 9, 16])).toBeCloseTo(1);
   });
@@ -220,7 +240,8 @@ describe('pearson and spearman', () => {
   it('are NaN when a side does not vary or there are fewer than 2 pairs', () => {
     expect(pearson([1, 1, 1], [1, 2, 3])).toBeNaN();
     expect(spearman([0.5], [0.5])).toBeNaN();
-    expect(() => pearson([1], [1, 2])).toThrow();
+    expect(() => pearson([1], [1, 2])).toThrow('equal length');
+    expect(() => spearman([1], [1, 2])).toThrow('equal length');
   });
 });
 

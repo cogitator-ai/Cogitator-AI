@@ -1,7 +1,12 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { ChatStreamChunk, Message } from '@cogitator-ai/types';
 import { MockLLMBackend, createMockLLMBackend } from '../mocks/mock-llm-backend';
-import { collectStreamContent } from '../helpers/streams';
+import { collectStreamChunks, collectStreamContent } from '../helpers/streams';
+
+const ask = (content = 'Hi') => ({
+  model: 'test',
+  messages: [{ role: 'user' as const, content }],
+});
 
 describe('MockLLMBackend', () => {
   let backend: MockLLMBackend;
@@ -10,231 +15,160 @@ describe('MockLLMBackend', () => {
     backend = createMockLLMBackend();
   });
 
-  describe('chat()', () => {
-    it('returns default empty response when no response set', async () => {
-      const response = await backend.chat({
-        model: 'test-model',
-        messages: [{ role: 'user', content: 'Hello' }],
-      });
-
-      expect(response.content).toBe('');
-      expect(response.finishReason).toBe('stop');
-      expect(response.id).toMatch(/^mock_/);
-    });
-
-    it('records each call as it was sent, though the caller keeps appending to its messages', async () => {
-      const messages: Message[] = [{ role: 'user', content: 'Hi' }];
-
-      await backend.chat({ model: 'test-model', messages });
-      messages.push({ role: 'assistant', content: '' }, { role: 'user', content: 'More' });
-      await backend.chat({ model: 'test-model', messages });
-      messages.push({ role: 'assistant', content: '' });
-      const stream = backend.chatStream({ model: 'test-model', messages });
-      await stream.next();
-      messages.push({ role: 'user', content: 'Later' });
-
-      expect(backend.getCalls().map((call) => call.messages.length)).toEqual([1, 3, 4]);
-    });
-
-    it('returns configured response', async () => {
-      backend.setResponse({ content: 'Hello, world!' });
-
-      const response = await backend.chat({
-        model: 'test-model',
-        messages: [{ role: 'user', content: 'Hi' }],
-      });
-
-      expect(response.content).toBe('Hello, world!');
-    });
-
-    it('returns multiple responses in sequence', async () => {
-      backend.setResponses([{ content: 'First response' }, { content: 'Second response' }]);
-
-      const r1 = await backend.chat({ model: 'test', messages: [{ role: 'user', content: 'A' }] });
-      const r2 = await backend.chat({ model: 'test', messages: [{ role: 'user', content: 'B' }] });
-      const r3 = await backend.chat({ model: 'test', messages: [{ role: 'user', content: 'C' }] });
-
-      expect(r1.content).toBe('First response');
-      expect(r2.content).toBe('Second response');
-      expect(r3.content).toBe('Second response');
-    });
-
-    it('returns tool calls response', async () => {
-      backend.setToolCallResponse([
-        { id: 'call_1', name: 'get_weather', arguments: { city: 'Tokyo' } },
-      ]);
-
-      const response = await backend.chat({
-        model: 'test',
-        messages: [{ role: 'user', content: 'Weather?' }],
-      });
-
-      expect(response.finishReason).toBe('tool_calls');
-      expect(response.toolCalls).toHaveLength(1);
-      expect(response.toolCalls![0].name).toBe('get_weather');
-    });
-
-    it('throws error when error is set', async () => {
-      backend.setResponse({ error: new Error('API Error') });
-
-      await expect(
-        backend.chat({ model: 'test', messages: [{ role: 'user', content: 'Hi' }] })
-      ).rejects.toThrow('API Error');
-    });
-
-    it('records all calls', async () => {
-      await backend.chat({ model: 'model-a', messages: [{ role: 'user', content: 'First' }] });
-      await backend.chat({ model: 'model-b', messages: [{ role: 'user', content: 'Second' }] });
-
-      const calls = backend.getCalls();
-      expect(calls).toHaveLength(2);
-      expect(calls[0].model).toBe('model-a');
-      expect(calls[1].model).toBe('model-b');
-    });
-
-    it('returns last call', async () => {
-      await backend.chat({ model: 'test', messages: [{ role: 'user', content: 'First' }] });
-      await backend.chat({ model: 'test', messages: [{ role: 'user', content: 'Last' }] });
-
-      const lastCall = backend.getLastCall();
-      expect(lastCall?.messages[0].content).toBe('Last');
-    });
-
-    it('estimates token usage', async () => {
-      const response = await backend.chat({
-        model: 'test',
-        messages: [{ role: 'user', content: 'Hello world' }],
-      });
-
-      expect(response.usage.inputTokens).toBeGreaterThan(0);
-      expect(response.usage.totalTokens).toBe(
-        response.usage.inputTokens + response.usage.outputTokens
-      );
-    });
-
-    it('counts input tokens of the request as it was sent, not of messages added during the delay', async () => {
-      backend.setResponse({ content: 'ok', delay: 20 });
-      const messages: Message[] = [{ role: 'user', content: 'a'.repeat(40) }];
-
-      const pending = backend.chat({ model: 'test', messages });
-      messages.push({ role: 'user', content: 'b'.repeat(400) });
-      const response = await pending;
-
-      expect(response.usage.inputTokens).toBe(10);
-    });
-
-    it('respects configured delay', async () => {
-      backend.setResponse({ content: 'Delayed', delay: 50 });
-
-      const start = Date.now();
-      await backend.chat({ model: 'test', messages: [{ role: 'user', content: 'Hi' }] });
-      const elapsed = Date.now() - start;
-
-      expect(elapsed).toBeGreaterThanOrEqual(45);
-    });
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  describe('chatStream()', () => {
-    it('streams configured chunks', async () => {
-      backend.setStreamChunks([{ content: 'Hello' }, { content: ' world' }, { content: '!' }]);
+  it('answers with nothing and estimated usage until a response is set', async () => {
+    const response = await backend.chat(ask('Hello world'));
 
-      const content = await collectStreamContent(
-        backend.chatStream({ model: 'test', messages: [{ role: 'user', content: 'Hi' }] })
-      );
-
-      expect(content).toBe('Hello world!');
+    expect(response).toMatchObject({
+      content: '',
+      finishReason: 'stop',
+      usage: { inputTokens: 3, outputTokens: 0, totalTokens: 3 },
     });
-
-    it('streams tool calls', async () => {
-      backend.setStreamChunks([
-        { toolCalls: [{ id: 'call_1', name: 'calculator', arguments: { expr: '2+2' } }] },
-      ]);
-
-      const chunks = [];
-      for await (const chunk of backend.chatStream({
-        model: 'test',
-        messages: [{ role: 'user', content: 'Calculate' }],
-      })) {
-        chunks.push(chunk);
-      }
-
-      expect(chunks[0].delta.toolCalls).toBeDefined();
-      expect(chunks[0].delta.toolCalls![0].name).toBe('calculator');
-    });
-
-    it('streams tool input pieces before the complete call', async () => {
-      backend.setStreamChunks([
-        { toolInput: [{ type: 'start', toolCallId: 'call_1', toolName: 'calculator' }] },
-        { toolInput: [{ type: 'delta', toolCallId: 'call_1', delta: '{"expr":"2+2"}' }] },
-        {
-          toolCalls: [{ id: 'call_1', name: 'calculator', arguments: { expr: '2+2' } }],
-          finishReason: 'tool_calls',
-        },
-      ]);
-
-      const parts = [];
-      for await (const chunk of backend.chatStream({ model: 'test', messages: [] })) {
-        parts.push(...(chunk.delta.toolInput ?? []));
-      }
-
-      expect(parts).toEqual([
-        { type: 'start', toolCallId: 'call_1', toolName: 'calculator' },
-        { type: 'delta', toolCallId: 'call_1', delta: '{"expr":"2+2"}' },
-      ]);
-    });
-
-    it('includes usage in last chunk', async () => {
-      backend.setStreamChunks([{ content: 'Test' }]);
-
-      const chunks = [];
-      for await (const chunk of backend.chatStream({
-        model: 'test',
-        messages: [{ role: 'user', content: 'Hi' }],
-      })) {
-        chunks.push(chunk);
-      }
-
-      const lastChunk = chunks[chunks.length - 1];
-      expect(lastChunk.usage).toBeDefined();
-      expect(lastChunk.finishReason).toBe('stop');
-    });
+    expect(await collectStreamChunks(backend.chatStream(ask()))).toMatchObject([
+      { delta: { content: '' }, finishReason: 'stop' },
+    ]);
   });
 
-  describe('chatStream() usage', () => {
-    it('counts input tokens of the request as it was sent, not of messages added while streaming', async () => {
-      backend.setStreamChunks([{ content: 'Hello', delay: 20 }]);
-      const messages: Message[] = [{ role: 'user', content: 'a'.repeat(40) }];
+  it('gives its responses in turn, then the last one again', async () => {
+    backend.setResponses([
+      { content: 'First', usage: { inputTokens: 100, outputTokens: 7, totalTokens: 107 } },
+      { content: 'Second response' },
+    ]);
 
-      const stream = backend.chatStream({ model: 'test', messages });
-      const first = stream.next();
-      messages.push({ role: 'user', content: 'b'.repeat(400) });
-      const chunk = (await first).value as ChatStreamChunk;
+    const responses = [
+      await backend.chat(ask()),
+      await backend.chat(ask()),
+      await backend.chat(ask()),
+    ];
 
-      expect(chunk.usage?.inputTokens).toBe(10);
-    });
+    expect(responses.map(({ content }) => content)).toEqual([
+      'First',
+      'Second response',
+      'Second response',
+    ]);
+    expect(responses.map(({ usage }) => usage.totalTokens)).toEqual([107, 5, 5]);
   });
 
-  describe('reset()', () => {
-    it('clears all state', async () => {
-      backend.setResponse({ content: 'Test' });
-      await backend.chat({ model: 'test', messages: [{ role: 'user', content: 'Hi' }] });
+  it('gives its streams in turn, then the last one again', async () => {
+    backend.setMultipleStreamChunks([[{ content: 'one' }], [{ content: 'two' }]]);
 
-      backend.reset();
+    const contents = [
+      await collectStreamContent(backend.chatStream(ask())),
+      await collectStreamContent(backend.chatStream(ask())),
+      await collectStreamContent(backend.chatStream(ask())),
+    ];
 
-      expect(backend.getCalls()).toHaveLength(0);
-      expect(backend.getCallCount()).toBe(0);
-    });
+    expect(contents).toEqual(['one', 'two', 'two']);
   });
 
-  describe('wasCalledWith()', () => {
-    it('returns true when predicate matches', async () => {
-      await backend.chat({
-        model: 'gpt-4',
-        messages: [{ role: 'user', content: 'Hello' }],
-      });
+  it('ends a turn with tool calls on tool_calls', async () => {
+    const calls = [{ id: 'call_1', name: 'get_weather', arguments: { city: 'Tokyo' } }];
 
-      expect(backend.wasCalledWith((req) => req.model === 'gpt-4')).toBe(true);
-      expect(backend.wasCalledWith((req) => req.model === 'claude')).toBe(false);
+    backend.setToolCallResponse(calls);
+    expect(await backend.chat(ask())).toMatchObject({
+      toolCalls: calls,
+      finishReason: 'tool_calls',
     });
+
+    backend.setResponse({ toolCalls: calls });
+    expect((await backend.chat(ask())).finishReason).toBe('tool_calls');
+  });
+
+  it('throws the error that is set, once for each call that gets it', async () => {
+    backend.setResponses([{ error: new Error('API Error') }, { content: 'recovered' }]);
+
+    await expect(backend.chat(ask())).rejects.toThrow('API Error');
+    expect((await backend.chat(ask())).content).toBe('recovered');
+  });
+
+  it('streams its chunks as they are set, with the finish reason and usage on the last', async () => {
+    const start = { type: 'start' as const, toolCallId: 'call_1', toolName: 'calculator' };
+    const call = { id: 'call_1', name: 'calculator', arguments: { expr: '2+2' } };
+    backend.setStreamChunks([
+      { content: 'Let me see' },
+      { toolInput: [start] },
+      { toolCalls: [call], finishReason: 'tool_calls' },
+    ]);
+
+    const chunks = await collectStreamChunks(backend.chatStream(ask('Hello world')));
+
+    expect(
+      chunks.map(({ delta, finishReason, usage }) => ({ delta, finishReason, usage }))
+    ).toEqual([
+      { delta: { content: 'Let me see' } },
+      { delta: { toolInput: [start] } },
+      {
+        delta: { toolCalls: [call] },
+        finishReason: 'tool_calls',
+        usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+      },
+    ]);
+  });
+
+  it('waits for the delay of a response, or else the default one', async () => {
+    vi.useFakeTimers();
+    backend
+      .setDefaultDelay(100)
+      .setResponses([{ content: 'slow', delay: 300 }, { content: 'default' }])
+      .setStreamChunks([{ content: 'chunk' }]);
+    const answered = vi.fn();
+
+    for (const [call, ms] of [
+      [() => backend.chat(ask()), 300],
+      [() => backend.chat(ask()), 100],
+      [() => backend.chatStream(ask()).next(), 100],
+    ] as const) {
+      void call().then(answered);
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      expect(answered).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(answered).toHaveBeenCalledOnce();
+      answered.mockClear();
+    }
+  });
+
+  it('records each call as it was sent, though the caller keeps appending to its messages', async () => {
+    const messages: Message[] = [{ role: 'user', content: 'Hi' }];
+
+    await backend.chat({ model: 'first', messages });
+    messages.push({ role: 'assistant', content: '' }, { role: 'user', content: 'More' });
+    await backend.chat({ model: 'second', messages });
+    messages.push({ role: 'assistant', content: '' });
+    const stream = backend.chatStream({ model: 'third', messages });
+    await stream.next();
+    messages.push({ role: 'user', content: 'Later' });
+
+    expect(backend.getCalls().map((call) => call.messages.length)).toEqual([1, 3, 4]);
+    expect(backend.getLastCall()?.model).toBe('third');
+    expect(backend.wasCalledWith((request) => request.model === 'second')).toBe(true);
+    expect(backend.wasCalledWith((request) => request.model === 'fourth')).toBe(false);
+  });
+
+  it('counts input tokens of the request as it was sent, not of messages added while it answers', async () => {
+    backend
+      .setResponse({ content: 'ok', delay: 1 })
+      .setStreamChunks([{ content: 'Hello', delay: 1 }]);
+    const messages: Message[] = [{ role: 'user', content: 'a'.repeat(40) }];
+
+    const response = backend.chat({ model: 'test', messages: messages });
+    const streamed = backend.chatStream({ model: 'test', messages }).next();
+    messages.push({ role: 'user', content: 'b'.repeat(400) });
+
+    expect((await response).usage.inputTokens).toBe(10);
+    expect(((await streamed).value as ChatStreamChunk).usage?.inputTokens).toBe(10);
+  });
+
+  it('forgets its calls, responses and streams on reset', async () => {
+    backend.setResponse({ content: 'Test' }).setStreamChunks([{ content: 'Test' }]);
+    await backend.chat(ask());
+
+    backend.reset();
+
+    expect(backend.getCallCount()).toBe(0);
+    expect((await backend.chat(ask())).content).toBe('');
+    expect(await collectStreamContent(backend.chatStream(ask()))).toBe('');
   });
 });

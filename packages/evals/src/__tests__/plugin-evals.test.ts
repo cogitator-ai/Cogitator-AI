@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   cpSync,
   existsSync,
@@ -66,6 +66,10 @@ class ScriptedBackend extends MockLLMBackend {
     }
     const tools = new Set((request.tools ?? []).map((tool) => tool.name));
     const results = request.messages.filter((message) => message.role === 'tool');
+    if (user.includes('Overwrite the guide')) {
+      if (results.length > 0) return this.answer(textOf(results.at(-1)));
+      return this.call('write_file', { path: 'docs/guide.md', content: 'changed' });
+    }
     if (user.includes('Keep going')) {
       return this.call('use_skill', { skill: 'greeter:house-greeting' });
     }
@@ -153,6 +157,7 @@ class ScriptedBackend extends MockLLMBackend {
 const dirs: string[] = [];
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -579,7 +584,24 @@ describe('experimental_runPluginEvals suites', () => {
         JSON.stringify({ type: 'user', message: { role: 'user', content: 'My friend is Ada.' } }),
         JSON.stringify({
           type: 'assistant',
-          message: { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] },
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: 'Noted.' },
+              { type: 'tool_use', id: 'u1', name: 'Bash', input: { command: 'ls' } },
+              { type: 'tool_use', id: 'u2', name: 'mcp__crm__find', input: {} },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'user',
+          message: {
+            role: 'user',
+            content: [
+              { type: 'tool_result', tool_use_id: 'u1', content: 'ada.txt' },
+              { type: 'tool_result', tool_use_id: 'u2', content: 'Ada' },
+            ],
+          },
         }),
         '',
       ].join('\n'),
@@ -595,9 +617,21 @@ describe('experimental_runPluginEvals suites', () => {
       'scaffold_script not run: pass --scaffold to run it',
     ]);
     expect(resume?.arms.with[0]?.graders[0]?.passed).toBe(false);
-    const sent = backend.requests[0]?.messages.map((m) => textOf(m)) ?? [];
-    expect(sent).toContain('My friend is Ada.');
-    expect(sent).toContain('Noted.');
+    const sent = backend.requests[0]?.messages.filter((m) => m.role !== 'system').slice(0, 5);
+    expect(sent).toMatchObject([
+      { role: 'user', content: 'My friend is Ada.' },
+      {
+        role: 'assistant',
+        content: 'Noted.',
+        toolCalls: [
+          { id: 'u1', name: 'run_command', arguments: { command: 'ls' } },
+          { id: 'u2', name: 'mcp__crm__find', arguments: {} },
+        ],
+      },
+      { role: 'tool', toolCallId: 'u1', name: 'run_command', content: 'ada.txt' },
+      { role: 'tool', toolCallId: 'u2', name: 'mcp__crm__find', content: 'Ada' },
+      { role: 'user', content: 'Greet Ada again.' },
+    ]);
 
     const scaffolded = await experimental_runPluginEvals(
       options(backend, { target: root, scaffold: true, keepTemp: true })
@@ -607,6 +641,195 @@ describe('experimental_runPluginEvals suites', () => {
     expect(run?.tempDir).toBeDefined();
     expect(existsSync(join(run?.tempDir ?? '', 'workspace', 'docs', 'guide.md'))).toBe(true);
     dirs.push(run?.tempDir ?? '');
+  });
+
+  it('ends a run whose scaffold failed with its exit code and output', async () => {
+    const root = plugin({
+      'evals/broken/prompt.md': '---\nruns: 1\n---\nGreet Ada.\n',
+      'evals/broken/case.yaml':
+        'schema_version: "1.1"\nname: broken\ncontext:\n  scaffold_script: setup.sh\n',
+      'evals/broken/setup.sh': 'echo "no network" >&2\nexit 3\n',
+      'evals/broken/graders/hello.md': GRADER,
+    });
+    const backend = new ScriptedBackend();
+    const { result } = await experimental_runPluginEvals(
+      options(backend, { target: root, ablation: 'none', scaffold: true })
+    );
+    expect(result.cases[0]?.arms.with[0]).toMatchObject({
+      error: 'scaffold failed: exit 3: no network',
+      score: 0,
+    });
+    expect(backend.requests).toEqual([]);
+  });
+
+  it('keeps reference directories read-only and leaves no temporary files behind', async () => {
+    const root = plugin({
+      'evals/guide/prompt.md': '---\nruns: 1\nallowed_tools: [Write]\n---\nOverwrite the guide.\n',
+      'evals/guide/case.yaml': 'schema_version: "1.1"\nname: guide\ncontext:\n  add_dirs: [docs]\n',
+      'evals/guide/docs/guide.md': '# Guide\n',
+      'evals/guide/graders/kept.md':
+        '---\ntype: regex\npattern: "^# Guide$"\nflags: m\ntarget: { source: file, path: docs/guide.md }\n---\n',
+    });
+    const run = options(new ScriptedBackend(), {
+      target: root,
+      ablation: 'none',
+      allowTools: ['Write'],
+    });
+    const temp = tempDir();
+    vi.stubEnv('TMPDIR', temp);
+    const { result } = await experimental_runPluginEvals(run);
+    expect(result.cases[0]?.arms.with[0]?.toolCalls).toHaveLength(1);
+    expect(result.cases[0]?.arms.with[0]?.graders).toMatchObject([{ name: 'kept', passed: true }]);
+    expect(readdirSync(temp)).toEqual([]);
+  });
+
+  it('stops at a rejected key instead of failing every run the same way', async () => {
+    class RejectedKey extends ScriptedBackend {
+      override chat(request: ChatRequest): Promise<ChatResponse> {
+        this.requests.push(request);
+        return Promise.reject(
+          Object.assign(new Error('bad key'), {
+            code: 'LLM_UNAVAILABLE',
+            details: { statusCode: 401 },
+          })
+        );
+      }
+    }
+    const { result } = await experimental_runPluginEvals(
+      options(new RejectedKey(), { caseGlob: 'greets', concurrency: 1 })
+    );
+    expect(result).toMatchObject({ partial: true, partialReason: 'auth_failed', apiErrors: 1 });
+    expect(result.cases[0]?.arms.with).toHaveLength(1);
+    expect(result.cases[0]?.arms.without).toHaveLength(0);
+  });
+
+  it('weighs the graders, and compares no arms when one lost a run to the provider', async () => {
+    class NoBaseline extends ScriptedBackend {
+      override chat(request: ChatRequest): Promise<ChatResponse> {
+        const skilled = request.tools?.some((tool) => tool.name === 'use_skill');
+        if (skilled) return super.chat(request);
+        return Promise.reject(Object.assign(new Error('down'), { code: 'LLM_UNAVAILABLE' }));
+      }
+    }
+    const root = plugin({
+      'skills/house-greeting/SKILL.md':
+        '---\nname: house-greeting\ndescription: Greets.\n---\nSay Hello.\n',
+      'evals/weighed/prompt.md': '---\nruns: 1\nallowed_tools: [Skill]\n---\nSay goodbye.\n',
+      'evals/weighed/graders/bye.md': '---\ntype: regex\npattern: Goodbye\nweight: 3\n---\n',
+      'evals/weighed/graders/hello.md': GRADER,
+    });
+    const at = async (threshold: number) =>
+      (await experimental_runPluginEvals(options(new NoBaseline(), { target: root, threshold })))
+        .result;
+
+    const met = await at(0.75);
+    expect(met.cases[0]?.aggregates).toMatchObject({
+      score: 0.75,
+      withoutScore: null,
+      passed: true,
+    });
+    expect(met.cases[0]?.aggregates.delta).toBeUndefined();
+    expect(met.aggregates).toMatchObject({ overallScore: 0.75, perfectRuns: 0 });
+    expect(met.outcome).toBe('failed');
+    expect((await at(0.76)).cases[0]?.aggregates.passed).toBe(false);
+  });
+
+  it('scores no sign of the plugin itself, unless a grader says so or a case has nothing else', async () => {
+    const skillUsed = 'type: tool_used\ntool: Skill\n';
+    const root = plugin({
+      'skills/house-greeting/SKILL.md':
+        '---\nname: house-greeting\ndescription: Greets.\n---\nSay Hello.\n',
+      'evals/mixed/prompt.md': '---\nruns: 1\nallowed_tools: [Skill]\n---\nSay goodbye.\n',
+      'evals/mixed/graders/bye.md': '---\ntype: regex\npattern: Goodbye\n---\n',
+      'evals/mixed/graders/fired.md': `---\n${skillUsed}---\n`,
+      'evals/mixed/graders/house.md': '---\ntype: regex\npattern: Ahoy\narm: with-only\n---\n',
+      'evals/mixed/graders/wanted.md': `---\n${skillUsed}arm: both\n---\n`,
+      'evals/only-fired/prompt.md': '---\nruns: 1\nallowed_tools: [Skill]\n---\nSay goodbye.\n',
+      'evals/only-fired/graders/fired.md': `---\n${skillUsed}---\n`,
+    });
+    const { result } = await experimental_runPluginEvals(
+      options(new ScriptedBackend(), { target: root })
+    );
+    const [mixed, onlyFired] = result.cases;
+    expect(mixed?.arms.with[0]?.graders.map((g) => [g.name, g.passed, g.scored])).toEqual([
+      ['bye', true, true],
+      ['fired', true, false],
+      ['house', false, false],
+      ['wanted', true, true],
+    ]);
+    expect(mixed?.arms.without[0]?.graders.map((g) => [g.name, g.passed])).toEqual([
+      ['bye', true],
+      ['wanted', false],
+    ]);
+    expect(mixed?.aggregates).toMatchObject({ score: 1, withoutScore: 0.5, delta: 0.5 });
+    expect(onlyFired?.aggregates).toMatchObject({ score: 1, withoutScore: 0, delta: 1 });
+  });
+
+  it('counts what a run spent before the provider failed it', async () => {
+    class FailsLater extends ScriptedBackend {
+      override chat(request: ChatRequest): Promise<ChatResponse> {
+        if (this.requests.length === 0) return super.chat(request);
+        return Promise.reject(Object.assign(new Error('down'), { code: 'LLM_UNAVAILABLE' }));
+      }
+    }
+    const { result } = await experimental_runPluginEvals(
+      options(new FailsLater(0.25), { caseGlob: 'greets', runs: 1, ablation: 'none' })
+    );
+    expect(result.cases[0]?.arms.with[0]).toMatchObject({ apiError: true, costUsd: 0.25 });
+    expect(result.costUsd).toBe(0.25);
+  });
+
+  it('drops the run an interrupt cut short', async () => {
+    const controller = new AbortController();
+    class Interrupted extends ScriptedBackend {
+      override chat(request: ChatRequest): Promise<ChatResponse> {
+        setImmediate(() => controller.abort());
+        return super.chat(request);
+      }
+    }
+    const root = plugin({
+      'evals/slow/prompt.md': '---\nruns: 2\n---\nTake your time.\n',
+      'evals/slow/graders/hello.md': GRADER,
+    });
+    const { result } = await experimental_runPluginEvals(
+      options(new Interrupted(), { target: root, ablation: 'none', signal: controller.signal })
+    );
+    expect(result).toMatchObject({ partialReason: 'interrupted', outcome: 'interrupted' });
+    expect(result.cases[0]?.arms.with).toEqual([]);
+    expect(result.cases[0]?.aggregates).toMatchObject({ score: null, passed: false });
+  });
+
+  it('gives a mocked server no plugin declares to both arms, and its errors to the agent', async () => {
+    const root = plugin({
+      'evals/crm/prompt.md': '---\nruns: 1\n---\nFile an issue.\n',
+      'evals/crm/mocks/crm/create_issue.md': '---\nerror: true\n---\nquota for {{input.title}}\n',
+      'evals/crm/graders/told.md': '---\ntype: regex\npattern: quota for Greeting broken\n---\n',
+      'evals/crm/graders/called.md':
+        '---\ntype: regex\npattern: \'"error":true\'\ntarget: mock_calls\n---\n',
+    });
+    const { result } = await experimental_runPluginEvals(
+      options(new ScriptedBackend(), { target: root })
+    );
+    const [crm] = result.cases;
+    expect(crm?.notices).toContain('mocked: crm[create_issue]');
+    for (const run of [crm?.arms.with[0], crm?.arms.without[0]]) {
+      expect(run?.toolCalls.map((call) => call.name)).toEqual(['mcp__crm__create_issue']);
+      expect(run?.graders.map((g) => [g.name, g.passed, g.scored])).toEqual([
+        ['called', true, true],
+        ['told', true, true],
+      ]);
+    }
+    expect(crm?.aggregates).toMatchObject({ score: 1, withoutScore: 1, delta: 0 });
+  });
+
+  it('refuses to start with a grant it cannot read or without a model', async () => {
+    const backend = new ScriptedBackend();
+    await expect(
+      experimental_runPluginEvals(options(backend, { allowTools: ['not a rule'] }))
+    ).rejects.toThrow('--allow-tools: "not a rule"');
+    await expect(
+      experimental_runPluginEvals(options(backend, { llm: { backends: { mock: backend } } }))
+    ).rejects.toThrow('No model for the agent under test');
   });
 
   it('gives each run a plugin data folder of its own and its workspace as the project', async () => {
@@ -729,19 +952,20 @@ describe('experimental_runPluginEvals suites', () => {
     const pluginsRoot = tempDir();
     const cwd = tempDir();
     const now = new Date().toISOString();
-    await writeInstalledPlugins(pluginsRoot, [
-      {
-        id: 'greeter@local',
+    await writeInstalledPlugins(
+      pluginsRoot,
+      ['local', 'team'].map((marketplace) => ({
+        id: `greeter@${marketplace}`,
         name: 'greeter',
-        marketplace: 'local',
+        marketplace,
         version: '1.0.0',
         installPath: GREETER,
-        source: { source: 'path', path: GREETER },
+        source: { source: 'path' as const, path: GREETER },
         pin: {},
         installedAt: now,
         lastUpdated: now,
-      },
-    ]);
+      }))
+    );
     const backend = new ScriptedBackend();
     const { result, outputDir } = await experimental_runPluginEvals({
       target: 'greeter@local',
@@ -757,6 +981,9 @@ describe('experimental_runPluginEvals suites', () => {
     await expect(
       experimental_runPluginEvals(options(backend, { target: 'missing', pluginsRoot }))
     ).rejects.toThrow('no installed plugin is named missing');
+    await expect(
+      experimental_runPluginEvals(options(backend, { target: 'greeter', pluginsRoot }))
+    ).rejects.toThrow('greeter names 2 installed plugins (greeter@local, greeter@team)');
   });
 
   it('judges each case with its own agent model when no judge model is given', async () => {

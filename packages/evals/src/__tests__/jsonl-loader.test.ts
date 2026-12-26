@@ -24,37 +24,20 @@ afterEach(() => {
 });
 
 describe('loadJsonl', () => {
-  it('loads valid JSONL file', async () => {
-    const content = [
-      JSON.stringify({ input: 'What is 2+2?', expected: '4' }),
-      JSON.stringify({ input: 'Capital of France?', expected: 'Paris' }),
-      JSON.stringify({ input: 'Hello in Spanish?', expected: 'Hola' }),
-    ].join('\n');
+  it('reads one case per line with all its fields, past empty lines and a byte order mark', async () => {
+    const full = {
+      input: 'test',
+      expected: 'result',
+      metadata: { difficulty: 'hard' },
+      context: { topic: 'math' },
+      turns: ['more'],
+    };
+    const filePath = writeTmpFile(
+      'valid.jsonl',
+      `\uFEFF${JSON.stringify(full)}\r\n\n   \n{"input": "second"}\n`
+    );
 
-    const filePath = writeTmpFile('valid.jsonl', content);
-    const cases = await loadJsonl(filePath);
-
-    expect(cases).toHaveLength(3);
-    expect(cases[0]).toEqual({ input: 'What is 2+2?', expected: '4' });
-    expect(cases[1]).toEqual({ input: 'Capital of France?', expected: 'Paris' });
-    expect(cases[2]).toEqual({ input: 'Hello in Spanish?', expected: 'Hola' });
-  });
-
-  it('skips empty lines', async () => {
-    const content = [
-      JSON.stringify({ input: 'first' }),
-      '',
-      '   ',
-      JSON.stringify({ input: 'second' }),
-      '',
-    ].join('\n');
-
-    const filePath = writeTmpFile('empty-lines.jsonl', content);
-    const cases = await loadJsonl(filePath);
-
-    expect(cases).toHaveLength(2);
-    expect(cases[0].input).toBe('first');
-    expect(cases[1].input).toBe('second');
+    expect(await loadJsonl(filePath)).toEqual([full, { input: 'second' }]);
   });
 
   it('throws on invalid JSON with line number', async () => {
@@ -66,47 +49,11 @@ describe('loadJsonl', () => {
 
     const filePath = writeTmpFile('invalid.jsonl', content);
 
-    await expect(loadJsonl(filePath)).rejects.toThrow(/line 2/i);
-  });
-
-  it('validates each case against EvalCaseSchema', async () => {
-    const content = [
-      JSON.stringify({ input: 'valid case' }),
-      JSON.stringify({ notInput: 'missing input field' }),
-    ].join('\n');
-
-    const filePath = writeTmpFile('invalid-schema.jsonl', content);
-
-    await expect(loadJsonl(filePath)).rejects.toThrow();
-  });
-
-  it('handles file with single case', async () => {
-    const content = JSON.stringify({ input: 'only one', expected: 'answer' });
-    const filePath = writeTmpFile('single.jsonl', content);
-    const cases = await loadJsonl(filePath);
-
-    expect(cases).toHaveLength(1);
-    expect(cases[0]).toEqual({ input: 'only one', expected: 'answer' });
-  });
-
-  it('preserves metadata and context fields', async () => {
-    const content = JSON.stringify({
-      input: 'test',
-      expected: 'result',
-      metadata: { difficulty: 'hard', source: 'manual' },
-      context: { topic: 'math' },
-    });
-
-    const filePath = writeTmpFile('full-fields.jsonl', content);
-    const cases = await loadJsonl(filePath);
-
-    expect(cases).toHaveLength(1);
-    expect(cases[0].metadata).toEqual({ difficulty: 'hard', source: 'manual' });
-    expect(cases[0].context).toEqual({ topic: 'math' });
+    await expect(loadJsonl(filePath)).rejects.toThrow('Invalid JSON at line 2: { broken json');
   });
 
   it('throws on non-existent file', async () => {
-    await expect(loadJsonl('/tmp/does-not-exist-abc123.jsonl')).rejects.toThrow();
+    await expect(loadJsonl('/tmp/does-not-exist-abc123.jsonl')).rejects.toThrow('ENOENT');
   });
 
   it('names the line of a case the case schema refuses', async () => {

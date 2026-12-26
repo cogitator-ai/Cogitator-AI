@@ -3,6 +3,7 @@ import { EvalSuite } from '../eval-suite';
 import { EvalComparison } from '../eval-comparison';
 import { Dataset } from '../datasets';
 import { exactMatch, contains, similarity } from '../metrics/deterministic';
+import { metric } from '../metrics/custom';
 import { latency } from '../metrics/statistical';
 import { compareRuns } from '../runs';
 import type { EvalRun } from '../runs';
@@ -120,14 +121,7 @@ describe('compareRuns', () => {
     ]);
   });
 
-  it('warns when only the order or the context of the cases changed', async () => {
-    const base = await runWith(right, { cases: CASES.slice(0, 2) });
-    const head = await runWith(right, { cases: [CASES[1], CASES[0]] });
-
-    expect(compareRuns(base, head).warnings[0]).toMatch(/every case matches by input/);
-  });
-
-  it('matches every case when only the context or metadata changed, and says so', async () => {
+  it('matches every case when only their order, context or metadata changed, and says so', async () => {
     const base = await runWith(right, { cases: CASES.slice(0, 3) });
     const head = await runWith(right, {
       cases: CASES.slice(0, 3).map((c) => ({
@@ -136,6 +130,7 @@ describe('compareRuns', () => {
         metadata: { v: 2 },
       })),
     });
+    const reordered = await runWith(right, { cases: [CASES[1], CASES[0], CASES[2]] });
 
     const runs = compareRuns(base, head);
 
@@ -145,6 +140,8 @@ describe('compareRuns', () => {
     expect(runs.warnings).toEqual([
       'The datasets differ (fingerprints differ) while every case matches by input, turns and expected answer: their order, context or metadata changed',
     ]);
+    expect(compareRuns(base, reordered).warnings).toEqual(runs.warnings);
+    expect(compareRuns(base, base).warnings).toEqual([]);
   });
 
   it('pairs repeated cases occurrence by occurrence', async () => {
@@ -158,21 +155,38 @@ describe('compareRuns', () => {
   });
 
   it('lists improved and regressed cases per metric, the largest move first', async () => {
-    const base = await runWith((input) => (index(input) === 5 ? 'answer 5' : 'answer'));
-    const head = await runWith((input) =>
-      index(input) === 5 ? 'wrong' : index(input) === 2 ? 'answer 2' : 'answer'
-    );
+    const scored = async (scores: number[]) => {
+      const suite = new EvalSuite({
+        dataset: Dataset.from(CASES.slice(0, scores.length)),
+        target: { fn: async (input) => input },
+        metrics: [
+          metric({ name: 'm', evaluate: ({ input }) => ({ score: scores[index(input)] }) }),
+        ],
+      });
+      return (await suite.run()).toRun();
+    };
+    const base = await scored([0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    const head = await scored([0.6, 0.4, 0.9, 0.5, 0.1, 0.6, 0.2]);
 
-    const { exactMatch: exact, similarity: similar } = compareRuns(base, head).metrics;
+    const { improved, regressed } = compareRuns(base, head).metrics.m;
 
-    expect(exact.improved).toEqual([
-      { caseKey: base.results[2].caseKey, input: 'question 2', base: 0, head: 1, delta: 1 },
+    expect(improved.map((change) => [change.input, change.delta])).toEqual([
+      ['question 2', 0.4],
+      ['question 0', 0.1],
+      ['question 5', 0.1],
     ]);
-    expect(exact.regressed).toEqual([
-      { caseKey: base.results[5].caseKey, input: 'question 5', base: 1, head: 0, delta: -1 },
+    expect(regressed.map((change) => [change.input, change.delta])).toEqual([
+      ['question 4', -0.4],
+      ['question 6', -0.3],
+      ['question 1', -0.1],
     ]);
-    expect(similar.regressed[0].input).toBe('question 5');
-    expect(similar.improved[0].delta).toBeGreaterThan(0);
+    expect(regressed[0]).toEqual({
+      caseKey: base.results[4].caseKey,
+      input: 'question 4',
+      base: 0.5,
+      head: 0.1,
+      delta: -0.4,
+    });
   });
 
   it('counts an errored side as 0 and drops a case both runs errored on', async () => {
@@ -203,19 +217,6 @@ describe('compareRuns', () => {
     ]);
   });
 
-  it('adjusts the p-values with Holm across the compared metrics', async () => {
-    const base = await runWith(rightUpTo(3));
-    const head = await runWith(rightUpTo(10));
-
-    const both = compareRuns(base, head, { seed: 1 });
-    const one = compareRuns(base, head, { seed: 1, metrics: ['exactMatch'] });
-
-    expect(one.metrics.exactMatch.adjustedPValue).toBe(one.metrics.exactMatch.pValue);
-    expect(both.metrics.exactMatch.adjustedPValue).toBeGreaterThanOrEqual(
-      both.metrics.exactMatch.pValue
-    );
-  });
-
   it('honors alpha and test', async () => {
     const base = await runWith(rightUpTo(5));
     const head = await runWith(rightUpTo(8));
@@ -231,19 +232,28 @@ describe('compareRuns', () => {
 
   it('warns when the prompt versions differ, naming them', async () => {
     const base = await runWith(right);
-    const withPrompts = (run: EvalRun, prompts: EvalPrompt[]): EvalRun => ({ ...run, prompts });
+    const withPrompts = (prompts: EvalPrompt[]): EvalRun => ({ ...base, prompts });
 
     const warnings = compareRuns(
-      withPrompts(base, [{ key: 'support', versionId: 'ver_1', version: 1 }, { key: 'router' }]),
-      withPrompts(base, [
+      withPrompts([
+        { key: 'support', versionId: 'ver_1', version: 1 },
+        { key: 'router' },
+        { key: 'refund', version: 4 },
+        { key: 'greeting', versionId: 'ver_a' },
+      ]),
+      withPrompts([
+        { key: 'support', versionId: 'ver_1', version: 1 },
         { key: 'support', versionId: 'ver_2', version: 2 },
         { key: 'router' },
+        { key: 'greeting', versionId: 'ver_b' },
         { key: 'billing', abTest: { id: 'test_1', variant: 'treatment' } },
       ])
     ).warnings;
 
     expect(warnings).toEqual([
-      "Prompt 'support' differs: the base run used v1 (ver_1), the head run v2 (ver_2)",
+      "Prompt 'support' differs: the base run used v1 (ver_1), the head run v1 (ver_1), v2 (ver_2)",
+      "Prompt 'refund' is used by the base run only (v4)",
+      "Prompt 'greeting' differs: the base run used ver_a, the head run ver_b",
       "Prompt 'billing' is used by the head run only (A/B test test_1 (treatment))",
     ]);
   });

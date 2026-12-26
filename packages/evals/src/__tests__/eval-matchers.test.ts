@@ -96,11 +96,24 @@ describe('evalMatchers', () => {
     );
   });
 
-  it('rejects values that are not results', () => {
-    expect(failureOf(() => expect('text').toHaveCalledTool('x'))).toContain(
-      'toHaveCalledTool expects a case result'
+  it('says when a case called nothing', () => {
+    const silent = { ...result, toolCalls: undefined };
+
+    expect(silent).not.toHaveCalledTool('search');
+    expect(silent).toFollowTrajectory([]);
+    expect(failureOf(() => expect(silent).toHaveCalledTool('search'))).toBe(
+      'expected the case to call search, it made no tool calls'
     );
   });
+
+  it.each(['text', null, { output: 'x' }, { case: { input: 'q' }, output: 5 }])(
+    'refuses %j, which is no case result',
+    (value) => {
+      expect(failureOf(() => expect(value).toHaveCalledTool('x'))).toContain(
+        'toHaveCalledTool expects a case result'
+      );
+    }
+  );
 
   it('works as asymmetric matchers', () => {
     expect({ result }).toEqual({ result: expect.toHaveCalledTool('search', { q: 'paris' }) });

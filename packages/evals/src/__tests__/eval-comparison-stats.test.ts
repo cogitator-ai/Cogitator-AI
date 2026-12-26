@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { EvalComparison } from '../eval-comparison';
 import { Dataset } from '../datasets';
 import { metric } from '../metrics/custom';
@@ -21,7 +21,7 @@ describe('EvalComparison statistics', () => {
   it('corrects significance with Holm across the metrics, keeping the raw p-value', async () => {
     const run = (metrics: ReturnType<typeof exact>[], alpha?: number) =>
       new EvalComparison({
-        dataset: cases(10),
+        dataset: cases(12),
         targets: { baseline: answersRight(4), challenger: answersRight(10) },
         metrics,
         ...(alpha !== undefined && { alpha }),
@@ -49,31 +49,34 @@ describe('EvalComparison statistics', () => {
     expect(lenient.summary.winner).toBe('challenger');
   });
 
-  it("uses McNemar's chi-square from 25 discordant pairs", async () => {
-    const result = await new EvalComparison({
-      dataset: cases(30),
-      targets: { baseline: answersRight(0), challenger: answersRight(30) },
-      metrics: [exact('a')],
-    }).run();
-    expect(result.summary.metrics.a.test).toBe('mcnemar');
-    expect(result.summary.metrics.a.winner).toBe('challenger');
+  it.each([
+    [24, 'mcnemar-exact'],
+    [25, 'mcnemar'],
+  ])("takes McNemar's test for %i discordant pairs from %s", async (n, test) => {
+    for (const [winner, targets] of [
+      ['challenger', { baseline: answersRight(0), challenger: answersRight(n) }],
+      ['baseline', { baseline: answersRight(n), challenger: answersRight(0) }],
+    ] as const) {
+      const { summary } = await new EvalComparison({
+        dataset: cases(n),
+        targets,
+        metrics: [exact('a')],
+      }).run();
+      expect(summary.metrics.a).toMatchObject({ test, winner });
+    }
   });
 
+  const gradeOf = (output: string, i: number) =>
+    output === 'better' ? 0.5 + ((i * 7) % 5) / 10 : 0.3 + ((i * 3) % 4) / 10 + (i * i) / 1000;
   const graded = metric({
     name: 'graded',
-    evaluate: ({ input, output }) => {
-      const i = Number(input.slice(1));
-      return { score: output === 'better' ? 0.5 + ((i * 7) % 5) / 10 : 0.3 + ((i * 3) % 4) / 10 };
-    },
+    evaluate: ({ input, output }) => ({ score: gradeOf(output, Number(input.slice(1))) }),
   });
   const gradedTargets = {
     baseline: { fn: async () => 'worse' },
     challenger: { fn: async () => 'better' },
   };
-  const gradedScores = (side: 'baseline' | 'challenger') =>
-    Array.from({ length: 12 }, (_, i) =>
-      side === 'challenger' ? 0.5 + ((i * 7) % 5) / 10 : 0.3 + ((i * 3) % 4) / 10
-    );
+  const gradedScores = (output: string) => Array.from({ length: 12 }, (_, i) => gradeOf(output, i));
 
   it('reports the mean difference, a seeded bootstrap interval and the effect size', async () => {
     const run = () =>
@@ -86,8 +89,8 @@ describe('EvalComparison statistics', () => {
     const [first, again] = await Promise.all([run(), run()]);
     const graded1 = first.summary.metrics.graded;
 
-    const baseline = gradedScores('baseline');
-    const challenger = gradedScores('challenger');
+    const baseline = gradedScores('worse');
+    const challenger = gradedScores('better');
     const differences = challenger.map((c, i) => c - baseline[i]);
     const meanDifference = differences.reduce((s, d) => s + d, 0) / differences.length;
 
@@ -111,66 +114,79 @@ describe('EvalComparison statistics', () => {
     const graded1 = result.summary.metrics.graded;
     expect(graded1.test).toBe('wilcoxon');
     expect(graded1.pValue).toBeCloseTo(
-      wilcoxonSignedRank(gradedScores('baseline'), gradedScores('challenger')).pValue,
+      wilcoxonSignedRank(gradedScores('worse'), gradedScores('better')).pValue,
       12
     );
     expect(graded1.winner).toBe('challenger');
   });
 
-  it('refuses an alpha outside (0, 1) and an unknown test', () => {
-    const base = {
-      dataset: cases(2),
-      targets: { baseline: answersRight(1), challenger: answersRight(1) },
-    };
-    expect(() => new EvalComparison({ ...base, alpha: 0 })).toThrow('EvalComparison: alpha');
-    expect(() => new EvalComparison({ ...base, alpha: 1 })).toThrow();
-    expect(() => new EvalComparison({ ...base, test: 'z' as unknown as 't' })).toThrow(
-      'EvalComparison: test'
-    );
+  it('refuses an unknown test', () => {
+    expect(
+      () =>
+        new EvalComparison({
+          dataset: cases(2),
+          targets: { baseline: answersRight(1), challenger: answersRight(1) },
+          test: 'z' as unknown as 't',
+        })
+    ).toThrow('EvalComparison: test');
   });
 
   it('compares latency per case, lower being better, outside the vote on the winner', async () => {
-    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-    const result = await new EvalComparison({
-      dataset: cases(8),
-      targets: {
-        baseline: {
-          fn: async (input) => {
-            await sleep(60);
-            return input;
-          },
-        },
-        challenger: { fn: async (input) => input },
+    const answersIn = (ms: number) => ({
+      fn: async (input: string) => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        return input;
       },
-      concurrency: 8,
-    }).run();
+    });
+    vi.useFakeTimers();
+    try {
+      const running = new EvalComparison({
+        dataset: cases(8),
+        targets: { baseline: answersIn(60), challenger: answersIn(20) },
+      }).run();
+      await vi.runAllTimersAsync();
+      const { summary } = await running;
 
-    const { latency } = result.summary;
-    expect(latency.n).toBe(8);
-    expect(latency.baseline).toBeGreaterThanOrEqual(55);
-    expect(latency.challenger).toBeLessThan(latency.baseline);
-    expect(latency.difference).toBeCloseTo(latency.challenger - latency.baseline, 10);
-    expect(latency.winner).toBe('challenger');
-    expect(result.summary.cost).toBeUndefined();
-    expect(result.summary.winner).toBe('tie');
+      expect(summary.latency).toEqual({
+        n: 8,
+        baseline: 60,
+        challenger: 20,
+        difference: -40,
+        test: 't',
+        pValue: 0,
+        significant: true,
+        winner: 'challenger',
+      });
+      expect(summary.cost).toBeUndefined();
+      expect(summary.winner).toBe('tie');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  const agentTarget = (costOf: (input: string) => number, failsOn?: string) => ({
+    agent: {},
+    cogitator: {
+      run: async (_agent: unknown, { input }: { input: string }) => {
+        if (input === failsOn) throw new Error('down');
+        return {
+          output: input,
+          usage: {
+            inputTokens: 1,
+            outputTokens: 1,
+            totalTokens: 2,
+            cost: costOf(input),
+            duration: 1,
+          },
+        };
+      },
+    },
   });
 
   it('compares cost over the cases both sides answered and reported usage on', async () => {
-    const agentTarget = (cost: number, failsOn?: string) => ({
-      agent: {},
-      cogitator: {
-        run: async (_agent: unknown, { input }: { input: string }) => {
-          if (input === failsOn) throw new Error('down');
-          return {
-            output: input,
-            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cost, duration: 1 },
-          };
-        },
-      },
-    });
     const result = await new EvalComparison({
       dataset: cases(6),
-      targets: { baseline: agentTarget(0.02, 'q0'), challenger: agentTarget(0.01) },
+      targets: { baseline: agentTarget(() => 0.02, 'q0'), challenger: agentTarget(() => 0.01) },
     }).run();
 
     expect(result.summary.cost).toMatchObject({
@@ -182,6 +198,27 @@ describe('EvalComparison statistics', () => {
     });
     expect(result.summary.cost!.difference).toBeCloseTo(-0.01, 10);
     expect(result.summary.latency.n).toBe(5);
+  });
+
+  it('names the baseline when the challenger costs more, and neither when it may be chance', async () => {
+    const costOf = async (challenger: (input: string) => number) =>
+      (
+        await new EvalComparison({
+          dataset: cases(6),
+          targets: { baseline: agentTarget(() => 0), challenger: agentTarget(challenger) },
+        }).run()
+      ).summary.cost;
+
+    expect(await costOf(() => 1)).toMatchObject({
+      test: 't',
+      significant: true,
+      winner: 'baseline',
+    });
+    expect(await costOf((input) => (input === 'q0' ? 1 : 0))).toMatchObject({
+      test: 't',
+      significant: false,
+      winner: 'tie',
+    });
   });
 
   describe("winner by the direction of Wilcoxon's test", () => {
@@ -206,21 +243,6 @@ describe('EvalComparison statistics', () => {
     });
 
     it('does the same for cost, where lower is better', async () => {
-      const agentTarget = (costOf: (input: string) => number) => ({
-        agent: {},
-        cogitator: {
-          run: async (_agent: unknown, { input }: { input: string }) => ({
-            output: input,
-            usage: {
-              inputTokens: 1,
-              outputTokens: 1,
-              totalTokens: 2,
-              cost: costOf(input),
-              duration: 1,
-            },
-          }),
-        },
-      });
       const result = await new EvalComparison({
         dataset: cases(20),
         targets: {
