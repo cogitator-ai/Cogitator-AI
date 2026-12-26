@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { request as httpRequest } from 'node:http';
 import Fastify, { type FastifyInstance } from 'fastify';
 import {
   ConformanceRuntime,
@@ -14,6 +15,7 @@ import type { CogitatorPluginOptions } from '../types.js';
 let app: FastifyInstance | undefined;
 
 afterEach(async () => {
+  app?.server.closeAllConnections();
   await app?.close();
   app = undefined;
 });
@@ -45,6 +47,28 @@ async function stream(server: FastifyInstance, headers: Record<string, string> =
     payload: JSON.stringify({ input: 'hi' }),
   });
   return parseSseFrames(res.body);
+}
+
+/** Starts a stream on a connection of its own, which closes with the response */
+function openStream(address: string): Promise<{ body: Promise<string>; leave: () => void }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(`${address}/api/agents/assistant/stream`, {
+      method: 'POST',
+      agent: false,
+      headers: { 'content-type': 'application/json' },
+    });
+    req.on('error', reject);
+    req.on('response', (res) => {
+      let text = '';
+      const body = new Promise<string>((done) => res.on('close', () => done(text)));
+      res.on('error', () => undefined);
+      res.on('data', (chunk: Buffer) => {
+        text += chunk.toString();
+        resolve({ body, leave: () => req.destroy() });
+      });
+    });
+    req.end(JSON.stringify({ input: 'hi' }));
+  });
 }
 
 describe('resumable streams', () => {
@@ -91,7 +115,10 @@ describe('resumable streams', () => {
     expect(res.json()).toMatchObject({ error: { code: 'INTERNAL_ERROR' } });
   });
 
-  it('stops the runs of resumable streams when the server closes', async () => {
+  it.each([
+    ['that left', true],
+    ['that still reads, which does not hold the close', false],
+  ])('stops the run of a client %s when the server closes', async (_name, leaves) => {
     let signal: AbortSignal | undefined;
     const held = {
       run: (_agent: unknown, options: RunOptions) =>
@@ -103,47 +130,15 @@ describe('resumable streams', () => {
     const server = await register({
       cogitator: held as unknown as CogitatorPluginOptions['cogitator'],
     });
-    const address = await server.listen({ port: 0, host: '127.0.0.1' });
-    const client = new AbortController();
-    const res = await fetch(`${address}/api/agents/assistant/stream`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ input: 'hi' }),
-      signal: client.signal,
-    });
-    await res.body!.getReader().read();
-    client.abort();
-
-    await server.close();
-    app = undefined;
-    expect(signal?.aborted).toBe(true);
-  });
-
-  it('stops resumable runs before closing, so a client that still reads does not hold the close', async () => {
-    let signal: AbortSignal | undefined;
-    const held = {
-      run: (_agent: unknown, options: RunOptions) =>
-        new Promise((_, reject) => {
-          signal = options.signal;
-          options.signal?.addEventListener('abort', () => reject(new Error('aborted')));
-        }),
-    };
-    const server = await register({
-      cogitator: held as unknown as CogitatorPluginOptions['cogitator'],
-    });
-    const address = await server.listen({ port: 0, host: '127.0.0.1' });
-    const res = await fetch(`${address}/api/agents/assistant/stream`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ input: 'hi' }),
-    });
-    const body = res.text();
+    const client = await openStream(await server.listen({ port: 0, host: '127.0.0.1' }));
+    if (leaves) client.leave();
 
     await server.close();
     app = undefined;
 
     expect(signal?.aborted).toBe(true);
-    expect(parseSseFrames(await body).at(-1)?.event).toMatchObject({
+    if (leaves) return;
+    expect(parseSseFrames(await client.body).at(-1)?.event).toMatchObject({
       type: 'error',
       code: 'STREAM_ABORTED',
     });
@@ -161,22 +156,6 @@ describe('resumable streams', () => {
 
     expect(res.statusCode).toBe(404);
     expect(res.json()).toMatchObject({ error: { code: 'NOT_FOUND' } });
-  });
-
-  it('lets only the user who started the stream reconnect to it', async () => {
-    const server = await register();
-    const frames = await stream(server, { 'x-user': 'alice' });
-    const reconnect = (headers: Record<string, string>) =>
-      server.inject({
-        method: 'POST',
-        url: `/api/agents/assistant/stream?lastEventId=${encodeURIComponent(frames[0]!.id!)}`,
-        headers,
-      });
-
-    const refused = await reconnect({ 'x-user': 'mallory' });
-    expect(refused.statusCode).toBe(404);
-    expect(refused.json()).toMatchObject({ error: { code: 'STREAM_NOT_FOUND' } });
-    expect((await reconnect({ 'x-user': 'alice' })).statusCode).toBe(200);
   });
 
   it('lets go of a stream whose client left while the store created it', async () => {

@@ -15,6 +15,7 @@ const cogitator = {} as CogitatorPluginOptions['cogitator'];
 let app: FastifyInstance | undefined;
 
 afterEach(async () => {
+  app?.server.closeAllConnections();
   await app?.close();
   app = undefined;
 });

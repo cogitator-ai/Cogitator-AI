@@ -83,16 +83,20 @@ describe('readNdjson', () => {
   });
 
   it('reports a long last line without newline', async () => {
-    const lines = await collect(chunks('1\n', 'z'.repeat(40)), 16);
-    expect(lines).toEqual([
-      { value: 1 },
-      { error: expect.objectContaining({ code: 'line_too_long', line: 2 }) },
-    ]);
+    for (const length of [17, 40]) {
+      const lines = await collect(chunks('1\n', 'z'.repeat(length)), 16);
+      expect(lines).toEqual([
+        { value: 1 },
+        { error: expect.objectContaining({ code: 'line_too_long', line: 2 }) },
+      ]);
+    }
   });
 
   it('reads a line exactly at the limit', async () => {
     const value = `"${'a'.repeat(8)}"`;
-    expect(await collect(chunks(`${value}\r\n`), value.length)).toEqual([{ value: 'aaaaaaaa' }]);
+    for (const end of ['\r\n', '\r', '']) {
+      expect(await collect(chunks(value, end), value.length)).toEqual([{ value: 'aaaaaaaa' }]);
+    }
   });
 
   it('round-trips what encodeNdjsonLine writes', async () => {

@@ -29,13 +29,21 @@ describe('run limits', () => {
     expect(workflowOptionsWithin({ maxConcurrency: 1 }, {})).toEqual({ maxConcurrency: 1 });
   });
 
-  it('refuses limits that are not positive integers or that no timer can hold', () => {
-    expect(() => checkRunLimits({ swarmTimeout: 0 })).toThrow('limits.swarmTimeout');
-    expect(() => checkRunLimits({ workflowMaxIterations: 2.5 })).toThrow(
-      'limits.workflowMaxIterations'
-    );
-    expect(() => checkRunLimits({ swarmTimeout: 3e9 })).toThrow('at most');
-    expect(checkRunLimits({ workflowMaxConcurrency: 3 })).toEqual({ workflowMaxConcurrency: 3 });
+  it.each([
+    [{ swarmTimeout: 0 }, 'limits.swarmTimeout must be a positive integer'],
+    [{ workflowMaxIterations: 2.5 }, 'limits.workflowMaxIterations must be a positive integer'],
+    [{ swarmTimeout: 2 ** 31 }, 'limits.swarmTimeout must be at most'],
+  ])('refuses %j, which would hold nothing', (limits, message) => {
+    expect(() => checkRunLimits(limits)).toThrow(message);
+  });
+
+  it('takes limits a server can hold, none included', () => {
+    const limits = { swarmTimeout: 2 ** 31 - 1, workflowMaxIterations: undefined };
+    expect(checkRunLimits(limits)).toBe(limits);
+    expect(checkRunLimits(undefined)).toBeUndefined();
+    expect(workflowOptionsWithin({ signal: 'kept' } as object, undefined)).toEqual({
+      signal: 'kept',
+    });
   });
 });
 
@@ -83,22 +91,30 @@ describe('errors', () => {
     expect(errorHeaders(described)).toEqual({ 'Retry-After': '2' });
   });
 
-  it('keeps the status an error names and falls back to 500 for one outside the error range', () => {
-    const own = new CogitatorError({
-      message: 'x',
-      code: ErrorCode.INTERNAL_ERROR,
-      statusCode: 409,
-    });
-    const odd = new CogitatorError({
-      message: 'x',
-      code: ErrorCode.INTERNAL_ERROR,
-      statusCode: 200,
-    });
-
-    expect(describeHttpError(own)?.status).toBe(409);
-    expect(describeHttpError(odd)?.status).toBe(500);
-    expect(errorHeaders(describeHttpError(own)!)).toEqual({});
+  it.each([
+    [409, 409],
+    [400, 400],
+    [599, 599],
+    [200, 500],
+    [600, 500],
+  ])('answers an error that names the status %d with %d', (statusCode, status) => {
+    const error = new CogitatorError({ message: 'x', code: ErrorCode.INTERNAL_ERROR, statusCode });
+    expect(describeHttpError(error)?.status).toBe(status);
   });
+
+  it.each([0, -5, Number.POSITIVE_INFINITY, undefined])(
+    'asks for no wait when the error names %s ms',
+    (retryAfter) => {
+      const error = new CogitatorError({
+        message: 'x',
+        code: ErrorCode.LLM_RATE_LIMITED,
+        retryAfter,
+      });
+      const described = describeHttpError(error)!;
+      expect(errorHeaders(described)).toEqual({});
+      expect(described).not.toHaveProperty('retryAfter');
+    }
+  );
 
   it('answers a swarm that ran out of time with 504 RUN_TIMEOUT, and keeps other errors to itself', () => {
     const timeout = Object.assign(new Error("Swarm 'team' timed out after 10ms"), {

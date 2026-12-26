@@ -19,6 +19,7 @@ const sockets: WebSocket[] = [];
 
 afterEach(async () => {
   for (const socket of sockets.splice(0)) socket.terminate();
+  vi.restoreAllMocks();
   await new Promise<void>((resolve) => (wss ? wss.close(() => resolve()) : resolve()));
   await new Promise<void>((resolve) =>
     httpServer ? httpServer.close(() => resolve()) : resolve()
@@ -168,11 +169,12 @@ describe('WebSocket', () => {
     const stopping = await connect(url);
     stopping.send(runMessage('stopped'));
     stopping.send({ type: 'stop' });
+    stopping.send({ type: 'ping' });
+    await vi.waitFor(() => expect(stopping.messages).toMatchObject([{ type: 'pong' }]));
     const leaving = await connect(url);
     leaving.send(runMessage('left'));
-    await new Promise((resolve) => setTimeout(resolve, 20));
     leaving.socket.close();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.waitFor(() => expect(wss!.clients.size).toBe(1));
     release();
     await new Promise((resolve) => setTimeout(resolve, 50));
 
@@ -373,6 +375,8 @@ describe('WebSocket', () => {
     ['non-JSON text', 'not json'],
     ['null', 'null'],
     ['unknown type', JSON.stringify({ type: 'explode' })],
+    ['an id that is no string', JSON.stringify({ type: 'ping', id: 7 })],
+    ['a channel that is no string', JSON.stringify({ type: 'subscribe', channel: ['a'] })],
   ])('answers %s with an error', async (_name, raw) => {
     const { url } = await start(async () => ({ output: 'ok' }));
     const client = await connect(url);
@@ -382,14 +386,112 @@ describe('WebSocket', () => {
     );
   });
 
-  it('rejects run payloads without a string input', async () => {
+  it.each<[string, object, string]>([
+    ['a run without a payload', { type: 'run' }, 'Invalid run payload'],
+    [
+      'a run of an unknown type',
+      { type: 'run', payload: { type: 'tool', name: 'bot', input: 'hi' } },
+      'Invalid run payload',
+    ],
+    [
+      'a run without a name',
+      { type: 'run', payload: { type: 'agent', input: 'hi' } },
+      'Invalid run payload',
+    ],
+    [
+      'a run whose input is no string',
+      { type: 'run', payload: { type: 'agent', name: 'bot', input: 7 } },
+      'Invalid run payload',
+    ],
+    [
+      'a run of a workflow',
+      { type: 'run', payload: { type: 'workflow', name: 'flow', input: 'hi' } },
+      "Run type 'workflow' is not supported over WebSocket",
+    ],
+    [
+      'a run of an agent it does not serve',
+      { type: 'run', payload: { type: 'agent', name: 'constructor', input: 'hi' } },
+      "Agent 'constructor' not found",
+    ],
+    ['a resume without a payload', { type: 'resume' }, 'Invalid resume payload'],
+    [
+      'a resume without a name',
+      { type: 'resume', payload: { threadId: 't-1' } },
+      'Invalid resume payload',
+    ],
+    ['a subscription to nothing', { type: 'subscribe' }, 'Invalid channel'],
+    [
+      'a subscription to an endless name',
+      { type: 'subscribe', channel: 'x'.repeat(257) },
+      'Invalid channel',
+    ],
+  ])('refuses %s', async (_name, message, error) => {
     const { url, runMock } = await start(async () => ({ output: 'ok' }));
     const client = await connect(url);
-    client.send({ type: 'run', id: 'r1', payload: { type: 'agent', name: 'bot', input: 7 } });
-    await vi.waitFor(() =>
-      expect(client.messages[0]).toEqual({ type: 'error', id: 'r1', error: 'Invalid run payload' })
-    );
+    client.send({ id: 'm1', ...message });
+    await vi.waitFor(() => expect(client.messages).toEqual([{ type: 'error', id: 'm1', error }]));
     expect(runMock).not.toHaveBeenCalled();
+  });
+
+  it('holds a client to 64 subscriptions, and frees one it gives up', async () => {
+    const { url } = await start(async () => ({ output: 'ok' }));
+    const client = await connect(url);
+    for (let i = 0; i < 65; i++) client.send({ type: 'subscribe', channel: `c${i}` });
+    client.send({ type: 'subscribe', channel: 'c0' });
+    client.send({ type: 'unsubscribe', channel: 'c0' });
+    client.send({ type: 'subscribe', channel: 'c64' });
+
+    await vi.waitFor(() => expect(client.messages).toHaveLength(68));
+    expect(client.messages.slice(64)).toEqual([
+      { type: 'error', error: 'Subscription limit reached (max 64)' },
+      { type: 'subscribed', channel: 'c0' },
+      { type: 'unsubscribed', channel: 'c0' },
+      { type: 'subscribed', channel: 'c64' },
+    ]);
+  });
+
+  it('streams tool calls with their results, and hides why a run fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { url } = await start(async (options) => {
+      options.onToolCall?.({ id: 'c1', name: 'lookup', arguments: { q: 'x' } });
+      options.onToolResult?.({ callId: 'c1', name: 'lookup', result: { found: true } });
+      throw new Error('connect ECONNREFUSED 10.0.0.5:5432');
+    });
+    const client = await connect(url);
+    client.send(runMessage('r1'));
+
+    await vi.waitFor(() => expect(client.messages).toHaveLength(3));
+    expect(client.messages).toMatchObject([
+      { type: 'event', id: 'r1', payload: { type: 'tool-call', id: 'c1', name: 'lookup' } },
+      { type: 'event', id: 'r1', payload: { type: 'tool-result', result: { found: true } } },
+      { type: 'error', id: 'r1', error: 'Internal server error' },
+    ]);
+  });
+
+  it('stops the run of a client that leaves', async () => {
+    let signal: AbortSignal | undefined;
+    const { url } = await start(
+      (options) =>
+        new Promise((_resolve, reject) => {
+          signal = options.signal;
+          options.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        })
+    );
+    const client = await connect(url);
+    client.send(runMessage('r1'));
+    await vi.waitFor(() => expect(signal?.aborted).toBe(false));
+    client.socket.close();
+    await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+  });
+
+  it('drops a client that answers no ping', async () => {
+    const { url } = await start(async () => ({ output: 'ok' }), {
+      websocket: { pingInterval: 10 },
+    });
+    const socket = new WebSocket(url, { autoPong: false });
+    sockets.push(socket);
+    const code = await new Promise((resolve) => socket.on('close', resolve));
+    expect(code).toBe(1006);
   });
 
   it('completes a run with the client-facing answer, never the prompt, history or trace', async () => {

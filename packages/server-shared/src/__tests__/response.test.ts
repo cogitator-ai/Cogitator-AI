@@ -398,11 +398,12 @@ describe('paused runs that wait on questions of their tools', () => {
         responseSchema: { type: 'object' },
         toolCallId: 'call_3',
         toolName: 'deploy',
+        response: 'an answer kept with the run',
       },
     ],
   });
 
-  it('carry the questions in the outcome, and approval pauses do not', () => {
+  it('carry the questions without their answers in the outcome, and approval pauses do not', () => {
     expect(toAgentRunResponse(asked('t')).interrupts).toEqual([
       {
         id: 'call_3#0',

@@ -1,225 +1,101 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { Agent, Cogitator } from '@cogitator-ai/core';
+import type { RunOptions } from '@cogitator-ai/types';
 import { createAgentHandler } from '../handlers/agent.js';
-import type { Cogitator, Agent } from '@cogitator-ai/core';
+import type { AgentHandlerOptions } from '../types.js';
 
-function mockCogitator(result: Record<string, unknown> = {}) {
-  return {
-    run: vi.fn().mockResolvedValue({
-      output: 'Hello!',
-      threadId: 'thread_1',
-      usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
-      toolCalls: [],
-      trace: { traceId: 'trace_1', spans: [] },
-      ...result,
-    }),
-  } as unknown as Cogitator;
+const agent = { id: 'agent_1' } as unknown as Agent;
+
+function setup(options?: AgentHandlerOptions) {
+  const run = vi.fn(async (_agent: Agent, _options: RunOptions) => ({
+    output: 'Hello!',
+    threadId: 'thread_1',
+    usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+    toolCalls: [],
+    trace: { traceId: 't', spans: [] },
+  }));
+  return { run, handler: createAgentHandler({ run } as unknown as Cogitator, agent, options) };
 }
 
-function mockAgent() {
-  return { id: 'agent_1' } as unknown as Agent;
-}
-
-function jsonRequest(body: unknown): Request {
+function request(body: unknown, init: RequestInit = {}): Request {
   return new Request('http://localhost/api/agent', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+    ...init,
   });
 }
 
 describe('createAgentHandler', () => {
-  it('stops the run on the request signal and on the signal beforeRun returned', async () => {
-    const cog = mockCogitator();
-    const hook = new AbortController();
+  it.each([
+    ['the client', false],
+    ['the signal beforeRun returned', true],
+  ])('stops the run on %s', async (_name, byHook) => {
     const client = new AbortController();
-    const handler = createAgentHandler(cog, mockAgent(), {
-      beforeRun: async () => ({ signal: hook.signal }),
-    });
+    const hook = new AbortController();
+    const { run, handler } = setup({ beforeRun: async () => ({ signal: hook.signal }) });
+    await handler(request({ input: 'hi' }, { signal: client.signal }));
 
-    await handler(
-      new Request('http://localhost/api/agent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ input: 'hi' }),
-        signal: client.signal,
-      })
-    );
-
-    const options = vi.mocked(cog.run).mock.calls[0]?.[1];
-    const signal = options?.signal;
-    expect(signal).toBeInstanceOf(AbortSignal);
+    const { signal } = run.mock.calls[0][1];
     expect(signal?.aborted).toBe(false);
-    client.abort();
+    (byHook ? hook : client).abort();
     expect(signal?.aborted).toBe(true);
   });
 
-  it('handles valid request', async () => {
-    const cog = mockCogitator();
-    const handler = createAgentHandler(cog, mockAgent());
-
-    const res = await handler(jsonRequest({ input: 'hi' }));
-    const data = await res.json();
-
-    expect(res.status).toBe(200);
-    expect(data.output).toBe('Hello!');
-    expect(data.threadId).toBe('thread_1');
-    expect(data.usage).toEqual({ inputTokens: 10, outputTokens: 20, totalTokens: 30 });
-  });
-
-  it('returns the reasoning summary and the detailed usage', async () => {
-    const cog = mockCogitator({
-      reasoning: 'Thought about it',
-      usage: {
-        inputTokens: 10,
-        outputTokens: 20,
-        totalTokens: 30,
-        reasoningTokens: 12,
-        cachedInputTokens: 8,
-        cacheWriteTokens: 2,
-        cost: 0,
-        duration: 5,
-      },
-    });
-    const res = await createAgentHandler(cog, mockAgent())(jsonRequest({ input: 'hi' }));
-    const data = await res.json();
-
-    expect(data.reasoning).toBe('Thought about it');
-    expect(data.usage).toEqual({
-      inputTokens: 10,
-      outputTokens: 20,
-      totalTokens: 30,
-      reasoningTokens: 12,
-      cachedInputTokens: 8,
-      cacheWriteTokens: 2,
-    });
-  });
-
-  it('leaves reasoning out when the run has none', async () => {
-    const res = await createAgentHandler(
-      mockCogitator(),
-      mockAgent()
-    )(jsonRequest({ input: 'hi' }));
-    expect(await res.json()).not.toHaveProperty('reasoning');
-  });
-
-  it('returns 400 for invalid JSON', async () => {
-    const handler = createAgentHandler(mockCogitator(), mockAgent());
-    const req = new Request('http://localhost/api/agent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: 'not json',
-    });
-
-    const res = await handler(req);
-    expect(res.status).toBe(400);
-
-    const data = await res.json();
-    expect(data).toEqual({ error: { message: 'Invalid JSON body', code: 'INVALID_INPUT' } });
-  });
-
-  it.each(['text/plain', 'application/x-www-form-urlencoded'])(
-    'refuses a %s body that a cross-origin page can send without a preflight',
-    async (type) => {
-      const cog = mockCogitator();
-      const handler = createAgentHandler(cog, mockAgent());
-      const res = await handler(
-        new Request('http://localhost/api/agent', {
-          method: 'POST',
-          headers: { 'Content-Type': type },
-          body: JSON.stringify({ input: 'hi' }),
-        })
-      );
-
-      expect(res.status).toBe(415);
-      expect((await res.json()).error.code).toBe('UNSUPPORTED_MEDIA_TYPE');
-      expect(cog.run).not.toHaveBeenCalled();
-    }
-  );
-
-  it('uses custom parseInput', async () => {
-    const cog = mockCogitator();
-    const handler = createAgentHandler(cog, mockAgent(), {
-      parseInput: async () => ({ input: 'custom input' }),
-    });
-
-    const res = await handler(jsonRequest({ input: 'original' }));
-    expect(res.status).toBe(200);
-    expect(cog.run).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ input: 'custom input' })
-    );
-  });
-
-  it('returns 400 on parseInput error', async () => {
-    const handler = createAgentHandler(mockCogitator(), mockAgent(), {
-      parseInput: async () => {
-        throw new Error('bad input');
-      },
-    });
-
-    const res = await handler(jsonRequest({ input: 'hi' }));
-    expect(res.status).toBe(400);
-
-    const data = await res.json();
-    expect(data.error.message).toBe('bad input');
-  });
-
-  it('calls beforeRun and merges context', async () => {
-    const cog = mockCogitator();
-    const handler = createAgentHandler(cog, mockAgent(), {
-      beforeRun: async () => ({ userId: '123' }),
-    });
-
-    await handler(jsonRequest({ input: 'hi' }));
-    expect(cog.run).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ userId: '123', input: 'hi' })
-    );
-  });
-
-  it('returns 401 on beforeRun error', async () => {
-    const handler = createAgentHandler(mockCogitator(), mockAgent(), {
-      beforeRun: async () => {
-        throw new Error('Unauthorized');
-      },
-    });
-
-    const res = await handler(jsonRequest({ input: 'hi' }));
-    expect(res.status).toBe(401);
-  });
-
-  it('calls afterRun', async () => {
+  it('answers the result of the run to its caller and to afterRun', async () => {
     const afterRun = vi.fn();
-    const handler = createAgentHandler(mockCogitator(), mockAgent(), { afterRun });
+    const { handler } = setup({ afterRun });
+    const res = await handler(request({ input: 'hi' }));
 
-    await handler(jsonRequest({ input: 'hi' }));
-    expect(afterRun).toHaveBeenCalledOnce();
-  });
-
-  it('returns 500 on runtime error without the text of the error', async () => {
-    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const cog = {
-      run: vi.fn().mockRejectedValue(new Error('db password is hunter2')),
-    } as unknown as Cogitator;
-
-    const handler = createAgentHandler(cog, mockAgent());
-    const res = await handler(jsonRequest({ input: 'hi' }));
-
-    expect(res.status).toBe(500);
-    expect(await res.json()).toEqual({
-      error: { message: 'Internal server error', code: 'INTERNAL_ERROR' },
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      output: 'Hello!',
+      threadId: 'thread_1',
+      usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
     });
-    expect(logged).toHaveBeenCalled();
-    logged.mockRestore();
+    expect(afterRun).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ output: 'Hello!', threadId: 'thread_1' })
+    );
   });
 
-  it('rejects non-string input with 400 without running the agent', async () => {
-    const cog = mockCogitator();
-    const handler = createAgentHandler(cog, mockAgent());
+  it('runs what parseInput made of the request', async () => {
+    const { run, handler } = setup({ parseInput: async () => ({ input: 'custom input' }) });
+    await handler(request({ input: 'original' }));
+    expect(run.mock.calls[0][1].input).toBe('custom input');
+  });
 
-    const res = await handler(jsonRequest({ input: 123 }));
-    expect(res.status).toBe(400);
-    expect((await res.json()).error.message).toBe('Field "input" must be a string');
-    expect(cog.run).not.toHaveBeenCalled();
+  it.each([
+    ['400 to a body that is not JSON', 'not json', undefined, 400, 'Invalid JSON body'],
+    [
+      '400 when parseInput refuses it',
+      { input: 'hi' },
+      { parseInput: () => Promise.reject(new Error('bad input')) },
+      400,
+      'bad input',
+    ],
+    [
+      '401 when beforeRun throws no error',
+      { input: 'hi' },
+      { beforeRun: () => Promise.reject(null as unknown as Error) },
+      401,
+      'Unauthorized',
+    ],
+  ])('answers %s, without a run', async (_name, body, options, status, message) => {
+    const { run, handler } = setup(options);
+    const res = await handler(request(body));
+    expect(res.status).toBe(status);
+    expect(await res.json()).toMatchObject({ error: { message } });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('refuses a body declared larger than 1 MiB with 413', async () => {
+    const { run, handler } = setup();
+    const res = await handler(
+      request('{}', {
+        headers: { 'Content-Type': 'application/json', 'Content-Length': String(2 * 1024 * 1024) },
+      })
+    );
+    expect(res.status).toBe(413);
+    expect(run).not.toHaveBeenCalled();
   });
 });

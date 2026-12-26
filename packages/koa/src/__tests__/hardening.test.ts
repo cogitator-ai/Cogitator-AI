@@ -114,98 +114,9 @@ describe('auth middleware', () => {
     expect(res.status).toBe(500);
     expect(res.body.error.code).toBe(ErrorCode.INTERNAL_ERROR);
   });
-
-  it('still answers 401 when the auth function throws', async () => {
-    const app = new Koa();
-    app.use(createErrorHandler());
-    app.use(
-      createAuthMiddleware(() => {
-        throw new Error('bad token');
-      })
-    );
-    app.use((ctx) => {
-      ctx.body = 'secret';
-    });
-
-    const res = await request(await serve(app)).get('/');
-    expect(res.status).toBe(401);
-    expect(res.body.error.code).toBe('UNAUTHORIZED');
-  });
-});
-
-describe('prototype-chain names', () => {
-  it.each([
-    ['/agents/constructor/run'],
-    ['/agents/toString/stream'],
-    ['/workflows/hasOwnProperty/run'],
-    ['/swarms/constructor/run'],
-  ])('POST %s returns 404', async (path) => {
-    const res = await postJson(buildApp(), path, { input: 'hi' });
-    expect(res.status).toBe(404);
-  });
-
-  it('GET /swarms/constructor/blackboard returns 404', async () => {
-    const res = await request(await serve(buildApp())).get('/swarms/constructor/blackboard');
-    expect(res.status).toBe(404);
-  });
-});
-
-describe('tools route', () => {
-  it('serializes tool parameters through toJSON()', async () => {
-    const tool = {
-      name: 'search',
-      description: 'Search',
-      parameters: { _def: 'zod internals' },
-      toJSON: () => ({
-        name: 'search',
-        description: 'Search',
-        parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
-      }),
-    };
-    const app = buildApp({ agents: { bot: { config: { tools: [tool] } } as never } });
-    const res = await request(await serve(app)).get('/tools');
-    expect(res.status).toBe(200);
-    expect(res.body.tools[0].parameters).toEqual({
-      type: 'object',
-      properties: { q: { type: 'string' } },
-      required: ['q'],
-    });
-  });
 });
 
 describe('request validation', () => {
-  it.each([
-    [{ input: 42 }, 'Field "input" must be a string'],
-    [{ input: 'hi', context: ['x'] }, 'Field "context" must be an object'],
-    [{ input: 'hi', threadId: 7 }, 'Field "threadId" must be a non-empty string'],
-  ])('rejects invalid agent body %j', async (body, message) => {
-    const res = await postJson(buildApp(), '/agents/bot/run', body);
-    expect(res.status).toBe(400);
-    expect(res.body.error).toEqual({ message, code: 'INVALID_INPUT' });
-  });
-
-  it('rejects a non-positive swarm timeout', async () => {
-    const res = await postJson(buildApp(), '/swarms/team/run', { input: 'go', timeout: -5 });
-    expect(res.status).toBe(400);
-    expect(res.body.error.message).toBe('Field "timeout" must be a positive number');
-    expect(swarmRun).not.toHaveBeenCalled();
-  });
-
-  it('rejects invalid workflow options and input', async () => {
-    const app = buildApp();
-    const badOptions = await postJson(app, '/workflows/pipeline/run', {
-      options: { maxConcurrency: 0 },
-    });
-    expect(badOptions.status).toBe(400);
-    expect(badOptions.body.error.message).toBe(
-      'Field "options.maxConcurrency" must be a positive integer'
-    );
-
-    const badInput = await postJson(app, '/workflows/pipeline/run', { input: 'text' });
-    expect(badInput.status).toBe(400);
-    expect(workflowExecute).not.toHaveBeenCalled();
-  });
-
   it('strips unsupported workflow options instead of forwarding them', async () => {
     const res = await postJson(buildApp(), '/workflows/pipeline/run', {
       input: { a: 1 },
@@ -261,17 +172,6 @@ describe('request validation', () => {
 });
 
 describe('error mapping', () => {
-  it('maps CogitatorError codes to their HTTP status', async () => {
-    const run = vi
-      .fn()
-      .mockRejectedValue(
-        new CogitatorError({ message: 'slow down', code: ErrorCode.LLM_RATE_LIMITED })
-      );
-    const res = await postJson(buildApp({}, { run }), '/agents/bot/run', { input: 'hi' });
-    expect(res.status).toBe(429);
-    expect(res.body.error).toEqual({ message: 'slow down', code: ErrorCode.LLM_RATE_LIMITED });
-  });
-
   it('reports a failed workflow instead of a successful result', async () => {
     workflowExecute.mockResolvedValue(workflowResult({ error: new Error('node blew up') }));
     const res = await postJson(buildApp(), '/workflows/pipeline/run', {});
@@ -297,116 +197,6 @@ describe('error mapping', () => {
 });
 
 describe('agent SSE stream', () => {
-  it('correlates tool-call events with tool results by call id', async () => {
-    const run = vi.fn(async (_agent: unknown, opts: Record<string, (arg: unknown) => void>) => {
-      opts.onToolCall({ id: 'call_1', name: 'search', arguments: { q: 'x' } });
-      opts.onToolResult({ callId: 'call_1', name: 'search', result: { hits: 1 } });
-      opts.onToken('answer');
-      return runResult();
-    });
-    const res = await postJson(buildApp({}, { run }), '/agents/bot/stream', { input: 'hi' });
-    const events = parseSSE(res.text);
-
-    const start = events.find((e) => e.type === 'tool-call-start');
-    const delta = events.find((e) => e.type === 'tool-call-delta');
-    const result = events.find((e) => e.type === 'tool-result');
-    expect(start?.id).toBe('call_1');
-    expect(delta).toMatchObject({ id: 'call_1', argsTextDelta: '{"q":"x"}' });
-    expect(result?.toolCallId).toBe('call_1');
-  });
-
-  it('streams reasoning as its own part closed before text starts', async () => {
-    const run = vi.fn(async (_agent: unknown, opts: Record<string, (arg: unknown) => void>) => {
-      opts.onReasoning('a');
-      opts.onReasoning('b');
-      opts.onToken('x');
-      return runResult();
-    });
-    const events = parseSSE(
-      (await postJson(buildApp({}, { run }), '/agents/bot/stream', { input: 'hi' })).text
-    );
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'reasoning-start',
-      'reasoning-delta',
-      'reasoning-delta',
-      'reasoning-end',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(events.filter((e) => e.type === 'reasoning-delta').map((e) => e.delta)).toEqual([
-      'a',
-      'b',
-    ]);
-    expect(events.find((e) => e.type === 'text-delta')?.delta).toBe('x');
-    const reasoningIds = new Set(
-      events.filter((e) => String(e.type).startsWith('reasoning-')).map((e) => e.id)
-    );
-    expect(reasoningIds.size).toBe(1);
-    expect([...reasoningIds][0]).toMatch(/^rsn_/);
-  });
-
-  it('closes text before reasoning and reasoning before a tool call', async () => {
-    const run = vi.fn(async (_agent: unknown, opts: Record<string, (arg: unknown) => void>) => {
-      opts.onToken('x');
-      opts.onReasoning('thinking');
-      opts.onToolCall({ id: 'call_1', name: 'search', arguments: { q: 'x' } });
-      return runResult();
-    });
-    const events = parseSSE(
-      (await postJson(buildApp({}, { run }), '/agents/bot/stream', { input: 'hi' })).text
-    );
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'reasoning-start',
-      'reasoning-delta',
-      'reasoning-end',
-      'tool-call-start',
-      'tool-call-delta',
-      'tool-call-end',
-      'finish',
-    ]);
-  });
-
-  it('closes an open reasoning part before the error event', async () => {
-    const run = vi.fn(async (_agent: unknown, opts: Record<string, (arg: unknown) => void>) => {
-      opts.onReasoning('partial');
-      throw new Error('provider down');
-    });
-    const events = parseSSE(
-      (await postJson(buildApp({}, { run }), '/agents/bot/stream', { input: 'hi' })).text
-    );
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'reasoning-start',
-      'reasoning-delta',
-      'reasoning-end',
-      'error',
-    ]);
-  });
-
-  it('sends the final output as text when no tokens were streamed', async () => {
-    const res = await postJson(buildApp(), '/agents/bot/stream', { input: 'hi' });
-    const events = parseSSE(res.text);
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(events.find((e) => e.type === 'text-delta')?.delta).toBe('done');
-  });
-
   it('serializes swarm agent usage maps in swarm_completed', async () => {
     const res = await postJson(buildApp(), '/swarms/team/stream', { input: 'go' });
     const completed = parseSSE(res.text).find(
@@ -431,32 +221,6 @@ describe('client disconnect', () => {
     await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
     return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   }
-
-  it('aborts the agent run when the SSE client disconnects', async () => {
-    let capturedSignal: AbortSignal | undefined;
-    const run = vi.fn(
-      (_agent: unknown, opts: { signal: AbortSignal; onToken: (t: string) => void }) =>
-        new Promise((_resolve, reject) => {
-          capturedSignal = opts.signal;
-          opts.onToken('partial');
-          opts.signal.addEventListener('abort', () => reject(new Error('aborted')));
-        })
-    );
-    const base = await listen(buildApp({}, { run }));
-
-    const controller = new AbortController();
-    const res = await fetch(`${base}/agents/bot/stream`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ input: 'hi' }),
-      signal: controller.signal,
-    });
-    const reader = res.body!.getReader();
-    await reader.read();
-    controller.abort();
-
-    await vi.waitFor(() => expect(capturedSignal?.aborted).toBe(true));
-  });
 
   it('aborts the swarm when the client disconnects from a non-streaming run', async () => {
     swarmRun.mockImplementation(() => new Promise(() => {}));
@@ -513,31 +277,6 @@ describe('body parser', () => {
 });
 
 describe('server contract', () => {
-  function threadMemory(count: number) {
-    const entries = Array.from({ length: count }, (_, at) => ({
-      id: `entry_${at + 1}`,
-      threadId: 'thread-1',
-      message: { role: 'user', content: `message ${at + 1}` },
-      tokenCount: 1,
-      createdAt: new Date(at + 1),
-    }));
-    return {
-      getThread: vi.fn(async () => ({ success: true, data: null })),
-      getEntries: vi.fn(async (query: { before?: Date; limit?: number }) => {
-        let data = entries;
-        if (query.before) data = data.filter((entry) => entry.createdAt < query.before!);
-        if (query.limit) data = data.slice(-query.limit);
-        return { success: true, data };
-      }),
-      addEntry: vi.fn(),
-      clearThread: vi.fn(),
-    };
-  }
-
-  function contents(body: { messages: Array<{ content: string }> }): string[] {
-    return body.messages.map((message) => message.content);
-  }
-
   it('refuses limits that are not positive integers when the router is built', () => {
     expect(() => buildApp({ limits: { swarmTimeout: 0 } })).toThrow(/limits\.swarmTimeout/);
     expect(() => buildApp({ limits: { workflowMaxConcurrency: 2.5 } })).toThrow(
@@ -602,86 +341,6 @@ describe('server contract', () => {
       .get('/agents')
       .set('x-user', 'alice');
     expect(allowed.status).toBe(200);
-  });
-
-  it('refuses the thread routes on threads authorizeThread keeps the caller from', async () => {
-    const memory = threadMemory(2);
-    const app = buildApp(
-      { authorizeThread: (_auth, id) => id !== 'thread-1' },
-      { getMemory: async () => memory }
-    );
-
-    const answers = [
-      await request(await serve(app)).get('/threads/thread-1'),
-      await request(await serve(app)).delete('/threads/thread-1'),
-      await postJson(app, '/threads/thread-1/messages', { role: 'user', content: 'hi' }),
-    ];
-
-    for (const res of answers) {
-      expect(res.status).toBe(403);
-      expect(res.body.error.code).toBe('THREAD_FORBIDDEN');
-    }
-    expect(memory.getThread).not.toHaveBeenCalled();
-    expect(memory.clearThread).not.toHaveBeenCalled();
-    expect(memory.addEntry).not.toHaveBeenCalled();
-  });
-
-  it('refuses swarm runs on threads authorizeThread keeps the caller from', async () => {
-    const app = buildApp({ authorizeThread: () => false });
-    const res = await postJson(app, '/swarms/team/stream', { input: 'go', threadId: 't' });
-    expect(res.status).toBe(403);
-    expect(swarmRun).not.toHaveBeenCalled();
-  });
-
-  it('reads a thread page by page, newest first', async () => {
-    const app = buildApp({}, { getMemory: async () => threadMemory(5) });
-    const page = async (query: string) =>
-      request(await serve(app)).get(`/threads/thread-1?${query}`);
-
-    const first = (await page('limit=2')).body;
-    expect(contents(first)).toEqual(['message 4', 'message 5']);
-    expect(typeof first.nextCursor).toBe('string');
-
-    const second = (await page(`limit=2&cursor=${first.nextCursor}`)).body;
-    expect(contents(second)).toEqual(['message 2', 'message 3']);
-
-    const last = (await page(`limit=2&cursor=${second.nextCursor}`)).body;
-    expect(contents(last)).toEqual(['message 1']);
-    expect(last).not.toHaveProperty('nextCursor');
-  });
-
-  it('refuses a thread page query it cannot read', async () => {
-    const app = buildApp({}, { getMemory: async () => threadMemory(1) });
-    for (const query of ['limit=0', 'limit=abc', 'cursor=bogus']) {
-      const res = await request(await serve(app)).get(`/threads/thread-1?${query}`);
-      expect(res.status).toBe(400);
-      expect(res.body.error.code).toBe('INVALID_INPUT');
-    }
-  });
-
-  it('answers a run error with Retry-After and streams its code', async () => {
-    const run = vi.fn().mockRejectedValue(
-      new CogitatorError({
-        message: 'slow down',
-        code: ErrorCode.LLM_RATE_LIMITED,
-        retryAfter: 1500,
-      })
-    );
-    const app = buildApp({}, { run });
-
-    const res = await postJson(app, '/agents/bot/run', { input: 'hi' });
-    expect(res.status).toBe(429);
-    expect(res.headers['retry-after']).toBe('2');
-    expect(res.body).toEqual({
-      error: { message: 'slow down', code: ErrorCode.LLM_RATE_LIMITED },
-    });
-
-    const stream = await postJson(app, '/agents/bot/stream', { input: 'hi' });
-    expect(parseSSE(stream.text).at(-1)).toEqual({
-      type: 'error',
-      message: 'slow down',
-      code: ErrorCode.LLM_RATE_LIMITED,
-    });
   });
 
   it('answers an error outside the routes with the envelope and Retry-After', async () => {

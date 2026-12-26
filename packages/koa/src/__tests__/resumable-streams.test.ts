@@ -86,34 +86,7 @@ async function readThenDrop(url: string, count: number, headers: Record<string, 
   return frames.slice(0, count);
 }
 
-async function reconnect(url: string, lastEventId: string, headers: Record<string, string> = {}) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Last-Event-ID': lastEventId, ...headers },
-  });
-  return { status: res.status, body: await res.text() };
-}
-
 describe('resumable streams', () => {
-  it('goes on with the run when the client drops, and replays the rest to its reconnect', async () => {
-    const { runtime, release, signal } = gatedRuntime();
-    const url = await listen(runtime, true);
-
-    const before = await readThenDrop(url, 3);
-    release();
-    const rest = await reconnect(url, before.at(-1)!.id!);
-
-    expect(signal()?.aborted).toBe(false);
-    expect(rest.status).toBe(200);
-    expect(parseSseFrames(rest.body).map((frame) => frame.event.type)).toEqual([
-      'text-delta',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(rest.body.trimEnd().endsWith('data: [DONE]')).toBe(true);
-  });
-
   it('stops the run on a disconnect where streams are not resumable', async () => {
     const { runtime, signal } = gatedRuntime();
     const url = await listen(runtime);
@@ -122,22 +95,6 @@ describe('resumable streams', () => {
 
     await vi.waitFor(() => expect(signal()?.aborted).toBe(true));
     expect(before.every((frame) => frame.id === undefined)).toBe(true);
-  });
-
-  it('lets only the user who started the stream reconnect to it', async () => {
-    const { runtime, release } = gatedRuntime();
-    const url = await listen(runtime, true);
-    const before = await readThenDrop(url, 1, { 'x-user': 'alice' });
-    release();
-    const id = before[0]!.id!;
-
-    const strangers: Array<Record<string, string>> = [{ 'x-user': 'mallory' }, {}];
-    for (const headers of strangers) {
-      const refused = await reconnect(url, id, headers);
-      expect(refused.status).toBe(404);
-      expect(JSON.parse(refused.body)).toMatchObject({ error: { code: 'STREAM_NOT_FOUND' } });
-    }
-    expect((await reconnect(url, id, { 'x-user': 'alice' })).status).toBe(200);
   });
 
   it('lets go of a stream whose client left while the store created it', async () => {

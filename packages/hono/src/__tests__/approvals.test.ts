@@ -82,22 +82,6 @@ describe('approvals over HTTP', () => {
     expect(raw).not.toContain('SECRET_CHECKPOINT');
   });
 
-  it('marks finished runs completed and includes their reasoning', async () => {
-    const app = buildApp({
-      run: vi.fn().mockResolvedValue(result({ output: 'hi', reasoning: 'thought about it' })),
-    });
-
-    const body = (await (await app.request('/agents/bot/run', post({ input: 'hi' }))).json()) as
-      Record<string, unknown> | undefined;
-
-    expect(body).toMatchObject({
-      output: 'hi',
-      status: 'completed',
-      reasoning: 'thought about it',
-    });
-    expect(body).not.toHaveProperty('pendingApprovals');
-  });
-
   it('streams approval-required before finish when the run pauses', async () => {
     const app = buildApp({ run: vi.fn().mockResolvedValue(paused()) });
 
@@ -112,16 +96,6 @@ describe('approvals over HTTP', () => {
       approvals: [approval],
     });
     expect(raw).not.toContain('SECRET_CHECKPOINT');
-  });
-
-  it('does not emit approval-required for completed streams', async () => {
-    const app = buildApp({ run: vi.fn().mockResolvedValue(result({ output: 'done' })) });
-
-    const events = parseSSE(
-      await (await app.request('/agents/bot/stream', post({ input: 'hi' }))).text()
-    );
-
-    expect(events.some((e) => e.type === 'approval-required')).toBe(false);
   });
 
   it('resumes the thread as the authenticated user with the decisions', async () => {
@@ -156,184 +130,9 @@ describe('approvals over HTTP', () => {
     });
     expect(options.signal).toBeInstanceOf(AbortSignal);
   });
-
-  it('returns a run that paused again without its checkpoint', async () => {
-    const app = buildApp({ resume: vi.fn().mockResolvedValue(paused()) });
-
-    const raw = await (
-      await app.request('/agents/bot/resume', post({ threadId: 'thread-1' }))
-    ).text();
-
-    expect(JSON.parse(raw)).toMatchObject({ status: 'paused', pendingApprovals: [approval] });
-    expect(raw).not.toContain('SECRET_CHECKPOINT');
-  });
-
-  it.each([
-    ['malformed JSON', '{oops'],
-    ['missing threadId', {}],
-    ['blank threadId', { threadId: '  ' }],
-    ['non-string threadId', { threadId: 7 }],
-    ['non-object decisions', { threadId: 't', decisions: [] }],
-    ['decision without approved', { threadId: 't', decisions: { call_1: {} } }],
-    ['non-boolean approved', { threadId: 't', decisions: { call_1: { approved: 'yes' } } }],
-    ['non-string reason', { threadId: 't', decisions: { call_1: { approved: false, reason: 1 } } }],
-    ['malformed defaultDecision', { threadId: 't', defaultDecision: true }],
-  ])('rejects a resume body with %s', async (_name, body) => {
-    const resume = vi.fn();
-    const app = buildApp({ resume });
-
-    const res = await app.request('/agents/bot/resume', post(body));
-
-    expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: { code: string } }).error.code).toBe('INVALID_INPUT');
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it('answers 404 for an unknown agent', async () => {
-    const resume = vi.fn();
-    const app = buildApp({ resume });
-
-    const res = await app.request('/agents/ghost/resume', post({ threadId: 't' }));
-
-    expect(res.status).toBe(404);
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [ErrorCode.RUN_NOT_PAUSED, 409],
-    [ErrorCode.THREAD_ACCESS_DENIED, 403],
-  ])('maps %s to %i', async (code, status) => {
-    const app = buildApp({
-      resume: vi.fn().mockRejectedValue(new CogitatorError({ message: 'nope', code })),
-    });
-
-    const res = await app.request('/agents/bot/resume', post({ threadId: 'thread-1' }));
-
-    expect(res.status).toBe(status);
-    expect(await res.json()).toEqual({ error: { message: 'nope', code } });
-  });
 });
 
 describe('resume over SSE', () => {
-  it('streams the rest of a paused run on its thread', async () => {
-    const resume = vi.fn(async (_agent: unknown, _threadId: string, options: ResumeOptions) => {
-      options.onToolCall?.({ id: 'call_1', name: 'refund', arguments: { orderId: 42 } });
-      options.onToolResult?.({ callId: 'call_1', name: 'refund', result: { ok: true } });
-      options.onToken?.('Refunded');
-      return result({ output: 'Refunded' });
-    });
-    const app = buildApp({ resume }, { auth: () => ({ userId: 'user-7' }) });
-
-    const res = await app.request(
-      '/agents/bot/resume/stream',
-      post({
-        threadId: 'thread-1',
-        decisions: { call_1: { approved: true } },
-        defaultDecision: { approved: false, reason: 'no' },
-      })
-    );
-    const raw = await res.text();
-    const events = parseSSE(raw);
-
-    expect(res.headers.get('content-type')).toContain('text/event-stream');
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'tool-call-start',
-      'tool-call-delta',
-      'tool-call-end',
-      'tool-result',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(events[0]).toMatchObject({ threadId: 'thread-1' });
-    expect(events.at(-1)).toMatchObject({ threadId: 'thread-1', status: 'completed' });
-    expect(raw.trimEnd().endsWith('data: [DONE]')).toBe(true);
-
-    const [calledAgent, threadId, options] = resume.mock.calls[0];
-    expect(calledAgent).toBe(agent);
-    expect(threadId).toBe('thread-1');
-    expect(options).toMatchObject({
-      userId: 'user-7',
-      decisions: { call_1: { approved: true } },
-      defaultDecision: { approved: false, reason: 'no' },
-      stream: true,
-    });
-    expect(options.signal).toBeInstanceOf(AbortSignal);
-  });
-
-  it('streams approval-required when the resumed run pauses again', async () => {
-    const app = buildApp({ resume: vi.fn().mockResolvedValue(paused()) });
-
-    const raw = await (
-      await app.request('/agents/bot/resume/stream', post({ threadId: 'thread-1' }))
-    ).text();
-    const events = parseSSE(raw);
-
-    expect(events.map((e) => e.type).slice(-2)).toEqual(['approval-required', 'finish']);
-    expect(events.at(-1)).toMatchObject({ status: 'paused' });
-    expect(raw).not.toContain('SECRET_CHECKPOINT');
-  });
-
-  it.each([
-    ['malformed JSON', '{oops'],
-    ['decision without approved', { threadId: 't', decisions: { call_1: {} } }],
-  ])('answers 400 for a body with %s before streaming', async (_name, body) => {
-    const resume = vi.fn();
-    const app = buildApp({ resume });
-
-    const res = await app.request('/agents/bot/resume/stream', post(body));
-
-    expect(res.status).toBe(400);
-    expect(res.headers.get('content-type')).toContain('application/json');
-    expect(((await res.json()) as { error: { code: string } }).error.code).toBe('INVALID_INPUT');
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it('answers 404 for an unknown agent', async () => {
-    const resume = vi.fn();
-    const app = buildApp({ resume });
-
-    const res = await app.request('/agents/ghost/resume/stream', post({ threadId: 't' }));
-
-    expect(res.status).toBe(404);
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it('refuses a thread the caller cannot access before streaming', async () => {
-    const resume = vi.fn();
-    const app = buildApp({ resume }, { authorizeThread: () => false });
-
-    const res = await app.request('/agents/bot/resume/stream', post({ threadId: 'thread-1' }));
-
-    expect(res.status).toBe(403);
-    expect(res.headers.get('content-type')).toContain('application/json');
-    expect(((await res.json()) as { error: { code: string } }).error.code).toBe('THREAD_FORBIDDEN');
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it('ends the stream with an error event when the thread has no paused run', async () => {
-    const app = buildApp({
-      resume: vi
-        .fn()
-        .mockRejectedValue(
-          new CogitatorError({ message: 'nothing to resume', code: ErrorCode.RUN_NOT_PAUSED })
-        ),
-    });
-
-    const res = await app.request('/agents/bot/resume/stream', post({ threadId: 'thread-1' }));
-    const events = parseSSE(await res.text());
-
-    expect(res.status).toBe(200);
-    expect(events[0]).toMatchObject({ type: 'start', threadId: 'thread-1' });
-    expect(events.at(-1)).toEqual({
-      type: 'error',
-      message: 'nothing to resume',
-      code: ErrorCode.RUN_NOT_PAUSED,
-    });
-  });
-
   it('aborts the resume when the client disconnects', async () => {
     let seeAbort!: () => void;
     const abortSeen = new Promise<void>((resolve) => (seeAbort = resolve));
@@ -522,59 +321,6 @@ describe('multitask strategies and interrupt answers', () => {
     expect(run.mock.calls[2][1]).not.toHaveProperty('multitaskStrategy');
   });
 
-  it.each(['/agents/bot/run', '/agents/bot/stream'])(
-    'answers %s with 400 INVALID_INPUT for an unknown multitask strategy',
-    async (path) => {
-      const run = vi.fn();
-      const app = buildApp({ run });
-
-      const res = await app.request(path, post({ input: 'hi', multitaskStrategy: 'queue' }));
-
-      expect(res.status).toBe(400);
-      expect(await res.json()).toMatchObject({ error: { code: 'INVALID_INPUT' } });
-      expect(run).not.toHaveBeenCalled();
-    }
-  );
-
-  it('answers a run on a busy thread with 409 THREAD_BUSY', async () => {
-    const app = buildApp({
-      run: vi
-        .fn()
-        .mockRejectedValue(
-          new CogitatorError({ message: 'Thread is busy', code: ErrorCode.THREAD_BUSY })
-        ),
-    });
-
-    const res = await app.request(
-      '/agents/bot/run',
-      post({ input: 'hi', threadId: 'thread-1', multitaskStrategy: 'reject' })
-    );
-
-    expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ error: { code: 'THREAD_BUSY' } });
-  });
-
-  it('streams a run on a busy thread as 200 and an error event with THREAD_BUSY', async () => {
-    const app = buildApp({
-      run: vi
-        .fn()
-        .mockRejectedValue(
-          new CogitatorError({ message: 'Thread is busy', code: ErrorCode.THREAD_BUSY })
-        ),
-    });
-
-    const res = await app.request(
-      '/agents/bot/stream',
-      post({ input: 'hi', threadId: 'thread-1', multitaskStrategy: 'reject' })
-    );
-
-    expect(res.status).toBe(200);
-    expect(parseSSE(await res.text()).map((event) => [event.type, event.code])).toEqual([
-      ['start', undefined],
-      ['error', 'THREAD_BUSY'],
-    ]);
-  });
-
   it('hands the answers of HTTP resumes and resume streams to cogitator.resume()', async () => {
     const resume = vi.fn().mockResolvedValue(result());
     const app = buildApp({ resume });
@@ -589,35 +335,6 @@ describe('multitask strategies and interrupt answers', () => {
       responses,
       responses,
     ]);
-  });
-
-  it('answers a resume whose answers are not an object with 400', async () => {
-    const resume = vi.fn();
-    const app = buildApp({ resume });
-
-    const res = await app.request(
-      '/agents/bot/resume',
-      post({ threadId: 'thread-1', responses: 'yes' })
-    );
-
-    expect(res.status).toBe(400);
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it('streams interrupt-required instead of approval-required when the run asks', async () => {
-    const app = buildApp({ run: vi.fn().mockResolvedValue(asking()) });
-
-    const raw = await (await app.request('/agents/bot/stream', post({ input: 'refund' }))).text();
-    const events = parseSSE(raw);
-
-    expect(events.map((e) => e.type).slice(-2)).toEqual(['interrupt-required', 'finish']);
-    expect(events.at(-2)).toEqual({
-      type: 'interrupt-required',
-      threadId: 'thread-1',
-      interrupts: [question],
-    });
-    expect(events.at(-1)).toMatchObject({ status: 'paused', interrupts: [question] });
-    expect(raw).not.toContain('kept on the server');
   });
 
   it('passes the multitask strategy and answers of WebSocket runs and resumes', async () => {

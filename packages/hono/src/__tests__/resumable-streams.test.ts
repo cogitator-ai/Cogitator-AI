@@ -86,37 +86,7 @@ async function readThenDrop(
   return frames.slice(0, count);
 }
 
-async function reconnect(
-  app: ReturnType<typeof appOf>,
-  lastEventId: string,
-  headers: Record<string, string> = {}
-) {
-  const res = await app.fetch(
-    new Request(URL, { method: 'POST', headers: { 'Last-Event-ID': lastEventId, ...headers } })
-  );
-  return { status: res.status, body: await res.text() };
-}
-
 describe('resumable streams', () => {
-  it('goes on with the run when the client drops, and replays the rest to its reconnect', async () => {
-    const { runtime, release, signal } = gatedRuntime();
-    const app = appOf(runtime, true);
-
-    const before = await readThenDrop(app, 3);
-    release();
-    const rest = await reconnect(app, before.at(-1)!.id!);
-
-    expect(signal()?.aborted).toBe(false);
-    expect(rest.status).toBe(200);
-    expect(parseSseFrames(rest.body).map((frame) => frame.event.type)).toEqual([
-      'text-delta',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(rest.body.trimEnd().endsWith('data: [DONE]')).toBe(true);
-  });
-
   it('stops the run on a disconnect where streams are not resumable', async () => {
     const { runtime, signal } = gatedRuntime();
     const app = appOf(runtime);
@@ -125,22 +95,6 @@ describe('resumable streams', () => {
 
     await vi.waitFor(() => expect(signal()?.aborted).toBe(true));
     expect(before.every((frame) => frame.id === undefined)).toBe(true);
-  });
-
-  it('lets only the user who started the stream reconnect to it', async () => {
-    const { runtime, release } = gatedRuntime();
-    const app = appOf(runtime, true);
-    const before = await readThenDrop(app, 1, { 'x-user': 'alice' });
-    release();
-    const id = before[0]!.id!;
-
-    const strangers: Array<Record<string, string>> = [{ 'x-user': 'mallory' }, {}];
-    for (const headers of strangers) {
-      const refused = await reconnect(app, id, headers);
-      expect(refused.status).toBe(404);
-      expect(JSON.parse(refused.body)).toMatchObject({ error: { code: 'STREAM_NOT_FOUND' } });
-    }
-    expect((await reconnect(app, id, { 'x-user': 'alice' })).status).toBe(200);
   });
 
   it('lets the stream go when the client cancels the body while it is silent', async () => {

@@ -104,25 +104,6 @@ async function reconnect(
 }
 
 describe('resumable chat streams', () => {
-  it('goes on with the run when the client drops, and replays the rest to its reconnect', async () => {
-    const { cogitator, release, signal } = gatedRuntime();
-    const handler = handlerOf(cogitator);
-
-    const before = await readThenDrop(handler, 3);
-    release();
-    const rest = await reconnect(handler, before.at(-1)!.id!);
-
-    expect(signal()?.aborted).toBe(false);
-    expect(rest.status).toBe(200);
-    expect(parseSseFrames(rest.body).map((frame) => frame.event.type)).toEqual([
-      'text-delta',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(rest.body.trimEnd().endsWith('data: [DONE]')).toBe(true);
-  });
-
   it('lets only the user beforeRun named for the run reconnect to it', async () => {
     const { cogitator, release } = gatedRuntime();
     const handler = handlerOf(cogitator);

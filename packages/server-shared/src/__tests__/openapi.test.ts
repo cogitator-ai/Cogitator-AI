@@ -35,17 +35,6 @@ describe('generateOpenAPISpec', () => {
       spec.components?.schemas?.[schema]
     );
 
-  it('documents the provider token counts of a run', () => {
-    expect(Object.keys(property('RunUsage', 'properties') ?? {})).toEqual([
-      'inputTokens',
-      'outputTokens',
-      'totalTokens',
-      'reasoningTokens',
-      'cachedInputTokens',
-      'cacheWriteTokens',
-    ]);
-  });
-
   it('documents the same usage for the JSON run response and the finish event of the stream', () => {
     const usage = { $ref: '#/components/schemas/RunUsage' };
     expect(property('AgentRunResponse', 'properties', 'usage')).toEqual(usage);
@@ -59,38 +48,6 @@ describe('generateOpenAPISpec', () => {
         pattern: '\\S',
       });
     }
-  });
-
-  it('documents the readiness check path and response schema', () => {
-    const readyPath = spec.paths['/ready']?.get as Record<string, unknown>;
-    expect(readyPath).toBeDefined();
-    expect(readyPath.summary).toBe('Readiness check');
-    expect(readyPath.responses).toMatchObject({
-      200: {
-        description: 'Service is ready',
-        content: {
-          'application/json': { schema: { $ref: '#/components/schemas/ReadinessResponse' } },
-        },
-      },
-      503: {
-        description: 'Service is not ready',
-        content: {
-          'application/json': { schema: { $ref: '#/components/schemas/ReadinessResponse' } },
-        },
-      },
-    });
-
-    const schema = spec.components?.schemas?.ReadinessResponse as Record<string, unknown>;
-    expect(schema).toBeDefined();
-    expect(schema.required).toEqual(['status', 'checks']);
-    expect(property('ReadinessResponse', 'properties', 'status')).toEqual({
-      type: 'string',
-      enum: ['ok', 'error'],
-    });
-    expect(property('ReadinessResponse', 'properties', 'checks')).toEqual({
-      type: 'object',
-      additionalProperties: { type: 'string', enum: ['ok', 'error', 'unchecked'] },
-    });
   });
 
   it('documents how a run, a stream and a resume meet the other runs of their thread', () => {

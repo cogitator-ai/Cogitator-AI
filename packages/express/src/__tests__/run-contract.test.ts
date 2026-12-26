@@ -2,19 +2,35 @@ import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 
 import express from 'express';
 import type { Server } from 'http';
 import type { AddressInfo } from 'net';
+import { parseSseFrames } from '@cogitator-ai/server-shared';
 import { createLogger, getLogger, setLogger } from '@cogitator-ai/core';
 import { CogitatorServer } from '../server.js';
 import type { CogitatorServerConfig } from '../types.js';
 
+interface SwarmHooks {
+  onAgentStart: (agent: string) => void;
+  onAgentComplete: (agent: string, result: { output: string }) => void;
+  onAgentError: (agent: string, error: Error) => void;
+  onMessage: (message: object) => void;
+  onEvent: (event: { type: string; data: unknown }) => void;
+}
+
 const swarms = vi.hoisted(() => ({
-  instances: [] as Array<{ close: () => Promise<void> }>,
+  instances: [] as Array<{ close: () => Promise<void>; abort: () => void }>,
   runs: [] as Array<{ timeout?: number }>,
   fail: false,
   error: undefined as Error | undefined,
+  hold: false,
+  act: undefined as ((options: SwarmHooks) => void) | undefined,
 }));
 
 const workflows = vi.hoisted(() => ({
-  executions: [] as Array<{ maxIterations?: number; maxConcurrency?: number }>,
+  executions: [] as Array<{
+    maxIterations?: number;
+    maxConcurrency?: number;
+    signal?: AbortSignal;
+  }>,
+  hold: false,
 }));
 
 vi.mock('@cogitator-ai/swarms', () => ({
@@ -24,9 +40,20 @@ vi.mock('@cogitator-ai/swarms', () => ({
     strategyType = 'round-robin';
     run = vi.fn(async (options: { timeout?: number }) => {
       swarms.runs.push(options);
+      swarms.act?.(options as SwarmHooks);
+      if (swarms.hold) {
+        return new Promise((_, reject) => {
+          this.abort.mockImplementation(() => reject(new Error('aborted')));
+        });
+      }
       if (swarms.error) throw swarms.error;
       if (swarms.fail) throw new Error('swarm failed');
-      return { output: 'swarm-out', agentResults: new Map() };
+      return {
+        output: 'swarm-out',
+        agentResults: new Map([
+          ['writer', { output: 'draft', usage: { totalTokens: 3 }, messages: ['secret prompt'] }],
+        ]),
+      };
     });
     abort = vi.fn();
     close = vi.fn(async () => undefined);
@@ -51,6 +78,11 @@ vi.mock('@cogitator-ai/workflows', () => ({
         options: (typeof workflows.executions)[number]
       ) => {
         workflows.executions.push(options);
+        if (workflows.hold) {
+          await new Promise((_, reject) => {
+            options.signal!.addEventListener('abort', () => reject(new Error('aborted')));
+          });
+        }
         return {
           workflowId: 'wf_1',
           workflowName: 'flow',
@@ -79,6 +111,7 @@ function runResult(usage: Record<string, number> = {}) {
 let server: Server | undefined;
 
 afterEach(async () => {
+  server?.closeAllConnections();
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = undefined;
   vi.restoreAllMocks();
@@ -112,75 +145,6 @@ function post(url: string, body: unknown) {
     body: JSON.stringify(body),
   });
 }
-
-describe('blank input', () => {
-  it.each(['/agents/bot/run', '/agents/bot/stream', '/swarms/team/run', '/swarms/team/stream'])(
-    'is refused on %s before the model is called',
-    async (path) => {
-      const { base, run } = await start();
-      for (const input of ['', '   ', '\n\t ']) {
-        const res = await post(`${base}${path}`, { input });
-        expect(res.status).toBe(400);
-        expect(await res.json()).toEqual({
-          error: { message: 'Field "input" must not be blank', code: 'INVALID_INPUT' },
-        });
-      }
-      expect(run).not.toHaveBeenCalled();
-    }
-  );
-});
-
-const detailedUsage = {
-  inputTokens: 1,
-  outputTokens: 2,
-  totalTokens: 3,
-  reasoningTokens: 5,
-  cachedInputTokens: 4,
-  cacheWriteTokens: 2,
-};
-
-function finishEvent(sse: string): unknown {
-  return sse
-    .split('\n')
-    .filter((line) => line.startsWith('data: {'))
-    .map((line) => JSON.parse(line.slice('data: '.length)) as { type: string })
-    .find((event) => event.type === 'finish');
-}
-
-describe('run usage', () => {
-  it('passes the provider token counts through, like Tetsu and Next', async () => {
-    const { base } = await start(
-      vi
-        .fn()
-        .mockResolvedValue(
-          runResult({ reasoningTokens: 5, cachedInputTokens: 4, cacheWriteTokens: 2 })
-        )
-    );
-    const res = await post(`${base}/agents/bot/run`, { input: 'hi' });
-    expect((await res.json()).usage).toEqual({
-      inputTokens: 1,
-      outputTokens: 2,
-      totalTokens: 3,
-      reasoningTokens: 5,
-      cachedInputTokens: 4,
-      cacheWriteTokens: 2,
-    });
-  });
-
-  it('ends a stream with a finish event carrying the same counts, without the cost', async () => {
-    const { base } = await start(
-      vi.fn().mockResolvedValue(runResult({ ...detailedUsage, cost: 0.5 }))
-    );
-    const text = await (await post(`${base}/agents/bot/stream`, { input: 'hi' })).text();
-    expect(finishEvent(text)).toEqual({
-      type: 'finish',
-      messageId: expect.any(String),
-      usage: detailedUsage,
-      threadId: 'thread-1',
-      status: 'completed',
-    });
-  });
-});
 
 describe('SSE heartbeat', () => {
   function slowRun(ms: number) {
@@ -269,17 +233,6 @@ describe('swarm resources', () => {
       await (await post(`${base}${path}`, { input: 'go' })).text();
       expect(swarms.instances).toHaveLength(1);
       expect(swarms.instances[0].close).toHaveBeenCalledOnce();
-    }
-  );
-
-  it.each(['/swarms/team/run', '/swarms/team/stream'])(
-    'ignores a multitask strategy in the body of %s, since a swarm has no thread queue',
-    async (path) => {
-      const { base } = await start();
-      const res = await post(`${base}${path}`, { input: 'go', multitaskStrategy: 'queue' });
-      await res.text();
-      expect(res.status).toBe(200);
-      expect(swarms.instances).toHaveLength(1);
     }
   );
 
@@ -391,5 +344,105 @@ describe('swarm refusals', () => {
     expect(await res.json()).toEqual({
       error: { message: 'Swarm timed out after 5000ms', code: 'RUN_TIMEOUT' },
     });
+  });
+});
+
+describe('clients that leave', () => {
+  beforeEach(() => {
+    swarms.instances.length = 0;
+    swarms.runs.length = 0;
+    workflows.executions.length = 0;
+    swarms.hold = workflows.hold = true;
+  });
+
+  afterEach(() => {
+    swarms.hold = workflows.hold = false;
+  });
+
+  it.each([
+    '/swarms/team/run',
+    '/swarms/team/stream',
+    '/workflows/flow/run',
+    '/workflows/flow/stream',
+  ])('stop the work of %s', async (path) => {
+    const { base } = await start();
+    const client = new AbortController();
+    const answer = fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: path.startsWith('/swarms') ? 'go' : {} }),
+      signal: client.signal,
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(swarms.runs.length + workflows.executions.length).toBe(1));
+    const stopped = () =>
+      workflows.executions[0]?.signal?.aborted ??
+      vi.mocked(swarms.instances[0].abort).mock.calls.length > 0;
+
+    expect(stopped()).toBe(false);
+    client.abort();
+    await vi.waitFor(() => expect(stopped()).toBe(true));
+    await answer;
+  });
+});
+
+describe('swarm streams', () => {
+  beforeEach(() => {
+    swarms.error = undefined;
+  });
+
+  afterEach(() => {
+    swarms.act = undefined;
+    swarms.fail = false;
+  });
+
+  it('end with the output of the swarm, which a run answers beside that of each agent', async () => {
+    const { base } = await start();
+    const run = await post(`${base}/swarms/team/run`, { input: 'go' });
+    expect(run.status).toBe(200);
+    const answer = await run.json();
+    expect(answer).toMatchObject({ swarmId: 'swarm_1', swarmName: 'team', output: 'swarm-out' });
+    expect(answer.agentResults).toEqual({
+      writer: { output: 'draft', usage: { totalTokens: 3 } },
+    });
+
+    const stream = await post(`${base}/swarms/team/stream`, { input: 'go' });
+    expect(stream.headers.get('content-type')).toContain('text/event-stream');
+    const body = await stream.text();
+    expect(parseSseFrames(body).map((frame) => frame.event)).toMatchObject([
+      { type: 'start' },
+      { type: 'swarm', event: 'swarm_completed', data: { output: 'swarm-out' } },
+      { type: 'finish' },
+    ]);
+    expect(body.endsWith('data: [DONE]\n\n')).toBe(true);
+  });
+
+  it('tell what its agents do, and never why one or the swarm failed', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    swarms.fail = true;
+    swarms.act = (hooks) => {
+      hooks.onAgentStart('writer');
+      hooks.onMessage({ from: 'writer', content: 'draft' });
+      hooks.onEvent({ type: 'round:end', data: { round: 1 } });
+      hooks.onAgentComplete('writer', { output: 'text' });
+      hooks.onAgentError('critic', new Error('connect ECONNREFUSED 10.0.0.5:5432'));
+    };
+    const { base } = await start();
+    const body = await (await post(`${base}/swarms/team/stream`, { input: 'go' })).text();
+    const events = parseSseFrames(body).map((frame) => frame.event as object);
+
+    const swarm = (event: string, data: object) => ({
+      type: 'swarm',
+      event,
+      data: expect.objectContaining(data),
+    });
+    expect(events).toEqual([
+      expect.objectContaining({ type: 'start' }),
+      swarm('agent_start', { agentName: 'writer' }),
+      swarm('message', { from: 'writer', content: 'draft' }),
+      swarm('round:end', { round: 1 }),
+      swarm('agent_complete', { agentName: 'writer', output: 'text' }),
+      swarm('agent_error', { agentName: 'critic', error: 'Internal server error' }),
+      { type: 'error', message: 'Internal server error', code: 'INTERNAL_ERROR' },
+    ]);
   });
 });

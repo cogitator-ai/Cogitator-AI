@@ -1,384 +1,191 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
-import type { Response, Request } from 'express';
-import { createAuthMiddleware } from '../middleware/auth.js';
-import { createCorsMiddleware } from '../middleware/cors.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import express, { type Request, type Response } from 'express';
+import type { AddressInfo } from 'net';
 import { createRateLimitMiddleware } from '../middleware/rate-limit.js';
-import { errorHandler, notFoundHandler } from '../middleware/error-handler.js';
-import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
-import type { CogitatorRequest } from '../types.js';
+import { CogitatorServer } from '../server.js';
+import type { CogitatorServerConfig } from '../types.js';
+import { serve } from './local-server.js';
 
-function mockReq(overrides: Partial<Request> = {}): CogitatorRequest {
-  return {
-    headers: {},
-    method: 'GET',
-    ip: '127.0.0.1',
-    socket: { remoteAddress: '127.0.0.1' } as never,
-    params: {},
-    body: {},
-    on: vi.fn(),
-    ...overrides,
-  } as CogitatorRequest;
+type Config = NonNullable<CogitatorServerConfig['config']>;
+
+async function start(config: Config) {
+  const app = express();
+  await new CogitatorServer({
+    app,
+    cogitator: { getMemory: async () => ({}) } as unknown as CogitatorServerConfig['cogitator'],
+    config: { basePath: '/api', enableSwagger: false, ...config },
+  }).init();
+  const { port } = (await serve(app)).address() as AddressInfo;
+  return (init?: RequestInit, path = '/agents') =>
+    fetch(`http://127.0.0.1:${port}/api${path}`, init);
 }
 
-function mockRes() {
-  const headers: Record<string, string> = {};
-  let statusCode = 200;
-  let responseBody: unknown = null;
-  let ended = false;
-
-  const res = {
-    setHeader: vi.fn((name: string, value: string) => {
-      headers[name] = value;
-    }),
-    status: vi.fn((code: number) => {
-      statusCode = code;
-      return res;
-    }),
-    json: vi.fn((body: unknown) => {
-      responseBody = body;
-      return res;
-    }),
-    end: vi.fn(() => {
-      ended = true;
-    }),
-    headersSent: false,
-    _headers: headers,
-    _status: () => statusCode,
-    _body: () => responseBody,
-    _ended: () => ended,
-  };
-  return res as unknown as Response & typeof res;
-}
-
-function mockNext(): Mock<() => void> & { wasCalled: () => boolean } {
-  let called = false;
-  const fn = vi.fn(() => {
-    called = true;
-  });
-  return Object.assign(fn, { wasCalled: () => called });
-}
-
-describe('createAuthMiddleware', () => {
-  it('calls next() immediately when no authFn provided', async () => {
-    const middleware = createAuthMiddleware();
-    const req = mockReq();
-    const res = mockRes();
-    const next = mockNext();
-
-    await middleware(req, res, next);
-
-    expect(next).toHaveBeenCalled();
-    expect(req.cogitator?.requestId).toMatch(/^req_/);
-  });
-
-  it('sets auth context when authFn succeeds', async () => {
-    const authFn = vi.fn().mockResolvedValue({ userId: 'user-1', roles: ['admin'] });
-    const middleware = createAuthMiddleware(authFn);
-    const req = mockReq();
-    const res = mockRes();
-    const next = mockNext();
-
-    await middleware(req, res, next);
-
-    expect(next).toHaveBeenCalled();
-    expect(req.cogitator?.auth).toEqual({ userId: 'user-1', roles: ['admin'] });
-  });
-
-  it('returns 401 when authFn throws', async () => {
-    const authFn = vi.fn().mockRejectedValue(new Error('bad token'));
-    const middleware = createAuthMiddleware(authFn);
-    const req = mockReq();
-    const res = mockRes();
-    const next = mockNext();
-
-    await middleware(req, res, next);
-
-    expect(next).not.toHaveBeenCalled();
-    expect(res.status).toHaveBeenCalledWith(401);
-    expect(res.json).toHaveBeenCalledWith({
-      error: { message: 'Unauthorized', code: 'UNAUTHORIZED' },
-    });
-  });
-
-  it('always sets cogitator.requestId and startTime', async () => {
-    const middleware = createAuthMiddleware();
-    const req = mockReq();
-    const res = mockRes();
-    const next = mockNext();
-
-    const before = Date.now();
-    await middleware(req, res, next);
-    const after = Date.now();
-
-    expect(req.cogitator?.startTime).toBeGreaterThanOrEqual(before);
-    expect(req.cogitator?.startTime).toBeLessThanOrEqual(after);
-  });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
-describe('createCorsMiddleware', () => {
-  it('allows all origins with wildcard', () => {
-    const middleware = createCorsMiddleware({ origin: '*', credentials: false });
-    const req = mockReq({ headers: { origin: 'https://example.com' } });
-    const res = mockRes();
-    const next = mockNext();
+describe('CORS', () => {
+  const APP = 'https://app.example';
 
-    middleware(req, res, next);
-
-    expect(res.setHeader).toHaveBeenCalledWith('Access-Control-Allow-Origin', '*');
-    expect(next).toHaveBeenCalled();
+  it.each<[string, NonNullable<Config['cors']>, string | null, string | null]>([
+    ['a wildcard, without credentials', { origin: '*' }, '*', null],
+    ['a wildcard with credentials', { origin: '*', credentials: true }, APP, 'true'],
+    ['its own origin', { origin: APP }, APP, 'true'],
+    ['its own origin, credentials off', { origin: APP, credentials: false }, APP, null],
+    ['a list with it', { origin: ['https://b.example', APP] }, APP, 'true'],
+    ['a function that takes it', { origin: (origin) => origin === APP }, APP, 'true'],
+    ['another origin', { origin: 'https://b.example' }, null, null],
+    ['a list without it', { origin: ['https://b.example'] }, null, null],
+    ['a function that refuses it', { origin: () => false }, null, null],
+  ])('answers an origin under %s', async (_name, cors, allowOrigin, allowCredentials) => {
+    const request = await start({ cors });
+    const res = await request({ headers: { origin: APP } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('access-control-allow-origin')).toBe(allowOrigin);
+    expect(res.headers.get('access-control-allow-credentials')).toBe(allowCredentials);
+    expect(res.headers.get('vary')).toBe(allowOrigin === '*' ? null : 'Origin');
   });
 
-  it('reflects specific origin when allowed', () => {
-    const middleware = createCorsMiddleware({ origin: 'https://example.com' });
-    const req = mockReq({ headers: { origin: 'https://example.com' } });
-    const res = mockRes();
-    const next = mockNext();
-
-    middleware(req, res, next);
-
-    expect(res.setHeader).toHaveBeenCalledWith(
-      'Access-Control-Allow-Origin',
-      'https://example.com'
-    );
-    expect(res.setHeader).toHaveBeenCalledWith('Vary', 'Origin');
-  });
-
-  it('does not set origin header for disallowed origin', () => {
-    const middleware = createCorsMiddleware({ origin: 'https://example.com' });
-    const req = mockReq({ headers: { origin: 'https://attacker.com' } });
-    const res = mockRes();
-    const next = mockNext();
-
-    middleware(req, res, next);
-
-    const originHeaderSet = res.setHeader.mock.calls.some(
-      ([name]) => name === 'Access-Control-Allow-Origin'
-    );
-    expect(originHeaderSet).toBe(false);
-    expect(next).toHaveBeenCalled();
-  });
-
-  it('handles array of allowed origins', () => {
-    const middleware = createCorsMiddleware({ origin: ['https://a.com', 'https://b.com'] });
-    const req = mockReq({ headers: { origin: 'https://b.com' } });
-    const res = mockRes();
-    const next = mockNext();
-
-    middleware(req, res, next);
-
-    expect(res.setHeader).toHaveBeenCalledWith('Access-Control-Allow-Origin', 'https://b.com');
-  });
-
-  it('handles function-based origin check', () => {
-    const middleware = createCorsMiddleware({
-      origin: (o) => o?.endsWith('.example.com') ?? false,
+  it('answers a preflight before auth, granting methods and headers only to an allowed origin', async () => {
+    const auth = vi.fn(() => {
+      throw new Error('a preflight carries no credentials');
     });
-    const req = mockReq({ headers: { origin: 'https://sub.example.com' } });
-    const res = mockRes();
-    const next = mockNext();
+    const request = await start({ cors: { origin: APP }, auth });
+    const preflight = (origin: string) =>
+      request({
+        method: 'OPTIONS',
+        headers: { origin, 'access-control-request-method': 'POST' },
+      });
 
-    middleware(req, res, next);
+    const allowed = await preflight(APP);
+    expect(allowed.status).toBe(204);
+    expect(allowed.headers.get('access-control-allow-methods')).toContain('POST');
+    expect(allowed.headers.get('access-control-allow-headers')).toContain('Authorization');
 
-    expect(res.setHeader).toHaveBeenCalledWith(
-      'Access-Control-Allow-Origin',
-      'https://sub.example.com'
-    );
-  });
-
-  it('handles preflight OPTIONS request', () => {
-    const middleware = createCorsMiddleware({ origin: '*' });
-    const req = mockReq({ method: 'OPTIONS', headers: {} });
-    const res = mockRes();
-    const next = mockNext();
-
-    middleware(req, res, next);
-
-    expect(res.status).toHaveBeenCalledWith(204);
-    expect(res.end).toHaveBeenCalled();
-    expect(next).not.toHaveBeenCalled();
-  });
-});
-
-describe('createRateLimitMiddleware', () => {
-  beforeEach(() => {});
-
-  it('allows requests under limit', () => {
-    const middleware = createRateLimitMiddleware({
-      windowMs: 60000,
-      max: 10,
-      keyGenerator: () => `test-key-${Math.random()}`,
-    });
-    const req = mockReq();
-    const res = mockRes();
-    const next = mockNext();
-
-    middleware(req, res, next);
-
-    expect(next).toHaveBeenCalled();
-    expect(res.status).not.toHaveBeenCalledWith(429);
-  });
-
-  it('blocks requests over limit', () => {
-    const key = `over-limit-${Math.random()}`;
-    const middleware = createRateLimitMiddleware({
-      windowMs: 60000,
-      max: 2,
-      keyGenerator: () => key,
-    });
-
-    for (let i = 0; i < 3; i++) {
-      const req = mockReq();
-      const res = mockRes();
-      const next = mockNext();
-      middleware(req, res, next);
+    const refused = await preflight('https://evil.example');
+    expect(refused.status).toBe(204);
+    for (const header of ['origin', 'credentials', 'methods', 'headers']) {
+      expect(refused.headers.get(`access-control-allow-${header}`)).toBeNull();
     }
-
-    const req = mockReq();
-    const res = mockRes();
-    const next = mockNext();
-    middleware(req, res, next);
-
-    expect(res.status).toHaveBeenCalledWith(429);
-    expect(next).not.toHaveBeenCalled();
-  });
-
-  it('skips rate limiting when skip() returns true', () => {
-    const middleware = createRateLimitMiddleware({
-      windowMs: 60000,
-      max: 0,
-      keyGenerator: () => `skip-test-${Math.random()}`,
-      skip: () => true,
-    });
-    const req = mockReq();
-    const res = mockRes();
-    const next = mockNext();
-
-    middleware(req, res, next);
-
-    expect(next).toHaveBeenCalled();
-    expect(res.status).not.toHaveBeenCalledWith(429);
-  });
-
-  it('sets rate limit headers', () => {
-    const key = `headers-test-${Math.random()}`;
-    const middleware = createRateLimitMiddleware({
-      windowMs: 60000,
-      max: 10,
-      keyGenerator: () => key,
-    });
-    const req = mockReq();
-    const res = mockRes();
-    const next = mockNext();
-
-    middleware(req, res, next);
-
-    expect(res.setHeader).toHaveBeenCalledWith('X-RateLimit-Limit', '10');
-    expect(res.setHeader).toHaveBeenCalledWith('X-RateLimit-Remaining', '9');
-  });
-
-  it('does not trust X-Forwarded-For by default', () => {
-    const capturedKeys: string[] = [];
-    const middleware = createRateLimitMiddleware({
-      windowMs: 60000,
-      max: 100,
-      keyGenerator: (req) => {
-        const forwarded = req.headers['x-forwarded-for'];
-        if (typeof forwarded === 'string' && forwarded === '1.2.3.4') {
-          capturedKeys.push('forwarded');
-        } else {
-          capturedKeys.push('real-ip');
-        }
-        return `dedup-${Math.random()}`;
-      },
-    });
-    const req = mockReq({ headers: { 'x-forwarded-for': '1.2.3.4' }, ip: '192.168.1.1' });
-    const res = mockRes();
-    const next = mockNext();
-
-    middleware(req, res, next);
-
-    expect(next).toHaveBeenCalled();
-  });
-
-  it('trusts X-Forwarded-For when trustProxy is true', () => {
-    const keys: string[] = [];
-    const req = mockReq({
-      headers: { 'x-forwarded-for': '10.0.0.1, 10.0.0.2' },
-      ip: '192.168.1.1',
-    });
-
-    const customMiddleware = createRateLimitMiddleware({
-      windowMs: 60000,
-      max: 100,
-      trustProxy: true,
-      keyGenerator: (r) => {
-        const fwd = r.headers['x-forwarded-for'];
-        keys.push(typeof fwd === 'string' ? fwd.split(',')[0].trim() : (r.ip ?? ''));
-        return `trustProxy-${Math.random()}`;
-      },
-    });
-
-    customMiddleware(req, mockRes(), mockNext());
-    expect(keys[0]).toBe('10.0.0.1');
+    expect(auth).not.toHaveBeenCalled();
   });
 });
 
-describe('errorHandler', () => {
-  it('returns 404 for notFoundHandler', () => {
-    const req = mockReq();
-    const res = mockRes();
+describe('rate limit', () => {
+  it('refuses requests past the limit with Retry-After until the window ends', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_000_000 });
+    const request = await start({ rateLimit: { windowMs: 60_000, max: 2 } });
 
-    notFoundHandler(req, res);
+    const first = await request();
+    expect(first.status).toBe(200);
+    expect(first.headers.get('x-ratelimit-limit')).toBe('2');
+    expect(first.headers.get('x-ratelimit-remaining')).toBe('1');
+    expect((await request()).status).toBe(200);
 
-    expect(res.status).toHaveBeenCalledWith(404);
-    expect(res.json).toHaveBeenCalledWith({
-      error: { message: 'Not found', code: 'NOT_FOUND' },
+    vi.setSystemTime(1_000_000 + 59_000);
+    const refused = await request();
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get('x-ratelimit-remaining')).toBe('0');
+    expect(refused.headers.get('retry-after')).toBe('1');
+    expect(await refused.json()).toMatchObject({ error: { code: 'RATE_LIMIT_EXCEEDED' } });
+
+    vi.setSystemTime(1_000_000 + 60_000);
+    expect((await request()).status).toBe(200);
+  });
+
+  it.each([
+    ['ignores X-Forwarded-For by default', false, '1.1.1.1', '2.2.2.2', 429],
+    [
+      'takes the nearest hop of a trusted proxy, not what the client put before it',
+      true,
+      '1.1.1.1, 203.0.113.9',
+      '2.2.2.2, 203.0.113.9',
+      429,
+    ],
+    ['tells clients behind a trusted proxy apart', true, '203.0.113.9', '203.0.113.10', 200],
+  ])('%s', async (_name, trustProxy, first, second, status) => {
+    const request = await start({ rateLimit: { windowMs: 60_000, max: 1, trustProxy } });
+    const from = (forwarded: string) => request({ headers: { 'x-forwarded-for': forwarded } });
+    expect((await from(first)).status).toBe(200);
+    expect((await from(second)).status).toBe(status);
+  });
+
+  it('counts by the key of the application and lets through what it skips', async () => {
+    const request = await start({
+      rateLimit: {
+        windowMs: 60_000,
+        max: 1,
+        keyGenerator: (req) => String(req.headers['x-key']),
+        skip: (req) => req.path === '/health',
+      },
     });
+    const as = (key: string, path?: string) => request({ headers: { 'x-key': key } }, path);
+    expect((await as('a')).status).toBe(200);
+    expect((await as('a')).status).toBe(429);
+    expect((await as('b')).status).toBe(200);
+    expect((await as('a', '/health')).status).toBe(200);
   });
 
-  it('does not respond if headers already sent', () => {
-    const req = mockReq();
-    const res = { ...mockRes(), headersSent: true };
-    const next = mockNext();
-
-    errorHandler(new Error('test'), req, res as unknown as Response, next);
-
-    expect(res.status).not.toHaveBeenCalled();
-    expect(res.json).not.toHaveBeenCalled();
+  it('lets no request through with a max of 0', async () => {
+    const request = await start({ rateLimit: { windowMs: 60_000, max: 0 } });
+    expect((await request()).status).toBe(429);
   });
 
-  it('answers a CogitatorError with its own status and Retry-After', () => {
-    const res = mockRes();
+  it('shares one bucket for requests without any address instead of disabling limiting', () => {
+    const limiter = createRateLimitMiddleware({ windowMs: 60_000, max: 1 });
+    const status = vi.fn(() => ({ json: vi.fn() }));
+    const res = { setHeader: vi.fn(), status } as unknown as Response;
+    const next = vi.fn();
+    for (let i = 0; i < 2; i++) limiter({ headers: {}, socket: {} } as Request, res, next);
+    expect(next).toHaveBeenCalledOnce();
+    expect(status).toHaveBeenCalledWith(429);
+  });
 
-    errorHandler(
-      new CogitatorError({
-        message: 'provider down',
-        code: ErrorCode.LLM_UNAVAILABLE,
-        statusCode: 502,
-        retryAfter: 30_000,
-      }),
-      mockReq(),
-      res,
-      mockNext()
-    );
+  it.each([
+    [{ windowMs: 0, max: 1 }],
+    [{ windowMs: Number.NaN, max: 1 }],
+    [{ windowMs: 1000, max: -1 }],
+  ])('refuses the configuration %o', (config) => {
+    expect(() => createRateLimitMiddleware(config)).toThrow('RateLimitConfig');
+  });
+});
 
-    expect(res.status).toHaveBeenCalledWith(502);
-    expect(res._headers['Retry-After']).toBe('30');
-    expect(res.json).toHaveBeenCalledWith({
-      error: { message: 'provider down', code: ErrorCode.LLM_UNAVAILABLE },
+describe('errors outside the routes', () => {
+  it.each<[object, number, object]>([
+    [{ status: 403 }, 403, { message: 'Tenant is suspended', code: 'FORBIDDEN' }],
+    [{ statusCode: 418 }, 418, { message: 'Tenant is suspended', code: 'BAD_REQUEST' }],
+    [{ status: 399 }, 500, { message: 'Internal server error', code: 'INTERNAL_ERROR' }],
+    [{ status: 500 }, 500, { message: 'Internal server error', code: 'INTERNAL_ERROR' }],
+    [{ status: '403' }, 500, { message: 'Internal server error', code: 'INTERNAL_ERROR' }],
+  ])('with %o are answered with %i', async (fields, status, error) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const request = await start({
+      rateLimit: {
+        windowMs: 60_000,
+        max: 1,
+        keyGenerator: () => {
+          throw Object.assign(new Error('Tenant is suspended'), fields);
+        },
+      },
     });
+    const res = await request();
+    expect(res.status).toBe(status);
+    expect(await res.json()).toEqual({ error });
   });
 
-  it('returns 500 for unknown errors', () => {
-    const req = mockReq();
-    const res = mockRes();
-    const next = mockNext();
-
-    errorHandler(new Error('something broke'), req, res, next);
-
-    expect(res.status).toHaveBeenCalledWith(500);
-    expect(res.json).toHaveBeenCalledWith({
+  it('are answered without their text', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const request = await start({
+      authorizeThread: () => {
+        throw new Error('acl service at 10.0.0.5 is down');
+      },
+    });
+    const res = await request({}, '/threads/t1');
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({
       error: { message: 'Internal server error', code: 'INTERNAL_ERROR' },
     });
+    expect(logged).toHaveBeenCalled();
   });
 });

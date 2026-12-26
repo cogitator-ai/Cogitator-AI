@@ -1,343 +1,139 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { MemoryAdapter } from '@cogitator-ai/types';
-import { checkReadiness } from '../readiness';
+import { DEFAULT_READINESS_TIMEOUT_MS, checkReadiness, type ReadinessTarget } from '../readiness';
+
+const READY = { statusCode: 200, body: { status: 'ok', checks: { memory: 'ok' } } };
+const NOT_READY = { statusCode: 503, body: { status: 'error', checks: { memory: 'error' } } };
+const NOTHING_TO_CHECK = { statusCode: 200, body: { status: 'ok', checks: {} } };
+
+const SECRET = 'connect ECONNREFUSED redis://user:secret@internal-db.prod:6379';
+
+let logged: MockInstance<typeof console.error>;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+function memoryWith(healthCheck?: () => Promise<unknown>): MemoryAdapter {
+  return { provider: 'custom', ...(healthCheck && { healthCheck }) } as unknown as MemoryAdapter;
+}
+
+function serving(memory: MemoryAdapter | undefined, memoryConfigured?: boolean): ReadinessTarget {
+  return { getMemory: async () => memory, memoryConfigured };
+}
+
+const after = <T>(ms: number, value: T) =>
+  new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
+
+const never = () => new Promise<never>(() => undefined);
 
 describe('checkReadiness', () => {
-  it('returns 200 with checks.memory = ok when adapter healthCheck succeeds', async () => {
-    const memory = {
-      provider: 'memory',
-      healthCheck: vi.fn().mockResolvedValue({ success: true, data: undefined }),
-    } as unknown as MemoryAdapter;
+  it('is ready when the memory answers its health check, and logs nothing', async () => {
+    const target = serving(memoryWith(async () => ({ success: true, data: undefined })));
+    expect(await checkReadiness(target)).toEqual(READY);
+    expect(logged).not.toHaveBeenCalled();
+  });
 
-    const target = {
-      getMemory: vi.fn().mockResolvedValue(memory),
-    };
+  it('does not hold a memory without a health check against the server', async () => {
+    expect(await checkReadiness(serving(memoryWith()))).toEqual({
+      statusCode: 200,
+      body: { status: 'ok', checks: { memory: 'unchecked' } },
+    });
+  });
 
+  it.each<[string, ReadinessTarget | null | undefined]>([
+    ['no server', undefined],
+    ['null', null],
+    ['a server without memory', serving(undefined, false)],
+  ])('has nothing to check for %s', async (_name, target) => {
+    expect(await checkReadiness(target)).toEqual(NOTHING_TO_CHECK);
+  });
+
+  it.each<[string, ReadinessTarget]>([
+    [
+      'the health check reports a failure',
+      serving(memoryWith(async () => ({ success: false, error: SECRET }))),
+    ],
+    [
+      'the health check throws',
+      serving(
+        memoryWith(async () => {
+          throw new Error(SECRET);
+        })
+      ),
+    ],
+    [
+      'connecting throws',
+      {
+        getMemory: async () => {
+          throw new Error(SECRET);
+        },
+      },
+    ],
+    ['the configured memory did not connect', serving(undefined, true)],
+    ['the configured memory was never set up', { memoryConfigured: true }],
+  ])('is not ready when %s, and tells why only in the log', async (_name, target) => {
     const result = await checkReadiness(target);
-    expect(result.statusCode).toBe(200);
-    expect(result.body).toEqual({
-      status: 'ok',
-      checks: { memory: 'ok' },
-    });
-    expect(memory.healthCheck).toHaveBeenCalledOnce();
+    expect(result).toEqual(NOT_READY);
+    expect(logged).toHaveBeenCalledOnce();
   });
 
-  it('returns 503 with checks.memory = error when adapter healthCheck fails', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const memory = {
-      provider: 'redis',
-      healthCheck: vi.fn().mockResolvedValue({
-        success: false,
-        error: 'Redis connection lost to redis://user:secret@internal-db.prod:6379',
-      }),
-    } as unknown as MemoryAdapter;
+  it('stops waiting at the deadline for a health check that hangs', async () => {
+    const answer = vi.fn();
+    void checkReadiness(serving(memoryWith(never))).then(answer);
 
+    await vi.advanceTimersByTimeAsync(DEFAULT_READINESS_TIMEOUT_MS - 1);
+    expect(answer).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(answer).toHaveBeenCalledWith(NOT_READY);
+  });
+
+  it('holds connecting and the health check to one deadline together', async () => {
+    const memory = memoryWith(() => after(40, { success: true, data: undefined }));
+    const target: ReadinessTarget = { getMemory: () => after(30, memory) };
+
+    const inTime = checkReadiness(target, { timeoutMs: 71 });
+    await vi.advanceTimersByTimeAsync(71);
+    expect(await inTime).toEqual(READY);
+
+    const late = checkReadiness(target, { timeoutMs: 50 });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await late).toEqual(NOT_READY);
+  });
+
+  it('keeps no timer once the memory answered', async () => {
+    await checkReadiness(serving(memoryWith(async () => ({ success: true, data: undefined }))));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('shares one health check between probes at the same time, and starts anew for a later one', async () => {
+    const healthCheck = vi.fn(() => after(10, { success: true, data: undefined }));
+    const target = serving(memoryWith(healthCheck));
+
+    const probes = Promise.all([checkReadiness(target), checkReadiness(target)]);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await probes).toEqual([READY, READY]);
+    expect(healthCheck).toHaveBeenCalledOnce();
+
+    const later = checkReadiness(target);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await later).toEqual(READY);
+    expect(healthCheck).toHaveBeenCalledTimes(2);
+  });
+
+  it('calls getMemory as a method of the server', async () => {
     const target = {
-      getMemory: vi.fn().mockResolvedValue(memory),
-    };
-
-    const result = await checkReadiness(target);
-    expect(result.statusCode).toBe(503);
-    expect(result.body).toEqual({
-      status: 'error',
-      checks: { memory: 'error' },
-    });
-
-    // Public response must never leak driver errors, hosts, passwords or ports
-    const serialized = JSON.stringify(result.body);
-    expect(serialized).not.toContain('redis://');
-    expect(serialized).not.toContain('secret');
-    expect(serialized).not.toContain('internal-db.prod');
-    expect(serialized).not.toContain('6379');
-
-    // Server-side log records the failure
-    expect(errorSpy).toHaveBeenCalled();
-    errorSpy.mockRestore();
-  });
-
-  it('returns 200 with checks.memory = unchecked when adapter lacks healthCheck() (fail-open)', async () => {
-    const memory = {
-      provider: 'custom',
-      // no healthCheck method
-    } as unknown as MemoryAdapter;
-
-    const target = {
-      getMemory: vi.fn().mockResolvedValue(memory),
-    };
-
-    const result = await checkReadiness(target);
-    expect(result.statusCode).toBe(200);
-    expect(result.body).toEqual({
-      status: 'ok',
-      checks: { memory: 'unchecked' },
-    });
-  });
-
-  it('returns 200 with empty checks when memory is unconfigured', async () => {
-    const target = {
-      getMemory: vi.fn().mockResolvedValue(undefined),
-      memoryConfigured: false,
-    };
-
-    const result = await checkReadiness(target);
-    expect(result.statusCode).toBe(200);
-    expect(result.body).toEqual({
-      status: 'ok',
-      checks: {},
-    });
-  });
-
-  it('returns 200 when target is null or undefined (unconfigured)', async () => {
-    const result1 = await checkReadiness(null);
-    expect(result1.statusCode).toBe(200);
-    expect(result1.body).toEqual({ status: 'ok', checks: {} });
-
-    const result2 = await checkReadiness(undefined);
-    expect(result2.statusCode).toBe(200);
-    expect(result2.body).toEqual({ status: 'ok', checks: {} });
-  });
-
-  it('returns 503 when memory is configured but failed to connect (getMemory returns undefined)', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const target = {
-      getMemory: vi.fn().mockResolvedValue(undefined),
-      memoryConfigured: true,
-    };
-
-    const result = await checkReadiness(target);
-    expect(result.statusCode).toBe(503);
-    expect(result.body).toEqual({
-      status: 'error',
-      checks: { memory: 'error' },
-    });
-    expect(errorSpy).toHaveBeenCalled();
-    errorSpy.mockRestore();
-  });
-
-  it('returns 503 when memory is configured but target has no getMemory function', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const target = {
-      memoryConfigured: true,
-    };
-
-    const result = await checkReadiness(target);
-    expect(result.statusCode).toBe(503);
-    expect(result.body).toEqual({
-      status: 'error',
-      checks: { memory: 'error' },
-    });
-    expect(errorSpy).toHaveBeenCalled();
-    errorSpy.mockRestore();
-  });
-
-  it('returns 503 when healthCheck throws an exception without leaking error details', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const memory = {
-      provider: 'postgres',
-      healthCheck: vi
-        .fn()
-        .mockRejectedValue(
-          new Error('FATAL: password authentication failed for user "admin" on 10.0.0.1:5432')
-        ),
-    } as unknown as MemoryAdapter;
-
-    const target = {
-      getMemory: vi.fn().mockResolvedValue(memory),
-    };
-
-    const result = await checkReadiness(target);
-    expect(result.statusCode).toBe(503);
-    expect(result.body).toEqual({
-      status: 'error',
-      checks: { memory: 'error' },
-    });
-
-    const serialized = JSON.stringify(result.body);
-    expect(serialized).not.toContain('FATAL');
-    expect(serialized).not.toContain('10.0.0.1');
-    expect(serialized).not.toContain('5432');
-    expect(serialized).not.toContain('admin');
-
-    expect(errorSpy).toHaveBeenCalled();
-    errorSpy.mockRestore();
-  });
-
-  it('returns 503 when getMemory throws an exception', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const target = {
-      getMemory: vi
-        .fn()
-        .mockRejectedValue(
-          new Error('Driver init failed: dial tcp 192.168.1.100:27017: connect: connection refused')
-        ),
-      memoryConfigured: true,
-    };
-
-    const result = await checkReadiness(target);
-    expect(result.statusCode).toBe(503);
-    expect(result.body).toEqual({
-      status: 'error',
-      checks: { memory: 'error' },
-    });
-
-    const serialized = JSON.stringify(result.body);
-    expect(serialized).not.toContain('192.168.1.100');
-    expect(serialized).not.toContain('27017');
-
-    expect(errorSpy).toHaveBeenCalled();
-    errorSpy.mockRestore();
-  });
-
-  it('returns 503 when healthCheck times out', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const memory = {
-      provider: 'redis',
-      healthCheck: vi
-        .fn()
-        .mockImplementation(() => new Promise((resolve) => setTimeout(resolve, 500))),
-    } as unknown as MemoryAdapter;
-
-    const target = {
-      getMemory: vi.fn().mockResolvedValue(memory),
-    };
-
-    // Use a small timeout for fast tests
-    const result = await checkReadiness(target, { timeoutMs: 50 });
-    expect(result.statusCode).toBe(503);
-    expect(result.body).toEqual({
-      status: 'error',
-      checks: { memory: 'error' },
-    });
-    expect(errorSpy).toHaveBeenCalled();
-    errorSpy.mockRestore();
-  });
-
-  it('returns 503 when getMemory times out', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const target = {
-      getMemory: vi
-        .fn()
-        .mockImplementation(() => new Promise((resolve) => setTimeout(resolve, 500))),
-      memoryConfigured: true,
-    };
-
-    const result = await checkReadiness(target, { timeoutMs: 50 });
-    expect(result.statusCode).toBe(503);
-    expect(result.body).toEqual({
-      status: 'error',
-      checks: { memory: 'error' },
-    });
-    expect(errorSpy).toHaveBeenCalled();
-    errorSpy.mockRestore();
-  });
-
-  it('enforces a single overall deadline across getMemory and healthCheck combined', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const memory = {
-      provider: 'postgres',
-      healthCheck: vi
-        .fn()
-        .mockImplementation(() => new Promise((resolve) => setTimeout(resolve, 40))),
-    } as unknown as MemoryAdapter;
-
-    const target = {
-      // getMemory takes 30ms, healthCheck takes 40ms. Each is < 50ms, but combined (70ms) exceeds 50ms.
-      getMemory: vi
-        .fn()
-        .mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(memory), 30))),
-    };
-
-    const result = await checkReadiness(target, { timeoutMs: 50 });
-    expect(result.statusCode).toBe(503);
-    expect(result.body).toEqual({
-      status: 'error',
-      checks: { memory: 'error' },
-    });
-    expect(errorSpy).toHaveBeenCalled();
-    errorSpy.mockRestore();
-  });
-
-  it('shares pending in-flight healthCheck across concurrent readiness probes', async () => {
-    let resolveCheck!: (val: { success: boolean; data: undefined }) => void;
-    const delayedCheck = new Promise<{ success: boolean; data: undefined }>((resolve) => {
-      resolveCheck = resolve;
-    });
-    const memory = {
-      provider: 'redis',
-      healthCheck: vi.fn().mockReturnValue(delayedCheck),
-    } as unknown as MemoryAdapter;
-
-    const target = {
-      getMemory: vi.fn().mockResolvedValue(memory),
-    };
-
-    const probe1 = checkReadiness(target);
-    const probe2 = checkReadiness(target);
-
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(memory.healthCheck).toHaveBeenCalledOnce();
-
-    resolveCheck({ success: true, data: undefined });
-    const [res1, res2] = await Promise.all([probe1, probe2]);
-
-    expect(res1.statusCode).toBe(200);
-    expect(res2.statusCode).toBe(200);
-    expect(res1.body.checks.memory).toBe('ok');
-    expect(res2.body.checks.memory).toBe('ok');
-  });
-
-  it('does not mutate already-returned response when health check completes after timeout', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    let resolveLateCheck!: (val: { success: boolean; data: undefined }) => void;
-    const latePromise = new Promise<{ success: boolean; data: undefined }>((resolve) => {
-      resolveLateCheck = resolve;
-    });
-
-    const memory = {
-      provider: 'postgres',
-      healthCheck: vi.fn().mockReturnValue(latePromise),
-    } as unknown as MemoryAdapter;
-
-    const target = {
-      getMemory: vi.fn().mockResolvedValue(memory),
-    };
-
-    const result = await checkReadiness(target, { timeoutMs: 30 });
-    expect(result.statusCode).toBe(503);
-    expect(result.body.checks.memory).toBe('error');
-
-    // Health check resolves after the readiness check has already returned
-    resolveLateCheck({ success: true, data: undefined });
-    await latePromise;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    // Response must not be mutated
-    expect(result.body.checks.memory).toBe('error');
-    expect(result.body.status).toBe('error');
-
-    errorSpy.mockRestore();
-  });
-
-  it('preserves target as this context when invoking getMemory', async () => {
-    const memory = {
-      provider: 'memory',
-      healthCheck: vi.fn().mockResolvedValue({ success: true, data: undefined }),
-    } as unknown as MemoryAdapter;
-
-    const target = {
-      underlyingMemory: memory,
+      memory: memoryWith(async () => ({ success: true, data: undefined })),
       async getMemory() {
-        return this.underlyingMemory;
+        return this.memory;
       },
     };
-
-    const result = await checkReadiness(target);
-    expect(result.statusCode).toBe(200);
-    expect(result.body).toEqual({
-      status: 'ok',
-      checks: { memory: 'ok' },
-    });
+    expect(await checkReadiness(target)).toEqual(READY);
   });
 });

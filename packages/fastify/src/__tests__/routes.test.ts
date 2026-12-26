@@ -1,367 +1,384 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import Fastify from 'fastify';
-import type { FastifyInstance } from 'fastify';
-import type { CogitatorContext } from '../types.js';
-import { healthRoutes } from '../routes/health.js';
-import { agentRoutes } from '../routes/agents.js';
-import { threadRoutes } from '../routes/threads.js';
-import { toolRoutes } from '../routes/tools.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { RunOptions } from '@cogitator-ai/types';
+import Fastify, { type FastifyInstance } from 'fastify';
+import { cogitatorPlugin } from '../plugin.js';
+import type { CogitatorPluginOptions } from '../types.js';
 
-function mockAgent(name: string, tools: unknown[] = []) {
-  return {
-    config: {
-      instructions: `Instructions for ${name}`,
-      tools,
-    },
-  };
+type Cogitator = CogitatorPluginOptions['cogitator'];
+type Overrides = Partial<CogitatorPluginOptions>;
+
+let app: FastifyInstance | undefined;
+
+afterEach(async () => {
+  app?.server.closeAllConnections();
+  await app?.close();
+  app = undefined;
+});
+
+type Agents = NonNullable<Overrides['agents']>;
+
+const lookup = {
+  name: 'lookup',
+  toJSON: () => ({
+    name: 'lookup',
+    description: 'Looks things up',
+    parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+  }),
+};
+
+function agentWith(config: object) {
+  return { name: 'bot', config: { instructions: 'secret system prompt', ...config } };
 }
 
-function mockTool(toolName: string) {
-  return {
-    name: toolName,
-    description: `Tool ${toolName}`,
-    toJSON: () => ({
-      name: toolName,
-      description: `Tool ${toolName}`,
-      parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
-    }),
-  };
-}
+const agents = { bot: agentWith({ tools: [] }) } as unknown as Agents;
 
-function mockRuntime(runResult?: object, memoryResult?: object) {
-  const defaultRun = {
-    output: 'hello',
+function runtimeWith(memory?: object) {
+  const run = vi.fn(async (_agent: unknown, _options: RunOptions) => ({
+    output: 'done',
     threadId: 'thread-1',
-    usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
     toolCalls: [],
     trace: { traceId: 'trace-1', spans: [] },
-  };
+  }));
+  return { run, resume: vi.fn(), memory, getMemory: async () => memory };
+}
+
+async function start(runtime: object, overrides: Overrides = {}) {
+  app = Fastify({ logger: false });
+  await app.register(cogitatorPlugin, {
+    cogitator: runtime as Cogitator,
+    prefix: '/api',
+    ...overrides,
+  });
+  const address = await app.listen({ port: 0, host: '127.0.0.1' });
+  return (path: string, init?: RequestInit) => fetch(`${address}/api${path}`, init);
+}
+
+function post(body: unknown, headers: Record<string, string> = {}): RequestInit {
   return {
-    run: vi.fn().mockResolvedValue(runResult ?? defaultRun),
-    memory: memoryResult,
-    getMemory: async () => memoryResult,
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
   };
 }
 
-async function buildServer(context: Partial<CogitatorContext> = {}) {
-  const fastify = Fastify({ logger: false });
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
-  const cogitator: CogitatorContext = {
-    runtime: mockRuntime() as unknown as CogitatorContext['runtime'],
-    agents: {},
-    workflows: {},
-    swarms: {},
-    ...context,
-  };
-
-  fastify.decorate('cogitator', cogitator);
-  fastify.decorateRequest('cogitatorAuth', undefined);
-  fastify.decorateRequest('cogitatorRequestId', '');
-  fastify.decorateRequest('cogitatorStartTime', 0);
-
-  await fastify.register(healthRoutes);
-  await fastify.register(agentRoutes);
-  await fastify.register(threadRoutes);
-  await fastify.register(toolRoutes);
-
-  await fastify.ready();
-  return fastify;
-}
-
-describe('healthRoutes', () => {
-  let server: FastifyInstance;
-  beforeEach(async () => {
-    server = await buildServer();
+describe('what the server lists', () => {
+  it('is alive', async () => {
+    const request = await start(runtimeWith());
+    const res = await request('/health');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      status: 'ok',
+      uptime: expect.any(Number),
+      timestamp: expect.any(Number),
+    });
   });
 
-  it('GET /health returns ok', async () => {
-    const res = await server.inject({ method: 'GET', url: '/health' });
-    expect(res.statusCode).toBe(200);
-    const body = res.json<{ status: string; uptime: number; timestamp: number }>();
-    expect(body.status).toBe('ok');
-    expect(body.uptime).toBeGreaterThanOrEqual(0);
-    expect(body.timestamp).toBeGreaterThan(0);
+  it('lists agents with their description and tools, never their instructions', async () => {
+    const request = await start(runtimeWith(), {
+      agents: {
+        plain: agentWith({}),
+        helper: agentWith({ description: 'Helps', tools: [lookup] }),
+      } as unknown as Agents,
+    });
+    expect(await (await request('/agents')).json()).toEqual({
+      agents: [
+        { name: 'plain', tools: [] },
+        { name: 'helper', description: 'Helps', tools: ['lookup'] },
+      ],
+    });
   });
 
-  it('GET /ready returns ok', async () => {
-    const res = await server.inject({ method: 'GET', url: '/ready' });
-    expect(res.statusCode).toBe(200);
-    expect(res.json<{ status: string }>().status).toBe('ok');
+  it('lists a tool two agents share once, with its JSON Schema', async () => {
+    const shared = agentWith({ tools: [lookup] });
+    const request = await start(runtimeWith(), {
+      agents: { plain: agentWith({}), first: shared, second: shared } as unknown as Agents,
+    });
+    expect(await (await request('/tools')).json()).toEqual({ tools: [lookup.toJSON()] });
+  });
+
+  it('lists workflows with their nodes', async () => {
+    const nodes = new Map([
+      ['first', {}],
+      ['last', {}],
+    ]);
+    const request = await start(runtimeWith(), {
+      workflows: {
+        flow: { name: 'flow', entryPoint: 'first', nodes },
+      } as unknown as Overrides['workflows'],
+    });
+    expect(await (await request('/workflows')).json()).toEqual({
+      workflows: [{ name: 'flow', entryPoint: 'first', nodes: ['first', 'last'] }],
+    });
+  });
+
+  it('shows the blackboard of a swarm that has one', async () => {
+    const swarms = {
+      board: { strategy: 'blackboard', blackboard: { enabled: true, sections: { plan: 'v1' } } },
+      plain: { strategy: 'round-robin' },
+    } as unknown as Overrides['swarms'];
+    const request = await start(runtimeWith(), { swarms });
+
+    expect(await (await request('/swarms/board/blackboard')).json()).toEqual({
+      sections: { plan: 'v1' },
+    });
+    const without = await request('/swarms/plain/blackboard');
+    expect(without.status).toBe(400);
+    expect(await without.json()).toMatchObject({ error: { code: 'INVALID_INPUT' } });
   });
 });
 
-describe('agentRoutes', () => {
-  it('GET /agents returns empty list when no agents', async () => {
-    const server = await buildServer({ agents: {} });
-    const res = await server.inject({ method: 'GET', url: '/agents' });
-    expect(res.statusCode).toBe(200);
-    expect(res.json<{ agents: unknown[] }>().agents).toEqual([]);
-    await server.close();
-  });
-
-  it('GET /agents lists registered agents', async () => {
-    const server = await buildServer({
-      agents: { myAgent: mockAgent('myAgent', [mockTool('search')]) as never },
-    });
-    const res = await server.inject({ method: 'GET', url: '/agents' });
-    expect(res.statusCode).toBe(200);
-    const body = res.json<{ agents: Array<{ name: string; tools: string[] }> }>();
-    expect(body.agents).toHaveLength(1);
-    expect(body.agents[0].name).toBe('myAgent');
-    expect(body.agents[0].tools).toEqual(['search']);
-    await server.close();
-  });
-
-  it('POST /agents/:name/run returns 404 for unknown agent', async () => {
-    const server = await buildServer({ agents: {} });
-    const res = await server.inject({
-      method: 'POST',
-      url: '/agents/unknown/run',
-      payload: { input: 'hello' },
-    });
-    expect(res.statusCode).toBe(404);
-    await server.close();
-  });
-
-  it('POST /agents/:name/run returns 400 when input missing', async () => {
-    const server = await buildServer({
-      agents: { myAgent: mockAgent('myAgent') as never },
-    });
-    const res = await server.inject({
-      method: 'POST',
-      url: '/agents/myAgent/run',
-      payload: {},
-    });
-    expect(res.statusCode).toBe(400);
-    await server.close();
-  });
-
-  it('POST /agents/:name/run returns agent output', async () => {
-    const runResult = {
-      output: 'I am fine',
-      threadId: 'thread-42',
-      usage: { inputTokens: 5, outputTokens: 10, totalTokens: 15 },
-      toolCalls: [],
-      trace: { traceId: 'trace-42', spans: [] },
-    };
-    const runtime = mockRuntime(runResult);
-    const server = await buildServer({
-      agents: { myAgent: mockAgent('myAgent') as never },
-      runtime: runtime as unknown as CogitatorContext['runtime'],
-    });
-    const res = await server.inject({
-      method: 'POST',
-      url: '/agents/myAgent/run',
-      payload: { input: 'hello' },
-    });
-    expect(res.statusCode).toBe(200);
-    const body = res.json<{ output: string; threadId: string }>();
-    expect(body.output).toBe('I am fine');
-    expect(body.threadId).toBe('thread-42');
-    await server.close();
-  });
-
-  it('POST /agents/:name/run returns 500 on runtime error', async () => {
-    const runtime = {
-      run: vi.fn().mockRejectedValue(new Error('model unavailable')),
-      memory: undefined,
-      getMemory: async () => undefined,
-    };
-    const server = await buildServer({
-      agents: { myAgent: mockAgent('myAgent') as never },
-      runtime: runtime as unknown as CogitatorContext['runtime'],
-    });
-    const res = await server.inject({
-      method: 'POST',
-      url: '/agents/myAgent/run',
-      payload: { input: 'hello' },
-    });
-    expect(res.statusCode).toBe(500);
-    await server.close();
+describe('names the server does not serve', () => {
+  it.each([
+    ['/agents/:name/run', { input: 'hi' }],
+    ['/agents/:name/stream', { input: 'hi' }],
+    ['/agents/:name/resume', { threadId: 't-1' }],
+    ['/agents/:name/resume/stream', { threadId: 't-1' }],
+    ['/workflows/:name/run', {}],
+    ['/workflows/:name/stream', {}],
+    ['/swarms/:name/run', { input: 'hi' }],
+    ['/swarms/:name/stream', { input: 'hi' }],
+    ['/swarms/:name/blackboard', undefined],
+  ])('get 404 on %s, inherited object keys included', async (path, body) => {
+    const runtime = runtimeWith();
+    const request = await start(runtime, { agents });
+    for (const name of ['nobody', 'constructor']) {
+      const res = await request(path.replace(':name', name), body && post(body));
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({
+        error: { message: expect.stringContaining(name), code: 'NOT_FOUND' },
+      });
+    }
+    expect(runtime.run).not.toHaveBeenCalled();
+    expect(runtime.resume).not.toHaveBeenCalled();
   });
 });
 
-describe('threadRoutes', () => {
-  function mockMemory(entries: Array<{ message: unknown; createdAt: Date }> = []) {
-    return {
-      getThread: vi.fn().mockResolvedValue({ success: true, data: null }),
-      createThread: vi.fn().mockResolvedValue({ success: true, data: {} }),
-      getEntries: vi.fn().mockResolvedValue({ success: true, data: entries }),
-      addEntry: vi.fn().mockResolvedValue({ success: true, data: {} }),
-      clearThread: vi.fn().mockResolvedValue({ success: true }),
-    };
-  }
-
-  it('GET /threads/:id returns 503 when memory not configured', async () => {
-    const server = await buildServer({
-      runtime: {
-        run: vi.fn(),
-        memory: undefined,
-        getMemory: async () => undefined,
-      } as never,
-    });
-    const res = await server.inject({ method: 'GET', url: '/threads/t1' });
-    expect(res.statusCode).toBe(503);
-    await server.close();
-  });
-
-  it('GET /threads/:id returns thread with messages', async () => {
-    const createdAt = new Date('2025-01-01T00:00:00Z');
-    const updatedAt = new Date('2025-06-01T00:00:00Z');
-    const entries = [
-      { message: { role: 'user', content: 'hello' }, createdAt },
-      { message: { role: 'assistant', content: 'hi' }, createdAt: updatedAt },
-    ];
-    const memory = mockMemory(entries);
-    const server = await buildServer({
-      runtime: {
-        run: vi.fn(),
-        memory,
-        getMemory: async () => memory,
-      } as never,
-    });
-    const res = await server.inject({ method: 'GET', url: '/threads/t1' });
-    expect(res.statusCode).toBe(200);
-    const body = res.json<{
-      id: string;
-      messages: unknown[];
-      createdAt: number;
-      updatedAt: number;
-    }>();
-    expect(body.id).toBe('t1');
-    expect(body.messages).toHaveLength(2);
-    expect(body.createdAt).toBe(createdAt.getTime());
-    expect(body.updatedAt).toBe(updatedAt.getTime());
-    await server.close();
-  });
-
-  it('GET /threads/:id uses Date.now() for empty thread', async () => {
-    const memory = mockMemory([]);
-    const server = await buildServer({
-      runtime: {
-        run: vi.fn(),
-        memory,
-        getMemory: async () => memory,
-      } as never,
-    });
-    const before = Date.now();
-    const res = await server.inject({ method: 'GET', url: '/threads/empty' });
-    const after = Date.now();
-    expect(res.statusCode).toBe(200);
-    const body = res.json<{ createdAt: number; updatedAt: number }>();
-    expect(body.createdAt).toBeGreaterThanOrEqual(before);
-    expect(body.createdAt).toBeLessThanOrEqual(after);
-    await server.close();
-  });
-
-  it('hides memory failures of the thread routes from the client', async () => {
-    const failure = { success: false, error: 'connect ECONNREFUSED 10.0.0.5:5432' };
-    const memory = {
-      ...mockMemory(),
-      getEntries: vi.fn().mockResolvedValue(failure),
-      addEntry: vi.fn().mockResolvedValue(failure),
-      clearThread: vi.fn().mockResolvedValue(failure),
-    };
-    const server = await buildServer({
-      runtime: { run: vi.fn(), memory, getMemory: async () => memory } as never,
-    });
-
-    const responses = [
-      await server.inject({ method: 'GET', url: '/threads/t1' }),
-      await server.inject({
+describe('request bodies', () => {
+  it('are refused when they are broken, too large or not JSON', async () => {
+    const runtime = runtimeWith();
+    await start(runtime, { agents });
+    const refused = [
+      ['application/json', '{"input": ', 400, 'INVALID_INPUT'],
+      ['application/json', 'x'.repeat(1024 * 1024 + 1), 413, 'PAYLOAD_TOO_LARGE'],
+      ['text/plain', '{"input":"hi"}', 415, 'UNSUPPORTED_MEDIA_TYPE'],
+    ] as const;
+    for (const [type, payload, status, code] of refused) {
+      const res = await app!.inject({
         method: 'POST',
-        url: '/threads/t1/messages',
-        payload: { role: 'user', content: 'hi' },
-      }),
-      await server.inject({ method: 'DELETE', url: '/threads/t1' }),
-    ];
+        url: '/api/agents/bot/run',
+        headers: { 'content-type': type },
+        payload,
+      });
+      expect(res.statusCode).toBe(status);
+      expect(res.json()).toMatchObject({ error: { code } });
+    }
+    expect(runtime.run).not.toHaveBeenCalled();
+  });
 
-    for (const res of responses) {
-      expect(res.statusCode).toBe(500);
-      expect(res.json()).toEqual({
+  it.each(['/agents/bot/run', '/agents/bot/stream', '/swarms/team/run', '/swarms/team/stream'])(
+    'are refused on %s when they are no object',
+    async (path) => {
+      const runtime = runtimeWith();
+      const request = await start(runtime, {
+        agents,
+        swarms: { team: { name: 'team', strategy: 'round-robin', agents: [] } } as never,
+      });
+      const res = await request(path, post([]));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: 'INVALID_INPUT' } });
+      expect(runtime.run).not.toHaveBeenCalled();
+    }
+  );
+});
+
+describe('refusals of a request', () => {
+  it('say what the shared validators say, before a schema coerces or refuses it', async () => {
+    const memory = { getThread: vi.fn() };
+    const request = await start(runtimeWith(memory), { agents });
+    const body = await request('/agents/bot/run', post({ input: 42 }));
+    expect(body.status).toBe(400);
+    expect(await body.json()).toEqual({
+      error: { message: 'Field "input" must be a string', code: 'INVALID_INPUT' },
+    });
+    const query = await request('/threads/t1?limit=0');
+    expect(query.status).toBe(400);
+    expect(await query.json()).toEqual({
+      error: { message: 'limit must be a whole number from 1 to 1000', code: 'INVALID_INPUT' },
+    });
+    expect(memory.getThread).not.toHaveBeenCalled();
+  });
+});
+
+describe('callers', () => {
+  it('get 401 without the reason when auth throws', async () => {
+    const runtime = runtimeWith();
+    const request = await start(runtime, {
+      agents,
+      auth: () => {
+        throw new Error('session store at 10.0.0.5 is down');
+      },
+    });
+    const res = await request('/agents/bot/run', post({ input: 'hi' }));
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: { message: 'Unauthorized', code: 'UNAUTHORIZED' } });
+    expect(runtime.run).not.toHaveBeenCalled();
+  });
+
+  it.each(['/agents/bot/run', '/agents/bot/stream'])(
+    'run on %s as the user auth names, whatever the body says',
+    async (path) => {
+      const runtime = runtimeWith();
+      const request = await start(runtime, {
+        agents,
+        auth: (req) => ({ userId: String(req.headers['x-user']) }),
+      });
+      const res = await request(path, post({ input: 'hi', userId: 'admin' }, { 'x-user': 'ada' }));
+      await res.text();
+      expect(runtime.run).toHaveBeenCalledOnce();
+      expect(runtime.run.mock.calls[0]![1].userId).toBe('ada');
+    }
+  );
+
+  it('get a stream that no cache keeps and no proxy holds back', async () => {
+    const request = await start(runtimeWith(), { agents });
+    const res = await request('/agents/bot/stream', post({ input: 'hi' }));
+    await res.text();
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+    expect(res.headers.get('cache-control')).toContain('no-cache');
+    expect(res.headers.get('x-accel-buffering')).toBe('no');
+  });
+
+  it.each([
+    ['run', { input: 'hi' }],
+    ['resume', { threadId: 't-1' }],
+  ])('get 500 without the reason when their %s fails', async (route, body) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const failing = () => Promise.reject(new Error('connect ECONNREFUSED 10.0.0.5:5432'));
+    const runtime = { ...runtimeWith(), run: failing, resume: failing };
+    const request = await start(runtime, { agents });
+    const res = await request(`/agents/bot/${route}`, post(body));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({
+      error: { message: 'Internal server error', code: 'INTERNAL_ERROR' },
+    });
+  });
+
+  it.each([
+    ['run', { input: 'hi' }],
+    ['resume', { threadId: 't-1' }],
+  ])('stop their JSON %s when they leave', async (route, body) => {
+    let started!: (signal: AbortSignal) => void;
+    const running = new Promise<AbortSignal>((resolve) => (started = resolve));
+    const held = (options: Pick<RunOptions, 'signal'>) =>
+      new Promise((_, reject) => {
+        options.signal!.addEventListener('abort', () => reject(new Error('aborted')));
+        started(options.signal!);
+      });
+    const runtime = {
+      ...runtimeWith(),
+      run: (_agent: unknown, options: RunOptions) => held(options),
+      resume: (_agent: unknown, _threadId: string, options: RunOptions) => held(options),
+    };
+    const request = await start(runtime, { agents });
+    const client = new AbortController();
+    const answer = request(`/agents/bot/${route}`, {
+      ...post(body),
+      signal: client.signal,
+    }).catch(() => undefined);
+
+    const signal = await running;
+    expect(signal.aborted).toBe(false);
+    client.abort();
+    await vi.waitFor(() => expect(signal.aborted).toBe(true));
+    await answer;
+  });
+});
+
+describe('thread routes', () => {
+  const requests: Array<[string, RequestInit | undefined]> = [
+    ['/threads/t1', undefined],
+    ['/threads/t1/messages', post({ role: 'user', content: 'hi' })],
+    ['/threads/t1', { method: 'DELETE' }],
+  ];
+
+  it('answer 503 without a memory', async () => {
+    const request = await start(runtimeWith());
+    for (const [path, init] of requests) {
+      const res = await request(path, init);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ error: { code: 'UNAVAILABLE' } });
+    }
+  });
+
+  it.each([
+    ['reports a failure', async () => ({ success: false, error: 'ECONNREFUSED 10.0.0.5:5432' })],
+    ['throws', () => Promise.reject(new Error('ECONNREFUSED 10.0.0.5:5432'))],
+  ])('hide why the memory %s', async (_name, failing) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const request = await start(
+      runtimeWith({
+        getThread: async () => ({ success: true, data: null }),
+        createThread: async () => ({ success: true, data: {} }),
+        getEntries: failing,
+        addEntry: failing,
+        clearThread: failing,
+      })
+    );
+    for (const [path, init] of requests) {
+      const res = await request(path, init);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({
         error: { message: 'Internal server error', code: 'INTERNAL_ERROR' },
       });
     }
-    await server.close();
   });
 
-  it('POST /threads/:id/messages adds entry', async () => {
-    const memory = mockMemory();
-    const server = await buildServer({
-      runtime: {
-        run: vi.fn(),
-        memory,
-        getMemory: async () => memory,
-      } as never,
-    });
-    const res = await server.inject({
-      method: 'POST',
-      url: '/threads/t1/messages',
-      payload: { role: 'user', content: 'hello' },
-    });
-    expect(res.statusCode).toBe(201);
-    expect(memory.addEntry).toHaveBeenCalledWith(
-      expect.objectContaining({ threadId: 't1', message: { role: 'user', content: 'hello' } })
+  it('keep the metadata of a message', async () => {
+    const addEntry = vi.fn(async () => ({ success: true, data: {} }));
+    const request = await start(
+      runtimeWith({
+        getThread: async () => ({ success: true, data: null }),
+        createThread: async () => ({ success: true, data: {} }),
+        addEntry,
+      })
     );
-    await server.close();
-  });
-
-  it('DELETE /threads/:id clears thread', async () => {
-    const memory = mockMemory();
-    const server = await buildServer({
-      runtime: {
-        run: vi.fn(),
-        memory,
-        getMemory: async () => memory,
-      } as never,
-    });
-    const res = await server.inject({ method: 'DELETE', url: '/threads/t1' });
-    expect(res.statusCode).toBe(204);
-    expect(memory.clearThread).toHaveBeenCalledWith('t1');
-    await server.close();
+    const message = { role: 'user', content: 'hi', metadata: { source: 'import' } };
+    expect((await request('/threads/t1/messages', post(message))).status).toBe(201);
+    expect(addEntry).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: 't1',
+        message: { role: 'user', content: 'hi' },
+        metadata: { source: 'import' },
+      })
+    );
   });
 });
 
-describe('toolRoutes', () => {
-  it('GET /tools returns empty list when no agents', async () => {
-    const server = await buildServer({ agents: {} });
-    const res = await server.inject({ method: 'GET', url: '/tools' });
-    expect(res.statusCode).toBe(200);
-    expect(res.json<{ tools: unknown[] }>().tools).toEqual([]);
-    await server.close();
-  });
+describe('readiness', () => {
+  it('follows the memory and never says why it is down, while the server stays alive', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    let healthy = true;
+    const request = await start(
+      runtimeWith({
+        healthCheck: async () =>
+          healthy ? { success: true } : { success: false, error: 'redis://user:secret@10.0.0.5' },
+      })
+    );
 
-  it('GET /tools returns tools from registered agents', async () => {
-    const tool = mockTool('search');
-    const server = await buildServer({
-      agents: { agent1: { config: { tools: [tool] } } as never },
-    });
-    const res = await server.inject({ method: 'GET', url: '/tools' });
-    expect(res.statusCode).toBe(200);
-    const body = res.json<{ tools: Array<{ name: string; parameters: object }> }>();
-    expect(body.tools).toHaveLength(1);
-    expect(body.tools[0].name).toBe('search');
-    expect(body.tools[0].parameters).toEqual({
-      type: 'object',
-      properties: { q: { type: 'string' } },
-      required: ['q'],
-    });
-    await server.close();
-  });
+    const ready = await request('/ready');
+    expect(ready.status).toBe(200);
+    expect(await ready.json()).toEqual({ status: 'ok', checks: { memory: 'ok' } });
 
-  it('GET /tools deduplicates tools with same name across agents', async () => {
-    const tool1 = mockTool('search');
-    const tool2 = mockTool('search');
-    const server = await buildServer({
-      agents: {
-        agent1: { config: { tools: [tool1] } } as never,
-        agent2: { config: { tools: [tool2] } } as never,
-      },
-    });
-    const res = await server.inject({ method: 'GET', url: '/tools' });
-    expect(res.statusCode).toBe(200);
-    const body = res.json<{ tools: unknown[] }>();
-    expect(body.tools).toHaveLength(1);
-    await server.close();
+    healthy = false;
+    const down = await request('/ready');
+    expect(down.status).toBe(503);
+    expect(await down.json()).toEqual({ status: 'error', checks: { memory: 'error' } });
+    expect((await request('/health')).status).toBe(200);
+    expect(logged).toHaveBeenCalled();
   });
 });

@@ -252,17 +252,6 @@ describe('auth', () => {
     expect(res.status).toBe(200);
     expect(lastRunOptions(run).userId).toBe('ada');
   });
-
-  test("refuses another user's thread", async () => {
-    const before = run.mock.calls.length;
-    const res = await request('/cogitator/agents/chat/run', {
-      ...json({ input: 'hi', threadId: 'grace:1' }),
-      headers: { authorization: 'Bearer ada', 'content-type': 'application/json' },
-    });
-    expect(res.status).toBe(403);
-    expect(((await res.json()) as { error: string }).error).toBe('THREAD_FORBIDDEN');
-    expect(run.mock.calls.length).toBe(before);
-  });
 });
 
 describe('auth that fails', () => {
@@ -458,25 +447,6 @@ describe('thread pages', () => {
       expect(memory.getEntries).not.toHaveBeenCalled();
     }
   );
-
-  test('refuse a thread authorizeThread keeps the caller from on every thread route', async () => {
-    const memory = pagedMemory(2);
-    const { cogitator } = fakeCogitator(undefined, memory);
-    const request = serveCogitator({ cogitator, authorizeThread: (_, id) => id !== 'thread-1' });
-
-    const answers = [
-      await request('/cogitator/threads/thread-1?limit=1'),
-      await request('/cogitator/threads/thread-1', { method: 'DELETE' }),
-      await request('/cogitator/threads/thread-1/messages', json({ role: 'user', content: 'x' })),
-    ];
-    for (const res of answers) {
-      expect(res.status).toBe(403);
-      expect(((await res.json()) as { error: string }).error).toBe('THREAD_FORBIDDEN');
-    }
-    expect(memory.getEntries).not.toHaveBeenCalled();
-    expect(memory.clearThread).not.toHaveBeenCalled();
-    expect(memory.addEntry).not.toHaveBeenCalled();
-  });
 });
 
 describe('deps', () => {

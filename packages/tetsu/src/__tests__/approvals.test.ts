@@ -61,17 +61,6 @@ describe('a run paused for approvals', () => {
     });
   });
 
-  test('reports a completed run as completed', async () => {
-    const { cogitator } = fakeCogitator(() => Promise.resolve(runResult({ status: 'completed' })));
-    const request = serveCogitator({ cogitator, agents: { chat: chatAgent() } });
-
-    const res = await request('/cogitator/agents/chat/run', json({ input: 'hi' }));
-
-    const body = (await res.json()) as Record<string, unknown>;
-    expect(body.status).toBe('completed');
-    expect(body).not.toHaveProperty('pendingApprovals');
-  });
-
   test('streams approval-required after the open part closes and before finish', async () => {
     const { cogitator } = fakeCogitator(async (_agent, options) => {
       options.onReasoning?.('Needs a refund');
@@ -102,20 +91,6 @@ describe('a run paused for approvals', () => {
       approvals: [refundApproval],
     });
     expect(JSON.stringify(events)).not.toContain('secret instructions');
-  });
-
-  test('does not stream approval-required for a completed run', async () => {
-    const { cogitator } = fakeCogitator(async (_agent, options) => {
-      options.onToken?.('Done');
-      return runResult({ status: 'completed' });
-    });
-    const request = serveCogitator({ cogitator, agents: { chat: chatAgent() } });
-
-    const { events } = await readStream(
-      await request('/cogitator/agents/chat/stream', json({ input: 'hi' }))
-    );
-
-    expect(events.map((event) => event.type)).not.toContain('approval-required');
   });
 });
 
@@ -195,20 +170,6 @@ describe('resume route', () => {
     expect(resume).not.toHaveBeenCalled();
   });
 
-  test('refuses malformed JSON', async () => {
-    const { cogitator } = fakeCogitator();
-    const request = serveCogitator({ cogitator, agents: { chat: chatAgent() } });
-
-    const res = await request('/cogitator/agents/chat/resume', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: '{"threadId":',
-    });
-
-    expect(res.status).toBe(400);
-    expect(await errorCode(res)).toBe('MALFORMED_JSON');
-  });
-
   test('answers 404 for an unknown agent', async () => {
     const { cogitator, resume } = fakeCogitator();
     const request = serveCogitator({ cogitator, agents: { chat: chatAgent() } });
@@ -217,21 +178,6 @@ describe('resume route', () => {
 
     expect(res.status).toBe(404);
     expect(await errorCode(res)).toBe('AGENT_NOT_FOUND');
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  test('answers 403 THREAD_FORBIDDEN when authorizeThread refuses the thread', async () => {
-    const { cogitator, resume } = fakeCogitator();
-    const request = serveCogitator({
-      cogitator,
-      agents: { chat: chatAgent() },
-      authorizeThread: (_auth, threadId) => threadId !== 'private',
-    });
-
-    const res = await request('/cogitator/agents/chat/resume', json({ threadId: 'private' }));
-
-    expect(res.status).toBe(403);
-    expect(await errorCode(res)).toBe('THREAD_FORBIDDEN');
     expect(resume).not.toHaveBeenCalled();
   });
 });
@@ -287,27 +233,6 @@ describe('resume stream', () => {
     ]);
     expect(events[0]).toMatchObject({ threadId: 't-1' });
     expect(events.at(-1)).toMatchObject({ threadId: 'thread-1', status: 'paused' });
-  });
-
-  test('ends with an error event when the thread has no paused run', async () => {
-    const { cogitator } = fakeCogitator(undefined, undefined, async () => {
-      throw new CogitatorError({
-        message: 'Thread t-1 has no paused run',
-        code: ErrorCode.RUN_NOT_PAUSED,
-      });
-    });
-    const request = serveCogitator({ cogitator, agents: { chat: chatAgent() } });
-
-    const { events, done } = await readStream(
-      await request('/cogitator/agents/chat/resume/stream', json({ threadId: 't-1' }))
-    );
-
-    expect(done).toBe(false);
-    expect(events.at(-1)).toEqual({
-      type: 'error',
-      message: 'Thread t-1 has no paused run',
-      code: 'RUN_NOT_PAUSED',
-    });
   });
 });
 

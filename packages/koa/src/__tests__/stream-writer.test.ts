@@ -1,250 +1,93 @@
-import { describe, it, expect, vi } from 'vitest';
-import { KoaStreamWriter } from '../streaming/koa-stream-writer.js';
-import type { Context } from 'koa';
-import type { ServerResponse } from 'http';
+import { describe, expect, it } from 'vitest';
+import { parseSseFrames } from '@cogitator-ai/server-shared';
+import Koa from 'koa';
+import type { AddressInfo } from 'node:net';
+import { KoaStreamWriter } from '../streaming/index.js';
+import { serve } from './local-server.js';
 
-function mockCtx() {
-  const chunks: string[] = [];
-  const res = {
-    write: vi.fn((data: string) => {
-      chunks.push(data);
-      return true;
-    }),
-    end: vi.fn(),
-  } as unknown as ServerResponse;
-  const ctx = { res } as Context;
-  return { ctx, res, chunks };
-}
+const approval = {
+  toolCallId: 'call-1',
+  toolName: 'refund',
+  description: 'Refunds an order',
+  arguments: { id: 'A-1' },
+};
+const interrupt = { id: 'int-1', kind: 'input', reason: 'pick', message: 'Which one?' } as const;
+const usage = { inputTokens: 5, outputTokens: 10, totalTokens: 15 };
 
-function parseSSE(chunk: string): unknown {
-  const match = /^data: (.+)\n\n$/.exec(chunk);
-  if (!match) return null;
-  if (match[1] === '[DONE]') return '[DONE]';
-  return JSON.parse(match[1]);
+async function written(drive: (writer: KoaStreamWriter) => void): Promise<Response> {
+  const app = new Koa();
+  app.use((ctx) => {
+    ctx.respond = false;
+    ctx.res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const writer = new KoaStreamWriter(ctx);
+    drive(writer);
+    writer.close();
+  });
+  const { port } = (await serve(app)).address() as AddressInfo;
+  return fetch(`http://127.0.0.1:${port}/`);
 }
 
 describe('KoaStreamWriter', () => {
-  it('start() writes a start event', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.start('msg-1');
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({ type: 'start', messageId: 'msg-1' });
-  });
+  it('writes each event as an SSE frame, skips empty deltas and ends with [DONE]', async () => {
+    const res = await written((writer) => {
+      void writer.start('msg-1', 'thread-1');
+      void writer.reasoningStart('rsn-1');
+      void writer.reasoningDelta('rsn-1', '');
+      void writer.reasoningDelta('rsn-1', 'hmm');
+      void writer.reasoningEnd('rsn-1');
+      void writer.textStart('txt-1');
+      void writer.textDelta('txt-1', '');
+      void writer.textDelta('txt-1', 'line one\nline two');
+      void writer.textEnd('txt-1');
+      void writer.toolCallStart('call-1', 'refund');
+      void writer.toolCallDelta('call-1', '{"id":');
+      void writer.toolCallEnd('call-1');
+      void writer.toolResult('res-1', 'call-1', { ok: true });
+      void writer.approvalRequired('thread-1', [approval]);
+      void writer.interruptRequired('thread-1', [interrupt]);
+      void writer.workflowEvent('node_started', { node: 'a' });
+      void writer.swarmEvent('agent_started', { agent: 'b' });
+      void writer.error('Slow down', 'LLM_RATE_LIMITED');
+      void writer.finish('msg-1', usage);
+    });
 
-  it('textStart() writes text-start event', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.textStart('txt-1');
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({ type: 'text-start', id: 'txt-1' });
-  });
-
-  it('writes the reasoning part sequence and skips empty reasoning deltas', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.reasoningStart('rsn-1');
-    writer.reasoningDelta('rsn-1', '');
-    writer.reasoningDelta('rsn-1', 'thinking');
-    writer.reasoningEnd('rsn-1');
-    expect(chunks.map(parseSSE)).toEqual([
+    const body = await res.text();
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+    expect(parseSseFrames(body).map((frame) => frame.event)).toEqual([
+      { type: 'start', messageId: 'msg-1', threadId: 'thread-1' },
       { type: 'reasoning-start', id: 'rsn-1' },
-      { type: 'reasoning-delta', id: 'rsn-1', delta: 'thinking' },
+      { type: 'reasoning-delta', id: 'rsn-1', delta: 'hmm' },
       { type: 'reasoning-end', id: 'rsn-1' },
+      { type: 'text-start', id: 'txt-1' },
+      { type: 'text-delta', id: 'txt-1', delta: 'line one\nline two' },
+      { type: 'text-end', id: 'txt-1' },
+      { type: 'tool-call-start', id: 'call-1', toolName: 'refund' },
+      { type: 'tool-call-delta', id: 'call-1', argsTextDelta: '{"id":' },
+      { type: 'tool-call-end', id: 'call-1' },
+      { type: 'tool-result', id: 'res-1', toolCallId: 'call-1', result: { ok: true } },
+      { type: 'approval-required', threadId: 'thread-1', approvals: [approval] },
+      { type: 'interrupt-required', threadId: 'thread-1', interrupts: [interrupt] },
+      { type: 'workflow', event: 'node_started', data: { node: 'a' } },
+      { type: 'swarm', event: 'agent_started', data: { agent: 'b' } },
+      { type: 'error', message: 'Slow down', code: 'LLM_RATE_LIMITED' },
+      { type: 'finish', messageId: 'msg-1', usage },
     ]);
+    expect(body.endsWith('data: [DONE]\n\n')).toBe(true);
   });
 
-  it('textDelta() skips empty strings', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.textDelta('txt-1', '');
-    expect(chunks).toHaveLength(0);
-  });
-
-  it('textDelta() writes non-empty strings', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.textDelta('txt-1', 'hello');
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({ type: 'text-delta', id: 'txt-1', delta: 'hello' });
-  });
-
-  it('textEnd() writes text-end event', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.textEnd('txt-1');
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({ type: 'text-end', id: 'txt-1' });
-  });
-
-  it('toolCallStart() writes tool-call-start event', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.toolCallStart('tc-1', 'search');
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({
-      type: 'tool-call-start',
-      id: 'tc-1',
-      toolName: 'search',
+  it('writes nothing once closed', async () => {
+    let closed: boolean | undefined;
+    const res = await written((writer) => {
+      void writer.start('msg-1');
+      writer.close();
+      closed = writer.isClosed;
+      void writer.textDelta('txt-1', 'late');
+      void writer.error('late');
+      void writer.finish('msg-1');
     });
-  });
-
-  it('toolCallDelta() writes tool-call-delta event', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.toolCallDelta('tc-1', '{"name":');
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({
-      type: 'tool-call-delta',
-      id: 'tc-1',
-      argsTextDelta: '{"name":',
-    });
-  });
-
-  it('toolCallEnd() writes tool-call-end event', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.toolCallEnd('tc-1');
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({ type: 'tool-call-end', id: 'tc-1' });
-  });
-
-  it('toolResult() writes tool-result event', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.toolResult('tr-1', 'tc-1', { answer: 42 });
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({
-      type: 'tool-result',
-      id: 'tr-1',
-      toolCallId: 'tc-1',
-      result: { answer: 42 },
-    });
-  });
-
-  it('interruptRequired() writes interrupt-required event', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.interruptRequired('thread-1', [
-      { id: 'int_1', kind: 'input', reason: 'pick_order', message: 'Which order?' },
-    ]);
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({
-      type: 'interrupt-required',
-      threadId: 'thread-1',
-      interrupts: [{ id: 'int_1', kind: 'input', reason: 'pick_order', message: 'Which order?' }],
-    });
-  });
-
-  it('error() writes error event', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.error('something failed', 'INTERNAL');
-    expect(chunks).toHaveLength(1);
-    expect(parseSSE(chunks[0])).toEqual({
-      type: 'error',
-      message: 'something failed',
-      code: 'INTERNAL',
-    });
-  });
-
-  it('finish() writes finish event and [DONE] sentinel', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.finish('msg-1', { inputTokens: 5, outputTokens: 10, totalTokens: 15 });
-    expect(chunks).toHaveLength(2);
-    expect(parseSSE(chunks[0])).toEqual({
-      type: 'finish',
-      messageId: 'msg-1',
-      usage: { inputTokens: 5, outputTokens: 10, totalTokens: 15 },
-    });
-    expect(parseSSE(chunks[1])).toBe('[DONE]');
-  });
-
-  it('finish() does nothing after close()', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.start('msg-1');
-    writer.close();
-    const countBefore = chunks.length;
-    writer.finish('msg-1');
-    expect(chunks).toHaveLength(countBefore);
-  });
-
-  it('close() calls res.end()', () => {
-    const { ctx, res } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.close();
-    expect(res.end).toHaveBeenCalledOnce();
-  });
-
-  it('close() is idempotent', () => {
-    const { ctx, res } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.close();
-    writer.close();
-    expect(res.end).toHaveBeenCalledOnce();
-  });
-
-  it('write methods are no-ops after close()', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.start('msg-1');
-    writer.close();
-    const countBefore = chunks.length;
-    writer.textStart('txt-1');
-    writer.textDelta('txt-1', 'hello');
-    writer.textEnd('txt-1');
-    writer.toolCallStart('tc-1', 'search');
-    writer.toolCallDelta('tc-1', '{}');
-    writer.toolCallEnd('tc-1');
-    writer.toolResult('tr-1', 'tc-1', null);
-    writer.error('boom', 'INTERNAL');
-    expect(chunks).toHaveLength(countBefore);
-  });
-
-  it('isClosed getter works', () => {
-    const { ctx } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    expect(writer.isClosed).toBe(false);
-    writer.close();
-    expect(writer.isClosed).toBe(true);
-  });
-
-  it('full protocol sequence produces correct events', () => {
-    const { ctx, chunks } = mockCtx();
-    const writer = new KoaStreamWriter(ctx);
-    writer.start('msg-1');
-    writer.textStart('txt-1');
-    writer.textDelta('txt-1', 'hello ');
-    writer.textDelta('txt-1', 'world');
-    writer.textEnd('txt-1');
-    writer.toolCallStart('tc-1', 'calculator');
-    writer.toolCallDelta('tc-1', '{"expr":');
-    writer.toolCallDelta('tc-1', '"2+2"}');
-    writer.toolCallEnd('tc-1');
-    writer.toolResult('tr-1', 'tc-1', 4);
-    writer.finish('msg-1', { inputTokens: 10, outputTokens: 20, totalTokens: 30 });
-    writer.close();
-
-    const types = chunks.map((c) => {
-      const parsed = parseSSE(c);
-      if (parsed === '[DONE]') return '[DONE]';
-      return (parsed as Record<string, unknown>).type;
-    });
-    expect(types).toEqual([
-      'start',
-      'text-start',
-      'text-delta',
-      'text-delta',
-      'text-end',
-      'tool-call-start',
-      'tool-call-delta',
-      'tool-call-delta',
-      'tool-call-end',
-      'tool-result',
-      'finish',
-      '[DONE]',
-    ]);
+    const body = await res.text();
+    expect(closed).toBe(true);
+    expect(parseSseFrames(body).map((frame) => frame.event.type)).toEqual(['start']);
+    expect(body).not.toContain('[DONE]');
   });
 });

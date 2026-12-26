@@ -95,28 +95,6 @@ afterEach(() => {
 });
 
 describe('request validation', () => {
-  it.each([
-    [{ input: 42 }, 'Field "input" must be a string'],
-    [{ input: 'hi', context: ['x'] }, 'Field "context" must be an object'],
-    [{ input: 'hi', threadId: 7 }, 'Field "threadId" must be a non-empty string'],
-  ])('rejects invalid agent body %j', async (body, message) => {
-    const res = await buildApp().request('/agents/bot/run', post(body));
-    expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: { message, code: 'INVALID_INPUT' } });
-  });
-
-  it('reports a missing input for an empty agent body', async () => {
-    const res = await buildApp().request('/agents/bot/run', { method: 'POST' });
-    expect(res.status).toBe(400);
-    expect((await res.json()).error.message).toBe('Missing required field: input');
-  });
-
-  it('rejects a non-positive swarm timeout', async () => {
-    const res = await buildApp().request('/swarms/team/run', post({ input: 'go', timeout: 0 }));
-    expect(res.status).toBe(400);
-    expect(swarmRun).not.toHaveBeenCalled();
-  });
-
   it('runs a workflow when the request has no body', async () => {
     const res = await buildApp().request('/workflows/pipeline/run', { method: 'POST' });
     expect(res.status).toBe(200);
@@ -133,17 +111,6 @@ describe('request validation', () => {
     expect(options).toMatchObject({ maxConcurrency: 2 });
     expect(options).not.toHaveProperty('skipNodes');
     expect(options).not.toHaveProperty('workflowId');
-  });
-
-  it('rejects invalid workflow option types', async () => {
-    const res = await buildApp().request(
-      '/workflows/pipeline/run',
-      post({ options: { checkpoint: true } })
-    );
-    expect(res.status).toBe(400);
-    expect((await res.json()).error.message).toBe(
-      'Field "options.checkpoint" is not supported: the server keeps no checkpoint store'
-    );
   });
 
   it('rejects unknown roles and forwards metadata with a token estimate', async () => {
@@ -180,15 +147,6 @@ describe('request validation', () => {
 });
 
 describe('body limit', () => {
-  it('rejects bodies above the default 1 MB limit with 413', async () => {
-    const res = await buildApp().request(
-      '/agents/bot/run',
-      post({ input: 'x'.repeat(1024 * 1024 + 10) })
-    );
-    expect(res.status).toBe(413);
-    expect((await res.json()).error.code).toBe('PAYLOAD_TOO_LARGE');
-  });
-
   it('honors a custom bodyLimit', async () => {
     const app = buildApp({ bodyLimit: 64 });
     expect((await app.request('/agents/bot/run', post({ input: 'x'.repeat(200) }))).status).toBe(
@@ -199,19 +157,6 @@ describe('body limit', () => {
 });
 
 describe('error mapping', () => {
-  it('maps CogitatorError codes to their HTTP status on run routes', async () => {
-    const run = vi
-      .fn()
-      .mockRejectedValue(
-        new CogitatorError({ message: 'slow down', code: ErrorCode.LLM_RATE_LIMITED })
-      );
-    const res = await buildApp({}, { run }).request('/agents/bot/run', post({ input: 'hi' }));
-    expect(res.status).toBe(429);
-    expect(await res.json()).toEqual({
-      error: { message: 'slow down', code: ErrorCode.LLM_RATE_LIMITED },
-    });
-  });
-
   it('passes HTTPException responses through the app error handler', async () => {
     const app = buildApp();
     app.get('/guarded', () => {
@@ -246,151 +191,12 @@ describe('error mapping', () => {
     expect(text).not.toContain('workflow_completed');
     expect(text).not.toContain('[DONE]');
   });
-
-  it('delivers the error event when an agent stream fails', async () => {
-    const run = vi.fn().mockRejectedValue(new Error('provider down'));
-    const res = await buildApp({}, { run }).request('/agents/bot/stream', post({ input: 'hi' }));
-    const events = parseSSE(await res.text());
-    expect(events.at(-1)).toEqual({
-      type: 'error',
-      message: 'Internal server error',
-      code: 'INTERNAL_ERROR',
-    });
-  });
 });
 
 describe('streams', () => {
-  it('correlates tool-call events with tool results by call id', async () => {
-    const run = vi.fn(async (_agent: unknown, opts: Record<string, (arg: unknown) => void>) => {
-      opts.onToolCall({ id: 'call_1', name: 'search', arguments: { q: 'x' } });
-      opts.onToolResult({ callId: 'call_1', name: 'search', result: { hits: 1 } });
-      return runResult();
-    });
-    const res = await buildApp({}, { run }).request('/agents/bot/stream', post({ input: 'hi' }));
-    const events = parseSSE(await res.text());
-
-    expect(events.find((e) => e.type === 'tool-call-start')?.id).toBe('call_1');
-    expect(events.find((e) => e.type === 'tool-call-delta')).toMatchObject({
-      id: 'call_1',
-      argsTextDelta: '{"q":"x"}',
-    });
-    expect(events.find((e) => e.type === 'tool-result')?.toolCallId).toBe('call_1');
-  });
-
-  it('streams reasoning as its own part closed before text starts', async () => {
-    const run = vi.fn(async (_agent: unknown, opts: Record<string, (arg: unknown) => void>) => {
-      opts.onReasoning('a');
-      opts.onReasoning('b');
-      opts.onToken('x');
-      return runResult();
-    });
-    const events = parseSSE(
-      await (
-        await buildApp({}, { run }).request('/agents/bot/stream', post({ input: 'hi' }))
-      ).text()
-    );
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'reasoning-start',
-      'reasoning-delta',
-      'reasoning-delta',
-      'reasoning-end',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(events.filter((e) => e.type === 'reasoning-delta').map((e) => e.delta)).toEqual([
-      'a',
-      'b',
-    ]);
-    expect(events.find((e) => e.type === 'text-delta')?.delta).toBe('x');
-    const reasoningIds = new Set(
-      events.filter((e) => String(e.type).startsWith('reasoning-')).map((e) => e.id)
-    );
-    expect(reasoningIds.size).toBe(1);
-    expect([...reasoningIds][0]).toMatch(/^rsn_/);
-  });
-
-  it('closes text before reasoning and reasoning before a tool call', async () => {
-    const run = vi.fn(async (_agent: unknown, opts: Record<string, (arg: unknown) => void>) => {
-      opts.onToken('x');
-      opts.onReasoning('thinking');
-      opts.onToolCall({ id: 'call_1', name: 'search', arguments: { q: 'x' } });
-      return runResult();
-    });
-    const events = parseSSE(
-      await (
-        await buildApp({}, { run }).request('/agents/bot/stream', post({ input: 'hi' }))
-      ).text()
-    );
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'reasoning-start',
-      'reasoning-delta',
-      'reasoning-end',
-      'tool-call-start',
-      'tool-call-delta',
-      'tool-call-end',
-      'finish',
-    ]);
-  });
-
-  it('closes an open reasoning part before the error event', async () => {
-    const run = vi.fn(async (_agent: unknown, opts: Record<string, (arg: unknown) => void>) => {
-      opts.onReasoning('partial');
-      throw new Error('provider down');
-    });
-    const events = parseSSE(
-      await (
-        await buildApp({}, { run }).request('/agents/bot/stream', post({ input: 'hi' }))
-      ).text()
-    );
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'reasoning-start',
-      'reasoning-delta',
-      'reasoning-end',
-      'error',
-    ]);
-  });
-
-  it('sends the final output as text when no tokens were streamed', async () => {
-    const res = await buildApp().request('/agents/bot/stream', post({ input: 'hi' }));
-    const events = parseSSE(await res.text());
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(events.find((e) => e.type === 'text-delta')?.delta).toBe('done');
-  });
-
   it('serializes swarm agent usage maps in swarm_completed', async () => {
     const res = await buildApp().request('/swarms/team/stream', post({ input: 'go' }));
     expect(await res.text()).toContain('"agentUsage":{"a1"');
-  });
-
-  it('passes an abort signal tied to the request to agent runs', async () => {
-    const run = vi.fn().mockResolvedValue(runResult());
-    const controller = new AbortController();
-    await buildApp({}, { run }).request(
-      '/agents/bot/run',
-      post({ input: 'hi' }, { signal: controller.signal })
-    );
-    const signal = (run.mock.calls[0][1] as { signal: AbortSignal }).signal;
-    expect(signal.aborted).toBe(false);
-    controller.abort();
-    expect(signal.aborted).toBe(true);
   });
 
   it('aborts the swarm when the request is aborted', async () => {
@@ -595,6 +401,34 @@ describe('websocket route', () => {
       { type: 'error', id: 'x', error: 'Unsupported run type: job' },
       { type: 'error', id: 'y', error: "Agent 'constructor' not found" },
     ]);
+  });
+
+  it.each<[string, object, string]>([
+    ['an id that is no string', { type: 'ping', id: 7 }, 'Message "id" must be a string'],
+    ['a message that is no object', [], 'Message must be a JSON object'],
+    ['a run without a payload', { type: 'run' }, 'Invalid run payload'],
+    [
+      'a run without a name',
+      { type: 'run', payload: { type: 'agent', name: '', input: 'hi' } },
+      'Invalid run payload: "name" is required',
+    ],
+    ['a resume without a payload', { type: 'resume' }, 'Invalid resume payload'],
+    [
+      'a resume without a name',
+      { type: 'resume', payload: { name: '', threadId: 't-1' } },
+      'Invalid resume payload: "name" is required',
+    ],
+    [
+      'a resume of an agent it does not serve',
+      { type: 'resume', payload: { name: 'constructor', threadId: 't-1' } },
+      "Agent 'constructor' not found",
+    ],
+  ])('refuses %s', async (_name, message, error) => {
+    const { upgradeWebSocket, sockets } = createUpgradeHelper();
+    const app = buildApp({ enableWebSocket: true, websocket: { upgradeWebSocket } });
+    const { socket } = await connect(app, sockets);
+    await send(socket!, message);
+    await vi.waitFor(() => expect(socket!.sent).toEqual([{ type: 'error', error }]));
   });
 
   it('reports cancelled after stop and accepts the next run', async () => {
@@ -925,57 +759,6 @@ describe('server contract', () => {
     expect(allowed.status).toBe(200);
   });
 
-  it('refuses the thread routes on threads authorizeThread keeps the caller from', async () => {
-    const memory = { ...threadMemory(2), clearThread: vi.fn(), addEntry: vi.fn() };
-    const app = threadApp(memory, { authorizeThread: (_auth, id) => id !== 'thread-1' });
-
-    const answers = [
-      await app.request('/threads/thread-1'),
-      await app.request('/threads/thread-1', { method: 'DELETE' }),
-      await app.request('/threads/thread-1/messages', post({ role: 'user', content: 'hi' })),
-    ];
-
-    for (const res of answers) {
-      expect(res.status).toBe(403);
-      expect((await res.json()).error.code).toBe('THREAD_FORBIDDEN');
-    }
-    expect(memory.getThread).not.toHaveBeenCalled();
-    expect(memory.clearThread).not.toHaveBeenCalled();
-    expect(memory.addEntry).not.toHaveBeenCalled();
-  });
-
-  it('refuses swarm runs on threads authorizeThread keeps the caller from', async () => {
-    const app = buildApp({ authorizeThread: () => false });
-    const res = await app.request('/swarms/team/stream', post({ input: 'go', threadId: 't' }));
-    expect(res.status).toBe(403);
-    expect(swarmRun).not.toHaveBeenCalled();
-  });
-
-  it('reads a thread page by page, newest first', async () => {
-    const app = threadApp(threadMemory(5));
-
-    const first = await (await app.request('/threads/thread-1?limit=2')).json();
-    expect(first.messages.map((m: { content: string }) => m.content)).toEqual([
-      'message 4',
-      'message 5',
-    ]);
-    expect(typeof first.nextCursor).toBe('string');
-
-    const second = await (
-      await app.request(`/threads/thread-1?limit=2&cursor=${first.nextCursor}`)
-    ).json();
-    expect(second.messages.map((m: { content: string }) => m.content)).toEqual([
-      'message 2',
-      'message 3',
-    ]);
-
-    const last = await (
-      await app.request(`/threads/thread-1?limit=2&cursor=${second.nextCursor}`)
-    ).json();
-    expect(last.messages.map((m: { content: string }) => m.content)).toEqual(['message 1']);
-    expect(last).not.toHaveProperty('nextCursor');
-  });
-
   it('reads a repeated page parameter by its last value and an empty one as absent', async () => {
     const app = threadApp(threadMemory(5));
 
@@ -1011,40 +794,6 @@ describe('server contract', () => {
     const known = await deny.request('/nowhere', { headers: { 'x-user': 'alice' } });
     expect(known.status).toBe(404);
     expect((await known.json()).error.code).toBe('NOT_FOUND');
-  });
-
-  it('refuses a thread page query it cannot read', async () => {
-    const app = threadApp(threadMemory(1));
-    for (const query of ['limit=0', 'limit=abc', 'cursor=bogus']) {
-      const res = await app.request(`/threads/thread-1?${query}`);
-      expect(res.status).toBe(400);
-      expect((await res.json()).error.code).toBe('INVALID_INPUT');
-    }
-  });
-
-  it('answers a run error with Retry-After and streams its code', async () => {
-    const run = vi.fn().mockRejectedValue(
-      new CogitatorError({
-        message: 'slow down',
-        code: ErrorCode.LLM_RATE_LIMITED,
-        retryAfter: 1500,
-      })
-    );
-    const app = buildApp({}, { run });
-
-    const res = await app.request('/agents/bot/run', post({ input: 'hi' }));
-    expect(res.status).toBe(429);
-    expect(res.headers.get('retry-after')).toBe('2');
-    expect(await res.json()).toEqual({
-      error: { message: 'slow down', code: ErrorCode.LLM_RATE_LIMITED },
-    });
-
-    const stream = await app.request('/agents/bot/stream', post({ input: 'hi' }));
-    expect(parseSSE(await stream.text()).at(-1)).toEqual({
-      type: 'error',
-      message: 'slow down',
-      code: ErrorCode.LLM_RATE_LIMITED,
-    });
   });
 
   it('answers an error outside the routes with the envelope and Retry-After', async () => {

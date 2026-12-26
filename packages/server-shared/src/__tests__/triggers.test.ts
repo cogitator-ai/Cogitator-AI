@@ -19,16 +19,17 @@ describe('trigger routes', () => {
     expect(request('').query).toEqual({ token: 'a' });
   });
 
-  it('refuses a body over the limit before the trigger sees it', async () => {
-    const host = new ConformanceTriggers();
-    const answer = await handleTriggerRoute(
-      host,
-      'webhook',
-      'daily.webhook',
-      request(new Uint8Array(MAX_TRIGGER_BODY_BYTES + 1))
-    );
-    expect(answer.status).toBe(413);
-    expect(host.requests).toHaveLength(0);
+  it.each([
+    ['bytes', new Uint8Array(MAX_TRIGGER_BODY_BYTES + 1), 413],
+    ['text, by its bytes and not its length', 'я'.repeat(MAX_TRIGGER_BODY_BYTES / 2 + 1), 413],
+    ['nothing at the limit', new Uint8Array(MAX_TRIGGER_BODY_BYTES), 200],
+  ])('refuses a body over the limit before the trigger sees it: %s', async (_name, raw, status) => {
+    const handle = vi.fn(async () => ({ status: 200, body: {}, headers: { 'Retry-After': '1' } }));
+    const host = { handle } as unknown as TriggersHost;
+    const answer = await handleTriggerRoute(host, 'webhook', 'daily.webhook', request(raw));
+    expect(answer.status).toBe(status);
+    expect(handle).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+    expect(answer.headers).toEqual(status === 200 ? { 'Retry-After': '1' } : undefined);
   });
 
   it('hides a failure of the manager', async () => {
@@ -45,8 +46,6 @@ describe('trigger routes', () => {
     const host = new ConformanceTriggers();
     const alice = await listInboxRoute(host, { kind: 'result', limit: '1' }, 'alice');
     expect(alice).toMatchObject({ status: 200, body: { nextBefore: 3 } });
-    expect((await listInboxRoute(host, { kind: 'nonsense' }, 'alice')).status).toBe(400);
-    expect((await listInboxRoute(host, { before: 'yesterday' }, 'alice')).status).toBe(400);
     expect((await patchInboxRoute(host, 'i-anon', { status: 'read' }, 'alice')).status).toBe(404);
     expect(
       (await patchInboxRoute(host, 'i-anon', { status: 'read' }, undefined, 'allow')).status
@@ -55,6 +54,47 @@ describe('trigger routes', () => {
       (await patchInboxRoute(host, 'i-anon', { status: 'read', extra: 1 }, undefined, 'allow'))
         .status
     ).toBe(400);
+  });
+
+  it('hands the filters of the query to the inbox, as the caller', async () => {
+    const list = vi.fn(async () => []);
+    const host = { inbox: { list } } as unknown as TriggersHost;
+    const query = {
+      status: 'unread, read',
+      kind: 'approval',
+      routineId: 'daily',
+      before: '50',
+      beforeId: 'i-9',
+      limit: '200',
+      userId: 'bob',
+    };
+    await listInboxRoute(host, query, 'alice');
+    await listInboxRoute(host, { beforeId: 'i-9' }, undefined, 'allow');
+
+    expect(list.mock.calls).toEqual([
+      [
+        {
+          userId: 'alice',
+          limit: 201,
+          status: ['unread', 'read'],
+          kind: ['approval'],
+          routineId: 'daily',
+          before: 50,
+          beforeId: 'i-9',
+        },
+      ],
+      [{ userId: null, limit: 51 }],
+    ]);
+  });
+
+  it.each([
+    { status: 'gone' },
+    { status: 'unread,gone' },
+    { kind: 'nonsense' },
+    { before: 'yesterday' },
+  ])('refuses the inbox query %j', async (query) => {
+    const answer = await listInboxRoute(new ConformanceTriggers(), query, 'alice');
+    expect(answer).toMatchObject({ status: 400, body: { error: { code: 'INVALID_INPUT' } } });
   });
 
   it('closes the inbox to callers without a user id unless anonymous is allowed explicitly', async () => {
@@ -115,6 +155,8 @@ describe('trigger routes', () => {
       query = { limit: '1', before: String(body.nextBefore), beforeId: body.nextBeforeId };
     }
     expect(seen).toEqual(['c', 'b', 'a']);
+    const whole = await listInboxRoute(host, { limit: '3' }, 'u');
+    expect(Object.keys(whole.body as object)).toEqual(['items']);
   });
 
   it('documents the routes only for a server with triggers', () => {

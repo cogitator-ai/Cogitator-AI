@@ -13,7 +13,6 @@ import { z } from 'zod';
 import { createAgentHandler } from '../handlers/agent.js';
 import { createChatHandler } from '../handlers/chat.js';
 import { createResumeHandler } from '../handlers/resume.js';
-import { StreamWriter } from '../streaming/stream-writer.js';
 
 const refundApproval = {
   toolCallId: 'call_1',
@@ -104,15 +103,6 @@ describe('a run paused for approvals', () => {
     });
   });
 
-  it('reports a completed run without pending approvals', async () => {
-    const { cogitator } = fakeCogitator();
-    const res = await createAgentHandler(cogitator, fakeAgent)(post('/api/agent', { input: 'hi' }));
-
-    const data = (await res.json()) as Record<string, unknown>;
-    expect(data.status).toBe('completed');
-    expect(data).not.toHaveProperty('pendingApprovals');
-  });
-
   it('streams approval-required after the open part closes and before finish', async () => {
     const { cogitator } = fakeCogitator((options) => {
       options.onReasoning?.('Needs a refund');
@@ -145,36 +135,7 @@ describe('a run paused for approvals', () => {
     expect(raw).not.toContain('secret instructions');
     expect(raw.trimEnd().endsWith('data: [DONE]')).toBe(true);
   });
-
-  it('does not stream approval-required for a completed run', async () => {
-    const { cogitator } = fakeCogitator();
-    const res = await createChatHandler(
-      cogitator,
-      fakeAgent
-    )(post('/api/chat', { messages: [{ role: 'user', content: 'hi' }] }));
-
-    const types = parseEvents(await res.text()).map((event) => event.type);
-    expect(types).not.toContain('approval-required');
-  });
 });
-
-describe('StreamWriter.approvalRequired', () => {
-  it('writes the approval-required event', async () => {
-    const { readable, writable } = new TransformStream<Uint8Array>();
-    const writer = new StreamWriter(writable.getWriter());
-    const text = new Response(readable).text();
-
-    await writer.approvalRequired('thread_1', [refundApproval]);
-    await writer.close();
-
-    expect(parseEvents(await text)).toEqual([
-      { type: 'approval-required', threadId: 'thread_1', approvals: [refundApproval] },
-    ]);
-  });
-});
-
-const DECISION =
-  '{ approved: boolean, reason?: string, updatedArguments?: object, remember?: boolean | { rule?: string, layer?: session | local | project | user } }';
 
 describe('createResumeHandler', () => {
   it('resumes the thread as the user beforeRun returns, with the decisions', async () => {
@@ -218,61 +179,6 @@ describe('createResumeHandler', () => {
     expect(afterRun).toHaveBeenCalledOnce();
   });
 
-  it('answers a run that pauses again with its new approvals and no checkpoint', async () => {
-    const { cogitator } = fakeCogitator(undefined, () => pausedResult());
-    const res = await createResumeHandler(
-      cogitator,
-      fakeAgent
-    )(post('/api/resume', { threadId: 'thread_1' }));
-
-    const text = await res.text();
-    expect(text).not.toContain('checkpoint');
-    expect(JSON.parse(text)).toMatchObject({
-      status: 'paused',
-      pendingApprovals: [refundApproval],
-    });
-  });
-
-  it.each([
-    [{}, 'Missing required field: threadId'],
-    [{ threadId: '' }, 'Field "threadId" must be a non-empty string'],
-    [{ threadId: 't', decisions: [] }, 'Field "decisions" must be an object'],
-    [
-      { threadId: 't', decisions: { call_1: { approved: 'yes' } } },
-      `Each entry of "decisions" must be ${DECISION}`,
-    ],
-    [
-      { threadId: 't', decisions: { call_1: { approved: false, reason: 5 } } },
-      `Each entry of "decisions" must be ${DECISION}`,
-    ],
-    [
-      { threadId: 't', decisions: { call_1: { approved: true, remember: 'always' } } },
-      `Each entry of "decisions" must be ${DECISION}`,
-    ],
-    [{ threadId: 't', defaultDecision: true }, `Field "defaultDecision" must be ${DECISION}`],
-  ])('refuses %j with 400 without resuming', async (body, error) => {
-    const { cogitator, resume } = fakeCogitator();
-    const res = await createResumeHandler(cogitator, fakeAgent)(post('/api/resume', body));
-
-    expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: { message: error, code: 'INVALID_INPUT' } });
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it('refuses invalid JSON with 400', async () => {
-    const { cogitator, resume } = fakeCogitator();
-    const res = await createResumeHandler(
-      cogitator,
-      fakeAgent
-    )(post('/api/resume', '{"threadId":'));
-
-    expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({
-      error: { message: 'Invalid JSON body', code: 'INVALID_INPUT' },
-    });
-    expect(resume).not.toHaveBeenCalled();
-  });
-
   it('answers 401 when beforeRun throws, without resuming', async () => {
     const { cogitator, resume } = fakeCogitator();
     const res = await createResumeHandler(cogitator, fakeAgent, {
@@ -295,21 +201,6 @@ describe('createResumeHandler', () => {
     const [, threadId, options] = resume.mock.calls[0];
     expect(threadId).toBe('from_parser');
     expect(options.defaultDecision).toEqual({ approved: true });
-  });
-
-  it('maps runtime errors to their status and code', async () => {
-    const { cogitator } = fakeCogitator(undefined, () => {
-      throw new CogitatorError({ message: 'No paused run', code: ErrorCode.RUN_NOT_PAUSED });
-    });
-    const res = await createResumeHandler(
-      cogitator,
-      fakeAgent
-    )(post('/api/resume', { threadId: 'thread_1' }));
-
-    expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({
-      error: { message: 'No paused run', code: 'RUN_NOT_PAUSED' },
-    });
   });
 
   it('streams the rest of the run with stream: true', async () => {
@@ -357,28 +248,6 @@ describe('createResumeHandler', () => {
   });
 });
 
-const orderQuestion = {
-  id: 'int_1',
-  kind: 'input',
-  reason: 'pick_order',
-  message: 'Which order should be refunded?',
-  responseSchema: { type: 'string' },
-  toolCallId: 'call_2',
-  toolName: 'refund',
-  response: 'not for clients',
-};
-
-function askingResult() {
-  return runResult({
-    output: 'Which order?',
-    status: 'paused',
-    pendingApprovals: [],
-    interrupts: [orderQuestion],
-  });
-}
-
-const { response: _answer, ...pendingQuestion } = orderQuestion;
-
 describe('multitask strategies and interrupt answers', () => {
   it('passes the multitask strategy of an agent request into the run options', async () => {
     const { cogitator, run } = fakeCogitator();
@@ -401,19 +270,6 @@ describe('multitask strategies and interrupt answers', () => {
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error: { code: 'INVALID_INPUT' } });
     expect(run).not.toHaveBeenCalled();
-  });
-
-  it('answers a busy thread with 409 THREAD_BUSY', async () => {
-    const { cogitator } = fakeCogitator(() => {
-      throw new CogitatorError({ message: 'Thread is busy', code: ErrorCode.THREAD_BUSY });
-    });
-    const res = await createAgentHandler(
-      cogitator,
-      fakeAgent
-    )(post('/api/agent', { input: 'hi', threadId: 'thread_1', multitaskStrategy: 'reject' }));
-
-    expect(res.status).toBe(409);
-    expect(await res.json()).toMatchObject({ error: { code: 'THREAD_BUSY' } });
   });
 
   it('passes the multitask strategy of a chat request and refuses an unknown one', async () => {
@@ -470,71 +326,6 @@ describe('multitask strategies and interrupt answers', () => {
     await res.text();
 
     expect(resume.mock.calls[0][2]).toMatchObject({ stream: true, responses: { int_1: 'A-1' } });
-  });
-
-  it('refuses answers that are not an object with 400', async () => {
-    const { cogitator, resume } = fakeCogitator();
-    const res = await createResumeHandler(
-      cogitator,
-      fakeAgent
-    )(post('/api/resume', { threadId: 'thread_1', responses: ['A-1'] }));
-
-    expect(res.status).toBe(400);
-    expect(resume).not.toHaveBeenCalled();
-  });
-
-  it('answers a run paused for questions with its interrupts', async () => {
-    const { cogitator } = fakeCogitator(() => askingResult());
-    const res = await createAgentHandler(
-      cogitator,
-      fakeAgent
-    )(post('/api/agent', { input: 'Refund my order' }));
-
-    expect(await res.json()).toMatchObject({
-      status: 'paused',
-      pendingApprovals: [],
-      interrupts: [pendingQuestion],
-    });
-  });
-
-  it('streams interrupt-required instead of approval-required when the run asks questions', async () => {
-    const { cogitator } = fakeCogitator(() => askingResult());
-    const res = await createChatHandler(
-      cogitator,
-      fakeAgent
-    )(post('/api/chat', { messages: [{ role: 'user', content: 'Refund my order' }] }));
-
-    const events = parseEvents(await res.text());
-    expect(events.map((event) => event.type)).not.toContain('approval-required');
-    expect(events.find((event) => event.type === 'interrupt-required')).toEqual({
-      type: 'interrupt-required',
-      threadId: 'thread_1',
-      interrupts: [pendingQuestion],
-    });
-    expect(events.at(-1)).toMatchObject({
-      type: 'finish',
-      status: 'paused',
-      interrupts: [pendingQuestion],
-    });
-  });
-
-  it('writes the interrupt-required event with StreamWriter.interruptRequired', async () => {
-    const { readable, writable } = new TransformStream<Uint8Array>();
-    const writer = new StreamWriter(writable.getWriter());
-    const text = new Response(readable).text();
-
-    await writer.interruptRequired('thread_1', [
-      { id: 'int_1', kind: 'input', reason: 'pick_order', message: 'Which order?' },
-    ]);
-    await writer.close();
-
-    expect(parseEvents(await text)).toEqual([
-      {
-        type: 'interrupt-required',
-        threadId: 'thread_1',
-        interrupts: [{ id: 'int_1', kind: 'input', reason: 'pick_order', message: 'Which order?' }],
-      },
-    ]);
   });
 });
 

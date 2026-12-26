@@ -509,3 +509,258 @@ describe('toAGUI', () => {
     expect(translator.push(createTextStartEvent('t'))).toEqual([]);
   });
 });
+
+describe('toAGUI on a stream cut short or repeated', () => {
+  const sub: DelegatedRunTag = {
+    id: 'sub_1',
+    agent: 'helper',
+    parentToolCallId: 'c1',
+    background: false,
+    depth: 1,
+  };
+  const of = (event: StreamEvent): AGUISourceEvent => ({ event, run: sub });
+  const open: StreamEvent[] = [
+    { type: 'reasoning-start', id: 'r1' },
+    { type: 'text-start', id: 'x1' },
+    { type: 'tool-call-start', id: 'c9', toolName: 'search' },
+  ];
+  const closed = [
+    EventType.TEXT_MESSAGE_END,
+    EventType.REASONING_MESSAGE_END,
+    EventType.REASONING_END,
+    EventType.TOOL_CALL_END,
+  ];
+
+  it('closes every open part before the run or the delegated run ends in an error', async () => {
+    const own = await verified(
+      toAGUI([createStartEvent('m'), ...open, createErrorEvent('no', 'E')], ids)
+    );
+    expect(own.slice(-5).map((event) => event.type)).toEqual([...closed, EventType.RUN_ERROR]);
+
+    const delegated = await verified(
+      toAGUI(
+        [
+          createStartEvent('m'),
+          { type: 'tool-call-start', id: 'c1', toolName: 'delegate' },
+          of(createStartEvent('s')),
+          ...open.map(of),
+          of(createErrorEvent('no', 'E')),
+          of(createTextStartEvent('late')),
+          createFinishEvent('m'),
+        ],
+        ids
+      )
+    );
+    const failed = delegated.findIndex((event) => event.type === EventType.SUBAGENT_ERROR);
+    expect(delegated.slice(failed - 4, failed + 1)).toEqual([
+      ...closed.map((type) => expect.objectContaining({ type, subagentRunId: 'sub_1' })),
+      { type: EventType.SUBAGENT_ERROR, subagentRunId: 'sub_1', message: 'no', code: 'E' },
+    ]);
+    expect(delegated.slice(failed + 1).map((event) => event.type)).toEqual([
+      EventType.TOOL_CALL_END,
+      EventType.RUN_FINISHED,
+    ]);
+  });
+
+  it('sends a part once, however often it starts, ends or is answered', async () => {
+    const once: StreamEvent[] = [
+      ...open,
+      { type: 'text-end', id: 'x1' },
+      { type: 'reasoning-end', id: 'r1' },
+      { type: 'tool-call-end', id: 'c9' },
+      { type: 'tool-result', id: 'res', toolCallId: 'c9', result: 1 },
+    ];
+    const plain = toAGUI([createStartEvent('m'), ...once, createFinishEvent('m')], ids);
+    const repeated = toAGUI(
+      [
+        createStartEvent('m'),
+        ...once.flatMap((event) => [event, event]),
+        createTextDeltaEvent('x1', 'late'),
+        { type: 'reasoning-delta', id: 'r1', delta: 'late' },
+        { type: 'tool-call-delta', id: 'c9', argsTextDelta: 'late' },
+        createFinishEvent('m'),
+      ],
+      ids
+    );
+    expect(repeated).toEqual(plain);
+    await verified(repeated);
+  });
+
+  it('answers a call that never ran, so a client does not take it for one of its own', async () => {
+    const events = await verified(
+      toAGUI(
+        [
+          createStartEvent('m'),
+          { type: 'tool-call-start', id: 'c9', toolName: 'search' },
+          { type: 'tool-result', id: 'res', toolCallId: 'c9', result: null, dropped: true },
+          createFinishEvent('m'),
+        ],
+        ids
+      )
+    );
+    expect(events.find((event) => event.type === EventType.TOOL_CALL_RESULT)).toMatchObject({
+      toolCallId: 'c9',
+      content: 'The tool call never ran (discarded)',
+      metadata: { cogitator: { dropped: true, reason: 'discarded' } },
+    });
+  });
+
+  it('leaves out a delegated run whose parent is over, and marks a paused one suspended', async () => {
+    const nested: DelegatedRunTag = { ...sub, id: 'sub_2', parentToolCallId: 'c2', depth: 2 };
+    const events = await verified(
+      toAGUI(
+        [
+          createStartEvent('m'),
+          { type: 'tool-call-start', id: 'c1', toolName: 'delegate' },
+          of(createStartEvent('s')),
+          of({ type: 'tool-call-start', id: 'c2', toolName: 'delegate' }),
+          of(createFinishEvent('s', undefined, { status: 'paused' })),
+          { event: createStartEvent('n'), run: nested },
+          of(createStartEvent('s')),
+          createFinishEvent('m'),
+        ],
+        ids
+      )
+    );
+    expect(events.filter((event) => event.type === EventType.SUBAGENT_STARTED)).toHaveLength(1);
+    expect(events.filter((event) => event.type === EventType.SUBAGENT_FINISHED)).toEqual([
+      expect.objectContaining({ subagentRunId: 'sub_1', outcome: { type: 'suspended' } }),
+    ]);
+  });
+});
+
+describe('what AG-UI events carry of a run', () => {
+  async function translated(event: StreamEvent): Promise<AGUIEvent | undefined> {
+    const events = await verified(
+      toAGUI(
+        [
+          createStartEvent('m'),
+          { type: 'tool-call-start', id: 'c1', toolName: 'search' },
+          { type: 'tool-call-end', id: 'c1' },
+          event,
+          ...(event.type === 'finish' ? [] : [createFinishEvent('m')]),
+        ],
+        ids
+      )
+    );
+    return event.type === 'finish' ? events.at(-1) : events.at(-2);
+  }
+
+  it.each([
+    ['text as it is', 'found', 'found'],
+    ['JSON of anything else', { hits: [1] }, '{"hits":[1]}'],
+    ['nothing for no result', undefined, ''],
+  ])('a tool result as %s', async (_name, result, content) => {
+    expect(
+      await translated({ type: 'tool-result', id: 'res', toolCallId: 'c1', result })
+    ).toMatchObject({ content });
+  });
+
+  it('the details and presentation of a tool result', async () => {
+    const extras = { details: { ms: 5 }, presentation: { title: 'Search' } } as object;
+    const event = { type: 'tool-result', id: 'res', toolCallId: 'c1', result: 1 } as const;
+    expect(await translated({ ...event, ...extras })).toMatchObject({
+      metadata: { cogitator: extras },
+    });
+    expect(await translated(event)).not.toHaveProperty('metadata');
+  });
+
+  it('the token counts the model reported, and why the run ended as it did', async () => {
+    const usage = {
+      inputTokens: 10,
+      outputTokens: 20,
+      totalTokens: 30,
+      reasoningTokens: 5,
+      cachedInputTokens: 4,
+      cacheWriteTokens: 2,
+    };
+    const blocked = { stage: 'input', reason: 'policy' } as never;
+    const finished = await translated({
+      type: 'finish',
+      messageId: 'm',
+      usage,
+      structured: { total: 3 },
+      truncated: true,
+      iterationLimitReached: true,
+      blocked,
+    });
+    expect(finished).toMatchObject({
+      outcome: { type: 'success' },
+      result: { total: 3 },
+      usage: [
+        {
+          inputTokens: 10,
+          outputTokens: 20,
+          totalTokens: 30,
+          reasoningTokens: 5,
+          cachedInputTokens: 4,
+          cacheWriteInputTokens: 2,
+        },
+      ],
+      metadata: { cogitator: { truncated: true, iterationLimitReached: true, blocked } },
+    });
+    expect(await translated({ type: 'finish', messageId: 'm' })).not.toHaveProperty('metadata');
+  });
+
+  it('data that is not kept, the arguments a tool runs with and swarm events as custom events', async () => {
+    const data = { type: 'data', id: 'd1', name: 'hint', data: 5, transient: true } as const;
+    expect(await translated({ ...data, toolCallId: 'c1' })).toMatchObject({
+      name: AGUI_CUSTOM_EVENTS.data,
+      value: { id: 'd1', name: 'hint', data: 5, toolCallId: 'c1' },
+    });
+    expect(
+      await translated({ type: 'tool-update', toolCallId: 'c1', arguments: { q: 'x' } })
+    ).toMatchObject({
+      name: AGUI_CUSTOM_EVENTS.toolArguments,
+      value: { toolCallId: 'c1', arguments: { q: 'x' } },
+    });
+    expect(
+      await translated({ type: 'swarm', event: 'agent_started', data: { agent: 'a' } })
+    ).toMatchObject({
+      name: AGUI_CUSTOM_EVENTS.swarm,
+      value: { event: 'agent_started', data: { agent: 'a' } },
+    });
+  });
+
+  it('all a person needs to decide on an approval', async () => {
+    const approval = {
+      toolCallId: 'c1',
+      toolName: 'refund',
+      arguments: { amount: 10 },
+      description: 'Refund an order',
+      sideEffects: ['payment'],
+      reason: 'rule asks',
+      rule: 'refund(*)',
+      suggestedRule: 'refund(10)',
+      mode: 'default',
+    } as never;
+    const finished = await translated({
+      type: 'finish',
+      messageId: 'm',
+      status: 'paused',
+      pendingApprovals: [approval],
+    });
+    expect(finished).toMatchObject({
+      outcome: {
+        type: 'interrupt',
+        interrupts: [
+          {
+            id: 'c1',
+            metadata: {
+              cogitator: {
+                kind: 'approval',
+                toolName: 'refund',
+                arguments: { amount: 10 },
+                sideEffects: ['payment'],
+                reason: 'rule asks',
+                rule: 'refund(*)',
+                suggestedRule: 'refund(10)',
+                mode: 'default',
+              },
+            },
+          },
+        ],
+      },
+    });
+  });
+});

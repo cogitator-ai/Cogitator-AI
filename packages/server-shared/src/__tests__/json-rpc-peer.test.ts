@@ -1,12 +1,10 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, onTestFinished } from 'vitest';
 import {
   JSON_RPC_ERROR_CODES,
   JsonRpcCallError,
-  JsonRpcMessageSchema,
   JsonRpcParseError,
   JsonRpcPeer,
   createNotification,
-  createRequest,
   isJsonRpcNotification,
   isJsonRpcResponse,
   jsonRpcIdOf,
@@ -22,18 +20,6 @@ describe('createNotification', () => {
       params: { turnId: 't1' },
     });
     expect(createNotification('initialized')).toEqual({ jsonrpc: '2.0', method: 'initialized' });
-  });
-});
-
-describe('JSON_RPC_ERROR_CODES', () => {
-  it('holds the five standard codes', () => {
-    expect(JSON_RPC_ERROR_CODES).toEqual({
-      parseError: -32700,
-      invalidRequest: -32600,
-      methodNotFound: -32601,
-      invalidParams: -32602,
-      internalError: -32603,
-    });
   });
 });
 
@@ -99,11 +85,6 @@ describe('parseJsonRpcMessage', () => {
     } catch (error) {
       expect((error as JsonRpcParseError).code).toBe(JSON_RPC_ERROR_CODES.invalidRequest);
     }
-  });
-
-  it('agrees with JsonRpcMessageSchema', () => {
-    expect(JsonRpcMessageSchema.safeParse(createRequest(1, 'a', [1])).success).toBe(true);
-    expect(JsonRpcMessageSchema.safeParse({ method: 'a' }).success).toBe(false);
   });
 });
 
@@ -408,5 +389,73 @@ describe('JsonRpcPeer', () => {
     await expect(a.request('x')).rejects.toMatchObject({
       code: JSON_RPC_ERROR_CODES.methodNotFound,
     });
+  });
+
+  it('takes away only the handler it registered, not the one that replaced it', async () => {
+    const { a, b, sentByA } = pair();
+    const heard = vi.fn();
+    const offRequest = b.onRequest('x', () => 1);
+    const offFirst = b.onNotification('n', () => heard('first'));
+    b.onRequest('x', () => 2);
+    const offSecond = b.onNotification('n', () => heard('second'));
+    offRequest();
+    offFirst();
+
+    await expect(a.request('x')).resolves.toBe(2);
+    await a.notify('n');
+    offSecond();
+    await a.notify('n');
+    await vi.waitFor(() => expect(sentByA).toHaveLength(3));
+    expect(heard.mock.calls).toEqual([['second']]);
+  });
+
+  it('keeps no timer and no abort listener of a request that was answered', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    const { a, b } = pair();
+    b.onRequest('ping', () => 'pong');
+    const { signal } = new AbortController();
+    const added = vi.spyOn(signal, 'addEventListener');
+    const removed = vi.spyOn(signal, 'removeEventListener');
+    await a.request('ping', undefined, { timeoutMs: 60_000, signal });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(removed.mock.calls[0]?.[1]).toBe(added.mock.calls[0]?.[1]);
+  });
+
+  it('sends no request that is aborted before it starts', async () => {
+    const send = vi.fn();
+    const peer = new JsonRpcPeer({ send });
+    const signal = AbortSignal.abort(new Error('user stopped'));
+    await expect(peer.request('slow', undefined, { signal })).rejects.toThrow('user stopped');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('reports an answer that is not valid instead of answering it, so two peers never loop', async () => {
+    const send = vi.fn();
+    const onError = vi.fn();
+    const peer = new JsonRpcPeer({ send, onError });
+    await peer.receive({ jsonrpc: '2.0', id: 1, error: 'broken' });
+    expect(onError).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('runs nothing that arrives once it is closed', async () => {
+    const handler = vi.fn();
+    const peer = new JsonRpcPeer({ send: () => undefined });
+    peer.onRequest('x', handler);
+    peer.onNotification('n', handler);
+    peer.close();
+    await peer.receive([{ method: 'x', id: 1 }, { method: 'n' }]);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('goes on when an answer cannot be sent, even with an onError that throws', async () => {
+    const onError = vi.fn(() => {
+      throw new Error('logger down');
+    });
+    const peer = new JsonRpcPeer({ send: () => Promise.reject(new Error('pipe closed')), onError });
+    peer.onRequest('ping', () => 'pong');
+    await expect(peer.receive({ method: 'ping', id: 1 })).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'pipe closed' }));
   });
 });

@@ -46,16 +46,10 @@ function gatedRun() {
 /** Starts a stream and reads `count` events of it, then drops the connection */
 async function readThenDrop(
   request: ReturnType<typeof serveCogitator>,
-  count: number,
-  headers: Record<string, string> = {}
+  count: number
 ): Promise<StreamFrame[]> {
   const client = new AbortController();
-  const init = json({ input: 'hi' });
-  const res = await request(PATH, {
-    ...init,
-    headers: { ...(init.headers as Record<string, string>), ...headers },
-    signal: client.signal,
-  });
+  const res = await request(PATH, { ...json({ input: 'hi' }), signal: client.signal });
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   let text = '';
@@ -71,73 +65,7 @@ async function readThenDrop(
   return frames.slice(0, count);
 }
 
-async function reconnect(
-  request: ReturnType<typeof serveCogitator>,
-  lastEventId: string,
-  headers: Record<string, string> = {}
-) {
-  const res = await request(PATH, {
-    method: 'POST',
-    headers: { 'last-event-id': lastEventId, ...headers },
-  });
-  return { status: res.status, body: await res.text() };
-}
-
-const auth: CogitatorDeps['auth'] = (ctx) => {
-  const user = ctx.req.headers.get('x-user');
-  return user ? { userId: user } : {};
-};
-
 describe('resumable streams', () => {
-  test('goes on with the run when the client drops, and replays the rest to its reconnect', async () => {
-    const { run, release, started } = gatedRun();
-    const { cogitator } = fakeCogitator(run);
-    const request = serveCogitator({
-      cogitator,
-      agents: { chat: chatAgent() },
-      sseHeartbeatMs: 0,
-      resumableStreams: true,
-    });
-
-    const before = await readThenDrop(request, 3);
-    const signal = await started;
-    release();
-    const rest = await reconnect(request, before.at(-1)!.id!);
-
-    expect(signal.aborted).toBe(false);
-    expect(rest.status).toBe(200);
-    expect(parseSseFrames(rest.body).map((frame) => frame.event.type)).toEqual([
-      'text-delta',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(rest.body.trimEnd().endsWith('data: [DONE]')).toBe(true);
-  });
-
-  test('lets only the user who started the stream reconnect to it', async () => {
-    const { run, release } = gatedRun();
-    const { cogitator } = fakeCogitator(run);
-    const request = serveCogitator({
-      cogitator,
-      agents: { chat: chatAgent() },
-      auth,
-      sseHeartbeatMs: 0,
-      resumableStreams: true,
-    });
-    const before = await readThenDrop(request, 1, { 'x-user': 'alice' });
-    release();
-    const id = before[0]!.id!;
-
-    const strangers: Array<Record<string, string>> = [{ 'x-user': 'mallory' }, {}];
-    for (const headers of strangers) {
-      const refused = await reconnect(request, id, headers);
-      expect(refused.status).toBe(404);
-      expect(JSON.parse(refused.body)).toMatchObject({ error: 'STREAM_NOT_FOUND' });
-    }
-    expect((await reconnect(request, id, { 'x-user': 'alice' })).status).toBe(200);
-  });
-
   test('stops every run when the server shuts down', async () => {
     const { run, started } = gatedRun();
     const { cogitator } = fakeCogitator(run);

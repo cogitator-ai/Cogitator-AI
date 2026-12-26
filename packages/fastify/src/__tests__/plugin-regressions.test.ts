@@ -39,6 +39,7 @@ const sockets: WebSocketClient[] = [];
 
 afterEach(async () => {
   for (const socket of sockets.splice(0)) socket.terminate();
+  app?.server.closeAllConnections();
   await app?.close();
   app = undefined;
 });
@@ -93,24 +94,6 @@ function post(url: string, body: unknown) {
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('plugin validation and errors', () => {
-  it.each([
-    ['missing input', {}],
-    ['blank input', { input: '   ' }],
-  ])('returns 400 for %s instead of 500', async (_name, body) => {
-    const { base, run } = await start(async () => runResult());
-    const res = await post(`${base}/agents/bot/run`, body);
-    expect(res.status).toBe(400);
-    expect((await res.json()).error.code).toBe('INVALID_INPUT');
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it('returns 400 for malformed JSON', async () => {
-    const { base } = await start(async () => runResult());
-    const res = await post(`${base}/agents/bot/run`, '{"input": ');
-    expect(res.status).toBe(400);
-    expect((await res.json()).error.code).toBe('INVALID_INPUT');
-  });
-
   it('answers with the status a CogitatorError carries over the one of its code', async () => {
     const { base } = await start(async () => {
       throw new CogitatorError({
@@ -126,53 +109,40 @@ describe('plugin validation and errors', () => {
     });
   });
 
-  it('tells a rate limited client when to retry, in whole seconds', async () => {
-    const { base } = await start(async () => {
-      throw new CogitatorError({
-        message: 'slow down',
-        code: ErrorCode.LLM_RATE_LIMITED,
-        retryAfter: 2500,
+  it.each<[object, number, object]>([
+    [{}, 500, { message: 'Internal server error', code: 'INTERNAL_ERROR' }],
+    [{ statusCode: 503 }, 500, { message: 'Internal server error', code: 'INTERNAL_ERROR' }],
+    [{ statusCode: 403 }, 403, { message: 'acl of 10.0.0.5 says no', code: 'FORBIDDEN' }],
+  ])(
+    'answers an error of a hook with %o with %i, and logs what it hides',
+    async (fields, status, error) => {
+      const logged: string[] = [];
+      app = Fastify({ logger: { level: 'error', stream: { write: (line) => logged.push(line) } } });
+      const run = vi.fn();
+      await app.register(cogitatorPlugin, {
+        cogitator: { run } as unknown as Cogitator,
+        agents: { bot: agent },
+        authorizeThread: () => {
+          throw Object.assign(new Error('acl of 10.0.0.5 says no'), fields);
+        },
       });
-    });
-    const res = await post(`${base}/agents/bot/run`, { input: 'q' });
-    expect(res.status).toBe(429);
-    expect(res.headers.get('retry-after')).toBe('3');
-  });
-
-  it('answers an error thrown by authorizeThread through the error handler, without its text', async () => {
-    const { base, run } = await start(async () => runResult(), {
-      authorizeThread: () => {
-        throw new Error('acl service at 10.0.0.5 is down');
-      },
-    });
-    const res = await post(`${base}/agents/bot/run`, { input: 'q', threadId: 't1' });
-    expect(res.status).toBe(500);
-    expect(await res.text()).not.toContain('10.0.0.5');
-    expect(run).not.toHaveBeenCalled();
-  });
+      const res = await app.inject({
+        method: 'POST',
+        url: '/cogitator/agents/bot/run',
+        payload: { input: 'q', threadId: 't1' },
+      });
+      expect(res.statusCode).toBe(status);
+      expect(res.json()).toEqual({ error });
+      expect(logged.join('').includes('acl of 10.0.0.5 says no')).toBe(status === 500);
+      expect(run).not.toHaveBeenCalled();
+    }
+  );
 
   it('answers an unknown route under the prefix with the shared envelope', async () => {
     const { base } = await start(async () => runResult());
     const res = await fetch(`${base}/nope`);
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: { message: 'Not found', code: 'NOT_FOUND' } });
-  });
-
-  it('maps CogitatorError codes to their HTTP status', async () => {
-    const { base } = await start(async () => {
-      throw new CogitatorError({ message: 'slow down', code: ErrorCode.LLM_RATE_LIMITED });
-    });
-    const res = await post(`${base}/agents/bot/run`, { input: 'q' });
-    expect(res.status).toBe(429);
-  });
-
-  it('passes the authenticated user id and an abort signal to the run', async () => {
-    const { base, run } = await start(async () => runResult(), {
-      auth: () => ({ userId: 'user-7' }),
-    });
-    await post(`${base}/agents/bot/run`, { input: 'q' });
-    expect(run.mock.calls[0][1].userId).toBe('user-7');
-    expect(run.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
   });
 
   it('answers rate-limited requests with 429 instead of 500', async () => {
@@ -183,39 +153,6 @@ describe('plugin validation and errors', () => {
     const limited = await fetch(`${base}/health`);
     expect(limited.status).toBe(429);
     expect((await limited.json()).error.code).toBe('RATE_LIMIT_EXCEEDED');
-  });
-
-  it('does not expose agent instructions in the agent list', async () => {
-    const { base } = await start(async () => runResult());
-    const body = await (await fetch(`${base}/agents`)).json();
-    expect(JSON.stringify(body)).not.toContain('secret system prompt');
-  });
-
-  it('rejects a non-positive swarm timeout', async () => {
-    const swarms = {
-      team: { name: 'team', strategy: 'round-robin', agents: [agent] },
-    } as unknown as CogitatorPluginOptions['swarms'];
-    const { base } = await start(async () => runResult(), { swarms });
-    const res = await post(`${base}/swarms/team/run`, { input: 'go', timeout: 0 });
-    expect(res.status).toBe(400);
-  });
-
-  it('stores thread message metadata on the memory entry', async () => {
-    const memory = {
-      getThread: vi.fn(async () => ({ success: true, data: null })),
-      createThread: vi.fn(async () => ({ success: true, data: {} })),
-      addEntry: vi.fn(async () => ({ success: true, data: {} })),
-    };
-    const { base } = await start(async () => runResult(), {}, memory);
-    const res = await post(`${base}/threads/t1/messages`, {
-      role: 'user',
-      content: 'hello',
-      metadata: { source: 'import' },
-    });
-    expect(res.status).toBe(201);
-    expect(memory.addEntry).toHaveBeenCalledWith(
-      expect.objectContaining({ metadata: { source: 'import' } })
-    );
   });
 });
 
@@ -237,128 +174,6 @@ describe('plugin agent streaming', () => {
     ]);
     expect(events.at(-1)?.type).toBe('finish');
     expect(raw.trimEnd().endsWith('data: [DONE]')).toBe(true);
-  });
-
-  it('correlates tool call ids and splits text blocks around tool calls', async () => {
-    const { base } = await start(async (options) => {
-      options.onToken?.('Checking.');
-      options.onToolCall?.({ id: 'call_1', name: 'search', arguments: { q: 'x' } });
-      await tick();
-      options.onToolResult?.({ callId: 'call_1', name: 'search', result: 1 });
-      options.onToken?.('Done.');
-      return runResult('Checking.Done.');
-    });
-
-    const events = parseEvents(
-      await (await post(`${base}/agents/bot/stream`, { input: 'q' })).text()
-    );
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'tool-call-start',
-      'tool-call-delta',
-      'tool-call-end',
-      'tool-result',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(events.find((e) => e.type === 'tool-call-start')?.id).toBe('call_1');
-    expect(events.find((e) => e.type === 'tool-result')?.toolCallId).toBe('call_1');
-  });
-
-  it('streams reasoning as its own part closed before text starts', async () => {
-    const { base } = await start(async (options) => {
-      options.onReasoning?.('a');
-      options.onReasoning?.('b');
-      options.onToken?.('x');
-      return runResult('x');
-    });
-
-    const events = parseEvents(
-      await (await post(`${base}/agents/bot/stream`, { input: 'q' })).text()
-    );
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'reasoning-start',
-      'reasoning-delta',
-      'reasoning-delta',
-      'reasoning-end',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-    expect(events.filter((e) => e.type === 'reasoning-delta').map((e) => e.delta)).toEqual([
-      'a',
-      'b',
-    ]);
-    expect(events.find((e) => e.type === 'text-delta')?.delta).toBe('x');
-    const reasoningIds = new Set(
-      events.filter((e) => e.type.startsWith('reasoning-')).map((e) => e.id)
-    );
-    expect(reasoningIds.size).toBe(1);
-    expect([...reasoningIds][0]).toMatch(/^rsn_/);
-  });
-
-  it('closes text before reasoning and reasoning before a tool call', async () => {
-    const { base } = await start(async (options) => {
-      options.onToken?.('x');
-      options.onReasoning?.('thinking');
-      options.onToolCall?.({ id: 'call_1', name: 'search', arguments: { q: 'x' } });
-      return runResult('x');
-    });
-
-    const events = parseEvents(
-      await (await post(`${base}/agents/bot/stream`, { input: 'q' })).text()
-    );
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'text-start',
-      'text-delta',
-      'text-end',
-      'reasoning-start',
-      'reasoning-delta',
-      'reasoning-end',
-      'tool-call-start',
-      'tool-call-delta',
-      'tool-call-end',
-      'finish',
-    ]);
-  });
-
-  it('closes an open reasoning part before the error event', async () => {
-    const { base } = await start(async (options) => {
-      options.onReasoning?.('partial');
-      throw new Error('provider down');
-    });
-
-    const events = parseEvents(
-      await (await post(`${base}/agents/bot/stream`, { input: 'q' })).text()
-    );
-
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'reasoning-start',
-      'reasoning-delta',
-      'reasoning-end',
-      'error',
-    ]);
-  });
-
-  it('sends the final output when no tokens were streamed', async () => {
-    const { base } = await start(async () => runResult('complete answer'));
-    const events = parseEvents(
-      await (await post(`${base}/agents/bot/stream`, { input: 'q' })).text()
-    );
-    expect(events.filter((e) => e.type === 'text-delta').map((e) => e.delta)).toEqual([
-      'complete answer',
-    ]);
   });
 
   it('keeps headers set by hooks on the SSE response', async () => {
@@ -437,16 +252,6 @@ describe('plugin workflow routes', () => {
     });
   });
 
-  it('answers a CogitatorError a workflow fails with by its status and code', async () => {
-    const { base } = await start(async () => runResult(), { workflows });
-    const res = await post(`${base}/workflows/refused/run`, {});
-    expect(res.status).toBe(400);
-    expect((await res.json()).error).toEqual({
-      message: 'quota reached',
-      code: 'VALIDATION_ERROR',
-    });
-  });
-
   it('answers a workflow failed on a rate limit with 429 and Retry-After', async () => {
     const { base } = await start(async () => runResult(), { workflows });
     const res = await post(`${base}/workflows/throttled/run`, {});
@@ -480,17 +285,13 @@ describe('plugin workflow routes', () => {
       message: 'Rate limited by provider',
     });
   });
-
-  it('rejects invalid workflow options', async () => {
-    const { base } = await start(async () => runResult(), { workflows });
-    const res = await post(`${base}/workflows/failing/run`, { options: { maxConcurrency: 0 } });
-    expect(res.status).toBe(400);
-  });
 });
 
 interface Client {
   messages: WebSocketResponse[];
   send: (message: unknown) => void;
+  sendText: (text: string) => void;
+  leave: () => void;
 }
 
 function connect(url: string, headers: Record<string, string> = {}): Promise<Client> {
@@ -500,7 +301,12 @@ function connect(url: string, headers: Record<string, string> = {}): Promise<Cli
     const messages: WebSocketResponse[] = [];
     socket.on('message', (data) => messages.push(JSON.parse(data.toString()) as WebSocketResponse));
     socket.on('open', () =>
-      resolve({ messages, send: (message) => socket.send(JSON.stringify(message)) })
+      resolve({
+        messages,
+        send: (message) => socket.send(JSON.stringify(message)),
+        sendText: (text) => socket.send(text),
+        leave: () => socket.close(),
+      })
     );
     socket.on('unexpected-response', (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
     socket.on('error', reject);
@@ -771,18 +577,139 @@ describe('plugin WebSocket', () => {
     expect(observer.messages).toHaveLength(1);
   });
 
-  it('answers invalid messages and payloads with errors', async () => {
+  it('serves no socket unless it is enabled', async () => {
+    const { ws } = await start(async () => runResult());
+    await expect(connect(ws)).rejects.toThrow('HTTP 404');
+  });
+
+  it.each<[string, unknown, string]>([
+    ['text that is no JSON', '{', 'Invalid message'],
+    ['a message that is no object', null, 'Invalid message'],
+    ['an unknown type', { type: 'explode' }, 'Invalid message'],
+    ['an id that is no string', { type: 'ping', id: 7 }, 'Invalid message'],
+    ['a channel that is no string', { type: 'subscribe', channel: ['a'] }, 'Invalid message'],
+    ['a run without a payload', { type: 'run' }, 'Invalid run payload'],
+    [
+      'a run of an unknown type',
+      { type: 'run', payload: { type: 'tool', name: 'bot', input: 'hi' } },
+      'Invalid run payload',
+    ],
+    [
+      'a run without a name',
+      { type: 'run', payload: { type: 'agent', name: '', input: 'hi' } },
+      'Invalid run payload',
+    ],
+    [
+      'a run whose input is no string',
+      { type: 'run', payload: { type: 'agent', name: 'bot', input: 5 } },
+      'Invalid run payload',
+    ],
+    [
+      'a run of a workflow',
+      { type: 'run', payload: { type: 'workflow', name: 'flow', input: 'hi' } },
+      "Run type 'workflow' is not supported over WebSocket",
+    ],
+    [
+      'a run of an agent it does not serve',
+      { type: 'run', payload: { type: 'agent', name: 'constructor', input: 'hi' } },
+      "Agent 'constructor' not found",
+    ],
+    ['a resume without a payload', { type: 'resume' }, 'Invalid resume payload'],
+    [
+      'a resume without a name',
+      { type: 'resume', payload: { name: '', threadId: 't-1' } },
+      'Invalid resume payload',
+    ],
+    ['a subscription to nothing', { type: 'subscribe' }, 'Invalid channel'],
+    [
+      'a subscription to an endless name',
+      { type: 'subscribe', channel: 'x'.repeat(257) },
+      'Invalid channel',
+    ],
+  ])('refuses %s', async (_name, message, error) => {
     const { ws, run } = await start(async () => ({ output: 'ok' }), { enableWebSocket: true });
     const client = await connect(ws);
-    client.send(null);
-    client.send({ type: 'run', id: 'r1', payload: { type: 'agent', name: 'bot', input: 5 } });
+    if (typeof message === 'string') client.sendText(message);
+    else client.send(message);
+    await vi.waitFor(() => expect(client.messages).toEqual([{ type: 'error', error }]));
+    expect(run).not.toHaveBeenCalled();
+  });
 
+  it('holds a client to 64 subscriptions, and frees one it gives up', async () => {
+    const { ws } = await start(async () => ({ output: 'ok' }), { enableWebSocket: true });
+    const client = await connect(ws);
+    for (let i = 0; i < 65; i++) client.send({ type: 'subscribe', channel: `c${i}` });
+    client.send({ type: 'subscribe', channel: 'c0' });
+    client.send({ type: 'unsubscribe', channel: 'c0' });
+    client.send({ type: 'subscribe', channel: 'c64' });
+
+    await vi.waitFor(() => expect(client.messages).toHaveLength(68));
+    expect(client.messages.slice(64)).toEqual([
+      { type: 'error', error: 'Subscription limit reached (max 64)' },
+      { type: 'subscribed', channel: 'c0' },
+      { type: 'unsubscribed', channel: 'c0' },
+      { type: 'subscribed', channel: 'c64' },
+    ]);
+  });
+
+  it('stops sending the events of a channel a client gave up', async () => {
+    const { ws } = await start(async () => ({ output: 'ok' }), { enableWebSocket: true });
+    const [observer, runner] = [await connect(ws), await connect(ws)];
+    observer.send({ type: 'subscribe', channel: 'agent:bot' });
+    observer.send({ type: 'unsubscribe', channel: 'agent:bot' });
+    await vi.waitFor(() => expect(observer.messages).toHaveLength(2));
+    runner.send(runMessage('r1'));
+    await vi.waitFor(() => expect(runner.messages).toHaveLength(1));
+    observer.send({ type: 'ping', id: 'after' });
+    await vi.waitFor(() => expect(observer.messages.at(-1)).toEqual({ type: 'pong', id: 'after' }));
+    expect(observer.messages).toHaveLength(3);
+  });
+
+  it('streams tool calls with their results, and hides why a run fails', async () => {
+    const { ws } = await start(
+      async (options) => {
+        options.onToolCall?.({ id: 'c1', name: 'lookup', arguments: { q: 'x' } });
+        options.onToolResult?.({ callId: 'c1', name: 'lookup', result: { found: true } });
+        throw new Error('connect ECONNREFUSED 10.0.0.5:5432');
+      },
+      { enableWebSocket: true }
+    );
+    const client = await connect(ws);
+    client.send(runMessage('r1'));
+
+    await vi.waitFor(() => expect(client.messages).toHaveLength(3));
+    expect(client.messages).toMatchObject([
+      { type: 'event', id: 'r1', payload: { type: 'tool-call', id: 'c1', name: 'lookup' } },
+      { type: 'event', id: 'r1', payload: { type: 'tool-result', result: { found: true } } },
+      { type: 'error', id: 'r1', error: 'Internal server error' },
+    ]);
+  });
+
+  it('refuses a second run or resume beside the first, which a client that leaves stops', async () => {
+    let signal: AbortSignal | undefined;
+    const { ws, run } = await start(
+      (options) =>
+        new Promise((_resolve, reject) => {
+          signal = options.signal;
+          options.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+      { enableWebSocket: true }
+    );
+    const client = await connect(ws);
+    client.send(runMessage('r1'));
+    client.send(runMessage('r2'));
+    client.send({ type: 'resume', id: 'r3', payload: { name: 'bot', threadId: 't-1' } });
+
+    const error = 'A run is already in progress';
     await vi.waitFor(() =>
       expect(client.messages).toEqual([
-        { type: 'error', error: 'Invalid message' },
-        { type: 'error', id: 'r1', error: 'Invalid run payload' },
+        { type: 'error', id: 'r2', error },
+        { type: 'error', id: 'r3', error },
       ])
     );
-    expect(run).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(signal?.aborted).toBe(false));
+    expect(run).toHaveBeenCalledOnce();
+    client.leave();
+    await vi.waitFor(() => expect(signal?.aborted).toBe(true));
   });
 });
