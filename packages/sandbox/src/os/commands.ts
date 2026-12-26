@@ -221,11 +221,12 @@ export function wildcardMatch(text: string, pattern: string): boolean {
   return true;
 }
 
-/** Stands for a space inside a word, a character no command line can hold */
-const SEALED_SPACE = '\0';
-
-/** A word with its own spaces told apart from those between words */
-const sealed = (word: string) => word.replace(/\s/g, SEALED_SPACE);
+/**
+ * A word with its own spaces told apart from those between words, and a space, a tab and a line
+ * break from each other. The mark is NUL, which no command line can hold
+ */
+const sealed = (word: string) =>
+  word.replace(/\s/g, (space) => `\0${space.charCodeAt(0).toString(16)}\0`);
 
 /**
  * Whether a command, as its words, matches a pattern of `excludedCommands`, read as the content
