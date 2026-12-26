@@ -218,6 +218,12 @@ Other transient failures are retried with the same backoff, without reconnecting
 
 Concurrent operations that lose the connection at the same time share a single reconnection.
 
+A server of an earlier revision that forgot the client's session (it was restarted) answers `404` without running anything, so the client starts a new session and sends the call again. With `autoReconnect: false` the call fails with that error instead.
+
+#### Stopping a Connect
+
+`MCPClient.connect(config, { signal })` gives up once `signal` aborts, with the server's process stopped or its connection closed. `experimental_mcpConnector()` passes the signal of the run on.
+
 #### Manual Reconnection
 
 ```typescript

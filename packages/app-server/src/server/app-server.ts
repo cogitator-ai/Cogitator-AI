@@ -71,6 +71,8 @@ export class AppServerConnection {
   private readonly answered = new Map<JsonRpcId, () => void>();
   private readonly unsubscribe: () => void;
   private readonly asking = new AbortController();
+  /** Aborts the workflows and swarms the client started */
+  private readonly runs = new AbortController();
   private client: InitializeParams | undefined;
   /**
    * Settles once the `initialize` being answered did: a second one is refused meanwhile, and
@@ -131,6 +133,14 @@ export class AppServerConnection {
   }
 
   /**
+   * Says the client sends nothing more: the workflows and swarms it started are stopped, and
+   * their requests answered with what they end in
+   */
+  endInput(): void {
+    this.runs.abort(new Error('The client went away'));
+  }
+
+  /**
    * Closes the connection: approvals it still waits on leave their turns paused, the turns it
    * started are interrupted and waited for (their `turn/completed` still goes out), then nothing
    * more is sent
@@ -140,6 +150,7 @@ export class AppServerConnection {
       for (const settle of this.answered.values()) settle();
       this.answered.clear();
       this.asking.abort(new Error('The client went away'));
+      this.endInput();
       await this.host.interruptOwned(this);
       this.unsubscribe();
       this.peer.close();
@@ -210,7 +221,7 @@ export class AppServerConnection {
         items: [...(await this.host.runner('workflow')!.list())],
       }));
       this.method('_cogitator/workflow/run', (params) =>
-        this.host.run('workflow', params.name, params.input)
+        this.host.run('workflow', params.name, params.input, this.runs.signal)
       );
     }
     if (this.host.runner('swarm')) {
@@ -218,7 +229,7 @@ export class AppServerConnection {
         items: [...(await this.host.runner('swarm')!.list())],
       }));
       this.method('_cogitator/swarm/run', (params) =>
-        this.host.run('swarm', params.name, params.input)
+        this.host.run('swarm', params.name, params.input, this.runs.signal)
       );
     }
   }

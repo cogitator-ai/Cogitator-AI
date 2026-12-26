@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
+import type { AppServerRunContext } from '../host/session-host';
 import { createAppServer } from '../server/app-server';
 import { OrderedLineWriter, serveStdio, type StdioOutput } from '../server/stdio';
 import { answer, createTestHost, scriptedBackend, waitUntil } from './helpers';
@@ -135,6 +136,36 @@ describe('serveStdio', () => {
     expect(done).toMatchObject({ params: { turn: { status: 'interrupted' } } });
     await host.close();
   });
+
+  it.each(['workflow', 'swarm'] as const)(
+    'stops a %s going on when the input ends, and answers with what it ended in',
+    async (kind) => {
+      let running = false;
+      const { host } = createTestHost({
+        backend: scriptedBackend([answer('unused')]).backend,
+        [`${kind}s`]: {
+          list: () => [{ name: 'nightly' }],
+          run: (_name: string, _input: unknown, { signal }: AppServerRunContext) => {
+            running = true;
+            return new Promise((resolve) =>
+              signal.addEventListener('abort', () => resolve('stopped halfway'))
+            );
+          },
+        },
+      });
+      const io = stdio();
+      const served = serveStdio(createAppServer(host), { input: io.input, output: io.output });
+      io.send(initialize);
+      io.send({ id: 2, method: `_cogitator/${kind}/run`, params: { name: 'nightly' } });
+      await waitUntil(() => running);
+      io.input.end();
+      await served;
+      expect(io.messages.find((m) => m.id === 2)).toMatchObject({
+        result: { result: 'stopped halfway' },
+      });
+      await host.close();
+    }
+  );
 });
 
 class SlowOutput extends EventEmitter implements StdioOutput {

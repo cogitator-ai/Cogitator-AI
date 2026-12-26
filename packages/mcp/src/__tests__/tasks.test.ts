@@ -7,6 +7,7 @@ import { InMemoryMCPClientTaskStore, MCPTaskEndedError } from '../client/tasks';
 import { MCPServer } from '../server/mcp-server';
 import { InMemoryMCPTaskStore } from '../server/tasks';
 import type { MCPServerConfig, MCPToolContext } from '../types';
+import { line } from './support/http';
 import { ELICITATION, TASKS, rawRequest } from './support/raw-mcp';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -317,6 +318,44 @@ describe('MCPClient with tasks', () => {
     release();
     expect(await pending).toBe('done in a task');
     expect(await store.get('call-1')).toBeUndefined();
+  });
+
+  it('polls the task on once a broken connection is back', async () => {
+    const { held, execute, release } = heldTool('done in a task');
+    const url = await serve([held], { tasks: { promoteAfterMs: 0, pollIntervalMs: 250 } });
+    const network = await line(url);
+    cleanups.push(network.close);
+    const store = new InMemoryMCPClientTaskStore();
+    const connected = await client(network.url, {
+      tasks: { store },
+      retry: { maxRetries: 8, initialDelay: 20 },
+    });
+    const pending = connected.callTool('held', {}, { toolCallId: 'call-1' });
+    await vi.waitFor(async () => expect(await store.get('call-1')).toBeDefined());
+    network.cut();
+    await vi.waitFor(() => expect(network.refused()).toBeGreaterThan(2));
+    network.mend();
+    release();
+    expect(await pending).toBe('done in a task');
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives up on a task whose server stays away', async () => {
+    const { held } = heldTool();
+    const url = await serve([held], { tasks: { promoteAfterMs: 0, pollIntervalMs: 250 } });
+    const network = await line(url);
+    cleanups.push(network.close);
+    const store = new InMemoryMCPClientTaskStore();
+    const connected = await client(network.url, {
+      tasks: { store },
+      retry: { maxRetries: 2, initialDelay: 1 },
+    });
+    const pending = connected.callTool('held', {}, { toolCallId: 'call-1' });
+    pending.catch(() => undefined);
+    await vi.waitFor(async () => expect(await store.get('call-1')).toBeDefined());
+    network.cut();
+    await expect(pending).rejects.toBeInstanceOf(MCPToolInterruptedError);
+    expect(await store.get('call-1')).toBeDefined();
   });
 
   it('cancels the task when the call aborts', async () => {

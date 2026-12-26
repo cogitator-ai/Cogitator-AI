@@ -12,6 +12,7 @@ import {
   ProtocolErrorCode,
   SdkError,
   SdkErrorCode,
+  SdkHttpError,
   UnauthorizedError,
   isCallToolResult,
   isInputRequiredResult,
@@ -56,6 +57,7 @@ import type {
   ToolAdapterOptions,
 } from '../types';
 import { wrapMCPTools, mcpContentToResult, mcpToolRequiresApproval } from '../adapter/tool-adapter';
+import { abortReason, delay, untilAborted } from './abort';
 import { RawDispatcher } from './raw-dispatch';
 import { mcpParamHeaders } from './param-headers';
 import {
@@ -99,11 +101,9 @@ const DEFAULT_RETRY_CONFIG: Required<MCPRetryConfig> = {
 const DEFAULT_MAX_INPUT_ROUNDS = 10;
 const CLIENT_CAPABILITIES_KEY = 'io.modelcontextprotocol/clientCapabilities';
 const DEFAULT_PROBE_TIMEOUT_MS = 30_000;
+/** Milliseconds a server that forgot the session has to refuse the other calls sent in it */
+const LOST_SESSION_WAIT_MS = 1000;
 const APP_META_FIELDS = ['csp', 'permissions', 'domain', 'prefersBorder'] as const;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /**
  * Error raised when an MCP server reports a tool failure (`isError: true`).
@@ -177,6 +177,34 @@ function isRunInterrupt(error: unknown): boolean {
   return error instanceof Error && error.name === 'ToolInterruptSignal' && 'interrupt' in error;
 }
 
+/** The codes Node and its `fetch` give a connection that broke or could not be made */
+const NETWORK_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+/** `fetch` fails with a bare "fetch failed" or "terminated": what happened is in its causes */
+function isNetworkError(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    const code = (current as Error & { code?: unknown }).code;
+    if (typeof code === 'string' && NETWORK_ERROR_CODES.has(code)) return true;
+    current = current.cause;
+  }
+  return false;
+}
+
 function isConnectionError(error: unknown): boolean {
   if (isRunInterrupt(error)) return false;
   if (error instanceof SdkError) {
@@ -187,6 +215,7 @@ function isConnectionError(error: unknown): boolean {
     );
   }
   if (error instanceof ProtocolError) return false;
+  if (isNetworkError(error)) return true;
   if (error instanceof Error) {
     const msg = error.message.toLowerCase();
     return (
@@ -273,6 +302,12 @@ export class MCPClient {
   private prior: PriorDiscovery | undefined;
   private negotiatedVersion: string | undefined;
   private serverTakesTasks = false;
+  /** Whether the server keeps a session for the connection (revisions before 2026-07-28) */
+  private hasSession = false;
+  /** Whether the server forgot that session, so a reconnect replaces it */
+  private sessionLost = false;
+  /** The operations sent and not answered yet */
+  private readonly sending = new Set<Promise<unknown>>();
 
   private constructor(config: MCPClientConfig) {
     this.config = config;
@@ -295,11 +330,22 @@ export class MCPClient {
   }
 
   /**
-   * Connect to an MCP server
+   * Connect to an MCP server. Aborting `signal` ends a connect in progress, with the server's
+   * process stopped
    */
-  static async connect(config: MCPClientConfig): Promise<MCPClient> {
+  static async connect(
+    config: MCPClientConfig,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<MCPClient> {
+    const { signal } = options;
+    signal?.throwIfAborted();
     const mcpClient = new MCPClient(config);
-    await mcpClient.initialize(config.timeout);
+    try {
+      await untilAborted(mcpClient.initialize(config.timeout), signal);
+    } catch (error) {
+      if (signal?.aborted) await mcpClient.close().catch(() => {});
+      throw error;
+    }
     return mcpClient;
   }
 
@@ -427,6 +473,7 @@ export class MCPClient {
   }
 
   private async connectOnce(timeout?: number): Promise<void> {
+    if (this.closed) throw new Error('MCP client has been closed');
     const connectPromise = this.client.connect(this.transport, {
       ...(this.prior && { prior: this.prior }),
     });
@@ -444,7 +491,7 @@ export class MCPClient {
         await connectPromise;
       }
     } catch (error) {
-      await this.client.close().catch(() => {});
+      await this.disconnect();
       throw error;
     } finally {
       if (timer !== undefined) {
@@ -452,7 +499,13 @@ export class MCPClient {
       }
     }
 
+    if (this.closed) {
+      await this.disconnect();
+      throw new Error('MCP client has been closed');
+    }
+
     this.connected = true;
+    this.hasSession = this.transport.sessionId !== undefined;
     this.dispatcher.attach(this.transport);
     this.negotiatedVersion = this.client.getNegotiatedProtocolVersion();
     const discover = this.client.getDiscoverResult();
@@ -466,6 +519,15 @@ export class MCPClient {
     };
     this.serverTakesTasks =
       discover !== undefined && serverInfo?.extensions?.[TASKS_EXTENSION] !== undefined;
+  }
+
+  /**
+   * Closes the client and its transport: while the revision is still being asked for, the client
+   * does not know the transport yet and would leave the server's process running
+   */
+  private async disconnect(): Promise<void> {
+    await this.client.close().catch(() => {});
+    await this.transport.close().catch(() => {});
   }
 
   /**
@@ -551,6 +613,8 @@ export class MCPClient {
       this.config.onReconnecting?.(attempt);
 
       try {
+        if (this.sessionLost) await this.answersOfLostSession();
+        this.sessionLost = false;
         this.dispatcher.detach();
         await this.client.close().catch(() => {});
 
@@ -558,11 +622,6 @@ export class MCPClient {
         this.transport = this.createTransport();
 
         await this.initialize(this.config.timeout);
-        if (this.closed) {
-          this.connected = false;
-          await this.client.close().catch(() => {});
-          throw new Error('MCP client has been closed');
-        }
         this.config.onReconnected?.();
         return;
       } catch (error) {
@@ -575,12 +634,7 @@ export class MCPClient {
         }
 
         if (attempt < maxAttempts) {
-          const delay = Math.min(
-            this.retryConfig.initialDelay *
-              Math.pow(this.retryConfig.backoffMultiplier, attempt - 1),
-            this.retryConfig.maxDelay
-          );
-          await sleep(delay);
+          await delay(this.backoff(attempt - 1));
         }
       }
     }
@@ -588,6 +642,56 @@ export class MCPClient {
     const failure = lastError ?? new Error('Reconnection failed');
     this.config.onReconnectFailed?.(failure);
     throw failure;
+  }
+
+  /** Milliseconds to wait before retry number `retry`, 0 for the first */
+  private backoff(retry: number): number {
+    const { initialDelay, backoffMultiplier, maxDelay } = this.retryConfig;
+    return Math.min(initialDelay * Math.pow(backoffMultiplier, retry), maxDelay);
+  }
+
+  /** Whether `error` says the server forgot the session of the connection, so it ran nothing */
+  private isSessionLost(error: unknown): boolean {
+    return this.hasSession && error instanceof SdkHttpError && error.status === 404;
+  }
+
+  private isConnectionLost(error: unknown): boolean {
+    return isConnectionError(error) || this.isSessionLost(error);
+  }
+
+  /** Marks the connection of `client` lost, unless another request replaced it already */
+  private markLost(client: Client, error: unknown): void {
+    if (this.client !== client) return;
+    this.connected = false;
+    if (this.isSessionLost(error)) this.sessionLost = true;
+  }
+
+  /** Sends an operation, known to a reconnect until it is answered */
+  private async send<T>(operation: () => Promise<T>): Promise<T> {
+    const sent = operation();
+    this.sending.add(sent);
+    try {
+      return await sent;
+    } finally {
+      this.sending.delete(sent);
+    }
+  }
+
+  /**
+   * Waits a moment for the server to refuse what else was sent in the session it forgot: closing
+   * the connection under it would leave open whether the server ran it
+   */
+  private async answersOfLostSession(): Promise<void> {
+    const answered = new AbortController();
+    const waited = delay(LOST_SESSION_WAIT_MS, answered.signal).catch(() => {});
+    await Promise.race([Promise.allSettled([...this.sending]), waited]);
+    answered.abort();
+  }
+
+  /** Connects again unless another request replaced the lost `client` already */
+  private async replace(client: Client): Promise<void> {
+    if (this.client !== client && this.connected && !this.reconnectPromise) return;
+    await this.reconnect();
   }
 
   /**
@@ -604,21 +708,21 @@ export class MCPClient {
       if (this.closed) {
         throw new Error(`${operationName} failed: MCP client has been closed`);
       }
+      const client = this.client;
       try {
-        return await operation();
+        return await this.send(operation);
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
 
-        if (signal?.aborted || this.closed || !isRetryableError(error)) {
+        if (signal?.aborted && isRequestTimeout(error)) throw abortReason(signal);
+        const isConnError = this.isConnectionLost(error);
+        if (signal?.aborted || this.closed || !(isConnError || isRetryableError(error))) {
           throw lastError;
         }
 
         const shouldRetry = attempt < this.retryConfig.maxRetries;
-        const isConnError = isConnectionError(error);
 
-        if (isConnError) {
-          this.connected = false;
-        }
+        if (isConnError) this.markLost(client, error);
 
         if (
           isConnError &&
@@ -627,23 +731,17 @@ export class MCPClient {
         ) {
           if (shouldRetry) {
             try {
-              await this.reconnect();
+              if (attempt > 0) await delay(this.backoff(attempt - 1), signal);
+              await this.replace(client);
               continue;
             } catch {
-              throw lastError;
+              throw signal?.aborted ? abortReason(signal) : lastError;
             }
           }
         }
 
         if (shouldRetry && !isConnError) {
-          const delay = Math.min(
-            this.retryConfig.initialDelay * Math.pow(this.retryConfig.backoffMultiplier, attempt),
-            this.retryConfig.maxDelay
-          );
-          await sleep(delay);
-          if (signal?.aborted) {
-            throw lastError;
-          }
+          await delay(this.backoff(attempt), signal);
           continue;
         }
 
@@ -732,7 +830,7 @@ export class MCPClient {
     if (options?.idempotent === true) {
       return this.withRetry(call, `callTool:${name}`, options.signal);
     }
-    return this.callOnce(call, name);
+    return this.callOnce(call, name, options?.signal);
   }
 
   /**
@@ -851,8 +949,10 @@ export class MCPClient {
     const host: TaskHost = {
       request: (method, params, signal) =>
         this.dispatcher.request(method, params, signal ? { signal } : {}),
-      restore: async (error) => {
-        if (!isConnectionError(error) || this.config.autoReconnect === false) return false;
+      restore: async (error, attempt) => {
+        if (!this.isConnectionLost(error) || this.config.autoReconnect === false) return false;
+        if (attempt >= Math.max(1, this.retryConfig.maxRetries)) return false;
+        if (attempt > 0) await delay(this.backoff(attempt - 1), options.signal);
         await this.reconnect();
         return true;
       },
@@ -1013,30 +1113,43 @@ export class MCPClient {
     };
   }
 
-  /** A call that must not run twice: sent once, on a connection restored beforehand if needed. */
-  private async callOnce<T>(operation: () => Promise<T>, toolName: string): Promise<T> {
+  /**
+   * A call that must not run twice: sent once, on a connection restored beforehand if needed. A
+   * server that forgot the session refuses the call without running it, so that one is sent
+   * again in a new session
+   */
+  private async callOnce<T>(
+    operation: () => Promise<T>,
+    toolName: string,
+    signal: AbortSignal | undefined
+  ): Promise<T> {
     if (this.closed) {
       throw new Error(`callTool:${toolName} failed: MCP client has been closed`);
     }
-    if (
-      !this.connected &&
-      this.config.autoReconnect !== false &&
-      this.retryConfig.retryOnConnectionLoss
-    ) {
-      await this.reconnect();
-    }
-    try {
-      return await operation();
-    } catch (error) {
-      if (error instanceof MCPToolError || isRunInterrupt(error)) throw error;
-      if (isConnectionError(error)) {
-        this.connected = false;
-        throw new MCPToolInterruptedError(toolName, 'connection-lost', error);
+    const reconnects =
+      this.config.autoReconnect !== false && this.retryConfig.retryOnConnectionLoss;
+    if (!this.connected && reconnects) await this.reconnect();
+    for (let renewed = false; ; renewed = true) {
+      const client = this.client;
+      try {
+        return await this.send(operation);
+      } catch (error) {
+        if (error instanceof MCPToolError || isRunInterrupt(error)) throw error;
+        if (signal?.aborted && isRequestTimeout(error)) throw abortReason(signal);
+        if (this.isConnectionLost(error)) this.markLost(client, error);
+        if (this.isSessionLost(error)) {
+          if (renewed || !reconnects) throw error;
+          await this.replace(client);
+          continue;
+        }
+        if (isConnectionError(error)) {
+          throw new MCPToolInterruptedError(toolName, 'connection-lost', error);
+        }
+        if (isRequestTimeout(error)) {
+          throw new MCPToolInterruptedError(toolName, 'timeout', error);
+        }
+        throw error;
       }
-      if (isRequestTimeout(error)) {
-        throw new MCPToolInterruptedError(toolName, 'timeout', error);
-      }
-      throw error;
     }
   }
 
@@ -1268,7 +1381,8 @@ export class MCPClient {
     }
     const result = await this.callOnce(
       () => this.callToolResult(name, args, options.signal ? { signal: options.signal } : {}),
-      name
+      name,
+      options.signal
     );
     const content = serverContent.get(result) ?? result.content;
     return {
@@ -1362,6 +1476,7 @@ export class MCPClient {
     try {
       this.dispatcher.detach();
       await this.client.close();
+      await this.transport.close().catch(() => {});
     } finally {
       this.connected = false;
     }
@@ -1532,13 +1647,13 @@ export async function connectMCPServer(config: MCPClientConfig): Promise<{
   cleanup: () => Promise<void>;
 }> {
   const client = await MCPClient.connect(config);
-  const tools = await client.getTools();
-
-  return {
-    client,
-    tools,
-    cleanup: () => client.close(),
-  };
+  try {
+    const tools = await client.getTools();
+    return { client, tools, cleanup: () => client.close() };
+  } catch (error) {
+    await client.close().catch(() => {});
+    throw error;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

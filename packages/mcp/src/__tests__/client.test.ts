@@ -1,13 +1,16 @@
 import type { IncomingMessage } from 'node:http';
+import type { Socket } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/server';
+import { McpServer as LegacyMcpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { tool } from '@cogitator-ai/core';
 import type { ToolContext } from '@cogitator-ai/types';
 import { MCPClient, MCPToolInterruptedError, connectMCPServer } from '../client/mcp-client';
 import { MCPServer } from '../server/mcp-server';
 import type { MCPClientConfig } from '../types';
-import { listen, serveModern } from './support/http';
+import { listen, serveLegacy, serveModern, type LegacyServer } from './support/http';
 
 const cleanups: Array<() => Promise<unknown>> = [];
 
@@ -92,6 +95,39 @@ describe('MCPClient.connect', () => {
     expect(client.isConnected()).toBe(false);
     await expect(tools[0]!.execute({}, context)).rejects.toThrow('closed');
   });
+
+  it('connectMCPServer ends the connection of a server whose tools it cannot list', async () => {
+    const server: LegacyServer = await serveLegacy(() => {
+      const built = new LegacyMcpServer({ name: 'mute', version: '1.0.0' });
+      built.registerTool('any', { description: 'Any' }, async () => ({ content: [] }));
+      built.server.setRequestHandler(ListToolsRequestSchema, async () => {
+        await server.streaming(1);
+        throw new Error('cannot list');
+      });
+      return built;
+    });
+    cleanups.push(server.close);
+    await expect(
+      connectMCPServer({ transport: 'http', url: server.url, protocol: 'legacy' })
+    ).rejects.toThrow('cannot list');
+    await server.left();
+  });
+
+  it('stops connecting once the signal aborts', async () => {
+    const sockets: Socket[] = [];
+    const mute = await listen((req) => void sockets.push(req.socket));
+    cleanups.push(mute.close);
+    const controller = new AbortController();
+    const connecting = MCPClient.connect(
+      { transport: 'http', url: mute.url },
+      { signal: controller.signal }
+    );
+    connecting.catch(() => undefined);
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    controller.abort(new Error('changed my mind'));
+    await expect(connecting).rejects.toThrow('changed my mind');
+    await vi.waitFor(() => expect(sockets.every((socket) => socket.destroyed)).toBe(true));
+  });
 });
 
 describe('MCPClient.callTool over a connection that drops', () => {
@@ -107,6 +143,52 @@ describe('MCPClient.callTool over a connection that drops', () => {
     const hopeless = await connect(always.url, { retry });
     await expect(hopeless.callTool('order', {}, { idempotent: true })).rejects.toThrow();
     expect(always.calls).toHaveLength(3);
+  });
+
+  it('says the tool may have run when the connection breaks during its call', async () => {
+    const { url, calls } = await flakyServer(1);
+    const client = await connect(url, { retry });
+    const error = await client.callTool('order', {}).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(MCPToolInterruptedError);
+    expect((error as MCPToolInterruptedError).reason).toBe('connection-lost');
+    expect(calls).toHaveLength(1);
+    expect(await client.callTool('order', {})).toBe('ordered');
+  });
+});
+
+describe('MCPClient on a server that forgot its session', () => {
+  async function restarted(config: Partial<MCPClientConfig> = {}) {
+    let runs = 0;
+    const server = await serveLegacy(() => {
+      const built = new LegacyMcpServer({ name: 'shop', version: '1.0.0' });
+      built.registerTool('order', { description: 'Orders' }, async () => ({
+        content: [{ type: 'text', text: `order ${++runs}` }],
+      }));
+      return built;
+    });
+    cleanups.push(server.close);
+    const client = await connect(server.url, { protocol: 'legacy', ...config });
+    expect(await client.callTool('order', {})).toBe('order 1');
+    server.forget();
+    return { client, server };
+  }
+
+  it('starts one new session and sends the calls refused without it again', async () => {
+    const { client, server } = await restarted();
+    const orders = await Promise.all([1, 2, 3].map(() => client.callTool('order', {})));
+    expect(orders.sort()).toEqual(['order 2', 'order 3', 'order 4']);
+    expect(server.servers).toHaveLength(2);
+
+    server.forget();
+    expect(await client.listToolDefinitions()).toHaveLength(1);
+    expect(server.servers).toHaveLength(3);
+  });
+
+  it('leaves the session lost when told not to reconnect', async () => {
+    const { client, server } = await restarted({ autoReconnect: false });
+    await expect(client.callTool('order', {})).rejects.toThrow('Session not found');
+    expect(client.isConnected()).toBe(false);
+    expect(server.servers).toHaveLength(1);
   });
 });
 
@@ -148,7 +230,7 @@ describe.each(['auto', 'legacy'] as const)('a call that ends early, protocol %s'
     await vi.waitFor(() => expect(signals).toHaveLength(1));
     expect(signals[0]!.aborted).toBe(false);
     controller.abort(new Error('enough'));
-    await expect(call).rejects.toThrow();
+    await expect(call).rejects.toThrow(/^enough$/);
     await vi.waitFor(() => expect(signals[0]!.aborted).toBe(true));
   });
 

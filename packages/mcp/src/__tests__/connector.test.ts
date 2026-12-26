@@ -88,6 +88,32 @@ describe('experimental_mcpConnector', () => {
     }
   });
 
+  it('stops connecting once the signal aborts, and closes what it connected', async () => {
+    const first = await serveLegacy(() => {
+      const server = new McpServer({ name: 'first', version: '1.0.0' });
+      server.registerTool('ping', { description: 'Answers pong' }, async () => ({ content: [] }));
+      return server;
+    });
+    const controller = new AbortController();
+    const mute = await listen(() => {
+      void first.streaming(1).then(() => controller.abort(new Error('the run was stopped')));
+    });
+    try {
+      const connecting = experimental_mcpConnector()(
+        [
+          { name: 'first', config: { url: first.url } },
+          { name: 'mute', config: { url: mute.url } },
+        ],
+        { agent: 'demo@inline', signal: controller.signal }
+      );
+      await expect(connecting).rejects.toThrow('the run was stopped');
+      await first.left();
+    } finally {
+      await mute.close();
+      await first.close();
+    }
+  });
+
   it('connects a server of the older HTTP+SSE protocol for type sse, its headers on every request', async () => {
     const seen: string[] = [];
     const transports = new Map<string, SSEServerTransport>();

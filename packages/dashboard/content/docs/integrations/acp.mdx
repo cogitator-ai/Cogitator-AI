@@ -174,6 +174,8 @@ const gemini = new AcpAgentProvider({
 
 An agent that exits before it answered fails the turn with its exit code, and the next turn launches it again. `authenticate` (sent when `authMethodId` names a method the agent offers) has no limit, as a sign-in may wait for a person. Interrupting the turn ends its wait at any point, and `close()` ends a start in progress and stops the agent it launched.
 
+An agent that ignores an interrupt has `cancelTimeout` milliseconds to end the turn (5 seconds by default, `0` for no limit). Past it the turn ends without the agent, what it still asks for is refused, and the agent is stopped as soon as no other thread has a turn with it. The next turn launches it again and takes up the session.
+
 ### How Cogitator decides for the agent
 
 Every `session/request_permission` of the agent goes through `resolvePermission`, in the thread's permission mode, with the rules in code, the settings files when asked to read them, and the rules people saved:

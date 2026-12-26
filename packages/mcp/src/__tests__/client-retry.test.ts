@@ -41,8 +41,7 @@ vi.mock('@modelcontextprotocol/client', async (importOriginal) => {
 });
 
 vi.mock('../client/transports', () => ({
-  createStdioTransport: vi.fn().mockReturnValue({}),
-  createHttpTransport: vi.fn().mockReturnValue({}),
+  createStdioTransport: () => ({ close: () => Promise.resolve() }),
 }));
 
 const { MCPClient, MCPToolError, MCPToolInterruptedError } = await import('../client/mcp-client');

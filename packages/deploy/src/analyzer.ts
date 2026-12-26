@@ -24,6 +24,7 @@ import {
   type ProviderEnvSetting,
 } from '@cogitator-ai/config';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { isIPv4 } from 'node:net';
 import { isAbsolute, join, posix } from 'node:path';
 import { resolveDeployEnv, sanitizeName } from './utils/env.js';
 import type { PlugAndPlay } from './templates/dockerfile.js';
@@ -317,7 +318,8 @@ function hostOf(url: string): string | undefined {
 
 function isLoopbackUrl(url: string): boolean {
   const host = hostOf(url);
-  return host === undefined || LOOPBACK_HOSTS.has(host) || host.startsWith('127.');
+  if (host === undefined || LOOPBACK_HOSTS.has(host)) return true;
+  return isIPv4(host) && host.startsWith('127.');
 }
 
 function portOf(url: string): number {

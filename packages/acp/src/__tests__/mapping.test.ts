@@ -317,6 +317,17 @@ describe('external agents', () => {
   it.each([
     ['a program and its arguments', { command: 'git', args: ['push', 'a b'] }, "git push 'a b'"],
     ['a shell given a script', { command: 'sh', args: ['-c', 'npm test'] }, 'npm test'],
+    ['a shell named by its path', { command: ['/usr/bin/zsh', '-lc', 'npm test'] }, 'npm test'],
+    [
+      'a program of the workspace called bash',
+      { command: ['./bash', '-c', 'npm test'] },
+      "./bash -c 'npm test'",
+    ],
+    [
+      'a program of another folder called sh',
+      { command: '/tmp/bin/sh', args: ['-c', 'ls'] },
+      '/tmp/bin/sh -c ls',
+    ],
     ['a shell given more than a script', { command: ['bash', '-c', 'ls', 'x'] }, 'bash -c ls x'],
   ])('reads the command of %s', (_, rawInput, command) => {
     expect(commandOf({ rawInput })).toBe(command);

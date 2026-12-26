@@ -81,6 +81,12 @@ export interface AcpAgentProviderOptions {
    * fails, as happens with an agent that is not signed in
    */
   handshakeTimeout?: number;
+  /**
+   * Milliseconds the agent has to end a turn that was interrupted (default 5 seconds, 0 for no
+   * limit). Past it the turn ends without the agent, which is stopped once no other turn of it
+   * goes on, so the work the interrupt was for does not run on. The next turn launches it again
+   */
+  cancelTimeout?: number;
   /** Hears what the launched agent writes to stderr */
   onStderr?: (chunk: string) => void;
   /** Hears what went wrong outside a turn, such as the agent exiting */
@@ -96,6 +102,12 @@ interface Connected {
   init: InitializeResponse;
   sessions: Set<string>;
   closed: boolean;
+  /** Whether the provider ended the connection itself, so the agent's exit is no news */
+  stopping: boolean;
+  /** Aborts with an error that says how once the agent's process exited */
+  exited: AbortSignal;
+  /** How many turns use the connection */
+  turns: number;
 }
 
 /** A start of the agent: the connection it ends in, and what ends it before the agent answered */
@@ -146,6 +158,8 @@ export class AcpAgentProvider implements SessionProvider {
   private readonly states = new Map<string, SessionState>();
   /** The latest session start of each thread, so only it keeps the session it made */
   private readonly startups = new Map<string, number>();
+  /** The sessions that still work on a turn that ended without them, by their connection */
+  private readonly stuck = new Map<string, Connected>();
   private readonly permissions: AcpPermissions;
   private readonly terminals: AcpTerminals;
   private readonly name: string;
@@ -172,26 +186,59 @@ export class AcpAgentProvider implements SessionProvider {
     const signal = turn.signal;
     refuseAborted(signal);
     const connected = await untilAborted(this.connection(), signal);
-    const sessionId = await untilAborted(this.sessionFor(turn, connected), signal);
+    connected.turns++;
+    try {
+      const sessionId = await untilAborted(this.sessionFor(turn, connected), signal);
+      return await this.prompt(turn, connected, sessionId);
+    } finally {
+      connected.turns--;
+      this.stopStuck(connected);
+    }
+  }
+
+  private async prompt(
+    turn: SessionProviderTurn,
+    connected: Connected,
+    sessionId: string
+  ): Promise<SessionProviderResult> {
+    const signal = turn.signal;
     if (this.active.has(sessionId)) {
       throw new Error(`A turn of the agent's session ${sessionId} goes on already`);
     }
+    if (this.stuck.has(sessionId)) {
+      throw new Error(
+        `The agent still works on the interrupted turn of its session ${sessionId}: try again once it ended`
+      );
+    }
     const mapper = new AcpStreamMapper((event) => turn.emit(event));
     this.active.set(sessionId, { turn, mapper, edits: new Set(), commands: new Set() });
+    const limit = this.options.cancelTimeout ?? DEFAULT_CANCEL_TIMEOUT;
+    const unanswered = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const cancel = () => {
       void connected.connection.agent
         .notify('session/cancel', { sessionId })
         .catch(() => undefined);
+      if (limit > 0 && Number.isFinite(limit)) {
+        timer = setTimeout(() => {
+          this.stuck.set(sessionId, connected);
+          unanswered.abort();
+        }, limit);
+      }
     };
     signal.addEventListener('abort', cancel, { once: true });
     try {
       refuseAborted(signal);
-      await this.align(connected, sessionId, turn);
-      refuseAborted(signal);
-      const response = await connected.connection.agent.request('session/prompt', {
+      await untilAborted(this.align(connected, sessionId, turn), signal);
+      const answer = connected.connection.agent.request('session/prompt', {
         sessionId,
         prompt: this.promptOf(turn.input, connected.init),
       });
+      const settled = () => {
+        if (this.stuck.get(sessionId) === connected) this.stuck.delete(sessionId);
+      };
+      answer.then(settled, settled);
+      const response = await untilAborted(answer, unanswered.signal);
       mapper.end();
       if (response.stopReason === 'cancelled' && turn.signal.aborted) {
         throw new Error('The turn was cancelled');
@@ -203,12 +250,36 @@ export class AcpAgentProvider implements SessionProvider {
       };
     } catch (error) {
       mapper.end();
+      const lost = !(signal.aborted || connected.stopping || error instanceof RequestError);
+      if (connected.child && lost) {
+        await abortedWithin(connected.exited, EXIT_GRACE);
+        if (connected.exited.aborted) throw reasonOf(connected.exited);
+      }
       throw describe(error);
     } finally {
+      clearTimeout(timer);
       signal.removeEventListener('abort', cancel);
       this.active.delete(sessionId);
       await this.terminals.releaseAll(sessionId);
     }
+  }
+
+  /**
+   * Stops an agent that did not end an interrupted turn, unless turns of other sessions still use
+   * it: they are not cut off, and the last of them stops it
+   */
+  private stopStuck(connected: Connected): void {
+    if (connected.turns > 0) return;
+    const sessions = [...this.stuck].filter(([, holder]) => holder === connected);
+    if (sessions.length === 0) return;
+    for (const [sessionId] of sessions) this.stuck.delete(sessionId);
+    if (connected.closed) return;
+    shutdown(connected);
+    this.report(
+      new Error(
+        `The ACP agent ${labelOf(this.options.agent, this.name)} did not end an interrupted turn and was stopped`
+      )
+    );
   }
 
   /** Stops the agent and every command it runs, also an agent that has not answered yet */
@@ -269,12 +340,16 @@ export class AcpAgentProvider implements SessionProvider {
       spawned.stderr?.on('data', (chunk: Buffer) => this.options.onStderr?.(chunk.toString()));
       connection = app.connect(nodeNdJsonStream(spawned.stdin!, spawned.stdout!));
     }
+    const exited = new AbortController();
     const connected: Connected = {
       connection,
       ...(child && { child }),
       init: { protocolVersion: PROTOCOL_VERSION },
       sessions: new Set(),
       closed: false,
+      stopping: false,
+      exited: exited.signal,
+      turns: 0,
     };
     const lost = () => {
       if (connected.closed) return;
@@ -287,7 +362,8 @@ export class AcpAgentProvider implements SessionProvider {
     let step: 'initialize' | 'authenticate' = 'initialize';
     child?.once('exit', (code, signal) => {
       const how = signal ?? `code ${String(code)}`;
-      if (!connected.closed) this.options.onError?.(new Error(`The ACP agent exited (${how})`));
+      exited.abort(new Error(`The ACP agent ${label} exited (${how})`));
+      if (!connected.stopping) this.report(new Error(`The ACP agent exited (${how})`));
       failed.abort(new Error(`The ACP agent ${label} exited (${how}) before it answered ${step}`));
       lost();
     });
@@ -473,6 +549,7 @@ export class AcpAgentProvider implements SessionProvider {
     call: { toolCallId?: string; description: string; rawInput?: unknown },
     approved = false
   ): Promise<boolean> {
+    if (this.stuck.has(sessionId)) return false;
     const active = this.active.get(sessionId);
     const threadId = active?.turn.threadId ?? sessionId;
     const mode: PermissionMode = active?.turn.permissionMode() ?? 'default';
@@ -668,6 +745,9 @@ function modeOfOption(optionId: string): PermissionMode {
 /** Milliseconds an agent has to answer `initialize`, unless `handshakeTimeout` says otherwise */
 const DEFAULT_HANDSHAKE_TIMEOUT = 30_000;
 
+/** Milliseconds an agent has to end an interrupted turn, unless `cancelTimeout` says otherwise */
+const DEFAULT_CANCEL_TIMEOUT = 5_000;
+
 /** Milliseconds an agent whose output ended has to exit, for the error to say how it exited */
 const EXIT_GRACE = 500;
 
@@ -766,6 +846,7 @@ function fsError(error: unknown): never {
 
 function shutdown(connected: Connected): void {
   connected.closed = true;
+  connected.stopping = true;
   connected.connection.close();
   const child = connected.child;
   if (child?.exitCode !== null) return;

@@ -163,13 +163,24 @@ export function shellQuote(word: string): string {
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish']);
 
+const SHELL_FOLDERS = new Set(['/bin', '/usr/bin', '/usr/local/bin', '/opt/homebrew/bin']);
+
+/**
+ * Whether `command` is a shell of the system: named without a path, or in a folder shells are
+ * installed in. A program of that name elsewhere, such as `./bash` of the workspace, may be anything
+ */
+function isSystemShell(command: string): boolean {
+  const at = command.lastIndexOf('/');
+  if (at === -1) return SHELLS.has(command);
+  return SHELLS.has(command.slice(at + 1)) && SHELL_FOLDERS.has(command.slice(0, at));
+}
+
 /**
  * The command line a program with its arguments runs: the script of a shell started with `-c`
  * (`sh -c 'npm test'` runs `npm test`), else the words quoted for a shell
  */
 export function commandLine(command: string, args: readonly string[] = []): string {
-  const program = command.split('/').at(-1) ?? command;
-  if (SHELLS.has(program) && args.length === 2 && /^-l?c$/.test(args[0] ?? '')) return args[1]!;
+  if (isSystemShell(command) && args.length === 2 && /^-l?c$/.test(args[0] ?? '')) return args[1]!;
   return args.length === 0 ? command : [command, ...args].map(shellQuote).join(' ');
 }
 

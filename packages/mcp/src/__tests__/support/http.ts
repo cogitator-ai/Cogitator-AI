@@ -4,7 +4,7 @@ import {
   type RequestListener,
   type ServerResponse,
 } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { vi } from 'vitest';
 import { toNodeHandler } from '@modelcontextprotocol/node';
@@ -31,6 +31,64 @@ export async function listen(listener: RequestListener): Promise<Listening> {
       new Promise<void>((resolve) => {
         http.close(() => resolve());
         http.closeAllConnections();
+      }),
+  };
+}
+
+export interface Line extends Listening {
+  /** Drops every connection and each new one until {@link Line.mend} */
+  cut: () => void;
+  mend: () => void;
+  /** How many connections were dropped as they came in since the last cut */
+  refused: () => number;
+}
+
+/** A network line to the server at `url` that can be cut while the server runs on */
+export async function line(url: string): Promise<Line> {
+  const target = Number(new URL(url).port);
+  const sockets = new Set<Socket>();
+  let down = false;
+  let refused = 0;
+  const proxy = createTcpServer((client) => {
+    client.on('error', () => undefined);
+    if (down) {
+      refused++;
+      client.destroy();
+      return;
+    }
+    const server = connect(target, '127.0.0.1');
+    server.on('error', () => undefined);
+    for (const [socket, other] of [
+      [client, server],
+      [server, client],
+    ] as const) {
+      sockets.add(socket);
+      socket.on('close', () => {
+        sockets.delete(socket);
+        other.destroy();
+      });
+      socket.pipe(other);
+    }
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const drop = (): void => {
+    for (const socket of sockets) socket.destroy();
+  };
+  return {
+    url: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}/mcp`,
+    cut: () => {
+      down = true;
+      refused = 0;
+      drop();
+    },
+    mend: () => {
+      down = false;
+    },
+    refused: () => refused,
+    close: () =>
+      new Promise<void>((resolve) => {
+        proxy.close(() => resolve());
+        drop();
       }),
   };
 }
@@ -76,6 +134,8 @@ export interface LegacyServer extends Listening {
   streaming: (count: number) => Promise<void>;
   /** Resolves once every client closed its event stream */
   left: () => Promise<void>;
+  /** Forgets every session, as a server that was restarted has */
+  forget: () => void;
 }
 
 /** A server of protocol 2025-11-25 that keeps a session per client, as most deployed ones do */
@@ -87,6 +147,12 @@ export async function serveLegacy(build: () => LegacyMcpServer): Promise<LegacyS
     if (req.method === 'GET') streams.push(res);
     const id = req.headers['mcp-session-id'];
     let transport = typeof id === 'string' ? sessions.get(id) : undefined;
+    if (id && !transport) {
+      const error = { code: -32001, message: 'Session not found' };
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error }));
+      return;
+    }
     if (!transport) {
       const opened = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
@@ -110,5 +176,5 @@ export async function serveLegacy(build: () => LegacyMcpServer): Promise<LegacyS
       const open = streams.filter((stream) => !stream.destroyed).length;
       if (open > 0) throw new Error(`${open} event streams still open`);
     });
-  return { ...listening, servers, streaming, left };
+  return { ...listening, servers, streaming, left, forget: () => sessions.clear() };
 }

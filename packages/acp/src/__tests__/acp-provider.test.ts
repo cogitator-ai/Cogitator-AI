@@ -625,7 +625,7 @@ describe('what an agent may do through the provider', () => {
   });
 });
 
-const never = () => new Promise<void>(() => undefined);
+const never = <T = void>() => new Promise<T>(() => undefined);
 
 function alive(pid: number): boolean {
   try {
@@ -677,6 +677,78 @@ function within<T>(work: Promise<T>, ms = 3000): Promise<T> {
     );
   });
 }
+
+describe('an agent that does not end an interrupted turn', () => {
+  async function interrupt(
+    { host, completed, fake }: ReturnType<typeof setup>,
+    threadId: string
+  ): Promise<TurnInfo> {
+    const prompts = fake.log.prompts.length;
+    const turn = await host.startTurn({ threadId, input: [{ type: 'text', text: 'go' }] });
+    await waitUntil(() => fake.log.prompts.length > prompts);
+    host.interruptTurn(threadId, turn.id);
+    return completed(turn.id);
+  }
+
+  it('is stopped, and launched again with the session for the next turn', async () => {
+    const errors: string[] = [];
+    let launches = 0;
+    const test = setup(
+      { cancelTimeout: 50, onError: (error) => errors.push(error.message) },
+      {
+        initializes: () => void launches++,
+        prompt: () => (launches === 1 ? never() : Promise.resolve({ stopReason: 'end_turn' })),
+      }
+    );
+    const thread = await test.host.startThread({});
+    expect((await interrupt(test, thread.id)).status).toBe('interrupted');
+    await waitUntil(() => errors.length === 1);
+    expect(errors[0]).toMatch(/"fake" did not end an interrupted turn and was stopped/);
+
+    expect((await test.run(thread.id, 'again')).done.status).toBe('completed');
+    expect(launches).toBe(2);
+    expect(test.fake.log.taken).toEqual(['load fake_1']);
+    await test.provider.close();
+    await test.host.close();
+  });
+
+  it('runs on for the turns of other threads, and gets nothing more for that one', async () => {
+    let launches = 0;
+    let finish: (() => void) | undefined;
+    let ask: (() => Promise<unknown>) | undefined;
+    const test = setup(
+      { cancelTimeout: 50, permissions: { rules: { allow: ['Bash(echo *)'] } } },
+      {
+        initializes: () => void launches++,
+        prompt: async (client, sessionId) => {
+          if (sessionId === 'fake_1') {
+            await new Promise<void>((resolve) => (finish = resolve));
+            return { stopReason: 'end_turn' };
+          }
+          ask = () => client.createTerminal({ sessionId, command: 'echo hi' });
+          return never();
+        },
+      }
+    );
+    const [busy, stuck] = [await test.host.startThread({}), await test.host.startThread({})];
+    const going = test.run(busy.id, 'long work');
+    await waitUntil(() => finish !== undefined);
+    expect((await interrupt(test, stuck.id)).status).toBe('interrupted');
+
+    await expect(ask!()).rejects.toThrow('Permission denied');
+    const refused = (await test.run(stuck.id, 'again')).done;
+    expect(refused.status).toBe('failed');
+    expect(refused.error?.message).toMatch(/still works on the interrupted turn/);
+    finish!();
+    expect((await going).done.status).toBe('completed');
+    expect(launches).toBe(1);
+
+    await test.provider.connect();
+    expect(launches).toBe(2);
+    await test.provider.close();
+    await test.host.close();
+  });
+});
 
 describe('AcpAgentProvider handshake', () => {
   it('gives up on a launched agent that never answers initialize, names it and kills it', async () => {
@@ -811,12 +883,17 @@ describe('AcpAgentProvider handshake', () => {
         if (params.prompt[0].text === 'die') process.exit(7);
         answer(id, { stopReason: 'end_turn' });
       });`;
+    const errors: string[] = [];
     const { host, provider, run } = setup({
       agent: { command: process.execPath, args: ['-e', script] },
+      onError: (error) => errors.push(error.message),
     });
     const thread = await host.startThread({});
     expect((await run(thread.id, 'go')).done.status).toBe('completed');
-    expect((await run(thread.id, 'die')).done.status).toBe('failed');
+    const died = (await run(thread.id, 'die')).done;
+    expect(died.status).toBe('failed');
+    expect(died.error?.message).toMatch(/exited \(code 7\)$/);
+    expect(errors).toEqual(['The ACP agent exited (code 7)']);
     expect((await run(thread.id, 'go')).done.status).toBe('completed');
     await provider.close();
     await host.close();
