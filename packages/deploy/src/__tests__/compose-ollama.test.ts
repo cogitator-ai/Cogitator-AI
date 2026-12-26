@@ -127,7 +127,7 @@ describe('generateDockerCompose with Ollama', () => {
     expect(service(file, 'ollama-pull').image).toBe('ollama/ollama:rocm');
   });
 
-  it('keeps redis and postgres next to the ollama service', () => {
+  it('runs redis and postgres next to ollama, with their data on volumes', () => {
     const file = compose({
       ...withOllama({ models: ['llama3.2'] }),
       services: { redis: true, postgres: true, ollama: true },
@@ -139,12 +139,52 @@ describe('generateDockerCompose with Ollama', () => {
       'ollama',
       'ollama-pull',
     ]);
-    expect(Object.keys(service(file, 'app').depends_on ?? {})).toEqual([
-      'redis',
-      'postgres',
-      'ollama',
-      'ollama-pull',
-    ]);
+    expect(service(file, 'app').depends_on).toMatchObject({
+      redis: { condition: 'service_healthy' },
+      postgres: { condition: 'service_healthy' },
+    });
+    expect(service(file, 'app').environment).toMatchObject({
+      REDIS_URL: 'redis://redis:6379',
+      DATABASE_URL: 'postgresql://cogitator:cogitator@postgres:5432/cogitator',
+    });
+    expect(service(file, 'redis')).toMatchObject({
+      image: 'redis:7-alpine',
+      restart: 'unless-stopped',
+      volumes: ['redis-data:/data'],
+      healthcheck: { test: ['CMD', 'redis-cli', 'ping'] },
+    });
+    expect(service(file, 'postgres')).toMatchObject({
+      image: 'pgvector/pgvector:pg16',
+      restart: 'unless-stopped',
+      environment: {
+        POSTGRES_USER: 'cogitator',
+        POSTGRES_PASSWORD: 'cogitator',
+        POSTGRES_DB: 'cogitator',
+      },
+      volumes: ['postgres-data:/var/lib/postgresql/data'],
+      healthcheck: { test: ['CMD-SHELL', 'pg_isready -U cogitator'] },
+    });
     expect(Object.keys(file.volumes ?? {})).toEqual(['redis-data', 'postgres-data', 'ollama-data']);
+  });
+
+  it('adds no services, volumes or dependencies an app alone does not need', () => {
+    const file = compose({ kind: 'worker', image: 'bot' });
+    expect(file).toEqual({
+      services: {
+        app: {
+          build: { context: '..', dockerfile: '.cogitator/Dockerfile' },
+          image: 'bot:latest',
+          environment: { NODE_ENV: 'production' },
+          restart: 'unless-stopped',
+        },
+      },
+    });
+  });
+
+  it('gives the app the literal value of a hostile variable', () => {
+    const value = 'a"b\n  evil: "${HOME}"\n# $(id) \\';
+    const env = service(compose({ image: 'api', env: { NOTE: value } }), 'app').environment;
+    expect(env?.NOTE).toBe(value.replaceAll('$', '$$$$'));
+    expect(env).not.toHaveProperty('evil');
   });
 });

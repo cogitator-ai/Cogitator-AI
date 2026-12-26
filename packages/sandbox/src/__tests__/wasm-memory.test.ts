@@ -68,8 +68,37 @@ describe('capModuleMemory', () => {
     expect(capModuleMemory(plain, 4)).toEqual(plain);
   });
 
-  it('rejects bytes that are not a module and a non-positive limit', () => {
-    expect(() => capModuleMemory(new Uint8Array([1, 2, 3]), 4)).toThrow('Not a WASM module');
-    expect(() => capModuleMemory(moduleWithMemory(1), 0)).toThrow('positive integer');
+  it('rejects bytes that are not a module and a non-positive limit', async () => {
+    for (const bytes of [
+      [1, 2, 3],
+      [0, 0x61, 0x73],
+      [1, ...PREAMBLE],
+      [0, 1, ...PREAMBLE],
+    ]) {
+      expect(() => capModuleMemory(new Uint8Array(bytes), 4)).toThrow('Not a WASM module');
+    }
+    for (const pages of [0, -1, 1.5, Number.NaN]) {
+      expect(() => capModuleMemory(moduleWithMemory(1), pages)).toThrow('positive integer');
+    }
+    expect(await grow(capModuleMemory(moduleWithMemory(1), 1), 1)).toBe(-1);
+  });
+
+  it.each([
+    ['a section that runs past the end', [0, 5, 1]],
+    ['a length that never ends', [0, 0x80]],
+    ['a memory section shorter than what it holds', [5, 2, 1, 0, 1]],
+    ['a memory section longer than what it holds', [5, 4, 1, 0, 1, 0]],
+  ])('refuses a module with %s', (_case, bytes) => {
+    expect(() => capModuleMemory(new Uint8Array([...PREAMBLE, ...bytes]), 4)).toThrow(
+      'Malformed WASM module'
+    );
+  });
+
+  it('caps every memory of a module and keeps the shared flag and large limits', () => {
+    const module = (memories: number[]) =>
+      new Uint8Array([...PREAMBLE, ...section(5, memories), ...section(0, [1, 0x61])]);
+    expect(
+      capModuleMemory(module([3, 0x00, 1, 0x03, 2, ...uleb(65_536), 0x01, 1, 3]), 300)
+    ).toEqual(module([3, 0x01, 1, ...uleb(300), 0x03, 2, ...uleb(300), 0x01, 1, 3]));
   });
 });

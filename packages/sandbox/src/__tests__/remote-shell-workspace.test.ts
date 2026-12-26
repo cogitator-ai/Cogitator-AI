@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { WORKSPACE_SNAPSHOT_DEFAULT_EXCLUDE, WorkspaceError } from '@cogitator-ai/types';
 import type {
   RemoteProcess,
@@ -210,12 +210,16 @@ describe('RemoteShellWorkspace without a shell', () => {
       },
     };
     const workspace = new RemoteShellWorkspace({ driver: hanging, killGrace: 50 });
-    const result = await workspace.exec('true', { timeout: 100 });
-    expect(result).toMatchObject({ timedOut: true, exitCode: 124 });
     const controller = new AbortController();
     const aborted = workspace.exec('true', { signal: controller.signal });
     controller.abort();
-    await expect(aborted).rejects.toMatchObject({ code: 'ABORTED' });
+    await Promise.all([
+      expect(aborted).rejects.toMatchObject({ code: 'ABORTED' }),
+      expect(workspace.exec('true', { timeout: 100 })).resolves.toMatchObject({
+        timedOut: true,
+        exitCode: 124,
+      }),
+    ]);
     release({
       wait: () => new Promise<number>(() => undefined),
       kill: () => {
@@ -229,36 +233,36 @@ describe('RemoteShellWorkspace without a shell', () => {
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'remote-workspace-')));
 const host: ShellHost | undefined = process.platform === 'win32' ? undefined : shellHost(base);
-afterAll(() => {
+const open: RemoteShellWorkspace[] = [];
+afterAll(async () => {
+  await Promise.all(open.map((workspace) => workspace.dispose()));
   stopShellHost(host);
   rmSync(base, { recursive: true, force: true });
-});
+}, 60_000);
 
-describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000 }, () => {
-  const open: RemoteShellWorkspace[] = [];
+const realShell = { timeout: 60_000, concurrent: true };
+
+describe.skipIf(!host)('RemoteShellWorkspace on a real shell', realShell, () => {
   let count = 0;
 
-  function fresh(options: Partial<ConstructorParameters<typeof RemoteShellWorkspace>[0]> = {}): {
-    workspace: RemoteShellWorkspace;
-    root: string;
-    driver: LocalShellDriver;
-  } {
+  function localDriver(temp?: string): LocalShellDriver {
     if (!host) throw new Error('no shell host');
-    const root = join(base, `ws-${++count}`);
-    const driver = new LocalShellDriver(root, host);
-    const workspace = new RemoteShellWorkspace({ killGrace: 500, ...options, driver });
-    open.push(workspace);
-    return { workspace, root, driver };
+    return new LocalShellDriver(join(base, `ws-${++count}`), host, temp);
   }
 
-  afterEach(async () => {
-    await Promise.all(open.splice(0).map((workspace) => workspace.dispose()));
-  }, 60_000);
+  function fresh(
+    options: Partial<ConstructorParameters<typeof RemoteShellWorkspace>[0]> = {},
+    driver = localDriver()
+  ): { workspace: RemoteShellWorkspace; root: string; driver: LocalShellDriver } {
+    const workspace = new RemoteShellWorkspace({ killGrace: 500, ...options, driver });
+    open.push(workspace);
+    return { workspace, root: driver.defaultRoot, driver };
+  }
 
   const uploadsLeft = async (workspace: RemoteShellWorkspace) =>
     (
       await workspace.exec(
-        'ls -A "${TMPDIR:-/tmp}" | grep -c -e "^cogitator-upload-" -e "^cogitator-list-" || true'
+        'ls -A "$TMPDIR" | grep -c -e "^cogitator-upload-" -e "^cogitator-list-" || true'
       )
     ).stdout.trim();
 
@@ -281,15 +285,15 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
   it('refuses a missing root without createRoot, and a file as the root', async () => {
     const { workspace } = fresh({ createRoot: false });
     await expect(workspace.start()).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    const file = join(base, 'root-file');
-    writeFileSync(file, 'x');
-    const onFile = new RemoteShellWorkspace({ driver: new LocalShellDriver(file, host!) });
+    const driver = localDriver();
+    writeFileSync(driver.defaultRoot, 'x');
+    const onFile = new RemoteShellWorkspace({ driver });
     await expect(onFile.start()).rejects.toMatchObject({ code: 'NOT_A_DIRECTORY' });
   });
 
   it('keeps file operations inside the root through symlinks made by commands', async () => {
     const { workspace, root } = fresh();
-    const outside = join(base, `outside-${count}`);
+    const outside = `${root}-outside`;
     mkdirSync(outside);
     writeFileSync(join(outside, 'secret.txt'), 'secret');
     await workspace.exec(
@@ -514,27 +518,31 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
 
   it('handles hostile file names in every operation', async () => {
     const { workspace, root } = fresh();
-    for (const [i, name] of HOSTILE.entries()) {
+    const each = (check: (name: string, i: number) => Promise<void>) =>
+      Promise.all(HOSTILE.map(check));
+    await each(async (name, i) => {
       await workspace.write(`dir/${name}`, `content ${i}`);
       expect(await workspace.read(`dir/${name}`)).toBe(`content ${i}`);
       expect((await workspace.stat(`dir/${name}`)).path).toBe(`dir/${name}`);
-    }
+    });
     const listed = await workspace.list('dir', { includeHidden: true });
     expect(listed.map((entry) => entry.name).sort()).toEqual([...HOSTILE].sort());
-    for (const name of HOSTILE) {
+    await each(async (name) => {
       await workspace.rename(`dir/${name}`, `moved/${name}`);
       expect(await workspace.exists(`moved/${name}`)).toBe(true);
-    }
+    });
     const snapshot = await workspace.snapshot();
-    for (const name of HOSTILE) await workspace.remove(`moved/${name}`, { trash: true });
+    await each(async (name) => {
+      await workspace.remove(`moved/${name}`, { trash: true });
+    });
     expect((await workspace.list('moved')).length).toBe(0);
     await workspace.restore(snapshot.id);
-    for (const [i, name] of HOSTILE.entries()) {
+    await each(async (name, i) => {
       expect(await workspace.read(`moved/${name}`)).toBe(`content ${i}`);
-    }
+    });
     expect(existsSync(join(root, 'pwned'))).toBe(false);
     expect(existsSync(join(root, 'dir', 'pwned'))).toBe(false);
-  }, 120_000);
+  });
 
   it('streams output, reports the exit code and keeps stderr free of markers', async () => {
     const { workspace } = fresh();
@@ -590,9 +598,8 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
   });
 
   it('does not trust markers a command prints, nor show it the token', async () => {
-    if (!host) return;
     const tokens: string[] = [];
-    const driver = new LocalShellDriver(join(base, `ws-${++count}`), host);
+    const driver = localDriver();
     const spying: RemoteShellDriver = {
       provider: driver.provider,
       defaultRoot: driver.defaultRoot,
@@ -644,7 +651,7 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
       },
       { timeout: 20_000, interval: 250 }
     );
-  }, 60_000);
+  });
 
   it('rejects with ABORTED and kills the command when the signal aborts', async () => {
     const { workspace } = fresh();
@@ -665,7 +672,7 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
     await expect(workspace.exec('true', { signal: early.signal })).rejects.toMatchObject({
       code: 'ABORTED',
     });
-  }, 60_000);
+  });
 
   it('returns when the command exits, killing or keeping what it left running', async () => {
     const { workspace } = fresh();
@@ -688,7 +695,7 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
     });
     await workspace.exec('kill "$(cat keep.pid)"');
     await vi.waitFor(() => workspace.remove('victim.txt'), { timeout: 20_000, interval: 250 });
-  }, 60_000);
+  });
 
   it('refuses to remove while a command runs', async () => {
     const { workspace } = fresh();
@@ -706,7 +713,7 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
     await expect(workspace.remove('f.txt')).rejects.toMatchObject({ code: 'BUSY' });
     controller.abort();
     await expect(running).rejects.toMatchObject({ code: 'ABORTED' });
-  }, 60_000);
+  });
 
   it('kills kept processes and releases the sandbox on dispose', async () => {
     const { workspace, driver } = fresh();
@@ -727,7 +734,7 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
     );
     await expect(workspace.read('d.pid')).rejects.toMatchObject({ code: 'DISPOSED' });
     await expect(workspace.withCwd('.').exec('true')).rejects.toMatchObject({ code: 'DISPOSED' });
-  }, 60_000);
+  });
 
   it('snapshots and restores, leaving excluded paths alone', async () => {
     const { workspace, root } = fresh();
@@ -746,7 +753,7 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
       workspaceId: workspace.id,
     });
 
-    const outside = join(base, `victim-${count}`);
+    const outside = `${root}-victim`;
     writeFileSync(outside, 'untouched');
     await workspace.exec(
       `echo v2 > src/a.txt && rm -r src/old empty && mkdir -p newdir/deep && echo n > newdir/deep/n.txt && echo b2 > build/out.txt && echo b3 > build/new.txt && rm alink && ln -s ${shellQuote(outside)} alink && touch .cogitator/tool-results/r/2.txt`
@@ -782,14 +789,13 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
     await expect(workspace.restore(first.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     await expect(workspace.restore('../../etc')).rejects.toMatchObject({ code: 'NOT_FOUND' });
     await expect(workspace.deleteSnapshot(first.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
-  }, 60_000);
+  });
 
   /** A workspace on the shell whose connection has some methods replaced. */
   function overridden(
     change: (connection: RemoteShellConnection) => Partial<RemoteShellConnection>
   ): RemoteShellWorkspace {
-    if (!host) throw new Error('no shell host');
-    const driver = new LocalShellDriver(join(base, `ws-${++count}`), host);
+    const driver = localDriver();
     const workspace = new RemoteShellWorkspace({
       killGrace: 500,
       driver: {
@@ -828,25 +834,18 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
         chmodSync(root, 0o755);
       }
     }
-    const left = await workspace.exec('ls "${TMPDIR:-/tmp}" | grep -c cogitator-read- || true');
+    const left = await workspace.exec('ls "$TMPDIR" | grep -c cogitator-read- || true');
     expect(left.stdout.trim()).toBe('0');
   });
 
   it('removes what interrupted operations left in the temporary directory an hour ago', async () => {
-    const { workspace } = fresh();
-    const stale = `cogitator-upload-stale${count}`;
-    const recent = `cogitator-upload-fresh${count}`;
+    const { workspace, driver } = fresh();
     await workspace.exec(
-      `cd "\${TMPDIR:-/tmp}" && touch ${recent} && touch -d "2 hours ago" ${stale}`
+      'cd "$TMPDIR" && touch cogitator-upload-recent keep && touch -d "2 hours ago" cogitator-upload-stale keep'
     );
-    const next = fresh().workspace;
+    const next = fresh({}, localDriver(driver.temp)).workspace;
     await next.start();
-    const left = await next.exec(
-      `cd "\${TMPDIR:-/tmp}" && ls -A | grep "^cogitator-upload-" || true`
-    );
-    expect(left.stdout).toContain(recent);
-    expect(left.stdout).not.toContain(stale);
-    await next.exec(`rm -f "\${TMPDIR:-/tmp}/${recent}"`);
+    expect(readdirSync(driver.temp).sort()).toEqual(['cogitator-upload-recent', 'keep']);
   });
 
   it('does not run a command the provider started after the deadline, even unkilled', async () => {
@@ -934,7 +933,7 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
       timeout: 20_000,
       interval: 250,
     });
-  }, 60_000);
+  });
 
   it('cuts a listing at the limit in the sandbox, in tree order', async () => {
     const { workspace } = fresh();
@@ -956,7 +955,7 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
 
   it('creates nothing outside the root through a service directory that is a symlink', async () => {
     const { workspace, root } = fresh();
-    const outside = join(base, `service-${count}`);
+    const outside = `${root}-service`;
     mkdirSync(outside);
     await workspace.exec(`ln -s ${shellQuote(outside)} .cogitator && touch f.txt`);
     await workspace.write('a.txt', 'x');
@@ -977,7 +976,7 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', { timeout: 60_000
 
   it('checks .cogitator/snapshots every time, also after it was swapped for a symlink', async () => {
     const { workspace, root } = fresh();
-    const outside = join(base, `swapped-${count}`);
+    const outside = `${root}-swapped`;
     mkdirSync(outside);
     await workspace.write('a.txt', 'one');
     const first = await workspace.snapshot();

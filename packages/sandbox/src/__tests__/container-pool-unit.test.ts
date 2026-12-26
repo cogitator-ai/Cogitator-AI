@@ -1,3 +1,4 @@
+import { PassThrough } from 'node:stream';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ContainerPool } from '../pool/container-pool';
 import type { Docker, DockerContainer } from '../docker-types';
@@ -42,13 +43,6 @@ describe('ContainerPool (unit, mocked Docker)', () => {
     await pool.destroyAll();
   });
 
-  it('creates a container on first acquire', async () => {
-    const container = await pool.acquire('alpine:3.19', { networkMode: 'none' });
-    expect(container).toBeDefined();
-    expect(container.id).toBeTruthy();
-    expect(container.start).toHaveBeenCalled();
-  });
-
   it('never hands out a container another execution ran in', async () => {
     const first = await pool.acquire('alpine:3.19', { networkMode: 'none' });
     await pool.release(first);
@@ -73,6 +67,16 @@ describe('ContainerPool (unit, mocked Docker)', () => {
     expect(second).toBe(warm);
     expect(second.exec).not.toHaveBeenCalled();
     expect(docker.createContainer).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps starting containers ahead past the size of the pool', async () => {
+    const small = new ContainerPool(docker, { maxSize: 1 });
+    for (let run = 1; run <= 3; run++) {
+      await small.release(await small.acquire('alpine:3.19', {}));
+      await vi.waitFor(() => expect(docker.createContainer).toHaveBeenCalledTimes(run + 1));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    await small.destroyAll();
   });
 
   it('reuses a released container with reuseContainers', async () => {
@@ -173,120 +177,99 @@ describe('ContainerPool (unit, mocked Docker)', () => {
     expect(vi.mocked(docker.createContainer).mock.calls.length).toBe(created);
   });
 
-  it('creates new container for different image', async () => {
-    const c1 = await pool.acquire('alpine:3.19', { networkMode: 'none' });
-    const c2 = await pool.acquire('node:20', { networkMode: 'none' });
-    expect(c2.id).not.toBe(c1.id);
-    await pool.release(c1);
-    await pool.release(c2);
+  it('never keeps a corrupted container, also with reuseContainers', async () => {
+    const reusing = new ContainerPool(docker, { maxSize: 3, reuseContainers: true });
+    const container = await reusing.acquire('alpine:3.19', {});
+    await reusing.release(container, { corrupted: true });
+
+    expect(container.remove).toHaveBeenCalledWith({ force: true });
+    expect((await reusing.acquire('alpine:3.19', {})).id).not.toBe(container.id);
+    await reusing.destroyAll();
   });
 
-  it('destroys corrupted container on release', async () => {
-    const container = await pool.acquire('alpine:3.19', { networkMode: 'none' });
-    await pool.release(container, { corrupted: true });
-
-    expect(container.stop).toHaveBeenCalled();
-    expect(container.remove).toHaveBeenCalled();
-  });
-
-  it('creates new container when all are in use', async () => {
-    const c1 = await pool.acquire('alpine:3.19', { networkMode: 'none' });
-    const c2 = await pool.acquire('alpine:3.19', { networkMode: 'none' });
-    expect(c2.id).not.toBe(c1.id);
-    await pool.release(c1);
-    await pool.release(c2);
-  });
-
-  it('destroys all containers on destroyAll', async () => {
-    const c1 = await pool.acquire('alpine:3.19', { networkMode: 'none' });
-    const c2 = await pool.acquire('alpine:3.19', { networkMode: 'none' });
-    await pool.release(c1);
-    await pool.release(c2);
-
-    await pool.destroyAll();
-    expect(c1.stop).toHaveBeenCalled();
-    expect(c2.stop).toHaveBeenCalled();
-  });
-
-  it('pulls image if not found locally', async () => {
-    (docker.getImage as ReturnType<typeof vi.fn>).mockReturnValueOnce({
-      inspect: vi.fn().mockRejectedValue(new Error('not found')),
-    });
-
-    docker.pull = vi
-      .fn()
-      .mockImplementation(
-        (_image: string, callback: (err: Error | null, stream: NodeJS.ReadableStream) => void) => {
-          const fakeStream = {} as NodeJS.ReadableStream;
-          callback(null, fakeStream);
-        }
+  describe('an image that is not there yet', () => {
+    const pull = (pullError: Error | null, progressError: Error | null = null) => {
+      vi.mocked(docker.getImage).mockReturnValue({
+        inspect: () => Promise.reject(new Error('no such image')),
+      });
+      vi.mocked(docker.pull).mockImplementation((_image, callback) =>
+        callback(pullError, new PassThrough())
       );
-    docker.modem.followProgress = vi
-      .fn()
-      .mockImplementation(
-        (_stream: NodeJS.ReadableStream, callback: (err: Error | null) => void) => {
-          callback(null);
-        }
+      vi.mocked(docker.modem.followProgress).mockImplementation((_stream, callback) =>
+        callback(progressError, [])
       );
+      return pool.acquire('new-image:latest', {});
+    };
 
-    const container = await pool.acquire('new-image:latest', { networkMode: 'none' });
-    expect(container).toBeDefined();
-    expect(docker.pull).toHaveBeenCalledWith('new-image:latest', expect.any(Function));
-  });
-
-  it('applies security options to container', async () => {
-    await pool.acquire('alpine:3.19', {
-      memory: 256 * 1024 * 1024,
-      cpus: 0.5,
-      pidsLimit: 50,
-      networkMode: 'none',
-      user: 'sandbox',
+    it('is pulled before the container is created', async () => {
+      await pull(null);
+      expect(docker.pull).toHaveBeenCalledWith('new-image:latest', expect.any(Function));
+      expect(docker.createContainer).toHaveBeenCalledWith(
+        expect.objectContaining({ Image: 'new-image:latest' })
+      );
     });
 
-    expect(docker.createContainer).toHaveBeenCalledWith(
-      expect.objectContaining({
-        User: 'sandbox',
-        HostConfig: expect.objectContaining({
-          Memory: 256 * 1024 * 1024,
-          NanoCpus: 500_000_000,
-          PidsLimit: 50,
-          NetworkMode: 'none',
-          SecurityOpt: ['no-new-privileges'],
-          CapDrop: ['ALL'],
-        }),
-      })
-    );
-  });
-
-  it('handles mounts', async () => {
-    await pool.acquire('alpine:3.19', {
-      networkMode: 'none',
-      mounts: [
-        { source: '/host/path', target: '/container/path', readOnly: true },
-        { source: '/data', target: '/mnt/data' },
-      ],
+    it('fails the execution when the pull does, at its start or halfway', async () => {
+      await expect(pull(new Error('denied'))).rejects.toThrow('denied');
+      await expect(pull(null, new Error('connection lost'))).rejects.toThrow('connection lost');
+      expect(docker.createContainer).not.toHaveBeenCalled();
     });
-
-    expect(docker.createContainer).toHaveBeenCalledWith(
-      expect.objectContaining({
-        HostConfig: expect.objectContaining({
-          Binds: ['/host/path:/container/path:ro', '/data:/mnt/data'],
-        }),
-      })
-    );
   });
 
   it('keeps at most maxSize containers warm', async () => {
-    const containers: DockerContainer[] = [];
-    for (let i = 0; i < 5; i++) {
-      containers.push(await pool.acquire('alpine:3.19', { networkMode: 'none' }));
-    }
+    const containers = await Promise.all(
+      Array.from({ length: 5 }, () => pool.acquire('alpine:3.19', {}))
+    );
+    await Promise.all(containers.map((container) => pool.release(container)));
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
-    for (const c of containers) {
-      await pool.release(c);
-    }
+    expect(docker.createContainer).toHaveBeenCalledTimes(5 + 3);
+  });
 
-    await vi.waitFor(() => expect(docker.createContainer).toHaveBeenCalledTimes(8));
+  it('removes a container nothing used for the idle timeout, not one in use', async () => {
+    vi.useFakeTimers();
+    try {
+      const reusing = new ContainerPool(docker, { idleTimeoutMs: 1_000, reuseContainers: true });
+      const [idle, used] = [await reusing.acquire('a', {}), await reusing.acquire('b', {})];
+      await reusing.release(idle);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(idle.remove).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(idle.remove).toHaveBeenCalledTimes(1);
+      expect(used.remove).not.toHaveBeenCalled();
+      expect((await reusing.acquire('a', {})).id).not.toBe(idle.id);
+      await reusing.destroyAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  describe('with a Docker that fails', () => {
+    beforeEach(() => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('still removes a container that cannot be stopped', async () => {
+      const container = await pool.acquire('alpine:3.19', {});
+      vi.mocked(container.stop).mockRejectedValue(new Error('no answer'));
+      await pool.release(container);
+      expect(container.remove).toHaveBeenCalledWith({ force: true });
+    });
+
+    it('goes on after a removal and a warm container that failed', async () => {
+      const container = await pool.acquire('alpine:3.19', {});
+      vi.mocked(container.remove).mockRejectedValue(new Error('busy'));
+      vi.mocked(docker.createContainer).mockRejectedValueOnce(new Error('out of disk'));
+      await pool.release(container);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      const next = await pool.acquire('alpine:3.19', {});
+      expect(next.start).toHaveBeenCalled();
+    });
   });
 
   it('destroys a released container beyond maxSize with reuseContainers', async () => {

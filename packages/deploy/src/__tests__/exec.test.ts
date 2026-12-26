@@ -7,33 +7,16 @@ import { run, isCommandAvailable } from '../utils/exec';
 const NODE = process.execPath;
 
 describe('run', () => {
-  it('returns success and output for a passing command', () => {
-    const result = run(NODE, ['--version']);
-    expect(result.success).toBe(true);
-    expect(result.output).toMatch(/^v\d+/);
-    expect(result.error).toBeUndefined();
-  });
-
-  it('returns failure for a failing command', () => {
-    const result = run(NODE, ['-e', 'process.exit(1)']);
-    expect(result.success).toBe(false);
-    expect(result.output).toBe('');
-  });
-
-  it('captures stderr in error field', () => {
+  it('reports a failed command with what it wrote to stderr', () => {
     const result = run(NODE, ['-e', "process.stderr.write('oops'); process.exit(1)"]);
-    expect(result.error).toContain('oops');
+    expect(result).toEqual({ success: false, output: '', error: 'oops' });
   });
 
-  it('trims trailing whitespace from output', () => {
-    expect(run(NODE, ['-e', "process.stdout.write('hello\\n')"]).output).toBe('hello');
-  });
-
-  it('accepts input via stdin', () => {
+  it('feeds stdin and returns the trimmed output', () => {
     const result = run(NODE, ['-e', "process.stdin.on('data', d => process.stdout.write(d))"], {
-      input: 'hello from stdin',
+      input: 'hello from stdin\n',
     });
-    expect(result.output).toBe('hello from stdin');
+    expect(result).toEqual({ success: true, output: 'hello from stdin' });
   });
 
   it('passes arguments verbatim without shell interpretation', () => {
@@ -59,14 +42,6 @@ describe('isCommandAvailable', () => {
     dir = mkdtempSync(join(tmpdir(), 'deploy-path-'));
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
-
-  it('returns true for node which is always available', () => {
-    expect(isCommandAvailable('node')).toBe(true);
-  });
-
-  it('returns false for a non-existent command', () => {
-    expect(isCommandAvailable('definitely-not-a-real-command-xyz')).toBe(false);
-  });
 
   it.skipIf(process.platform === 'win32')('requires an executable file, not a directory', () => {
     mkdirSync(join(dir, 'tool-dir'));

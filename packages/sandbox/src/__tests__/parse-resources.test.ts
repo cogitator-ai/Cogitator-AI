@@ -1,88 +1,39 @@
-import { describe, it, expect } from 'vitest';
-import { parseMemory, cpusToNanoCpus } from '../utils/parse-resources';
+import { describe, expect, it } from 'vitest';
+import { cpusToNanoCpus, parseMemory } from '../utils/parse-resources';
+
+const MB = 1024 * 1024;
 
 describe('parseMemory', () => {
-  it('parses bytes without unit', () => {
-    expect(parseMemory('1024')).toBe(1024);
+  it.each([
+    ['1024', 1024],
+    ['512B', 512],
+    ['10KB', 10 * 1024],
+    ['64k', 64 * 1024],
+    ['256mb', 256 * MB],
+    ['256 MB', 256 * MB],
+    ['512m', 512 * MB],
+    [' 128MiB ', 128 * MB],
+    ['1.5GB', 1536 * MB],
+    ['2g', 2048 * MB],
+    ['1GiB', 1024 * MB],
+    ['1TB', 1024 * 1024 * MB],
+    ['1.0001KB', 1024],
+  ])('reads %j as %d bytes', (text, bytes) => {
+    expect(parseMemory(text)).toBe(bytes);
   });
 
-  it('parses bytes with B suffix', () => {
-    expect(parseMemory('512B')).toBe(512);
-  });
-
-  it('parses kilobytes', () => {
-    expect(parseMemory('1KB')).toBe(1024);
-    expect(parseMemory('10KB')).toBe(10240);
-  });
-
-  it('parses megabytes', () => {
-    expect(parseMemory('256MB')).toBe(256 * 1024 * 1024);
-    expect(parseMemory('1MB')).toBe(1048576);
-  });
-
-  it('parses gigabytes', () => {
-    expect(parseMemory('1GB')).toBe(1024 * 1024 * 1024);
-    expect(parseMemory('2GB')).toBe(2 * 1024 * 1024 * 1024);
-  });
-
-  it('parses terabytes', () => {
-    expect(parseMemory('1TB')).toBe(1024 * 1024 * 1024 * 1024);
-  });
-
-  it('handles decimal values', () => {
-    expect(parseMemory('1.5GB')).toBe(Math.floor(1.5 * 1024 * 1024 * 1024));
-    expect(parseMemory('0.5MB')).toBe(Math.floor(0.5 * 1024 * 1024));
-  });
-
-  it('is case-insensitive', () => {
-    expect(parseMemory('256mb')).toBe(256 * 1024 * 1024);
-    expect(parseMemory('1gb')).toBe(1024 * 1024 * 1024);
-    expect(parseMemory('1Gb')).toBe(1024 * 1024 * 1024);
-  });
-
-  it('handles whitespace between value and unit', () => {
-    expect(parseMemory('256 MB')).toBe(256 * 1024 * 1024);
-  });
-
-  it('throws on invalid format', () => {
-    expect(() => parseMemory('')).toThrow('Invalid memory format');
-    expect(() => parseMemory('abc')).toThrow('Invalid memory format');
-    expect(() => parseMemory('MB')).toThrow('Invalid memory format');
-    expect(() => parseMemory('-1MB')).toThrow('Invalid memory format');
-  });
+  it.each(['', 'abc', 'MB', '-1MB', '5PB', '5MiBs', '1e9', '1.MB', '10MB; true'])(
+    'refuses %j',
+    (text) => {
+      expect(() => parseMemory(text)).toThrow('Invalid memory format');
+    }
+  );
 });
 
 describe('cpusToNanoCpus', () => {
-  it('converts full CPUs', () => {
-    expect(cpusToNanoCpus(1)).toBe(1_000_000_000);
-    expect(cpusToNanoCpus(2)).toBe(2_000_000_000);
-  });
-
-  it('converts fractional CPUs', () => {
-    expect(cpusToNanoCpus(0.5)).toBe(500_000_000);
-    expect(cpusToNanoCpus(0.25)).toBe(250_000_000);
-  });
-
-  it('handles zero', () => {
-    expect(cpusToNanoCpus(0)).toBe(0);
-  });
-
-  it('floors the result', () => {
-    expect(cpusToNanoCpus(0.333)).toBe(Math.floor(0.333 * 1e9));
-  });
-});
-
-describe('parseMemory Docker-style suffixes', () => {
-  it('accepts short and binary suffixes', () => {
-    expect(parseMemory('512m')).toBe(512 * 1024 * 1024);
-    expect(parseMemory('2g')).toBe(2 * 1024 * 1024 * 1024);
-    expect(parseMemory('64k')).toBe(64 * 1024);
-    expect(parseMemory('1GiB')).toBe(1024 * 1024 * 1024);
-    expect(parseMemory(' 128MiB ')).toBe(128 * 1024 * 1024);
-  });
-
-  it('still rejects unknown units', () => {
-    expect(() => parseMemory('5PB')).toThrow('Invalid memory format');
-    expect(() => parseMemory('5MiBs')).toThrow('Invalid memory format');
+  it('gives Docker whole nano CPUs', () => {
+    expect([2, 0.25, 0.1234567891].map(cpusToNanoCpus)).toEqual([
+      2_000_000_000, 250_000_000, 123_456_789,
+    ]);
   });
 });

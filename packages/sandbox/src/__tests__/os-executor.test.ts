@@ -134,6 +134,13 @@ describe('SandboxManager with the os sandbox type', () => {
     expect(existsSync(join(root, 'ran.txt'))).toBe(false);
   });
 
+  it('refuses an empty command', async () => {
+    expect(await manager.execute({ command: [] }, { type: 'os', workdir: root })).toEqual({
+      success: false,
+      error: 'Command array is empty',
+    });
+  });
+
   it('refuses a disabled os policy', async () => {
     const result = await manager.execute(
       { command: ['echo hi'] },

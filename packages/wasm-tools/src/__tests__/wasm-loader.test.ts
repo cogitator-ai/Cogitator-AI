@@ -1,97 +1,67 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
 import { WasmLoader } from '../manager/wasm-loader.js';
-import * as fs from 'node:fs/promises';
 
-vi.mock('node:fs/promises', () => ({
-  readFile: vi.fn().mockResolvedValue(new Uint8Array([0, 97, 115, 109])),
-}));
+const createPlugin = vi.hoisted(() => vi.fn());
+vi.mock('@extism/extism', () => ({ default: createPlugin, createPlugin }));
 
-const mockCreatePlugin = vi.fn().mockImplementation((source: unknown, _options: unknown) => {
-  return Promise.resolve({
-    call: vi.fn().mockResolvedValue({
-      text: () => JSON.stringify({ result: 'mock' }),
-      bytes: () => new Uint8Array(),
-    }),
-    close: vi.fn().mockResolvedValue(undefined),
-    source,
-  });
-});
-
-vi.mock('@extism/extism', () => {
-  return { default: mockCreatePlugin, createPlugin: mockCreatePlugin };
-});
+const MODULE = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 
 describe('WasmLoader', () => {
+  let dir: string;
   let loader: WasmLoader;
 
-  beforeEach(() => {
-    loader = new WasmLoader();
-    vi.clearAllMocks();
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'wasm-loader-'));
+    await writeFile(join(dir, 'tool.wasm'), MODULE);
   });
-
-  afterEach(() => {
-    vi.resetModules();
+  afterAll(() => rm(dir, { recursive: true, force: true }));
+  beforeEach(async () => {
+    createPlugin.mockReset().mockResolvedValue({ call: vi.fn() });
+    loader = new WasmLoader();
+    await loader.initialize();
   });
 
   it('throws if not initialized', async () => {
-    await expect(loader.load('./test.wasm', false)).rejects.toThrow('WasmLoader not initialized');
-  });
-
-  it('initializes extism on first call', async () => {
-    await loader.initialize();
-    await loader.initialize();
-
-    const extism = await import('@extism/extism');
-    expect(extism.default).toBeDefined();
-  });
-
-  it('loads a local WASM file', async () => {
-    await loader.initialize();
-    const plugin = await loader.load('./test.wasm', false);
-
-    expect(fs.readFile).toHaveBeenCalled();
-    expect(plugin).toBeDefined();
-    expect(plugin.call).toBeDefined();
-  });
-
-  it('loads from URL without reading file', async () => {
-    await loader.initialize();
-    const plugin = await loader.load('https://example.com/test.wasm', false);
-
-    expect(fs.readFile).not.toHaveBeenCalled();
-    expect(plugin).toBeDefined();
-    expect((plugin as unknown as { source: { wasm: Array<{ url: string }> } }).source).toEqual({
-      wasm: [{ url: 'https://example.com/test.wasm' }],
-    });
-  });
-
-  it('resolves relative paths to absolute', async () => {
-    await loader.initialize();
-    await loader.load('./plugins/test.wasm', false);
-
-    const readFileMock = fs.readFile as ReturnType<typeof vi.fn>;
-    const calledPath = readFileMock.mock.calls[0][0] as string;
-    expect(calledPath).toMatch(/\/plugins\/test\.wasm$/);
-    expect(calledPath.startsWith('/')).toBe(true);
-  });
-
-  it('passes useWasi option to extism', async () => {
-    await loader.initialize();
-    await loader.load('./test.wasm', true);
-
-    expect(mockCreatePlugin).toHaveBeenCalledWith(
-      expect.any(Object),
-      expect.objectContaining({ useWasi: true })
+    await expect(new WasmLoader().load(join(dir, 'tool.wasm'), false)).rejects.toThrow(
+      'WasmLoader not initialized'
     );
   });
 
-  it('runs plugins in a worker so they can be terminated', async () => {
-    await loader.initialize();
-    await loader.load('./test.wasm', false);
+  it.each([true, false])(
+    'hands the bytes of a local module to a worker plugin, WASI %s',
+    async (useWasi) => {
+      for (const path of [
+        join(dir, 'tool.wasm'),
+        relative(process.cwd(), join(dir, 'tool.wasm')),
+      ]) {
+        await loader.load(path, useWasi);
+        expect(createPlugin).toHaveBeenLastCalledWith(
+          { wasm: [{ data: MODULE }] },
+          { useWasi, runInWorker: true }
+        );
+      }
+    }
+  );
 
-    expect(mockCreatePlugin).toHaveBeenCalledWith(
-      expect.any(Object),
-      expect.objectContaining({ runInWorker: true })
-    );
+  it.each(['http://example.com/tool.wasm', 'https://example.com/tool.wasm'])(
+    'leaves the download of %s to Extism',
+    async (url) => {
+      await loader.load(url, false);
+      expect(createPlugin.mock.calls[0][0]).toEqual({ wasm: [{ url }] });
+    }
+  );
+
+  it.each([
+    ['an empty file', '', 'is empty'],
+    ['a truncated header', '\0as', 'bad magic bytes'],
+    ['another format', '#!/bin/sh\n', 'bad magic bytes'],
+  ])('refuses %s before it reaches Extism', async (_name, content, message) => {
+    const path = join(dir, 'broken.wasm');
+    await writeFile(path, content);
+    await expect(loader.load(path, false)).rejects.toThrow(message);
+    expect(createPlugin).not.toHaveBeenCalled();
   });
 });

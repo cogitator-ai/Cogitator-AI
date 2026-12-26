@@ -37,6 +37,27 @@ describe('markdown plugin', () => {
     expect(html).toContain('<img src="#" alt="i">');
   });
 
+  it.each([
+    ['[a](java\u0001script:alert(1))', '<a href="#">a</a>'],
+    ['[a](<javascript:alert(1)>)', '<a href="#">a</a>'],
+    ['[a](/x?q="onclick="x)', '<a href="/x?q=&quot;onclick=&quot;x">a</a>'],
+    ['[a](/x "t<i>")', '<a href="/x" title="t&lt;i&gt;">a</a>'],
+    [`![a" onerror="x](/i.png)`, '<img src="/i.png" alt="a&quot; onerror=&quot;x">'],
+    [`\`<img onerror='x'>\``, '<code>&lt;img onerror=&#39;x&#39;&gt;</code>'],
+    ['\\<b\\>', '&lt;b&gt;'],
+    ['\uE0000\uE000 <b>', '0 &lt;b&gt;'],
+  ])('lets nothing in %j out as markup of its own', (markup, html) => {
+    expect(markdown({ markdown: markup }).html).toBe(`<p>${html}</p>`);
+  });
+
+  it('escapes HTML in every block', () => {
+    const html = markdown({
+      markdown: '# <i>\n\n> <i>\n\n- <i>\n\n1. <i>\n\n| <i> |\n|---|\n| <i> |\n\n```<i>\n<i>',
+    }).html;
+    expect(html).not.toContain('<i>');
+    expect(html.match(/&lt;i&gt;/g)).toHaveLength(8);
+  });
+
   it('keeps safe and relative links, including parentheses in URLs', () => {
     const html = markdown({
       markdown: '[w](https://en.wikipedia.org/wiki/Foo_(bar)) [r](/docs?a=1&b=2) <https://x.com>',
@@ -74,6 +95,10 @@ describe('markdown plugin', () => {
     expect(html).toContain('<td style="text-align:center">3</td>');
 
     expect(markdown({ markdown: 'a | b\nc | d' }).html).toBe('<p>a | b c | d</p>');
+    expect(markdown({ markdown: 'a | b\n--|--', options: { gfm: false } }).html).toBe(
+      '<p>a | b --|--</p>'
+    );
+    expect(markdown({ markdown: 'a \\| b | c\n--|--\n1' }).html).toContain('<th>a | b</th>');
   });
 
   it('supports ordered list start numbers, closing hashes and spaced rules', () => {
@@ -82,6 +107,22 @@ describe('markdown plugin', () => {
     );
     expect(markdown({ markdown: '## Title ##' }).html).toBe('<h2>Title</h2>');
     expect(markdown({ markdown: '* * *' }).html).toBe('<hr>');
+  });
+
+  it('ends a block where the next one starts', () => {
+    expect(
+      markdown({ markdown: 'text\r\nmore\n- a\n* b\n1. c\n> q\n> r\n# h\n---\nend' }).html
+    ).toBe(
+      [
+        '<p>text more</p>',
+        '<ul>\n<li>a</li>\n<li>b</li>\n</ul>',
+        '<ol>\n<li>c</li>\n</ol>',
+        '<blockquote><p>q r</p></blockquote>',
+        '<h1>h</h1>',
+        '<hr>',
+        '<p>end</p>',
+      ].join('\n')
+    );
   });
 });
 
@@ -98,12 +139,62 @@ describe('regex plugin', () => {
     );
   });
 
-  it.each(['(a+)+$', '(\\w+\\s?)+$', '((ab)*)+', '(x+){2,}', '(?:a|b+)*c', '([a-z]+)*'])(
-    'rejects catastrophic pattern %s',
-    (pattern) => {
-      expect(regex({ text: 'aaaa', pattern, operation: 'test' }).error).toContain('ReDoS');
-    }
-  );
+  it('returns matches with their place and named groups', () => {
+    const first = { match: 'b2', index: 2, groups: { digit: '2' } };
+    const input = { text: 'a-b2-c3', pattern: '[a-z](?<digit>\\d)' };
+    expect(regex({ ...input, operation: 'match' })).toEqual({ result: first, matchCount: 1 });
+    expect(regex({ ...input, operation: 'matchAll' }).result).toEqual([
+      first,
+      { match: 'c3', index: 5, groups: { digit: '3' } },
+    ]);
+    expect(regex({ ...input, operation: 'matchAll', limit: 1 }).result).toEqual([first]);
+    expect(regex({ text: 'x', pattern: 'y', operation: 'match' })).toEqual({
+      result: null,
+      matchCount: 0,
+    });
+  });
+
+  it('gets past empty matches', () => {
+    expect(regex({ text: 'aab', pattern: 'a*', operation: 'matchAll' }).result).toMatchObject([
+      { match: 'aa', index: 0 },
+      { match: '', index: 2 },
+      { match: '', index: 3 },
+    ]);
+  });
+
+  it('replaces the first or every match, and splits up to a limit', () => {
+    const input = { text: 'a-b-c', pattern: '-', operation: 'replace', replacement: '+' };
+    expect(regex(input).result).toBe('a+b-c');
+    expect(regex({ ...input, flags: 'g' }).result).toBe('a+b+c');
+    expect(regex({ ...input, operation: 'split' }).result).toEqual(['a', 'b', 'c']);
+    expect(regex({ ...input, operation: 'split', limit: 2 }).result).toEqual(['a', 'b']);
+  });
+
+  it.each([
+    [{ operation: 'replace' }, 'replacement is required'],
+    [{ operation: 'find' }, 'Unknown operation'],
+    [{ operation: 'test', flags: 'k' }, 'flags'],
+    [{ operation: 'test', pattern: '(' }, 'Invalid regular expression'],
+    [{ operation: 'test', pattern: 'a'.repeat(1001) }, 'ReDoS'],
+  ])('refuses %j', (input, message) => {
+    expect(regex({ text: 'x', pattern: 'x', ...input }).error).toContain(message);
+  });
+
+  it.each([
+    '(a+)+$',
+    '(\\w+\\s?)+$',
+    '((ab)*)+',
+    '((a+)b)*',
+    '((a{101})?)*',
+    '(x+){2,}',
+    '(?:a|b+)*c',
+    '([a-z]+)*',
+    '([^a]+)*',
+    '([]a]+)*',
+    '(\\)+)*',
+  ])('rejects catastrophic pattern %s', (pattern) => {
+    expect(regex({ text: 'aaaa', pattern, operation: 'test' }).error).toContain('ReDoS');
+  });
 
   it.each([
     '(\\d+)-(\\d+)-(\\w+)-(\\s*)',
@@ -112,6 +203,11 @@ describe('regex plugin', () => {
     '\\(a+\\)+',
     '(ab)+c',
     '(a{1,3})+',
+    '(a{100})+',
+    '(a{x)+',
+    '(a+)?b',
+    '(a+){2,3}',
+    '[(a+)+]',
   ])('accepts safe pattern %s', (pattern) => {
     expect(regex({ text: 'x', pattern, operation: 'test' }).error).toBeUndefined();
   });
@@ -128,6 +224,73 @@ describe('datetime plugin', () => {
     expect(
       datetime({ date: '2024-03-31', operation: 'subtract', amount: 1, unit: 'months' }).result
     ).toBe('2024-02-29T00:00:00.000Z');
+  });
+
+  it.each([
+    [1, 'days', '2025-01-01T00:00:00.000Z'],
+    [-366, 'days', '2023-12-31T00:00:00.000Z'],
+    [1.5, 'hours', '2024-12-31T01:30:00.000Z'],
+    [90, 'minutes', '2024-12-31T01:30:00.000Z'],
+    [90, 'seconds', '2024-12-31T00:01:30.000Z'],
+    [5, 'milliseconds', '2024-12-31T00:00:00.005Z'],
+    [-13, 'months', '2023-11-30T00:00:00.000Z'],
+  ])('adds %d %s', (amount, unit, result) => {
+    expect(datetime({ date: '2024-12-31', operation: 'add', amount, unit })).toMatchObject({
+      result,
+      iso: result,
+      unix: Math.floor(Date.parse(result) / 1000),
+    });
+  });
+
+  it.each([
+    [{ amount: 1.5, unit: 'months' }, 'integer'],
+    [{ amount: 1, unit: 'weeks' }, 'Unknown unit'],
+    [{ amount: 1 }, 'unit is required'],
+    [{ unit: 'days' }, 'amount is required'],
+    [{ amount: 1, unit: 'days', date: undefined }, 'date is required'],
+  ])('refuses to add or subtract %j', (input, message) => {
+    for (const operation of ['add', 'subtract']) {
+      expect(datetime({ date: '2024-01-01', operation, ...input }).error).toContain(message);
+    }
+  });
+
+  it.each([
+    ['2024-05-01T12:30:00+05:30', '2024-05-01T07:00:00.000Z'],
+    ['2024-05-01T12:30:00-0800', '2024-05-01T20:30:00.000Z'],
+    ['2024-05-01T12:30+02', '2024-05-01T10:30:00.000Z'],
+    ['2024-05-01T12:30:00.5z', '2024-05-01T12:30:00.500Z'],
+    ['2024-01-01T24:00:00Z', '2024-01-02T00:00:00.000Z'],
+    ['1714566600', '2024-05-01T12:30:00.000Z'],
+    ['1714566600123', '2024-05-01T12:30:00.123Z'],
+    ['-1714566600', '1915-09-02T11:30:00.000Z'],
+    ['Wed, 01 May 2024 12:30:00 GMT', '2024-05-01T12:30:00.000Z'],
+  ])('reads %s', (date, result) => {
+    expect(datetime({ date, operation: 'parse' }).result).toBe(result);
+  });
+
+  it.each([
+    '2024-01-01T25:00Z',
+    '2024-01-01T24:01Z',
+    '2024-01-01T10:60Z',
+    '2024-01-01T10:00:60Z',
+    '2024-00-10',
+    '2024-01-00',
+    '2024-01-01T10:00+15:00',
+    'tomorrow',
+  ])('refuses the date %s', (date) => {
+    expect(datetime({ date, operation: 'parse' }).error).toBeTruthy();
+  });
+
+  it('writes a negative offset with minutes, and Z for none', () => {
+    const format = (timezone?: string) =>
+      datetime({ date: '2024-03-10T01:00:00Z', operation: 'format', timezone }).result;
+    expect(format('-03:30')).toBe('2024-03-09T21:30:00-03:30');
+    expect(format('+0545')).toBe('2024-03-10T06:45:00+05:45');
+    expect(format('UTC')).toBe('2024-03-10T01:00:00Z');
+    expect(format()).toBe('2024-03-10T01:00:00Z');
+    expect(
+      datetime({ date: '2024-03-10', operation: 'format', timezone: 'Europe/Paris' }).error
+    ).toContain('Unsupported timezone');
   });
 
   it('formats every token occurrence and supports literals', () => {
@@ -166,6 +329,13 @@ describe('datetime plugin', () => {
     expect(diffOf('2024-03-31', '2024-01-31', 'months')).toBe(-2);
     expect(diffOf('2020-02-29', '2024-02-28', 'years')).toBe(3);
     expect(diffOf('2024-01-02T00:00:00Z', '2024-01-01T01:00:00Z', 'days')).toBe(0);
+    const units = { days: 1, hours: 25, minutes: 1501, seconds: 90061, milliseconds: 90061500 };
+    for (const [unit, expected] of Object.entries(units)) {
+      expect(diffOf('2024-01-01T00:00:00Z', '2024-01-02T01:01:01.500Z', unit), unit).toBe(expected);
+      expect(diffOf('2024-01-02T01:01:01.500Z', '2024-01-01T00:00:00Z', unit), unit).toBe(
+        -expected
+      );
+    }
     expect(
       datetime({ date: '2024-01-01', endDate: '2024-01-02', operation: 'diff', unit: 'weeks' })
         .error
@@ -232,6 +402,12 @@ describe('validation plugin', () => {
     ['a@-bad.com', false],
     ['a@example.com.', false],
     [`${'x'.repeat(65)}@example.com`, false],
+    [`${'x'.repeat(64)}@example.com`, true],
+    [`a@${'x'.repeat(64)}.com`, false],
+    [`a@${'x.'.repeat(126)}com`, false],
+    ['a@', false],
+    ['@example.com', false],
+    ['a b@example.com', false],
   ])('email %s -> %s', (value, valid) => {
     expect(validate({ value, type: 'email' }).valid).toBe(valid);
   });
@@ -279,6 +455,12 @@ describe('validation plugin', () => {
     ['javascript:alert(1)', false, undefined],
     ['http://exa mple.com', false, undefined],
     ['http://host:99999', false, undefined],
+    ['http://host:65535/', true, 'http://host:65535/'],
+    ['http://host:8a', false, undefined],
+    ['http://[::1', false, undefined],
+    ['http://[::1]8080', false, undefined],
+    ['http://good.com@-bad.com/', false, undefined],
+    ['http://-a.com', false, undefined],
     ['http://', false, undefined],
   ])('url %s', (value, valid, normalized) => {
     const out = validate({ value, type: 'url' });
@@ -287,201 +469,67 @@ describe('validation plugin', () => {
   });
 });
 
+describe('uuid validation', () => {
+  it.each([
+    [' 123E4567-E89B-12D3-A456-426614174000 ', '123e4567-e89b-12d3-a456-426614174000'],
+    ['123e4567-e89b-12d3-a456-42661417400', undefined],
+    ['123e4567e89b12d3a456426614174000', undefined],
+    ['g23e4567-e89b-12d3-a456-426614174000', undefined],
+  ])('%s', (value, normalized) => {
+    const out = validate({ value, type: 'uuid' });
+    expect(out.valid).toBe(normalized !== undefined);
+    expect(out.normalized).toBe(normalized);
+  });
+
+  it('refuses a value that is no string and an unknown type', () => {
+    expect(validate({ value: 5, type: 'uuid' })).toMatchObject({
+      valid: false,
+      error: 'value must be a string',
+    });
+    expect(validate({ value: 'x', type: 'phone' }).error).toContain('Unknown validation type');
+  });
+});
+
 describe('textcase plugin', () => {
-  it('converts to all seven target formats', () => {
-    const text = 'parseHTTPResponse';
-    expect(textcase({ text, to: 'camel' })).toEqual({
-      result: 'parseHttpResponse',
+  it.each([
+    ['camel', 'parseHttpResponse'],
+    ['pascal', 'ParseHttpResponse'],
+    ['snake', 'parse_http_response'],
+    ['kebab', 'parse-http-response'],
+    ['constant', 'PARSE_HTTP_RESPONSE'],
+    ['title', 'Parse Http Response'],
+    ['sentence', 'Parse http response'],
+  ])('writes %s case', (to, result) => {
+    expect(textcase({ text: 'parseHTTPResponse', to })).toEqual({
+      result,
       words: ['parse', 'http', 'response'],
     });
-    expect(textcase({ text, to: 'pascal' })).toEqual({
-      result: 'ParseHttpResponse',
-      words: ['parse', 'http', 'response'],
-    });
-    expect(textcase({ text, to: 'snake' })).toEqual({
-      result: 'parse_http_response',
-      words: ['parse', 'http', 'response'],
-    });
-    expect(textcase({ text, to: 'kebab' })).toEqual({
-      result: 'parse-http-response',
-      words: ['parse', 'http', 'response'],
-    });
-    expect(textcase({ text, to: 'constant' })).toEqual({
-      result: 'PARSE_HTTP_RESPONSE',
-      words: ['parse', 'http', 'response'],
-    });
-    expect(textcase({ text, to: 'title' })).toEqual({
-      result: 'Parse Http Response',
-      words: ['parse', 'http', 'response'],
-    });
-    expect(textcase({ text, to: 'sentence' })).toEqual({
-      result: 'Parse http response',
-      words: ['parse', 'http', 'response'],
-    });
+    expect(textcase({ text: '  --__../  ', to })).toEqual({ result: '', words: [] });
   });
 
-  it('splits acronyms correctly in parseHTTPResponse and XMLHttpRequest', () => {
-    expect(textcase({ text: 'parseHTTPResponse', to: 'snake' }).words).toEqual([
-      'parse',
-      'http',
-      'response',
-    ]);
-    expect(textcase({ text: 'XMLHttpRequest', to: 'kebab' })).toEqual({
-      result: 'xml-http-request',
-      words: ['xml', 'http', 'request'],
-    });
-    expect(textcase({ text: 'getJSONFromURL', to: 'camel' })).toEqual({
-      result: 'getJsonFromUrl',
-      words: ['get', 'json', 'from', 'url'],
-    });
+  it.each([
+    ['XMLHttpRequest', ['xml', 'http', 'request']],
+    ['getJSONFromURL', ['get', 'json', 'from', 'url']],
+    ['version2Beta', ['version', '2', 'beta']],
+    ['8utf', ['8', 'utf']],
+    ['step123to456', ['step', '123', 'to', '456']],
+    ['\t--hello world_foo.bar///baz\n', ['hello', 'world', 'foo', 'bar', 'baz']],
+    ['naïveUser', ['naïve', 'user']],
+    ['приветМир', ['привет', 'мир']],
+    ['Cafe\u0301Bar', ['caf\u00e9', 'bar']],
+    ['हिन्दी भाषा', ['हिन्दी', 'भाषा']],
+  ])('splits %j into words', (text, words) => {
+    expect(textcase({ text, to: 'snake' })).toEqual({ result: words.join('_'), words });
   });
 
-  it('splits camelcase and pascalcase boundaries', () => {
-    expect(textcase({ text: 'camelCaseString', to: 'snake' }).words).toEqual([
-      'camel',
-      'case',
-      'string',
-    ]);
-    expect(textcase({ text: 'PascalCaseIdentifier', to: 'kebab' }).words).toEqual([
-      'pascal',
-      'case',
-      'identifier',
-    ]);
-  });
-
-  it('applies the digit rule: digit runs are separate tokens at letter-digit and digit-letter boundaries', () => {
-    expect(textcase({ text: 'version2Beta', to: 'camel' })).toEqual({
-      result: 'version2Beta',
-      words: ['version', '2', 'beta'],
-    });
-    expect(textcase({ text: 'utf8', to: 'kebab' })).toEqual({
-      result: 'utf-8',
-      words: ['utf', '8'],
-    });
-    expect(textcase({ text: '8utf', to: 'snake' })).toEqual({
-      result: '8_utf',
-      words: ['8', 'utf'],
-    });
-    expect(textcase({ text: 'v2024Release', to: 'snake' })).toEqual({
-      result: 'v_2024_release',
-      words: ['v', '2024', 'release'],
-    });
-    expect(textcase({ text: 'step123to456', to: 'constant' })).toEqual({
-      result: 'STEP_123_TO_456',
-      words: ['step', '123', 'to', '456'],
-    });
-  });
-
-  it('handles whitespace, _, -, ., / separators including repeated and leading/trailing separators', () => {
-    expect(textcase({ text: 'hello world', to: 'snake' }).words).toEqual(['hello', 'world']);
-    expect(textcase({ text: 'hello_world-foo.bar/baz', to: 'kebab' })).toEqual({
-      result: 'hello-world-foo-bar-baz',
-      words: ['hello', 'world', 'foo', 'bar', 'baz'],
-    });
-    expect(
-      textcase({ text: '  ---___...///hello---world___foo...bar///baz///...___---  ', to: 'camel' })
-    ).toEqual({
-      result: 'helloWorldFooBarBaz',
-      words: ['hello', 'world', 'foo', 'bar', 'baz'],
-    });
-    expect(
-      textcase({
-        text: '\t\n  _.-/parseHTTPResponse--XMLHttpRequest_version2Beta.utf8//  ',
-        to: 'snake',
-      })
-    ).toEqual({
-      result: 'parse_http_response_xml_http_request_version_2_beta_utf_8',
-      words: [
-        'parse',
-        'http',
-        'response',
-        'xml',
-        'http',
-        'request',
-        'version',
-        '2',
-        'beta',
-        'utf',
-        '8',
-      ],
-    });
-  });
-
-  it('handles accented and cyrillic unicode input correctly', () => {
-    expect(textcase({ text: 'café au lait', to: 'snake' })).toEqual({
-      result: 'café_au_lait',
-      words: ['café', 'au', 'lait'],
-    });
-    expect(textcase({ text: 'naïveUser', to: 'kebab' })).toEqual({
-      result: 'naïve-user',
-      words: ['naïve', 'user'],
-    });
-    expect(textcase({ text: 'привет мир', to: 'snake' })).toEqual({
-      result: 'привет_мир',
-      words: ['привет', 'мир'],
-    });
-  });
-
-  it('keeps combining marks inside their word', () => {
-    expect(textcase({ text: 'café au lait', to: 'snake' })).toEqual({
-      result: 'café_au_lait',
-      words: ['café', 'au', 'lait'],
-    });
-    expect(textcase({ text: 'CaféBar', to: 'kebab' })).toEqual({
-      result: 'café-bar',
-      words: ['café', 'bar'],
-    });
-    expect(textcase({ text: 'हिन्दी भाषा', to: 'snake' })).toEqual({
-      result: 'हिन्दी_भाषा',
-      words: ['हिन्दी', 'भाषा'],
-    });
-  });
-
-  it('handles empty input and separator-only input without errors', () => {
-    for (const to of [
-      'camel',
-      'pascal',
-      'snake',
-      'kebab',
-      'constant',
-      'title',
-      'sentence',
-    ] as const) {
-      expect(textcase({ text: '', to })).toEqual({
-        result: '',
-        words: [],
-      });
-      expect(textcase({ text: '   ---___...///   ', to })).toEqual({
-        result: '',
-        words: [],
-      });
-    }
-    const emptyRun = runPlugin('textcase', 'textcase', { text: '', to: 'snake' });
-    expect(emptyRun.code).toBe(0);
-    expect(emptyRun.output).toEqual({ result: '', words: [] });
-  });
-
-  it('returns an error and non-zero exit code on invalid target case or input', () => {
-    const invalidTarget = runPlugin<{ error?: string }>('textcase', 'textcase', {
-      text: 'hello',
-      to: 'screaming_snake',
-    });
-    expect(invalidTarget.code).toBe(1);
-    expect(invalidTarget.output.error).toContain('Invalid target case');
-
-    const nonStringText = runPlugin<{ error?: string }>('textcase', 'textcase', {
-      text: 12345,
-      to: 'camel',
-    });
-    expect(nonStringText.code).toBe(1);
-    expect(nonStringText.output.error).toContain('text must be a string');
-
-    const nonObject = runPlugin<{ error?: string }>('textcase', 'textcase', 'not-json-object');
-    expect(nonObject.code).toBe(1);
-    expect(nonObject.output.error).toBeDefined();
-
-    const emptyObject = runPlugin<{ error?: string }>('textcase', 'textcase', {});
-    expect(emptyObject.code).toBe(1);
-    expect(emptyObject.output.error).toContain('text must be a string');
+  it.each([
+    [{ text: 'hello', to: 'screaming_snake' }, 'Invalid target case'],
+    [{ text: 12345, to: 'camel' }, 'text must be a string'],
+    [{}, 'text must be a string'],
+    ['not-json-object', ''],
+  ])('refuses %j', (input, message) => {
+    const res = runPlugin<{ error?: string }>('textcase', 'textcase', input);
+    expect(res.code).toBe(1);
+    expect(res.output.error).toContain(message);
   });
 });

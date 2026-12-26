@@ -1,264 +1,148 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ExtismPlugin, PluginOutput } from '../manager/types.js';
+import { FileWatcher } from '../manager/file-watcher.js';
 import { WasmToolManager } from '../manager/wasm-tool-manager.js';
 
-let mockWatcherInstance: {
-  _callbacks: {
-    onAdd: (p: string) => void;
-    onChange: (p: string) => void;
-    onUnlink: (p: string) => void;
-  } | null;
-  watch: ReturnType<typeof vi.fn>;
-  close: ReturnType<typeof vi.fn>;
-} | null = null;
+class FakePlugin implements ExtismPlugin {
+  closed = false;
+  answer: () => Promise<PluginOutput | null>;
 
-vi.mock('../manager/wasm-loader.js', () => {
-  class WasmLoader {
-    initialize = vi.fn().mockResolvedValue(undefined);
-    load = vi.fn().mockImplementation((path: string) => {
-      return Promise.resolve({
-        call: vi.fn().mockResolvedValue({
-          text: () => JSON.stringify({ result: `executed-${path}` }),
-          bytes: () => new Uint8Array(),
-        }),
-        close: vi.fn().mockResolvedValue(undefined),
-      });
-    });
+  constructor(readonly path: string) {
+    this.answer = async () => this.output(JSON.stringify({ from: path }));
   }
-  return { WasmLoader };
-});
 
-vi.mock('../manager/file-watcher.js', () => {
-  class FileWatcher {
-    _callbacks: {
-      onAdd: (p: string) => void;
-      onChange: (p: string) => void;
-      onUnlink: (p: string) => void;
-    } | null = null;
-    watch = vi.fn().mockImplementation(
-      (
-        _pattern: string,
-        callbacks: {
-          onAdd: (p: string) => void;
-          onChange: (p: string) => void;
-          onUnlink: (p: string) => void;
-        }
-      ) => {
-        mockWatcherInstance!._callbacks = callbacks;
-      }
-    );
-    close = vi.fn().mockResolvedValue(undefined);
-
-    constructor() {
-      // eslint-disable-next-line @typescript-eslint/no-this-alias
-      mockWatcherInstance = this;
-    }
+  output(text: string): PluginOutput {
+    return { text: () => text, bytes: () => new TextEncoder().encode(text) };
   }
-  return { FileWatcher };
-});
+
+  call = vi.fn((_name: string, _input: string | Uint8Array) => this.answer());
+
+  async close(): Promise<void> {
+    this.closed = true;
+  }
+}
+
+const loader = vi.hoisted(() => ({ load: vi.fn() }));
+vi.mock('../manager/wasm-loader.js', () => ({
+  WasmLoader: class {
+    initialize = async () => undefined;
+    load = loader.load;
+  },
+}));
+
+const never = () => new Promise<PluginOutput | null>(() => undefined);
 
 describe('WasmToolManager', () => {
   let manager: WasmToolManager;
+  let plugins: FakePlugin[];
 
   beforeEach(() => {
-    mockWatcherInstance = null;
-    manager = new WasmToolManager({ debounceMs: 50 });
-    vi.clearAllMocks();
-  });
-
-  afterEach(async () => {
-    await manager.close();
-  });
-
-  describe('load()', () => {
-    it('loads a single WASM module', async () => {
-      const tool = await manager.load('./calc.wasm');
-
-      expect(tool.name).toBe('calc');
-      expect(tool.description).toBe('WASM tool: calc');
-      expect(tool.execute).toBeDefined();
+    plugins = [];
+    loader.load.mockReset().mockImplementation(async (path: string) => {
+      const plugin = new FakePlugin(path);
+      plugins.push(plugin);
+      return plugin;
     });
+    manager = new WasmToolManager({ timeout: 5_000 });
+  });
+  afterEach(() => manager.close());
 
-    it('returns the same tool for same path', async () => {
-      const tool1 = await manager.load('./calc.wasm');
-      const tool2 = await manager.load('./calc.wasm');
-
-      expect(tool1.name).toBe(tool2.name);
-    });
-
-    it('loads multiple different modules', async () => {
+  describe('loaded modules', () => {
+    it('makes a tool of each module, named after its file', async () => {
       const calc = await manager.load('./calc.wasm');
-      const hash = await manager.load('./hash.wasm');
-
-      expect(calc.name).toBe('calc');
-      expect(hash.name).toBe('hash');
-      expect(manager.getTools()).toHaveLength(2);
-    });
-  });
-
-  describe('getTools()', () => {
-    it('returns empty array when no modules loaded', () => {
-      expect(manager.getTools()).toEqual([]);
-    });
-
-    it('returns all loaded tools', async () => {
-      await manager.load('./calc.wasm');
       await manager.load('./hash.wasm');
 
-      const tools = manager.getTools();
-      expect(tools).toHaveLength(2);
-      expect(tools.map((t) => t.name).sort()).toEqual(['calc', 'hash']);
-    });
-  });
-
-  describe('getTool()', () => {
-    it('returns undefined for non-existent tool', () => {
-      expect(manager.getTool('nonexistent')).toBeUndefined();
-    });
-
-    it('returns the tool by name', async () => {
-      await manager.load('./calc.wasm');
-
-      const tool = manager.getTool('calc');
-      expect(tool?.name).toBe('calc');
-    });
-  });
-
-  describe('getModule()', () => {
-    it('returns module info with metadata', async () => {
-      await manager.load('./calc.wasm');
-
-      const mod = manager.getModule('calc');
-      expect(mod).toBeDefined();
-      expect(mod?.name).toBe('calc');
-      expect(mod?.path).toBe('./calc.wasm');
-      expect(mod?.loadedAt).toBeInstanceOf(Date);
-      expect(mod?.plugin).toBeDefined();
-      expect(mod?.tool).toBeDefined();
-    });
-  });
-
-  describe('watch()', () => {
-    it('starts watching for WASM files', async () => {
-      await manager.watch('./plugins/*.wasm');
-
-      expect(mockWatcherInstance).not.toBeNull();
-      expect(mockWatcherInstance!.watch).toHaveBeenCalledWith(
-        './plugins/*.wasm',
-        expect.any(Object)
-      );
+      expect(manager.getTools().map((tool) => tool.name)).toEqual(['calc', 'hash']);
+      expect(manager.getTool('calc')).toBe(calc);
+      expect(manager.getTool('missing')).toBeUndefined();
+      expect(manager.getModules().map((module) => module.path)).toEqual([
+        './calc.wasm',
+        './hash.wasm',
+      ]);
+      expect(calc.toJSON()).toMatchObject({ name: 'calc', parameters: { type: 'object' } });
     });
 
-    it('throws if watch called twice', async () => {
-      await manager.watch('./plugins/*.wasm');
-      await expect(manager.watch('./other/*.wasm')).rejects.toThrow('Already watching');
+    it('closes the plugin a newer load of the same name replaces', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      await manager.load('./a/calc.wasm');
+      const tool = await manager.load('./b/calc.wasm');
+
+      expect(plugins.map((plugin) => plugin.closed)).toEqual([true, false]);
+      expect(manager.getTools()).toHaveLength(1);
+      expect(await tool.execute({}, undefined as never)).toEqual({ from: './b/calc.wasm' });
+      expect(console.warn).toHaveBeenCalledTimes(1);
+      vi.mocked(console.warn).mockRestore();
     });
 
-    it('calls onLoad when file is added', async () => {
-      const onLoad = vi.fn();
-      await manager.watch('./plugins/*.wasm', { onLoad });
-
-      mockWatcherInstance!._callbacks?.onAdd('./plugins/calc.wasm');
-      await vi.waitFor(() => {
-        expect(onLoad).toHaveBeenCalledWith('calc', './plugins/calc.wasm');
-      });
+    it('loads one name at a time, so overlapping loads leak no plugin', async () => {
+      await Promise.all([1, 2, 3].map(() => manager.load('./calc.wasm')));
+      expect(plugins.map((plugin) => plugin.closed)).toEqual([true, true, false]);
+      expect(manager.getModule('calc')?.plugin).toBe(plugins[2]);
     });
 
-    it('calls onReload when file changes', async () => {
-      const onReload = vi.fn();
-      await manager.watch('./plugins/*.wasm', { onReload });
-
-      mockWatcherInstance!._callbacks?.onAdd('./plugins/calc.wasm');
-      await vi.waitFor(() => {
-        expect(manager.getTool('calc')).toBeDefined();
-      });
-
-      mockWatcherInstance!._callbacks?.onChange('./plugins/calc.wasm');
-      await vi.waitFor(() => {
-        expect(onReload).toHaveBeenCalledWith('calc', './plugins/calc.wasm');
-      });
-    });
-
-    it('calls onUnload when file is deleted', async () => {
-      const onUnload = vi.fn();
-      await manager.watch('./plugins/*.wasm', { onUnload });
-
-      mockWatcherInstance!._callbacks?.onAdd('./plugins/calc.wasm');
-      await vi.waitFor(
-        () => {
-          expect(manager.getTool('calc')).toBeDefined();
-        },
-        { timeout: 1000 }
-      );
-
-      mockWatcherInstance!._callbacks?.onUnlink('./plugins/calc.wasm');
-      await vi.waitFor(
-        () => {
-          expect(onUnload).toHaveBeenCalledWith('calc', './plugins/calc.wasm');
-        },
-        { timeout: 1000 }
-      );
-      expect(manager.getTool('calc')).toBeUndefined();
+    it('loads a module again after a failed attempt', async () => {
+      loader.load.mockRejectedValueOnce(new Error('bad magic bytes'));
+      await expect(manager.load('./calc.wasm')).rejects.toThrow('bad magic bytes');
+      expect(manager.getTools()).toEqual([]);
+      await expect(manager.load('./calc.wasm')).resolves.toMatchObject({ name: 'calc' });
     });
   });
 
   describe('tool execution', () => {
-    it('executes the tool and returns result', async () => {
+    it('passes the parameters as JSON and parses the answer', async () => {
       const tool = await manager.load('./calc.wasm');
-
-      const result = await tool.execute(
-        { expression: '2+2' },
-        { agentId: 'test', runId: 'run', signal: new AbortController().signal }
-      );
-
-      expect(result).toEqual({ result: 'executed-./calc.wasm' });
+      expect(await tool.execute({ expression: '2+2' }, undefined as never)).toEqual({
+        from: './calc.wasm',
+      });
+      expect(plugins[0].call).toHaveBeenCalledWith('run', '{"expression":"2+2"}');
     });
 
-    it('tool.toJSON() returns valid schema', async () => {
+    it('returns text that is not JSON as it is and fails without output', async () => {
       const tool = await manager.load('./calc.wasm');
-
-      const schema = tool.toJSON();
-
-      expect(schema.name).toBe('calc');
-      expect(schema.description).toBe('WASM tool: calc');
-      expect(schema.parameters.type).toBe('object');
+      plugins[0].answer = async () => plugins[0].output('plain');
+      expect(await tool.execute({}, undefined as never)).toBe('plain');
+      plugins[0].answer = async () => null;
+      await expect(tool.execute({}, undefined as never)).rejects.toThrow('returned no output');
     });
-  });
 
-  describe('close()', () => {
-    it('closes watcher and all plugins', async () => {
-      await manager.load('./calc.wasm');
-      await manager.load('./hash.wasm');
-      await manager.watch('./plugins/*.wasm');
+    it('keeps the plugin after an error of its own', async () => {
+      const tool = await manager.load('./calc.wasm');
+      plugins[0].answer = async () => {
+        throw new Error('trap');
+      };
+      await expect(tool.execute({}, undefined as never)).rejects.toThrow('trap');
+      expect(plugins).toHaveLength(1);
+      expect(plugins[0].closed).toBe(false);
+    });
 
+    it('fails for a tool whose module was unloaded', async () => {
+      const tool = await manager.load('./calc.wasm');
       await manager.close();
-
-      expect(mockWatcherInstance!.close).toHaveBeenCalled();
-      expect(manager.getTools()).toHaveLength(0);
+      await expect(tool.execute({}, undefined as never)).rejects.toThrow('calc not loaded');
     });
   });
 
   describe('timeouts and aborts', () => {
-    it('rejects invalid timeout options', () => {
-      expect(() => new WasmToolManager({ timeout: 0 })).toThrow('timeout');
+    it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])('rejects a timeout of %s', (timeout) => {
+      expect(() => new WasmToolManager({ timeout })).toThrow('timeout must be a positive number');
     });
 
     it('times out a hung call and replaces the plugin so the tool keeps working', async () => {
       const timed = new WasmToolManager({ timeout: 20 });
       try {
         const tool = await timed.load('./hang.wasm');
-        const original = timed.getModule('hang')!.plugin;
-        (original.call as ReturnType<typeof vi.fn>).mockImplementationOnce(
-          () => new Promise(() => undefined)
-        );
+        plugins[0].answer = never;
 
         await expect(tool.execute({}, undefined as never)).rejects.toThrow(
           'WASM tool hang timed out after 20ms'
         );
-        await vi.waitFor(() => expect(timed.getModule('hang')!.plugin).not.toBe(original));
-        expect(original.close).toHaveBeenCalled();
-
+        await vi.waitFor(() => expect(timed.getModule('hang')?.plugin).toBe(plugins[1]));
+        expect(plugins[0].closed).toBe(true);
         await expect(tool.execute({}, undefined as never)).resolves.toEqual({
-          result: 'executed-./hang.wasm',
+          from: './hang.wasm',
         });
       } finally {
         await timed.close();
@@ -267,17 +151,106 @@ describe('WasmToolManager', () => {
 
     it('aborts a running call via the tool context signal and recycles the plugin', async () => {
       const tool = await manager.load('./slow.wasm');
-      const original = manager.getModule('slow')!.plugin;
-      (original.call as ReturnType<typeof vi.fn>).mockImplementationOnce(
-        () => new Promise(() => undefined)
-      );
+      plugins[0].answer = never;
       const controller = new AbortController();
-
       const pending = tool.execute({}, { agentId: 'a', runId: 'r', signal: controller.signal });
       controller.abort();
 
       await expect(pending).rejects.toThrow('WASM tool slow aborted');
-      await vi.waitFor(() => expect(manager.getModule('slow')!.plugin).not.toBe(original));
+      await vi.waitFor(() => expect(manager.getModule('slow')?.plugin).toBe(plugins[1]));
+    });
+
+    it('starts no call for a signal that is aborted already', async () => {
+      const tool = await manager.load('./slow.wasm');
+      const context = { agentId: 'a', runId: 'r', signal: AbortSignal.abort() };
+      await expect(tool.execute({}, context)).rejects.toThrow('WASM tool slow aborted');
+      expect(plugins[0].call).not.toHaveBeenCalled();
+      expect(plugins[0].closed).toBe(false);
+    });
+
+    it('unloads the tool when the plugin of a hung call cannot be replaced', async () => {
+      const tool = await manager.load('./slow.wasm');
+      plugins[0].answer = never;
+      loader.load.mockRejectedValueOnce(new Error('file is gone'));
+      const controller = new AbortController();
+      const pending = tool.execute({}, { agentId: 'a', runId: 'r', signal: controller.signal });
+      controller.abort();
+
+      await expect(pending).rejects.toThrow('aborted');
+      await vi.waitFor(() => expect(manager.getTool('slow')).toBeUndefined());
+    });
+  });
+
+  describe('close()', () => {
+    it('closes every plugin and loads nothing more', async () => {
+      await manager.load('./calc.wasm');
+      await manager.load('./hash.wasm');
+      await manager.close();
+
+      expect(plugins.map((plugin) => plugin.closed)).toEqual([true, true]);
+      expect(manager.getTools()).toEqual([]);
+      await expect(manager.load('./calc.wasm')).rejects.toThrow('WasmToolManager is closed');
+    });
+
+    it('closes a plugin that arrives while it is closing', async () => {
+      let arrive = (_plugin: FakePlugin): void => undefined;
+      loader.load.mockImplementationOnce(
+        () => new Promise<FakePlugin>((resolve) => (arrive = resolve))
+      );
+      const loading = manager.load('./calc.wasm');
+      const failed = expect(loading).rejects.toThrow('WasmToolManager is closed');
+      await vi.waitFor(() => expect(loader.load).toHaveBeenCalled());
+
+      const closing = manager.close();
+      const late = new FakePlugin('./calc.wasm');
+      arrive(late);
+      await Promise.all([failed, closing]);
+
+      expect(late.closed).toBe(true);
+      expect(manager.getTools()).toEqual([]);
+    });
+  });
+
+  describe('watch()', () => {
+    it('loads, reloads and unloads the modules of a folder as its files change', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'wasm-watch-'));
+      const events: string[] = [];
+      const seen = (event: string) => vi.waitFor(() => expect(events).toContain(event), 5_000);
+      const calc = join(dir, 'calc.wasm');
+      const broken = join(dir, 'broken.wasm');
+      const watching = new WasmToolManager({ debounceMs: 10 });
+      try {
+        await writeFile(calc, 'one');
+        await watching.watch(dir, {
+          onLoad: (name, path) => events.push(`load ${name} ${path}`),
+          onReload: (name) => events.push(`reload ${name}`),
+          onUnload: (name) => events.push(`unload ${name}`),
+          onError: (name, _path, error) => events.push(`error ${name} ${error.message}`),
+        });
+        await expect(watching.watch(dir)).rejects.toThrow('Already watching');
+        await seen(`load calc ${calc}`);
+
+        await writeFile(calc, 'version two');
+        await seen('reload calc');
+        expect(plugins.map((plugin) => plugin.closed)).toEqual([true, false]);
+
+        loader.load.mockRejectedValueOnce(new Error('bad magic bytes'));
+        await writeFile(broken, 'x');
+        await seen('error broken bad magic bytes');
+        expect(watching.getTools().map((tool) => tool.name)).toEqual(['calc']);
+
+        await rm(calc);
+        await seen('unload calc');
+        expect(watching.getTools()).toEqual([]);
+        expect(plugins[1].closed).toBe(true);
+
+        const stopped = vi.spyOn(FileWatcher.prototype, 'close');
+        await watching.close();
+        expect(stopped).toHaveBeenCalledTimes(1);
+      } finally {
+        await watching.close();
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   });
 });

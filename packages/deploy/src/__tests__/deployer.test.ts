@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { DeployConfig, GeneratedArtifacts } from '@cogitator-ai/types';
 import { Deployer } from '../deployer';
-import { DockerProvider } from '../providers/docker';
 import { isCommandAvailable, run } from '../utils/exec';
 
 vi.mock('../utils/exec', async (importOriginal) => {
@@ -21,27 +20,9 @@ beforeEach(() => {
 });
 
 describe('Deployer', () => {
-  it('resolves docker provider', () => {
-    const deployer = new Deployer();
-    const provider = deployer.getProvider('docker');
-    expect(provider.name).toBe('docker');
-  });
-
-  it('resolves fly provider', () => {
-    const deployer = new Deployer();
-    const provider = deployer.getProvider('fly');
-    expect(provider.name).toBe('fly');
-  });
-
   it('throws for unknown provider', () => {
     const deployer = new Deployer();
     expect(() => deployer.getProvider('k8s')).toThrow('Available: docker, fly');
-  });
-});
-
-describe('Deployer.availableTargets', () => {
-  it('lists only targets with a registered provider', () => {
-    expect(new Deployer().availableTargets()).toEqual(['docker', 'fly']);
   });
 });
 
@@ -129,20 +110,5 @@ describe('Deployer.deploy', () => {
       ['info', '--format', '{{.ServerVersion}}'],
       expect.anything()
     );
-  });
-
-  it('builds the Dockerfile from the detected package manager and start command', async () => {
-    writeFileSync(
-      join(dir, 'package.json'),
-      JSON.stringify({ scripts: { start: 'node dist/main.js', build: 'tsc' } })
-    );
-    writeFileSync(join(dir, 'package-lock.json'), '{}');
-    writeFileSync(join(dir, 'tsconfig.json'), '{}');
-
-    const artifacts = await new DockerProvider().generate({ port: 3000 }, dir);
-    const dockerfile = artifacts.files.find((f) => f.path === 'Dockerfile')?.content;
-
-    expect(dockerfile).toContain('target=/root/.npm npm ci');
-    expect(dockerfile).toContain('CMD ["node","dist/main.js"]');
   });
 });

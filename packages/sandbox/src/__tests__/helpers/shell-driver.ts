@@ -45,8 +45,6 @@ export function shellHost(base: string): ShellHost | undefined {
     return skipped(`could not pull ${IMAGE}, run: docker pull ${IMAGE}`);
   }
   const user = `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`;
-  const temp = join(base, '.tmp');
-  mkdirSync(temp, { recursive: true });
   const started = spawnSync(
     'docker',
     [
@@ -54,8 +52,6 @@ export function shellHost(base: string): ShellHost | undefined {
       '-d',
       '--rm',
       '--init',
-      '-e',
-      `TMPDIR=${temp}`,
       '--user',
       user,
       '-v',
@@ -85,13 +81,17 @@ export class LocalShellDriver implements RemoteShellDriver {
 
   constructor(
     readonly defaultRoot: string,
-    private readonly host: ShellHost
+    private readonly host: ShellHost,
+    /** The sandbox's temporary directory, its own unless another sandbox's is given */
+    readonly temp = `${defaultRoot}-tmp`
   ) {}
 
   connect(): Promise<RemoteShellConnection> {
+    mkdirSync(this.temp, { recursive: true });
     const connection = new LocalShellConnection(
       this.host,
-      join(dirname(this.defaultRoot), '.scripts')
+      join(dirname(this.defaultRoot), '.scripts'),
+      this.temp
     );
     this.connections.push(connection);
     return Promise.resolve(connection);
@@ -105,15 +105,26 @@ export class LocalShellConnection implements RemoteShellConnection {
 
   constructor(
     private readonly host: ShellHost,
-    private readonly scripts: string
+    private readonly scripts: string,
+    private readonly temp: string
   ) {}
 
   readFile(path: string): Promise<Uint8Array> {
     return readFile(path);
   }
 
-  writeFile(path: string, content: Uint8Array): Promise<void> {
-    return writeFile(path, content);
+  /** In the container, whose view of a file this machine just wrote to the mount can lag behind. */
+  async writeFile(path: string, content: Uint8Array): Promise<void> {
+    if (this.host.kind === 'native') return writeFile(path, content);
+    const script = 'head -c "$2" > "$1"';
+    const words = ['sh', '-c', script, 'write', path, String(content.byteLength)];
+    const child = this.start(words, '/', {}, true);
+    child.stdin?.end(content);
+    const code = await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', resolve);
+    });
+    if (code !== 0) throw new Error(`could not write ${path}`);
   }
 
   run(argv: readonly string[], options: RemoteRunOptions): Promise<RemoteRunResult> {
@@ -167,11 +178,12 @@ export class LocalShellConnection implements RemoteShellConnection {
   private start(
     argv: readonly string[],
     cwd: string,
-    env: Record<string, string>,
+    extra: Record<string, string>,
     stdin: boolean
   ): ReturnType<typeof spawn> {
     const stdio: ['pipe' | 'ignore', 'pipe', 'pipe'] = [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'];
     const words = fromFile(argv, this.scripts);
+    const env = { TMPDIR: this.temp, ...extra };
     if (this.host.kind === 'native') {
       return spawn(words[0], words.slice(1), {
         cwd,

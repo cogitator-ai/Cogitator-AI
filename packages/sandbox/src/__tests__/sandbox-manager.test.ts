@@ -1,158 +1,158 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SandboxConfig, SandboxManagerConfig } from '@cogitator-ai/types';
+import { DockerSandboxExecutor } from '../executors/docker';
+import { NativeSandboxExecutor } from '../executors/native';
+import { WasmSandboxExecutor } from '../executors/wasm';
 import { SandboxManager } from '../sandbox-manager';
-import type {
-  SandboxConfig,
-  SandboxExecutionRequest,
-  SandboxExecutionResult,
-  SandboxResult,
-} from '@cogitator-ai/types';
 
-function assertSuccess(
-  result: SandboxResult<SandboxExecutionResult>
-): asserts result is { success: true; data: SandboxExecutionResult } {
-  if (!result.success) {
-    throw new Error(`Expected success but got error: ${result.error}`);
-  }
-}
+const done = {
+  success: true as const,
+  data: { stdout: '', stderr: '', exitCode: 0, timedOut: false, duration: 1 },
+};
 
 describe('SandboxManager', () => {
-  let manager: SandboxManager;
+  const managers: SandboxManager[] = [];
+  const create = (config?: SandboxManagerConfig) => {
+    const manager = new SandboxManager(config);
+    managers.push(manager);
+    return manager;
+  };
+  const connect = (docker: boolean, wasm = false) => ({
+    docker: vi
+      .spyOn(DockerSandboxExecutor.prototype, 'connect')
+      .mockResolvedValue(
+        docker ? { success: true, data: undefined } : { success: false, error: 'no docker' }
+      ),
+    wasm: vi
+      .spyOn(WasmSandboxExecutor.prototype, 'connect')
+      .mockResolvedValue(
+        wasm ? { success: true, data: undefined } : { success: false, error: 'no wasm' }
+      ),
+  });
 
   beforeEach(() => {
-    manager = new SandboxManager();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   });
-
   afterEach(async () => {
+    await Promise.all(managers.splice(0).map((manager) => manager.shutdown()));
+    vi.restoreAllMocks();
+  });
+
+  it('initializes executors only once under concurrent calls', async () => {
+    const connects = connect(false);
+    const manager = create();
+    await Promise.all([
+      manager.initialize(),
+      manager.execute({ command: ['echo', 'a'] }, { type: 'native' }),
+      manager.isDockerAvailable(),
+    ]);
+    expect(connects.docker).toHaveBeenCalledTimes(1);
+    expect(connects.wasm).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the default limits, network and variables a call does not set itself', async () => {
+    connect(true);
+    const execute = vi.spyOn(DockerSandboxExecutor.prototype, 'execute').mockResolvedValue(done);
+    const manager = create({
+      defaults: {
+        image: 'node:24',
+        timeout: 5_000,
+        resources: { memory: '256MB', pidsLimit: 20 },
+        network: { mode: 'none' },
+        env: { A: 'default', B: 'default' },
+      },
+    });
+    const request = { command: ['run'] };
+    await manager.execute(request, {
+      type: 'docker',
+      timeout: 10,
+      resources: { cpus: 1 },
+      network: { dns: ['1.1.1.1'] },
+      env: { B: 'call' },
+    });
+
+    expect(execute).toHaveBeenCalledWith(request, {
+      type: 'docker',
+      image: 'node:24',
+      timeout: 10,
+      resources: { memory: '256MB', pidsLimit: 20, cpus: 1 },
+      network: { mode: 'none', dns: ['1.1.1.1'] },
+      env: { A: 'default', B: 'call' },
+    });
+  });
+
+  it('runs a Docker command on the host with the defaults when no daemon answers', async () => {
+    const manager = create({
+      docker: { socketPath: join(tmpdir(), 'cogitator-no-docker.sock') },
+      defaults: { env: { FROM_DEFAULTS: 'yes' } },
+    });
+    expect(await manager.isDockerAvailable()).toBe(false);
+    const result = await manager.execute(
+      { command: ['echo $FROM_DEFAULTS'] },
+      { type: 'docker', image: 'alpine:3.19' }
+    );
+    expect(result).toMatchObject({ success: true, data: { stdout: 'yes\n' } });
+  });
+
+  it('refuses to run a Docker command on the host with allowNativeFallback: false', async () => {
+    connect(false);
+    const native = vi.spyOn(NativeSandboxExecutor.prototype, 'execute');
+    const result = await create({ allowNativeFallback: false }).execute(
+      { command: ['true'] },
+      { type: 'docker', image: 'alpine:3.19' }
+    );
+    expect(result).toEqual({
+      success: false,
+      error: expect.stringContaining('allowNativeFallback is false'),
+    });
+    expect(native).not.toHaveBeenCalled();
+  });
+
+  it('warns once when it runs Docker commands on the host', async () => {
+    connect(false);
+    const manager = create();
+    await manager.execute({ command: ['echo', 'a'] }, { type: 'docker' });
+    await manager.execute({ command: ['echo', 'b'] }, { type: 'docker' });
+    const warnings = vi.mocked(console.warn).mock.calls.map(([message]) => String(message));
+    expect(warnings.filter((message) => message.includes('UNSANDBOXED'))).toHaveLength(1);
+  });
+
+  it('never runs a WASM tool or an unknown type in another sandbox', async () => {
+    connect(true);
+    const others = [
+      vi.spyOn(DockerSandboxExecutor.prototype, 'execute'),
+      vi.spyOn(NativeSandboxExecutor.prototype, 'execute'),
+    ];
+    const manager = create();
+    expect(
+      await manager.execute({ command: [], stdin: '{}' }, { type: 'wasm', wasmModule: 'tool.wasm' })
+    ).toEqual({
+      success: false,
+      error: 'WASM sandbox unavailable: install @extism/extism to run WASM tools',
+    });
+    const unknown = { type: 'vm' } as unknown as SandboxConfig;
+    expect(await manager.execute({ command: ['true'] }, unknown)).toEqual({
+      success: false,
+      error: "Sandbox type 'vm' not available",
+    });
+    for (const execute of others) expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('disconnects its executors on shutdown, also while they still connect, and starts again', async () => {
+    const connects = connect(true, true);
+    const disconnects = [
+      vi.spyOn(DockerSandboxExecutor.prototype, 'disconnect'),
+      vi.spyOn(WasmSandboxExecutor.prototype, 'disconnect'),
+    ];
+    const manager = create();
+    void manager.initialize();
     await manager.shutdown();
-  });
+    for (const disconnect of disconnects) expect(disconnect).toHaveBeenCalledTimes(1);
 
-  describe('initialization', () => {
-    it('initializes successfully', async () => {
-      await manager.initialize();
-    });
-
-    it('only initializes once', async () => {
-      await manager.initialize();
-      await manager.initialize();
-    });
-  });
-
-  describe('native execution', () => {
-    it('executes command with native sandbox', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['echo', 'hello from sandbox'],
-      };
-
-      const config: SandboxConfig = {
-        type: 'native',
-      };
-
-      const result = await manager.execute(request, config);
-      assertSuccess(result);
-      expect(result.data.stdout.trim()).toBe('hello from sandbox');
-      expect(result.data.exitCode).toBe(0);
-    });
-
-    it('handles command failure', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['exit 1'],
-      };
-
-      const config: SandboxConfig = {
-        type: 'native',
-      };
-
-      const result = await manager.execute(request, config);
-      assertSuccess(result);
-      expect(result.data.exitCode).toBe(1);
-    });
-
-    it('handles timeout', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['sleep', '10'],
-        timeout: 100,
-      };
-
-      const config: SandboxConfig = {
-        type: 'native',
-      };
-
-      const result = await manager.execute(request, config);
-      assertSuccess(result);
-      expect(result.data.timedOut).toBe(true);
-    });
-  });
-
-  describe('config merging', () => {
-    it('merges default config with request config', async () => {
-      const managerWithDefaults = new SandboxManager({
-        defaults: {
-          type: 'native',
-          timeout: 5000,
-          env: { DEFAULT_VAR: 'default' },
-        },
-      });
-
-      const request: SandboxExecutionRequest = {
-        command: ['echo $DEFAULT_VAR $EXTRA_VAR'],
-      };
-
-      const config: SandboxConfig = {
-        type: 'native',
-        env: { EXTRA_VAR: 'extra' },
-      };
-
-      const result = await managerWithDefaults.execute(request, config);
-      assertSuccess(result);
-      expect(result.data.stdout.trim()).toBe('default extra');
-
-      await managerWithDefaults.shutdown();
-    });
-  });
-
-  describe('docker fallback', () => {
-    it('falls back to native when docker unavailable', async () => {
-      const offline = new SandboxManager({
-        docker: { socketPath: join(tmpdir(), 'cogitator-no-docker.sock') },
-      });
-      const request: SandboxExecutionRequest = {
-        command: ['echo', 'fallback test'],
-      };
-
-      const config: SandboxConfig = {
-        type: 'docker',
-        image: 'alpine:3.19',
-      };
-
-      try {
-        expect(await offline.isDockerAvailable()).toBe(false);
-        const result = await offline.execute(request, config);
-        assertSuccess(result);
-        expect(result.data.stdout.trim()).toBe('fallback test');
-      } finally {
-        await offline.shutdown();
-      }
-    });
-  });
-
-  describe('isDockerAvailable', () => {
-    it('returns boolean for docker availability', async () => {
-      const available = await manager.isDockerAvailable();
-      expect(typeof available).toBe('boolean');
-    });
-  });
-
-  describe('shutdown', () => {
-    it('shuts down cleanly', async () => {
-      await manager.initialize();
-      await manager.shutdown();
-      await manager.initialize();
-    });
-
-    it('can shutdown without initialization', async () => {
-      await manager.shutdown();
-    });
+    const again = await manager.execute({ command: ['echo', 'again'] }, { type: 'native' });
+    expect(again).toMatchObject({ success: true, data: { stdout: 'again\n' } });
+    expect(connects.docker).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,200 +1,116 @@
-import { describe, it, expect } from 'vitest';
-import { NativeSandboxExecutor } from '../executors/native';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   SandboxConfig,
   SandboxExecutionRequest,
   SandboxExecutionResult,
-  SandboxResult,
 } from '@cogitator-ai/types';
+import { NativeSandboxExecutor } from '../executors/native';
 
-function assertSuccess(
-  result: SandboxResult<SandboxExecutionResult>
-): asserts result is { success: true; data: SandboxExecutionResult } {
-  if (!result.success) {
-    throw new Error(`Expected success but got error: ${result.error}`);
-  }
+const executor = new NativeSandboxExecutor();
+
+async function run(
+  request: SandboxExecutionRequest,
+  config: Partial<SandboxConfig> = {}
+): Promise<SandboxExecutionResult> {
+  const result = await executor.execute(request, { type: 'native', timeout: 10_000, ...config });
+  if (!result.success) throw new Error(`Expected success, got: ${result.error}`);
+  return result.data;
 }
 
 describe('NativeSandboxExecutor', () => {
-  const executor = new NativeSandboxExecutor();
+  afterEach(() => vi.unstubAllEnvs());
 
-  const defaultConfig: SandboxConfig = {
-    type: 'native',
-    timeout: 5000,
-  };
-
-  describe('lifecycle', () => {
-    it('connects successfully', async () => {
-      const result = await executor.connect();
-      expect(result.success).toBe(true);
-    });
-
-    it('is always available', async () => {
-      expect(await executor.isAvailable()).toBe(true);
-    });
-
-    it('disconnects successfully', async () => {
-      const result = await executor.disconnect();
-      expect(result.success).toBe(true);
+  it('refuses an empty command', async () => {
+    expect(await executor.execute({ command: [] }, { type: 'native' })).toEqual({
+      success: false,
+      error: 'Command array is empty',
     });
   });
 
-  describe('execute', () => {
-    it('rejects empty command array', async () => {
-      const request: SandboxExecutionRequest = {
-        command: [],
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toBe('Command array is empty');
-      }
+  it('runs a single string through the shell and returns both streams and the exit code', async () => {
+    const result = await run({ command: ['echo out && echo error >&2; exit 42'] });
+    expect(result).toMatchObject({
+      stdout: 'out\n',
+      stderr: 'error\n',
+      exitCode: 42,
+      timedOut: false,
     });
+    expect(result.duration).toBeLessThan(60_000);
+  });
 
-    it('executes simple command', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['echo', 'hello'],
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      assertSuccess(result);
-      expect(result.data.stdout.trim()).toBe('hello');
-      expect(result.data.exitCode).toBe(0);
-      expect(result.data.timedOut).toBe(false);
+  it('keeps several strings as argv, with nothing in them read by a shell', async () => {
+    const args = ['a b', '(c)', 'x; echo injected', '$(id)', '`id`', "'"];
+    const { stdout, exitCode } = await run({
+      command: ['node', '-e', 'console.log(JSON.stringify(process.argv.slice(1)))', ...args],
     });
+    expect(JSON.parse(stdout)).toEqual(args);
+    expect(exitCode).toBe(0);
+  });
 
-    it('captures stderr', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['echo error >&2'],
-      };
+  it('pipes stdin to the process', async () => {
+    const command = ['node', '-e', 'process.stdin.pipe(process.stdout)'];
+    expect((await run({ command, stdin: 'from stdin' })).stdout).toBe('from stdin');
+  });
 
-      const result = await executor.execute(request, defaultConfig);
-      assertSuccess(result);
-      expect(result.data.stderr.trim()).toBe('error');
-      expect(result.data.exitCode).toBe(0);
+  it('takes the variables of the request over those of the config, and none of the host', async () => {
+    vi.stubEnv('SANDBOX_HOST_SECRET', 'top-secret');
+    const { stdout } = await run(
+      { command: ['echo "$A $B ${SANDBOX_HOST_SECRET:-missing}"'], env: { A: 'request' } },
+      { env: { A: 'config', B: 'kept' } }
+    );
+    expect(stdout.trim()).toBe('request kept missing');
+  });
+
+  it('works in the directory of the request, else in the configured one', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'native-cwd-')));
+    try {
+      const requested = await run({ command: ['pwd -P'], cwd: dir }, { workdir: tmpdir() });
+      expect(requested.stdout.trim()).toBe(dir);
+      expect((await run({ command: ['pwd -P'] }, { workdir: dir })).stdout.trim()).toBe(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('kills the whole process tree on a timeout without waiting for grandchildren', async () => {
+    const started = Date.now();
+    const result = await run({ command: ['sh', '-c', 'sleep 30; echo done'], timeout: 300 });
+    expect(result).toMatchObject({
+      stdout: '',
+      stderr: 'Command timed out after 300ms',
+      exitCode: 124,
+      timedOut: true,
     });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
 
-    it('returns non-zero exit code', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['exit 42'],
-      };
+  it('takes the timeout of the config when the request has none', async () => {
+    expect((await run({ command: ['sleep', '10'] }, { timeout: 100 })).timedOut).toBe(true);
+  });
 
-      const result = await executor.execute(request, defaultConfig);
-      assertSuccess(result);
-      expect(result.data.exitCode).toBe(42);
+  it('caps captured output while still draining the process', async () => {
+    const result = await run({
+      command: ['node', '-e', 'process.stdout.write("x".repeat(200000))'],
     });
+    expect(result.stdout.length).toBe(50_000);
+    expect(result.exitCode).toBe(0);
+  });
 
-    it('respects working directory', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['pwd'],
-        cwd: '/tmp',
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      assertSuccess(result);
-      expect(result.data.stdout.trim()).toMatch(/\/?tmp$/);
-    });
-
-    it('uses environment variables from request', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['echo $TEST_VAR'],
-        env: { TEST_VAR: 'test-value' },
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      assertSuccess(result);
-      expect(result.data.stdout.trim()).toBe('test-value');
-    });
-
-    it('uses environment variables from config', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['echo $CONFIG_VAR'],
-      };
-
-      const config: SandboxConfig = {
-        ...defaultConfig,
-        env: { CONFIG_VAR: 'config-value' },
-      };
-
-      const result = await executor.execute(request, config);
-      assertSuccess(result);
-      expect(result.data.stdout.trim()).toBe('config-value');
-    });
-
-    it('request env overrides config env', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['echo $MY_VAR'],
-        env: { MY_VAR: 'from-request' },
-      };
-
-      const config: SandboxConfig = {
-        ...defaultConfig,
-        env: { MY_VAR: 'from-config' },
-      };
-
-      const result = await executor.execute(request, config);
-      assertSuccess(result);
-      expect(result.data.stdout.trim()).toBe('from-request');
-    });
-
-    it('handles timeout', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['sleep', '10'],
-        timeout: 100,
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      assertSuccess(result);
-      expect(result.data.timedOut).toBe(true);
-      expect(result.data.exitCode).toBe(124);
-    });
-
-    it('uses config timeout when request timeout not set', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['sleep', '10'],
-      };
-
-      const config: SandboxConfig = {
-        ...defaultConfig,
-        timeout: 100,
-      };
-
-      const result = await executor.execute(request, config);
-      assertSuccess(result);
-      expect(result.data.timedOut).toBe(true);
-    });
-
-    it('handles command not found', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['nonexistent-command-12345'],
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      assertSuccess(result);
-      expect(result.data.exitCode).toBe(127);
-    });
-
-    it('runs multi-line commands', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['echo line1 && echo line2'],
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      assertSuccess(result);
-      expect(result.data.stdout).toContain('line1');
-      expect(result.data.stdout).toContain('line2');
-    });
-
-    it('tracks execution duration', async () => {
-      const request: SandboxExecutionRequest = {
-        command: ['sleep', '0.1'],
-      };
-
-      const result = await executor.execute(request, defaultConfig);
-      assertSuccess(result);
-      expect(result.data.duration).toBeGreaterThan(50);
-      expect(result.data.duration).toBeLessThan(1000);
-    });
+  it('reports what a shell would for a missing, a not executable and a killed command', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'native-exec-'));
+    try {
+      writeFileSync(join(dir, 'plain'), 'text');
+      const results = await Promise.all([
+        run({ command: ['definitely-not-a-command-12345', '--flag'] }),
+        run({ command: [join(dir, 'plain'), '--flag'] }),
+        run({ command: ['sh', '-c', 'kill -TERM $$'] }),
+      ]);
+      expect(results.map((result) => result.exitCode)).toEqual([127, 126, 143]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

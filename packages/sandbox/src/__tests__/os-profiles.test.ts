@@ -1,7 +1,7 @@
 import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BRIDGE_PORT,
   bridgeScript,
@@ -100,6 +100,52 @@ describe('seatbeltProfile', () => {
     expect(profile).toContain('(allow file-write*)\n');
     expect(profile).not.toContain('(deny file-write*');
     expect(profile).toContain('(remote ip "localhost:41234")');
+  });
+
+  it('keeps denied paths and every directory above them from being renamed away', () => {
+    const lines = seatbeltProfile({
+      ...base,
+      denyWrite: [{ kind: 'subpath', path: '/w/.git/hooks' }],
+      read: [
+        { matcher: { kind: 'subpath', path: '/w/a/secret' }, allow: false },
+        { matcher: { kind: 'subpath', path: '/w/open' }, allow: true },
+        {
+          matcher: { kind: 'regex', source: '^/w/k/[^/]*\\.pem$', depth: 3, base: '/w/k' },
+          allow: false,
+        },
+      ],
+    }).split('\n');
+    const unlink = lines.filter((line) => line.includes('file-write-unlink'));
+    expect(unlink.slice(0, 3)).toEqual([
+      '(allow file-write-unlink (subpath "/w"))',
+      '(deny file-write-unlink (subpath "/w/a/secret"))',
+      '(deny file-write-unlink (regex "^/w/k/[^/]*\\\\.pem$"))',
+    ]);
+    expect(unlink).toHaveLength(4);
+    expect(unlink[3]).toMatch(/^\(deny file-write-unlink /);
+    expect([...unlink[3].matchAll(/\((?:literal|regex) "[^"]*"\)/g)].map(String).sort()).toEqual(
+      [
+        '(literal "/w")',
+        '(literal "/w/.git")',
+        '(literal "/w/.git/hooks")',
+        '(literal "/w/a")',
+        '(literal "/w/a/secret")',
+        '(regex "^/w/k/[^/]*\\\\.pem$")',
+      ].sort()
+    );
+    expect(lines.indexOf(unlink[3])).toBeGreaterThan(lines.indexOf(unlink[0]));
+  });
+
+  it('writes no rule without a filter, which would cover every path', () => {
+    const profile = seatbeltProfile({
+      ...base,
+      proxyPort: undefined,
+      writable: [],
+      denyWrite: [],
+    });
+    expect(profile).not.toMatch(/\((?:allow|deny) file-write[^ ]* ?\)/);
+    expect(profile).not.toContain('file-write-unlink');
+    expect(profile).not.toContain('network');
   });
 
   it('escapes quotes and backslashes in paths', () => {
@@ -417,10 +463,20 @@ describe('protectedPaths', () => {
     await mkdir(join(root, '.git', 'worktrees', 'wt'), { recursive: true });
     await mkdir(join(root, '.git', 'modules', 'lib', 'hooks'), { recursive: true });
     await writeFile(join(root, '.git', 'modules', 'lib', 'HEAD'), 'ref: refs/heads/main\n');
+    const nested = '.git/modules/group/deep/modules/inner';
+    await mkdir(join(root, nested), { recursive: true });
+    await writeFile(join(root, nested, 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(join(root, '.git/modules/group/deep/HEAD'), 'ref: refs/heads/main\n');
     const entries = await protectedPaths(root, home);
     const byPath = new Map(entries.map((entry) => [entry.path, entry]));
     expect(byPath.get(join(root, '.git'))).toMatchObject({ entryOnly: true, directory: true });
-    for (const dir of ['.git', '.git/worktrees/wt', '.git/modules/lib']) {
+    for (const dir of [
+      '.git',
+      '.git/worktrees/wt',
+      '.git/modules/lib',
+      '.git/modules/group/deep',
+      nested,
+    ]) {
       expect(byPath.get(join(root, dir, 'commondir')), dir).toMatchObject({ watched: true });
       expect(byPath.get(join(root, dir, 'config.worktree')), dir).toMatchObject({ watched: true });
       expect(byPath.has(join(root, dir, 'config')), dir).toBe(true);
@@ -481,6 +537,37 @@ describe('protectedPaths', () => {
     expect(paths).toContain(join(gitDir, 'hooks'));
     expect(paths).toContain(join(main, '.git', 'hooks'));
     expect(paths).toContain(join(main, '.git', 'config'));
+  });
+
+  it('follows a relative gitdir of a submodule and an absolute commondir', async () => {
+    const common = join(root, '..', 'shared.git');
+    const gitDir = join(root, '..', 'modules', 'sub');
+    await mkdir(gitDir, { recursive: true });
+    await writeFile(join(gitDir, 'commondir'), `${common}\n`);
+    await rm(join(root, '.git'), { recursive: true });
+    await writeFile(join(root, '.git'), 'gitdir:   ../modules/sub  \n');
+    const entries = new Map((await protectedPaths(root, home)).map((entry) => [entry.path, entry]));
+    expect(entries.get(join(root, '.git'))).toEqual({
+      path: join(root, '.git'),
+      exists: true,
+      directory: false,
+    });
+    expect(entries.has(join(gitDir, 'config'))).toBe(true);
+    expect(entries.get(join(common, 'hooks'))).toMatchObject({ exists: false, directory: true });
+  });
+
+  it('protects the configuration directory Claude Code was moved to', async () => {
+    const moved = join(root, '..', 'claude-config');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', ` ${moved} `);
+    try {
+      expect(await protectedPaths(root, home)).toContainEqual({
+        path: moved,
+        exists: false,
+        directory: true,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('does not protect a home config directory the root lies in', async () => {

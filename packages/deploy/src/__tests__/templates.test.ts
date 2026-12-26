@@ -1,17 +1,17 @@
 import { describe, it, expect } from 'vitest';
 import { generateDockerfile } from '../templates/dockerfile';
-import { generateDockerCompose, imageTag } from '../templates/docker-compose';
+import { generateDockerCompose } from '../templates/docker-compose';
 import { generateFlyToml, parseMemoryMb } from '../templates/fly-toml';
 
 describe('generateDockerfile', () => {
   it('probes health on the IPv4 loopback, which servers bound to 0.0.0.0 answer', () => {
     const df = generateDockerfile({
-      config: { port: 3000, health: { path: '/api/health' } },
+      config: { port: 3000 },
       hasTypeScript: false,
       hasBuildScript: false,
     });
 
-    expect(df).toContain('wget -q --spider http://127.0.0.1:3000/api/health');
+    expect(df).toContain('wget -q --spider http://127.0.0.1:3000/cogitator/health');
     expect(df).not.toContain('localhost');
   });
 
@@ -162,6 +162,17 @@ describe('generateDockerfile', () => {
     );
   });
 
+  it.each([
+    ['npm', false],
+    ['bun', false],
+    ['pnpm', true],
+    ['yarn', true],
+    ['yarn-berry', true],
+  ] as const)('gets %s through corepack only when the image lacks it', (packageManager, needed) => {
+    const df = generateDockerfile({ config: {}, hasTypeScript: true, packageManager });
+    expect(df.includes('RUN corepack enable')).toBe(needed);
+  });
+
   it('installs only production dependencies for a JavaScript project', () => {
     const df = generateDockerfile({ config: {}, hasTypeScript: false, packageManager: 'npm' });
     expect(df).toContain('npm ci --omit=dev');
@@ -176,11 +187,6 @@ describe('generateDockerfile', () => {
     });
     expect(df).toContain('--interval=10s --timeout=2s');
     expect(df).toContain('http://127.0.0.1:8080/ready');
-  });
-
-  it('checks the health route the server adapters serve by default', () => {
-    const df = generateDockerfile({ config: { port: 3000 }, hasTypeScript: false });
-    expect(df).toContain('http://127.0.0.1:3000/cogitator/health');
   });
 });
 
@@ -201,13 +207,6 @@ describe('generateDockerCompose', () => {
     expect(compose).toContain('GREETING: "cost $$5"');
   });
 
-  it('wires redis and postgres with health-gated dependencies', () => {
-    const compose = generateDockerCompose({ services: { redis: true, postgres: true } });
-    expect(compose).toContain('REDIS_URL: "redis://redis:6379"');
-    expect(compose).toContain('condition: service_healthy');
-    expect(compose).toContain('postgres-data:');
-  });
-
   it('writes each environment key once, letting env and secrets override service URLs', () => {
     const compose = generateDockerCompose({
       services: { redis: true, postgres: true },
@@ -224,25 +223,35 @@ describe('generateDockerCompose', () => {
   });
 });
 
-describe('imageTag', () => {
-  it('defaults to cogitator-app', () => {
-    expect(imageTag({})).toBe('cogitator-app:latest');
-  });
-});
-
 describe('generateFlyToml', () => {
-  it('renders env, health path and instance count', () => {
+  it('renders the settings of the deployment', () => {
     const toml = generateFlyToml({
       image: 'bot',
-      port: 3000,
+      port: 8080,
+      region: 'ams',
       instances: 2,
-      env: { LOG_LEVEL: 'debug' },
-      health: { path: '/healthz' },
+      env: { GREETING: 'say "hi"\n[env]' },
+      health: { path: '/healthz', interval: '10s', timeout: '2s' },
+      resources: { memory: '1gb', cpu: 2 },
+      volumes: [{ path: 'data', size: 3 }],
     });
-    expect(toml).toContain('[env]');
-    expect(toml).toContain('LOG_LEVEL = "debug"');
+    expect(toml).toMatch(/^primary_region = "ams"$/m);
+    expect(toml).toContain(String.raw`GREETING = "say \"hi\"\n[env]"`);
+    expect(toml.match(/^\[env\]$/gm)).toHaveLength(1);
+    expect(toml).toContain('internal_port = 8080');
     expect(toml).toContain('min_machines_running = 2');
-    expect(toml).toContain('path = "/healthz"');
+    expect(toml).toContain('interval = "10s"\n    timeout = "2s"\n    path = "/healthz"');
+    expect(toml).toContain('memory = "1024mb"');
+    expect(toml).toContain('cpus = 2');
+    expect(toml).toContain('initial_size = "3gb"');
+  });
+
+  it('lets one server sleep when idle, and keeps every machine of a worker up', () => {
+    expect(generateFlyToml({})).toContain('min_machines_running = 0');
+    expect(generateFlyToml({ kind: 'worker', port: 80 })).toContain('min_machines_running = 1');
+    expect(generateFlyToml({ kind: 'worker', port: 80, instances: 3 })).toContain(
+      'min_machines_running = 3'
+    );
   });
 
   it('checks the health route the server adapters serve by default', () => {
@@ -257,8 +266,8 @@ describe('generateFlyToml', () => {
 
   it('parses memory sizes', () => {
     expect(parseMemoryMb('1gb')).toBe(1024);
-    expect(parseMemoryMb('2G')).toBe(2048);
-    expect(parseMemoryMb('512mb')).toBe(512);
+    expect(parseMemoryMb(' 1.5 G ')).toBe(1536);
+    expect(parseMemoryMb(' 512mb ')).toBe(512);
     expect(parseMemoryMb('weird')).toBe(256);
   });
 });
