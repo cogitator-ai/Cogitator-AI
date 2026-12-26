@@ -141,7 +141,7 @@ describe('chunkDiscordText', () => {
     expect(chunkDiscordText('😀'.repeat(5), { maxChars: 5 })).toEqual(['😀😀', '😀😀', '😀']);
     const fenced = chunkDiscordText(`\`\`\`\n${'😀'.repeat(20)}\n\`\`\``, { maxChars: 21 });
     expect(contentLines(fenced).join('')).toBe('😀'.repeat(20));
-    for (const line of contentLines(fenced)) expect(line.isWellFormed()).toBe(true);
+    for (const line of contentLines(fenced)) expect(line).not.toMatch(/\p{Surrogate}/u);
   });
 
   it('does not take a shorter or another fence inside a block for its end', () => {
