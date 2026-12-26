@@ -36,7 +36,7 @@ export function threshold(metricName: string, value: number): AssertionFn {
         name: `threshold(${metricName})`,
         passed: false,
         message: unscored
-          ? `${metricName} has no scored cases: every case errored`
+          ? `${metricName} has no scored cases: every case errored or none reported what it measures`
           : `${metricName} = ${actual} is not a finite number`,
         actual,
         expected: value,

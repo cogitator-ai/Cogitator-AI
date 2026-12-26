@@ -16,10 +16,16 @@ function sum(values: number[]): number {
   return total;
 }
 
+/** The score of a metric with nothing to measure: NaN, so a threshold over it fails */
+function unmeasured(name: string, details: string): StatisticalScore {
+  return { name, score: Number.NaN, values: [], details };
+}
+
 /** Run duration per case, in milliseconds. */
 export function latency(): StatisticalMetricFn {
   return createStatisticalFn('latency', (results: EvalCaseResult[]) => {
     const durations = results.map((r) => r.duration);
+    if (durations.length === 0) return unmeasured('latency', 'no case ran');
     const stats = aggregate(durations);
 
     return {
@@ -39,10 +45,11 @@ export function latency(): StatisticalMetricFn {
   });
 }
 
-/** Cost per case, in USD, for cases that report usage. */
+/** Cost per case, in USD, for cases that report usage. Without any it is NaN, not free. */
 export function cost(): StatisticalMetricFn {
   return createStatisticalFn('cost', (results: EvalCaseResult[]) => {
     const costs = results.filter((r) => r.usage).map((r) => r.usage!.cost);
+    if (costs.length === 0) return unmeasured('cost', 'no run reported usage');
     const stats = aggregate(costs);
 
     return {
@@ -62,10 +69,11 @@ export function cost(): StatisticalMetricFn {
   });
 }
 
-/** Total tokens per case, for cases that report usage. */
+/** Total tokens per case, for cases that report usage. Without any it is NaN, not 0. */
 export function tokenUsage(): StatisticalMetricFn {
   return createStatisticalFn('tokenUsage', (results: EvalCaseResult[]) => {
     const withUsage = results.filter((r) => r.usage);
+    if (withUsage.length === 0) return unmeasured('tokenUsage', 'no run reported usage');
     const inputTokens = withUsage.map((r) => r.usage!.inputTokens);
     const outputTokens = withUsage.map((r) => r.usage!.outputTokens);
     const totals = withUsage.map((r) => r.usage!.inputTokens + r.usage!.outputTokens);

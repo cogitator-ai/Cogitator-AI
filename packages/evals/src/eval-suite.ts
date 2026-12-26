@@ -284,9 +284,9 @@ async function waitAtMost<T>(promise: Promise<T>, ms: number): Promise<T | undef
 }
 
 /**
- * The aggregate of a metric no case was scored on, every case having errored: its figures are
- * NaN, so a threshold, a regression check or a baseline over it fails instead of passing on
- * nothing
+ * The aggregate of a metric no case was scored on, every case having errored or none reporting
+ * what it measures: its figures are NaN, so a threshold, a regression check or a baseline over it
+ * fails instead of passing on nothing
  */
 function unscored(name: string): AggregatedMetric {
   return {
@@ -496,9 +496,11 @@ export class EvalSuite {
 
     for (const statMetric of this.statisticalMetrics) {
       const score = statMetric(isPassAtKMetric(statMetric) ? orderedResults : allTrials);
+      const values = score.values ?? [score.score];
       aggregated[score.name] = {
-        name: score.name,
-        ...aggregate(score.values ?? [score.score]),
+        ...(values.length === 0
+          ? unscored(score.name)
+          : { name: score.name, ...aggregate(values) }),
         ...(score.metadata && { metadata: score.metadata }),
       };
     }

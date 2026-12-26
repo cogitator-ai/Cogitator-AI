@@ -124,6 +124,14 @@ input,expected,output,duration,truncated,exactMatch
 Summarize the report,...,The report covers,2310,true,0
 ```
 
+When a case errored or a metric failed on it, an `error` column before the metrics says what went wrong, empty on the other rows:
+
+```csv
+input,expected,output,duration,error,exactMatch
+What is 2+2?,4,4,89,,1
+Capital of France?,Paris,,30000,error: Timed out after 30000ms,
+```
+
 ## Markdown Reporter
 
 Writes a compact summary of the run, made to be posted as a pull request comment.

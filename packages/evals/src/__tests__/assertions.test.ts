@@ -87,7 +87,7 @@ describe('threshold', () => {
     });
     expect(threshold('m', 0)(scored('m', Number.NaN, { count: 0 }), stats)).toMatchObject({
       passed: false,
-      message: 'm has no scored cases: every case errored',
+      message: 'm has no scored cases: every case errored or none reported what it measures',
     });
   });
 });
@@ -176,7 +176,8 @@ describe('noRegression', () => {
     });
     expect(check(scored('accuracy', Number.NaN, { count: 0 }), stats)).toMatchObject({
       passed: false,
-      message: "'accuracy' has no scored cases, every case errored (baseline 0.9)",
+      message:
+        "'accuracy' has no scored cases, every case errored or none reported what it measures (baseline 0.9)",
     });
     expect(noRegression(baseline({ accuracy: null }))(scored('accuracy', 1), stats)).toMatchObject({
       passed: false,

@@ -56,6 +56,13 @@ describe('async helpers', () => {
 
     await late;
   });
+
+  it('withTimeout leaves no timer to wait for once the promise settled', async () => {
+    await withTimeout(Promise.resolve('value'), 60_000);
+    await withTimeout(Promise.reject(new Error('own')), 60_000).catch(() => undefined);
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe('collectStreamToolCalls', () => {

@@ -179,7 +179,7 @@ backend.reset();
 
 ### MockMemoryAdapter
 
-`MockMemoryAdapter` implements `MemoryAdapter` (`provider: 'memory'`) in memory using native Maps and records every invocation.
+`MockMemoryAdapter` implements `MemoryAdapter` (`provider: 'memory'`) in memory using native Maps and records every invocation. It keeps the contract of the built-in adapters and passes `memoryAdapterConformanceCases`: entries need a thread that exists, what you read is a copy, and tool calls come back only with `includeToolCalls`. The optional branches of a thread (`getPath`, `rewind`, `forkThread`) are left out.
 
 ```typescript
 import { MockMemoryAdapter, createMockMemoryAdapter } from '@cogitator-ai/test-utils';

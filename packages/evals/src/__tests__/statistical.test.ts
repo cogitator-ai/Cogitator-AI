@@ -23,13 +23,6 @@ describe('latency', () => {
     expect(score.metadata?.p95).toBeCloseTo(955);
     expect(score.metadata?.p99).toBeCloseTo(991);
   });
-
-  it('is 0 without results', () => {
-    const score = latency()([]);
-
-    expect(score.score).toBe(0);
-    expect(new Set(Object.values(score.metadata ?? {}))).toEqual(new Set([0]));
-  });
 });
 
 describe('cost', () => {
@@ -69,11 +62,9 @@ describe('tokenUsage', () => {
 });
 
 it.each([
-  ['cost', cost],
-  ['tokenUsage', tokenUsage],
-])('%s is 0 when no run reports usage', (_, create) => {
-  const score = create()([makeResult(100), makeResult(200)]);
-
-  expect(score.score).toBe(0);
-  expect(new Set(Object.values(score.metadata ?? {}))).toEqual(new Set([0]));
+  ['latency', latency, []],
+  ['cost', cost, [makeResult(100), makeResult(200)]],
+  ['tokenUsage', tokenUsage, [makeResult(100), makeResult(200)]],
+])('%s is not a number when there is nothing to measure', (name, create, results) => {
+  expect(create()(results)).toMatchObject({ name, score: Number.NaN, values: [] });
 });

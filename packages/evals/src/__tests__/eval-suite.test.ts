@@ -8,8 +8,8 @@ import { Dataset } from '../datasets';
 import { metric } from '../metrics/custom';
 import { exactMatch, regex } from '../metrics/deterministic';
 import { faithfulness } from '../metrics/llm-judge';
-import { cost, latency } from '../metrics/statistical';
-import type { AssertionFn } from '../assertions';
+import { cost, latency, tokenUsage } from '../metrics/statistical';
+import { threshold, type AssertionFn } from '../assertions';
 
 const threeCases = Dataset.from([
   { input: 'a', expected: 'A' },
@@ -255,6 +255,17 @@ describe('EvalSuite', () => {
     expect(aggregated.cost.max).toBeCloseTo(0.03, 10);
     expect(aggregated.cost.metadata?.total).toBeCloseTo(0.06, 10);
     expect(results.flatMap((r) => r.scores)).toEqual([]);
+  });
+
+  it('fails a limit on the cost of a target that reports no usage', async () => {
+    const result = await suiteOf({
+      statisticalMetrics: [cost(), tokenUsage()],
+      assertions: [threshold('cost', 0.01), threshold('tokenUsage', 100)],
+    }).run();
+
+    expect(result.aggregated.cost).toMatchObject({ mean: Number.NaN, count: 0 });
+    expect(result.assertions.map(({ passed }) => passed)).toEqual([false, false]);
+    expect(result.assertions[0]?.message).toContain('cost has no scored cases');
   });
 
   it('hands the assertions what the run came to and keeps their verdicts', async () => {

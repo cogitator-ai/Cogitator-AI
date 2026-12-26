@@ -1647,6 +1647,19 @@ describe('memoryAdapterConformanceCases', () => {
     expect(await brokenCases(casesOf(plain))).toEqual([]);
   });
 
+  it('takes no id for something an entry said', async () => {
+    let named = 0;
+    const withUnluckyIds = (): MemoryAdapter => {
+      const good = correctMemoryAdapter();
+      return {
+        ...good,
+        addEntry: (entry) => good.addEntry({ id: `id-4111-${named++}`, ...entry }),
+      };
+    };
+
+    expect(await brokenCases(casesOf(withUnluckyIds))).toEqual([]);
+  });
+
   it('finds each fault with the cases it breaks and no others', async () => {
     const found = await brokenByFault(MEMORY_FAULTS, ({ change }) =>
       casesOf(() => {
@@ -1732,25 +1745,10 @@ describe('embeddingAdapterConformanceCases', () => {
 });
 
 describe('MockMemoryAdapter', () => {
-  it('stores threads and entries the way an adapter does', async () => {
-    const kept = [
-      'missing-thread',
-      'concurrent-updates',
-      'entry-order',
-      'entry-order-ties',
-      'entry-limit-cuts-ties',
-      'missing-not-null',
-      'delete-entry',
-      'clear-thread',
-      'delete-thread-cascades',
-      'list-threads-filters',
-      'list-threads-pages',
-      'list-threads-edges',
-      'refuses-empty-thread-id',
-    ];
+  it('keeps the contract of the built-in adapters', async () => {
     const cases = memoryAdapterConformanceCases({ create: async () => new MockMemoryAdapter() });
 
-    expect(await brokenCases(cases.filter(({ name }) => kept.includes(name)))).toEqual([]);
+    expect(await brokenCases(cases)).toEqual([]);
   });
 
   it('records its calls until it is reset, with everything it stored', async () => {

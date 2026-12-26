@@ -147,6 +147,33 @@ describe('csv reporter', () => {
     expect(first).toBe('What is 2+2?,4,4,120,true,,,1,0.95');
     expect(second).toBe('Translate hello,,bonjour,250,,true,true,,0');
   });
+
+  it('quotes the name of a metric like any field', () => {
+    const scores = [{ name: 'tone, polite', score: 1 }];
+    const one = { case: { input: 'hi' }, output: 'hello', duration: 1, scores };
+
+    expect(linesOf(makeResult({ results: [one] }))).toEqual([
+      'input,expected,output,duration,"tone, polite"',
+      'hi,,hello,1,1',
+      '',
+    ]);
+  });
+
+  it('says what went wrong on a case, only when something did', () => {
+    const { results } = makeResult();
+    const errored = { ...results[1], output: '', scores: [], error: 'timed out, twice' };
+    const scores = [{ name: 'exactMatch', score: 0, error: 'boom' }];
+
+    expect(
+      linesOf(makeResult({ results: [results[0], errored, { ...results[0], scores }] }))
+    ).toEqual([
+      'input,expected,output,duration,error,exactMatch,relevance',
+      'What is 2+2?,4,4,120,,1,0.95',
+      'Translate hello,,,250,"error: timed out, twice",,',
+      'What is 2+2?,4,4,120,metric exactMatch failed: boom,0,',
+      '',
+    ]);
+  });
 });
 
 describe('ci reporter', () => {
