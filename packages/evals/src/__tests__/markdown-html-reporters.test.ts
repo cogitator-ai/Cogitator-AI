@@ -73,7 +73,10 @@ function makeResult(overrides: Partial<EvalSuiteResult> = {}): EvalSuiteResult {
 const rowsOf = (html: string) =>
   [...html.matchAll(/<tr>(.*?)<\/tr>/gs)].map(([, row]) =>
     [...row.matchAll(/<t[hd][^>]*>(.*?)<\/t[hd]>/gs)].map(([, content]) =>
-      content.replace(/<br>/g, ' | ').replace(/<[^>]+>/g, '')
+      content
+        .split('<br>')
+        .map((line) => line.split(/<[^>]+>/).join(''))
+        .join(' | ')
     )
   );
 
