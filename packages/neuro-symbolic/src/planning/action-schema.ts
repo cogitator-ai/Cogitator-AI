@@ -210,8 +210,10 @@ function resolveDomain(domainRef: string, state: PlanState): Iterable<unknown> {
   return [];
 }
 
+/** Counts the steps, since a number above 2^53 plus one can be the same number */
 function* integers(start: number, end: number): Generator<number> {
-  for (let value = start; value <= end; value++) yield value;
+  const steps = end - start;
+  for (let step = 0; step <= steps; step++) yield start + step;
 }
 
 export function valuesEqual(a: unknown, b: unknown): boolean {
