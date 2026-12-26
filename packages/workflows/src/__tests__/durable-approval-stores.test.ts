@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { readFile, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { ApprovalRequest, ApprovalResponse, ApprovalStore } from '@cogitator-ai/types';
-import { InMemoryApprovalStore } from '../human/approval-store';
+import { FileApprovalStore, InMemoryApprovalStore } from '../human/approval-store';
 import { WITHDRAWN } from '../human/approval-outcomes';
 import {
   PostgresApprovalStore,
@@ -89,6 +93,8 @@ const response = (
 });
 
 const ids = (requests: ApprovalRequest[]) => requests.map((r) => r.id);
+const byAge = (requests: ApprovalRequest[]) =>
+  ids([...requests].sort((a, b) => a.createdAt - b.createdAt));
 
 type DisposableStore = ApprovalStore & { dispose(): void };
 
@@ -99,8 +105,17 @@ function track<T extends DisposableStore>(store: T): T {
   return store;
 }
 
+const directories: string[] = [];
+
+function approvalDirectory(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'cogitator-approvals-'));
+  directories.push(directory);
+  return directory;
+}
+
 afterEach(() => {
   for (const store of stores.splice(0)) store.dispose();
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true });
   vi.useRealTimers();
 });
 
@@ -110,6 +125,7 @@ describe.each<[string, () => DisposableStore]>([
     'RedisApprovalStore',
     () => track(new RedisApprovalStore({ client: fakeRedis(), pollInterval: 20 })),
   ],
+  ['FileApprovalStore', () => track(new FileApprovalStore({ directory: approvalDirectory() }))],
 ])('%s contract', (_name, createStore) => {
   it('stores requests and returns null for unknown ids', async () => {
     const store = createStore();
@@ -128,9 +144,9 @@ describe.each<[string, () => DisposableStore]>([
     await store.createRequest(request('r3', { createdAt: 3 }));
     await store.submitResponse(response('r3'));
 
-    expect(ids(await store.getPendingRequests())).toEqual(['r1', 'r2']);
-    expect(ids(await store.getPendingRequests('orders'))).toEqual(['r1']);
-    expect(ids(await store.getPendingRequests('billing'))).toEqual(['r2']);
+    expect(byAge(await store.getPendingRequests())).toEqual(['r1', 'r2']);
+    expect(byAge(await store.getPendingRequests('orders'))).toEqual(['r1']);
+    expect(byAge(await store.getPendingRequests('billing'))).toEqual(['r2']);
     expect(await store.getPendingRequests('unknown')).toEqual([]);
   });
 
@@ -144,9 +160,9 @@ describe.each<[string, () => DisposableStore]>([
     await store.createRequest(request('answered', { createdAt: 4, assignee: 'alice' }));
     await store.submitResponse(response('answered'));
 
-    expect(ids(await store.getPendingForAssignee('alice'))).toEqual(['direct', 'group']);
-    expect(ids(await store.getPendingForAssignee('bob'))).toEqual(['group', 'other']);
-    expect(ids(await store.getPendingForAssignee('carol'))).toEqual(['group']);
+    expect(byAge(await store.getPendingForAssignee('alice'))).toEqual(['direct', 'group']);
+    expect(byAge(await store.getPendingForAssignee('bob'))).toEqual(['group', 'other']);
+    expect(byAge(await store.getPendingForAssignee('carol'))).toEqual(['group']);
     expect(await store.getPendingForAssignee('dave')).toEqual([]);
   });
 
@@ -271,7 +287,76 @@ describe.each<[string, () => DisposableStore]>([
   });
 });
 
+describe('InMemoryApprovalStore', () => {
+  it('withdraws the requests older than its ttl', async () => {
+    vi.useFakeTimers({ now: 10_000 });
+    const store = track(new InMemoryApprovalStore({ ttl: 5000, cleanupInterval: 1000 }));
+    const waiting = vi.fn();
+    await store.createRequest(request('old', { createdAt: 6000 }));
+    await store.createRequest(request('new', { createdAt: 9000 }));
+    store.onResponse('old', waiting);
+
+    vi.advanceTimersByTime(1000);
+    expect(ids(await store.getPendingRequests())).toEqual(['old', 'new']);
+    vi.advanceTimersByTime(1000);
+    expect(ids(await store.getPendingRequests())).toEqual(['new']);
+    expect(waiting).toHaveBeenCalledWith(expect.objectContaining({ respondedBy: WITHDRAWN }));
+  });
+});
+
+describe('FileApprovalStore', () => {
+  it('shares requests and answers between processes, the first answer winning', async () => {
+    const directory = approvalDirectory();
+    const asking = track(new FileApprovalStore({ directory }));
+    const answering = track(new FileApprovalStore({ directory }));
+    await asking.createRequest(request('r1'));
+
+    expect(ids(await answering.getPendingRequests())).toEqual(['r1']);
+    await answering.submitResponse(response('r1'));
+    await expect(asking.submitResponse(response('r1', { decision: false }))).rejects.toMatchObject({
+      name: 'ApprovalAlreadyAnsweredError',
+      existing: response('r1'),
+    });
+    expect(await asking.getPendingRequests()).toEqual([]);
+    expect(await asking.getResponse('r1')).toEqual(response('r1'));
+  });
+
+  it('leaves the withdrawal of a deleted request for waiters in other processes', async () => {
+    const directory = approvalDirectory();
+    const store = track(new FileApprovalStore({ directory }));
+    await store.createRequest(request('r1'));
+    await store.deleteRequest('r1');
+
+    const other = track(new FileApprovalStore({ directory }));
+    expect((await other.getResponse('r1'))?.respondedBy).toBe(WITHDRAWN);
+  });
+
+  it('keeps JSON files under names no id can escape with', async () => {
+    const directory = approvalDirectory();
+    const store = track(new FileApprovalStore({ directory }));
+    const id = '../../escaped';
+    await store.createRequest(request(id));
+    await store.submitResponse(response(id));
+
+    const name = `${Buffer.from(id).toString('base64url')}.json`;
+    expect((await readdir(directory)).sort()).toEqual(['requests', 'responses']);
+    expect(await readdir(join(directory, 'requests'))).toEqual([name]);
+    expect(JSON.parse(await readFile(join(directory, 'responses', name), 'utf8'))).toEqual(
+      response(id)
+    );
+  });
+});
+
 describe('RedisApprovalStore', () => {
+  it('lists pending requests oldest first', async () => {
+    const store = track(new RedisApprovalStore({ client: fakeRedis() }));
+    for (const createdAt of [2, 3, 1]) {
+      await store.createRequest(request(`r${createdAt}`, { createdAt, assignee: 'alice' }));
+    }
+    expect(ids(await store.getPendingRequests())).toEqual(['r1', 'r2', 'r3']);
+    expect(ids(await store.getPendingForAssignee('alice'))).toEqual(['r1', 'r2', 'r3']);
+  });
+
   it('keeps requests and pending indexes under its key prefix', async () => {
     const client = fakeRedis();
     const store = track(new RedisApprovalStore({ client, keyPrefix: 'app:approvals' }));

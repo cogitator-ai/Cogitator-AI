@@ -74,25 +74,30 @@ describe('FileRunStore after a crash', () => {
     expect(await again.list({ status: ['running', 'waiting'] })).toEqual([run]);
   });
 
-  it('always leaves a run a recovering process can read when the writer is killed', async () => {
-    const fixture = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'rewrite-run.ts');
-    for (let attempt = 0; attempt < 30; attempt++) {
+  it('always leaves runs a recovering process can read when their writer is killed', async () => {
+    const fixture = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'rewrite-runs.ts');
+    const ids = Array.from({ length: 20 }, (_, i) => `run-${i}`);
+
+    const killWriter = async (delay: number) => {
       const dir = temp();
-      const child = spawn(process.execPath, ['--import', 'tsx', fixture, dir], {
+      const child = spawn(process.execPath, ['--import', 'tsx', fixture, dir, ...ids], {
         stdio: ['ignore', 'pipe', 'inherit'],
       });
       await new Promise<void>((resolve, reject) => {
         child.stdout.on('data', (chunk: Buffer) => chunk.toString().includes('READY') && resolve());
         child.once('exit', (code) => reject(new Error(`the writer exited with ${code}`)));
       });
-      await new Promise((resolve) => setTimeout(resolve, 5 + ((attempt * 7) % 23)));
+      await new Promise((resolve) => setTimeout(resolve, delay));
       child.kill('SIGKILL');
       await once(child, 'exit');
 
-      const recovered = await new FileRunStore({ directory: dir, cacheTTL: 0 }).list({
+      return new FileRunStore({ directory: dir, cacheTTL: 0 }).list({
         status: ['running', 'waiting'],
       });
-      expect(recovered.map((candidate) => candidate.id)).toEqual(['crash-run']);
+    };
+
+    for (const recovered of await Promise.all([5, 9, 14, 20].map(killWriter))) {
+      expect(recovered.map((run) => run.id).sort()).toEqual([...ids].sort());
     }
-  }, 120_000);
+  }, 60_000);
 });

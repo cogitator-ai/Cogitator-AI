@@ -173,5 +173,19 @@ describe('WorkflowManager.retryDeadLetter', () => {
     await expect(manager.retryDeadLetter(dlq, id)).rejects.toThrow(
       'Register it with registerWorkflow()'
     );
+
+    const withCheckpoints = createWorkflowManager({
+      cogitator: {} as never,
+      checkpointStore: new InMemoryCheckpointStore(),
+    });
+    const workflow = (node: string) =>
+      new WorkflowBuilder('unknown-workflow').addNode(node, async () => ({})).build();
+    withCheckpoints.registerWorkflow(workflow('renamed'));
+    await expect(withCheckpoints.retryDeadLetter(dlq, id)).rejects.toThrow(
+      'Node n is no longer part of workflow unknown-workflow'
+    );
+    withCheckpoints.registerWorkflow(workflow('n'));
+    await expect(withCheckpoints.retryDeadLetter(dlq, id)).rejects.toThrow('Run not found: w1');
+    expect((await dlq.get(id))?.attempts).toBe(1);
   });
 });

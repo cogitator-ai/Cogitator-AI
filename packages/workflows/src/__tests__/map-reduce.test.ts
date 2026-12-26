@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   executeMap,
   executeReduce,
@@ -15,555 +15,318 @@ import {
   partition,
   flatMap,
   stats,
-  mapNode,
-  reduceNode,
-  mapReduceNode,
+  MapItemTimeoutError,
+  type MapItemContext,
   type MapItemResult,
+  type MapNodeConfig,
+  type MapProgressEvent,
 } from '../patterns/index';
 
 interface TestState {
   items: number[];
-  multiplier?: number;
 }
 
-interface TypedItemState {
-  items: { type: string; value: number }[];
+type Mapper<T> = (item: number, ctx: MapItemContext) => Promise<T> | T;
+
+const mapping = <T>(
+  mapper: Mapper<T>,
+  config: Partial<MapNodeConfig<TestState, T>> = {}
+): MapNodeConfig<TestState, T> => ({
+  name: 'map',
+  items: (state) => state.items,
+  mapper: (item, _index, _state, ctx) => mapper(item as number, ctx),
+  ...config,
+});
+
+const map = <T>(
+  items: number[],
+  mapper: Mapper<T>,
+  config?: Partial<MapNodeConfig<TestState, T>>
+) => executeMap({ items }, mapping(mapper, config));
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** A mapper that takes `item` ms, and the most of them that ran at once. */
+function timed() {
+  const seen = { running: 0, peak: 0 };
+  return {
+    seen,
+    mapper: async (item: unknown) => {
+      seen.peak = Math.max(seen.peak, ++seen.running);
+      await sleep(item as number);
+      seen.running--;
+      return (item as number) * 2;
+    },
+  };
 }
 
-describe('Map-Reduce Pattern', () => {
-  describe('executeMap', () => {
-    it('maps items in parallel by default', async () => {
-      const state: TestState = { items: [1, 2, 3, 4, 5] };
-      const mapper = vi.fn(async (item: unknown) => (item as number) * 2);
+beforeEach(() => {
+  vi.useFakeTimers();
+});
 
-      const results = await executeMap(state, {
-        name: 'test-map',
-        items: (s) => s.items,
-        mapper,
-      });
+afterEach(() => {
+  vi.useRealTimers();
+});
 
-      expect(results).toHaveLength(5);
-      expect(results.every((r) => r.success)).toBe(true);
-      expect(results.map((r) => r.result)).toEqual([2, 4, 6, 8, 10]);
-      expect(mapper).toHaveBeenCalledTimes(5);
-    });
+describe('executeMap', () => {
+  it.each([
+    ['all at once by default', undefined, 4],
+    ['two at a time', 2, 2],
+    ['one at a time', 1, 1],
+    ['one at a time when the limit makes no sense', 0, 1],
+  ])('maps %s and keeps the order of the items', async (_name, concurrency, peak) => {
+    const { mapper, seen } = timed();
+    const run = map([40, 30, 20, 10], mapper, { concurrency });
+    await vi.runAllTimersAsync();
 
-    it('respects concurrency limit', async () => {
-      const state: TestState = { items: [1, 2, 3, 4, 5] };
-      let concurrent = 0;
-      let maxConcurrent = 0;
-
-      const results = await executeMap(state, {
-        name: 'concurrency-test',
-        items: (s) => s.items,
-        mapper: async (item: unknown) => {
-          concurrent++;
-          maxConcurrent = Math.max(maxConcurrent, concurrent);
-          await new Promise((resolve) => setTimeout(resolve, 10));
-          concurrent--;
-          return (item as number) * 2;
-        },
-        concurrency: 2,
-      });
-
-      expect(results).toHaveLength(5);
-      expect(maxConcurrent).toBeLessThanOrEqual(2);
-    });
-
-    it('handles errors with continueOnError', async () => {
-      const state: TestState = { items: [1, 2, 3, 4, 5] };
-
-      const results = await executeMap(state, {
-        name: 'error-test',
-        items: (s) => s.items,
-        mapper: async (item: unknown) => {
-          if (item === 3) throw new Error('skip 3');
-          return (item as number) * 2;
-        },
-        continueOnError: true,
-      });
-
-      expect(results).toHaveLength(5);
-      expect(results.filter((r) => r.success)).toHaveLength(4);
-      expect(results.find((r) => !r.success)?.item).toBe(3);
-    });
-
-    it('stops on first error by default', async () => {
-      const state: TestState = { items: [1, 2, 3, 4, 5] };
-      const mapper = vi.fn(async (item: unknown) => {
-        if (item === 3) throw new Error('stop at 3');
-        return (item as number) * 2;
-      });
-
-      await expect(
-        executeMap(state, {
-          name: 'stop-on-error',
-          items: (s) => s.items,
-          mapper,
-        })
-      ).rejects.toThrow('stop at 3');
-    });
-
-    it('calls onProgress callback', async () => {
-      const state: TestState = { items: [1, 2, 3] };
-      const onProgress = vi.fn();
-
-      await executeMap(state, {
-        name: 'progress-test',
-        items: (s) => s.items,
-        mapper: async (item: unknown) => (item as number) * 2,
-        onProgress,
-      });
-
-      expect(onProgress).toHaveBeenCalled();
-      const lastCall = onProgress.mock.calls[onProgress.mock.calls.length - 1][0];
-      expect(lastCall.completed).toBe(3);
-      expect(lastCall.total).toBe(3);
-    });
-
-    it('supports filter option', async () => {
-      const state: TestState = { items: [1, 2, 3, 4, 5] };
-
-      const results = await executeMap(state, {
-        name: 'filter-test',
-        items: (s) => s.items,
-        mapper: async (item: unknown) => (item as number) * 2,
-        filter: (item) => (item as number) % 2 === 0,
-      });
-
-      expect(results).toHaveLength(2);
-      expect(results.map((r) => r.result)).toEqual([4, 8]);
-    });
-
-    it('supports transform option', async () => {
-      const state: TestState = { items: [1, 2, 3], multiplier: 10 };
-
-      const results = await executeMap(state, {
-        name: 'transform-test',
-        items: (s) => s.items,
-        mapper: async (item: unknown) => item as number,
-        transform: (item, _idx, s) => (item as number) * (s.multiplier ?? 1),
-      });
-
-      expect(results.map((r) => r.result)).toEqual([10, 20, 30]);
-    });
+    expect((await run).map((r) => [r.index, r.item, r.result, r.success])).toEqual([
+      [0, 40, 80, true],
+      [1, 30, 60, true],
+      [2, 20, 40, true],
+      [3, 10, 20, true],
+    ]);
+    expect(seen.peak).toBe(peak);
   });
 
-  describe('executeReduce', () => {
-    it('reduces map results', () => {
-      const mapResults: MapItemResult<number>[] = [
-        { index: 0, item: 1, result: 1, success: true, duration: 10 },
-        { index: 1, item: 2, result: 2, success: true, duration: 10 },
-        { index: 2, item: 3, result: 3, success: true, duration: 10 },
-        { index: 3, item: 4, result: 4, success: true, duration: 10 },
-        { index: 4, item: 5, result: 5, success: true, duration: 10 },
-      ];
+  it.each([
+    ['parallelMap', parallelMap, 6],
+    ['sequentialMap', sequentialMap, 1],
+    [
+      'batchedMap',
+      (...[state, items, mapper]: Parameters<typeof parallelMap<TestState, number>>) =>
+        batchedMap(state, items, mapper, 2),
+      2,
+    ],
+  ])('%s runs its share at once', async (_name, helper, peak) => {
+    const { mapper, seen } = timed();
+    const run = helper({ items: [1, 2, 3, 4, 5, 6] }, (s: TestState) => s.items, mapper);
+    await vi.runAllTimersAsync();
 
-      const state: TestState = { items: [] };
-      const result = executeReduce(mapResults, state, {
-        name: 'sum-reduce',
-        initial: 0,
-        reducer: (acc, item) => acc + item.result,
-      });
-
-      expect(result).toBe(15);
-    });
-
-    it('filters failed results by default', () => {
-      const mapResults: MapItemResult<number>[] = [
-        { index: 0, item: 1, result: 1, success: true, duration: 10 },
-        { index: 1, item: 2, result: 2, success: false, error: new Error('fail'), duration: 10 },
-        { index: 2, item: 3, result: 3, success: true, duration: 10 },
-      ];
-
-      const state: TestState = { items: [] };
-      const result = executeReduce(mapResults, state, {
-        name: 'filter-failed',
-        initial: 0,
-        reducer: (acc, item) => acc + item.result,
-      });
-
-      expect(result).toBe(4);
-    });
-
-    it('includes failed results when successOnly is false', () => {
-      const mapResults: MapItemResult<number>[] = [
-        { index: 0, item: 1, result: 1, success: true, duration: 10 },
-        { index: 1, item: 2, result: 0, success: false, error: new Error('fail'), duration: 10 },
-        { index: 2, item: 3, result: 3, success: true, duration: 10 },
-      ];
-
-      const state: TestState = { items: [] };
-      const result = executeReduce(mapResults, state, {
-        name: 'include-failed',
-        initial: 0,
-        reducer: (acc, item) => acc + item.result,
-        successOnly: false,
-      });
-
-      expect(result).toBe(4);
-    });
-
-    it('supports finalize option', () => {
-      const mapResults: MapItemResult<number>[] = [
-        { index: 0, item: 1, result: 2, success: true, duration: 10 },
-        { index: 1, item: 2, result: 4, success: true, duration: 10 },
-      ];
-
-      const state: TestState = { items: [] };
-      const result = executeReduce(mapResults, state, {
-        name: 'finalize-test',
-        initial: 0,
-        reducer: (acc, item) => acc + item.result,
-        finalize: (sum) => sum * 2,
-      });
-
-      expect(result).toBe(12);
-    });
+    expect((await run).map((r) => r.result)).toEqual([2, 4, 6, 8, 10, 12]);
+    expect(seen.peak).toBe(peak);
   });
 
-  describe('executeMapReduce', () => {
-    it('combines map and reduce', async () => {
-      const state: TestState = { items: [1, 2, 3, 4, 5] };
+  it('keeps going after a failure with continueOnError', async () => {
+    const results = await map(
+      [1, 2, 3],
+      (item) => {
+        if (item === 2) throw new Error('skip 2');
+        return item;
+      },
+      { continueOnError: true }
+    );
+    expect(results).toMatchObject([
+      { success: true, result: 1 },
+      { success: false, item: 2, error: { message: 'skip 2' } },
+      { success: true, result: 3 },
+    ]);
+  });
 
-      const result = await executeMapReduce(state, {
-        name: 'map-reduce-test',
-        map: {
-          items: (s) => s.items,
-          mapper: async (item: unknown) => (item as number) * 2,
-        },
-        reduce: {
-          initial: 0,
-          reducer: (acc, item) => acc + item.result,
-        },
-      });
+  it('reports progress as items start and finish', async () => {
+    const events: MapProgressEvent<number>[] = [];
+    await map(
+      [1, 2],
+      (item) => {
+        if (item === 2) throw new Error('two');
+        return item;
+      },
+      { concurrency: 1, continueOnError: true, onProgress: (event) => events.push(event) }
+    );
 
-      expect(result.reduced).toBe(30);
-      expect(result.results).toHaveLength(5);
-      expect(result.stats.successful).toBe(5);
+    const total = { total: 2, running: 0 };
+    expect(events).toMatchObject([
+      { ...total, completed: 0, successful: 0, failed: 0, pending: 2 },
+      { ...total, completed: 1, successful: 1, failed: 0, pending: 1, currentItem: { index: 0 } },
+      { ...total, completed: 2, successful: 1, failed: 1, pending: 0, currentItem: { index: 1 } },
+    ]);
+  });
+
+  it('filters the items, then transforms each before it is mapped', async () => {
+    const results = await map([1, 2, 3, 4], (item) => item, {
+      filter: (item) => (item as number) % 2 === 0,
+      transform: (item, index, state) => (item as number) * 100 + index + state.items.length,
     });
+    expect(results.map((r) => [r.item, r.result])).toEqual([
+      [2, 204],
+      [4, 405],
+    ]);
+  });
 
-    it('handles partial failures', async () => {
-      const state: TestState = { items: [1, 2, 3, 4, 5] };
+  it.each([
+    ['linear', { delay: 10 }, [0, 10, 30, 60]],
+    ['exponential', { delay: 10, backoff: 'exponential' as const }, [0, 10, 30, 70]],
+    ['the default', {}, [0, 1000, 3000, 6000]],
+  ])('retries an item with %s delays', async (_name, retry, expected) => {
+    const start = Date.now();
+    const attempts: number[] = [];
+    const run = map(
+      [1],
+      (_item, ctx) => {
+        attempts.push(Date.now() - start);
+        if (ctx.attempt < 4) throw new Error('not yet');
+        return ctx.attempt;
+      },
+      { retry: { maxAttempts: 5, ...retry } }
+    );
+    await vi.runAllTimersAsync();
 
-      const result = await executeMapReduce(state, {
-        name: 'partial-failure',
-        map: {
-          items: (s) => s.items,
-          mapper: async (item: unknown) => {
-            if (item === 3) throw new Error('skip');
-            return (item as number) * 2;
-          },
-          continueOnError: true,
+    expect(await run).toMatchObject([{ success: true, result: 4, duration: expected.at(-1) }]);
+    expect(attempts).toEqual(expected);
+  });
+
+  it('fails an item that runs past its timeout', async () => {
+    const run = map([10, 30], (item) => sleep(item), { timeout: 20, continueOnError: true });
+    await vi.runAllTimersAsync();
+
+    const [quick, slow] = await run;
+    expect(quick.success).toBe(true);
+    expect(slow.error).toBeInstanceOf(MapItemTimeoutError);
+    expect(slow.error).toMatchObject({ index: 1, timeoutMs: 20 });
+    expect(slow.duration).toBe(20);
+  });
+
+  it('ends the wait before a retry when the map is cancelled', async () => {
+    const controller = new AbortController();
+    const start = Date.now();
+    let attempts = 0;
+    const run = executeMap(
+      { items: [1] },
+      mapping(
+        () => {
+          attempts++;
+          throw new Error('not yet');
         },
+        { retry: { maxAttempts: 3, delay: 10_000 } }
+      ),
+      { signal: controller.signal }
+    );
+    const failure = expect(run).rejects.toThrow('stop');
+    await vi.advanceTimersByTimeAsync(5);
+    controller.abort(new Error('stop'));
+    await failure;
+
+    expect(attempts).toBe(1);
+    expect(Date.now() - start).toBe(5);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('executeMapReduce', () => {
+  const failTwo: Mapper<number> = async (item) => {
+    await sleep(100 - item);
+    if (item === 2) throw new Error('two fails');
+    return item * 10;
+  };
+
+  it.each([
+    ['at the end', false, undefined, [1, 3]],
+    ['at the end, failures included', false, false, [1, 2, 3]],
+    ['as items finish', true, undefined, [1, 3]],
+    ['as items finish, failures included', true, false, [1, 2, 3]],
+  ])('reduces %s, in the order of the items', async (_name, streaming, successOnly, expected) => {
+    const onProgress = vi.fn();
+    const reducer = vi.fn((acc: number[], item: MapItemResult<unknown>) => [
+      ...acc,
+      item.item as number,
+    ]);
+    const run = executeMapReduce(
+      { items: [1, 2, 3] },
+      {
+        name: 'mr',
+        map: mapping(failTwo, { continueOnError: true, onProgress }),
         reduce: {
-          initial: 0,
-          reducer: (acc, item) => acc + item.result,
+          initial: (state) => [state.items.length],
+          reducer,
+          finalize: (result, state) => [...result, -state.items.length],
+          streaming,
+          successOnly,
         },
-      });
-
-      expect(result.reduced).toBe(24);
-      expect(result.stats.failed).toBe(1);
-    });
-
-    it('supports streaming reduce', async () => {
-      const state: TestState = { items: [1, 2, 3] };
-      const reducedValues: number[] = [];
-
-      const result = await executeMapReduce(state, {
-        name: 'streaming-reduce',
-        map: {
-          items: (s) => s.items,
-          mapper: async (item: unknown) => (item as number) * 2,
-          concurrency: 1,
-        },
-        reduce: {
-          initial: 0,
-          reducer: (acc, item) => {
-            const newAcc = acc + item.result;
-            reducedValues.push(newAcc);
-            return newAcc;
-          },
-          streaming: true,
-        },
-      });
-
-      expect(result.reduced).toBe(12);
-    });
-
-    it.each([
-      [false, [1, 2, 3]],
-      [undefined, [1, 3]],
-    ])(
-      'streams every item into the reducer when successOnly is %s, else the successful ones',
-      async (successOnly, expected) => {
-        const state: TestState = { items: [1, 2, 3] };
-        const reduced: number[] = [];
-
-        await executeMapReduce(state, {
-          name: 'streaming-with-failures',
-          map: {
-            items: (s) => s.items,
-            mapper: async (item: unknown) => {
-              if (item === 2) throw new Error('two fails');
-              return item as number;
-            },
-            concurrency: 1,
-            continueOnError: true,
-          },
-          reduce: {
-            initial: 0,
-            reducer: (acc, item) => {
-              reduced.push(item.item as number);
-              return acc + 1;
-            },
-            streaming: true,
-            ...(successOnly !== undefined && { successOnly }),
-          },
-        });
-
-        expect(reduced).toEqual(expected);
       }
     );
+    await vi.runAllTimersAsync();
+
+    const result = await run;
+    expect(result.reduced).toEqual([3, ...expected, -3]);
+    expect(result.stats).toEqual({
+      total: 3,
+      successful: 2,
+      failed: 1,
+      duration: 99,
+      avgItemDuration: 98,
+    });
+    expect(onProgress).toHaveBeenCalledTimes(4);
+    expect(reducer).toHaveBeenCalledTimes(expected.length);
   });
 
-  describe('Mapper Helpers', () => {
-    describe('parallelMap', () => {
-      it('maps all items in parallel', async () => {
-        const state: TestState = { items: [1, 2, 3] };
-        const results = await parallelMap(
-          state,
-          (s) => s.items,
-          async (x) => (x as number) * 2
-        );
-        expect(results.map((r) => r.result)).toEqual([2, 4, 6]);
-      });
-    });
-
-    describe('sequentialMap', () => {
-      it('maps items one by one', async () => {
-        const order: number[] = [];
-        const state: TestState = { items: [1, 2, 3] };
-
-        const results = await sequentialMap(
-          state,
-          (s) => s.items,
-          async (x) => {
-            const num = x as number;
-            order.push(num);
-            await new Promise((resolve) => setTimeout(resolve, 10));
-            return num * 2;
-          }
-        );
-
-        expect(results.map((r) => r.result)).toEqual([2, 4, 6]);
-        expect(order).toEqual([1, 2, 3]);
-      });
-    });
-
-    describe('batchedMap', () => {
-      it('processes items with limited concurrency', async () => {
-        const state: TestState = { items: [1, 2, 3, 4, 5, 6] };
-        let maxConcurrent = 0;
-        let concurrent = 0;
-
-        const results = await batchedMap(
-          state,
-          (s) => s.items,
-          async (item) => {
-            concurrent++;
-            maxConcurrent = Math.max(maxConcurrent, concurrent);
-            await new Promise((resolve) => setTimeout(resolve, 10));
-            concurrent--;
-            return (item as number) * 2;
-          },
-          2
-        );
-
-        expect(results.map((r) => r.result)).toEqual([2, 4, 6, 8, 10, 12]);
-        expect(maxConcurrent).toBeLessThanOrEqual(2);
-      });
-    });
+  it('reduces as items finish from a plain initial value', async () => {
+    const run = executeMapReduce(
+      { items: [1, 3] },
+      { name: 'mr', map: mapping((item) => item * 2), reduce: { ...sum(), streaming: true } }
+    );
+    await vi.runAllTimersAsync();
+    expect((await run).reduced).toBe(8);
   });
 
-  describe('Reducer Helpers', () => {
-    const createMapResults = <T>(items: T[]): MapItemResult<T>[] =>
-      items.map((item, index) => ({
-        index,
-        item,
-        result: item,
-        success: true,
-        duration: 10,
-      }));
+  it('reduces no items to the initial value', async () => {
+    const result = await executeMapReduce(
+      { items: [] },
+      { name: 'mr', map: mapping(failTwo), reduce: sum() }
+    );
+    expect(result).toMatchObject({ reduced: 0, results: [], stats: { avgItemDuration: 0 } });
+  });
+});
 
-    describe('collect', () => {
-      it('collects all results into array', () => {
-        const mapResults = createMapResults([1, 2, 3]);
-        const state: TestState = { items: [] };
-        const config = collect<number>();
-        const result = executeReduce(mapResults, state, { name: 'collect', ...config });
-        expect(result).toEqual([1, 2, 3]);
-      });
-    });
+describe('reducer helpers', () => {
+  const results = <T>(items: T[]): MapItemResult<T>[] =>
+    items.map((result, index) => ({ index, item: result, result, success: true, duration: 1 }));
+  const numbers = (config: unknown, items: number[]) =>
+    executeReduce(
+      results(items),
+      {},
+      {
+        name: 'reduce',
+        ...(config as ReturnType<typeof collect<number>>),
+      }
+    );
 
-    describe('sum', () => {
-      it('sums numeric results', () => {
-        const mapResults = createMapResults([1, 2, 3, 4, 5]);
-        const state: TestState = { items: [] };
-        const config = sum();
-        const result = executeReduce(mapResults, state, { name: 'sum', ...config });
-        expect(result).toBe(15);
-      });
-    });
-
-    describe('count', () => {
-      it('counts items', () => {
-        const mapResults = createMapResults([1, 2, 3, 4, 5]);
-        const state: TestState = { items: [] };
-        const config = count();
-        const result = executeReduce(mapResults, state, { name: 'count', ...config });
-        expect(result).toBe(5);
-      });
-    });
-
-    describe('first', () => {
-      it('returns first result', () => {
-        const mapResults = createMapResults([1, 2, 3]);
-        const state: TestState = { items: [] };
-        const config = first<number>();
-        const result = executeReduce(mapResults, state, { name: 'first', ...config });
-        expect(result).toBe(1);
-      });
-
-      it('returns undefined for empty array', () => {
-        const mapResults: MapItemResult<number>[] = [];
-        const state: TestState = { items: [] };
-        const config = first<number>();
-        const result = executeReduce(mapResults, state, { name: 'first', ...config });
-        expect(result).toBeUndefined();
-      });
-    });
-
-    describe('last', () => {
-      it('returns last result', () => {
-        const mapResults = createMapResults([1, 2, 3]);
-        const state: TestState = { items: [] };
-        const config = last<number>();
-        const result = executeReduce(mapResults, state, { name: 'last', ...config });
-        expect(result).toBe(3);
-      });
-    });
-
-    describe('groupBy', () => {
-      it('groups results by key', () => {
-        const items = [
-          { type: 'a', value: 1 },
-          { type: 'b', value: 2 },
-          { type: 'a', value: 3 },
-        ];
-        const mapResults = createMapResults(items);
-        const state: TypedItemState = { items: [] };
-        const config = groupBy<{ type: string; value: number }, string>((result) => result.type);
-        const result = executeReduce(mapResults, state, { name: 'groupBy', ...config });
-
-        expect(result.a).toHaveLength(2);
-        expect(result.b).toHaveLength(1);
-      });
-    });
-
-    describe('partition', () => {
-      it('partitions results by predicate', () => {
-        const mapResults = createMapResults([1, 2, 3, 4, 5]);
-        const state: TestState = { items: [] };
-        const config = partition<number>((x) => x % 2 === 0);
-        const result = executeReduce(mapResults, state, { name: 'partition', ...config });
-
-        expect(result.pass).toEqual([2, 4]);
-        expect(result.fail).toEqual([1, 3, 5]);
-      });
-    });
-
-    describe('flatMap', () => {
-      it('flattens array results', () => {
-        const mapResults: MapItemResult<number[]>[] = [
-          { index: 0, item: 1, result: [1, 10], success: true, duration: 10 },
-          { index: 1, item: 2, result: [2, 20], success: true, duration: 10 },
-          { index: 2, item: 3, result: [3, 30], success: true, duration: 10 },
-        ];
-        const state: TestState = { items: [] };
-        const config = flatMap<number>();
-        const result = executeReduce(mapResults, state, { name: 'flatMap', ...config });
-        expect(result).toEqual([1, 10, 2, 20, 3, 30]);
-      });
-    });
-
-    describe('stats', () => {
-      it('calculates statistics', () => {
-        const mapResults = createMapResults([1, 2, 3, 4, 5]);
-        const state: TestState = { items: [] };
-        const config = stats();
-        const result = executeReduce(mapResults, state, { name: 'stats', ...config });
-
-        expect(result.count).toBe(5);
-        expect(result.sum).toBe(15);
-        expect(result.min).toBe(1);
-        expect(result.max).toBe(5);
-        expect(result.avg).toBe(3);
-      });
-
-      it('handles empty array', () => {
-        const mapResults: MapItemResult<number>[] = [];
-        const state: TestState = { items: [] };
-        const config = stats();
-        const result = executeReduce(mapResults, state, { name: 'stats', ...config });
-
-        expect(result.count).toBe(0);
-        expect(result.sum).toBe(0);
-        expect(result.avg).toBe(0);
-        expect(result.min).toBe(0);
-        expect(result.max).toBe(0);
-      });
-    });
+  it.each([
+    ['collect', collect<number>(), [1, 2, 3], []],
+    ['sum', sum(), 6, 0],
+    ['count', count(), 3, 0],
+    ['first', first<number>(), 1, undefined],
+    ['last', last<number>(), 3, undefined],
+    [
+      'groupBy',
+      groupBy<number, string>((n) => (n % 2 ? 'odd' : 'even')),
+      { odd: [1, 3], even: [2] },
+      {},
+    ],
+    [
+      'partition',
+      partition<number>((n) => n > 1),
+      { pass: [2, 3], fail: [1] },
+      { pass: [], fail: [] },
+    ],
+    [
+      'stats',
+      stats(),
+      { count: 3, sum: 6, avg: 2, min: 1, max: 3 },
+      { count: 0, sum: 0, avg: 0, min: 0, max: 0 },
+    ],
+  ])('%s folds results, or none', (_name, config, some, none) => {
+    expect(numbers(config, [1, 2, 3])).toEqual(some);
+    expect(numbers(config, [])).toEqual(none);
   });
 
-  describe('Node Factories', () => {
-    it('creates map node config', () => {
-      const config = mapNode<TestState, number>('test-map', {
-        items: (s) => s.items,
-        mapper: async (x) => (x as number) * 2,
-      });
-
-      expect(config.name).toBe('test-map');
-      expect(config.items).toBeDefined();
-      expect(config.mapper).toBeDefined();
-    });
-
-    it('creates reduce node config', () => {
-      const config = reduceNode<TestState, number, number>('test-reduce', {
-        initial: 0,
-        reducer: (acc, item) => acc + item.result,
-      });
-
-      expect(config.name).toBe('test-reduce');
-      expect(config.initial).toBe(0);
-      expect(config.reducer).toBeDefined();
-    });
-
-    it('creates map-reduce node config', () => {
-      const config = mapReduceNode<TestState, number, number>('test-mr', {
-        map: {
-          items: (s) => s.items,
-          mapper: async (x) => (x as number) * 2,
-        },
-        reduce: {
-          initial: 0,
-          reducer: (acc, item) => acc + item.result,
-        },
-      });
-
-      expect(config.name).toBe('test-mr');
-      expect(config.map.items).toBeDefined();
-      expect(config.reduce.initial).toBe(0);
-    });
+  it('flatMap joins the lists the items returned', () => {
+    const joined = executeReduce(
+      results([[1, 10], [], [3]]),
+      {},
+      {
+        name: 'reduce',
+        ...flatMap<number>(),
+      }
+    );
+    expect(joined).toEqual([1, 10, 3]);
   });
 });

@@ -1,535 +1,337 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { Cogitator } from '@cogitator-ai/core';
+import type { NodeFn, WorkflowCheckpoint } from '@cogitator-ai/types';
 import { WorkflowExecutor } from '../executor';
 import { WorkflowBuilder } from '../builder';
 import { InMemoryCheckpointStore } from '../checkpoint';
-import type { Cogitator } from '@cogitator-ai/core';
-import type { WorkflowState } from '@cogitator-ai/types';
+import { createMetricsCollector } from '../observability/metrics';
+import { createInMemoryDLQ } from '../saga/dead-letter';
 
-interface TestState extends WorkflowState {
+interface TestState extends Record<string, unknown> {
   value: number;
   steps: string[];
 }
 
-const mockCogitator = {} as Cogitator;
-
-describe('WorkflowExecutor', () => {
-  describe('execute', () => {
-    it('executes a simple sequential workflow', async () => {
-      const workflow = new WorkflowBuilder<TestState>('simple')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async (ctx) => ({
-          state: {
-            value: ctx.state.value + 1,
-            steps: [...ctx.state.steps, 'step1'],
-          },
-        }))
-        .addNode(
-          'step2',
-          async (ctx) => ({
-            state: {
-              value: ctx.state.value + 10,
-              steps: [...ctx.state.steps, 'step2'],
-            },
-          }),
-          { after: ['step1'] }
-        )
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      const result = await executor.execute(workflow);
-
-      expect(result.error).toBeUndefined();
-      expect(result.state.value).toBe(11);
-      expect(result.state.steps).toEqual(['step1', 'step2']);
-    });
-
-    it('passes input to initial state', async () => {
-      const workflow = new WorkflowBuilder<TestState>('with-input')
-        .initialState({ value: 0, steps: [] })
-        .addNode('check', async (ctx) => ({
-          output: ctx.state.value,
-        }))
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      const result = await executor.execute(workflow, { value: 42 });
-
-      expect(result.state.value).toBe(42);
-      expect(result.nodeResults.get('check')?.output).toBe(42);
-    });
-
-    it('handles conditional routing', async () => {
-      const workflow = new WorkflowBuilder<TestState>('conditional')
-        .initialState({ value: 0, steps: [] })
-        .addNode('start', async () => ({ state: { value: 10 } }))
-        .addConditional('router', (state: TestState) => (state.value > 5 ? 'high' : 'low'), {
-          after: ['start'],
-        })
-        .addNode(
-          'high',
-          async (ctx) => ({
-            state: { steps: [...ctx.state.steps, 'high'] },
-          }),
-          { after: ['router'] }
-        )
-        .addNode(
-          'low',
-          async (ctx) => ({
-            state: { steps: [...ctx.state.steps, 'low'] },
-          }),
-          { after: ['router'] }
-        )
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      const result = await executor.execute(workflow);
-
-      expect(result.state.steps).toContain('high');
-      expect(result.state.steps).not.toContain('low');
-    });
-
-    it('handles loops with max iterations', async () => {
-      const workflow = new WorkflowBuilder<TestState>('loop')
-        .initialState({ value: 0, steps: [] })
-        .addNode('increment', async (ctx) => ({
-          state: { value: ctx.state.value + 1 },
-        }))
-        .addLoop('check', {
-          condition: (state) => state.value < 3,
-          back: 'increment',
-          exit: 'done',
-          after: ['increment'],
-        })
-        .addNode('done', async (ctx) => ({
-          state: { steps: [...ctx.state.steps, 'done'] },
-        }))
-        .entryPoint('increment')
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      const result = await executor.execute(workflow);
-
-      expect(result.state.value).toBe(3);
-      expect(result.state.steps).toContain('done');
-    });
-
-    it('enforces max iterations', async () => {
-      const workflow = new WorkflowBuilder<TestState>('infinite-loop')
-        .initialState({ value: 0, steps: [] })
-        .addNode('increment', async (ctx) => ({
-          state: { value: ctx.state.value + 1 },
-        }))
-        .addLoop('check', {
-          condition: () => true,
-          back: 'increment',
-          exit: 'done',
-          after: ['increment'],
-        })
-        .addNode('done', async () => ({}))
-        .entryPoint('increment')
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      const result = await executor.execute(workflow, undefined, {
-        maxIterations: 10,
-      });
-
-      expect(result.error).toBeDefined();
-      expect(result.error?.message).toContain('max iterations');
-      expect(result.state.value).toBe(5);
-    });
-
-    it('calls event callbacks', async () => {
-      const workflow = new WorkflowBuilder<TestState>('events')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ output: 'result1' }))
-        .build();
-
-      const onNodeStart = vi.fn();
-      const onNodeComplete = vi.fn();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      await executor.execute(workflow, undefined, {
-        onNodeStart,
-        onNodeComplete,
-      });
-
-      expect(onNodeStart).toHaveBeenCalledWith('step1');
-      expect(onNodeComplete).toHaveBeenCalledWith('step1', 'result1', expect.any(Number));
-    });
-
-    it('handles node errors', async () => {
-      const workflow = new WorkflowBuilder<TestState>('error')
-        .initialState({ value: 0, steps: [] })
-        .addNode('failing', async () => {
-          throw new Error('Node failed');
-        })
-        .build();
-
-      const onNodeError = vi.fn();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      const result = await executor.execute(workflow, undefined, {
-        onNodeError,
-      });
-
-      expect(result.error).toBeDefined();
-      expect(result.error?.message).toBe('Node failed');
-      expect(onNodeError).toHaveBeenCalled();
-    });
+const cogitator = {} as Cogitator;
+const builder = (name: string) =>
+  new WorkflowBuilder<TestState>(name).initialState({ value: 0, steps: [] });
+const step =
+  (name: string, value = 1): NodeFn<TestState> =>
+  async ({ state }) => ({
+    state: { value: state.value + value, steps: [...state.steps, name] },
+    output: name,
   });
 
-  describe('checkpointing', () => {
-    it('saves checkpoints when enabled', async () => {
-      const checkpointStore = new InMemoryCheckpointStore();
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
-      const workflow = new WorkflowBuilder<TestState>('checkpoint')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .addNode('step2', async () => ({ state: { value: 2 } }), {
-          after: ['step1'],
-        })
-        .build();
+describe('WorkflowExecutor.execute', () => {
+  it('runs the steps in order over the initial state and the input', async () => {
+    const workflow = builder('simple')
+      .addNode('step1', step('step1'))
+      .addNode('step2', step('step2', 10), { after: ['step1'] })
+      .build();
+    const heard: unknown[][] = [];
 
-      const executor = new WorkflowExecutor(mockCogitator, checkpointStore);
-      const result = await executor.execute(workflow, undefined, {
-        checkpoint: true,
-      });
+    const result = await new WorkflowExecutor(cogitator).execute(
+      workflow,
+      { value: 31 },
+      {
+        onNodeStart: (node) => heard.push(['start', node]),
+        onNodeComplete: (node, output, duration) =>
+          heard.push(['complete', node, output, typeof duration]),
+      }
+    );
 
-      expect(result.checkpointId).toBeDefined();
-
-      const checkpoints = await checkpointStore.list('checkpoint');
-      expect(checkpoints.length).toBeGreaterThan(0);
-    });
-
-    it('saves checkpoint per-iteration by default', async () => {
-      const checkpointStore = new InMemoryCheckpointStore();
-
-      const workflow = new WorkflowBuilder<TestState>('per-iteration')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .addNode('step2', async () => ({ state: { value: 2 } }), { after: ['step1'] })
-        .addNode('step3', async () => ({ state: { value: 3 } }), { after: ['step2'] })
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator, checkpointStore);
-      await executor.execute(workflow, undefined, {
-        checkpoint: true,
-        checkpointStrategy: 'per-iteration',
-      });
-
-      const checkpoints = await checkpointStore.list('per-iteration');
-      expect(checkpoints.length).toBe(3);
-    });
-
-    it('saves checkpoint per-node when strategy is per-node', async () => {
-      const checkpointStore = new InMemoryCheckpointStore();
-
-      const workflow = new WorkflowBuilder<TestState>('per-node')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .addNode('step2', async () => ({ state: { value: 2 } }), { after: ['step1'] })
-        .addNode('step3', async () => ({ state: { value: 3 } }), { after: ['step2'] })
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator, checkpointStore);
-      await executor.execute(workflow, undefined, {
-        checkpoint: true,
-        checkpointStrategy: 'per-node',
-      });
-
-      const checkpoints = await checkpointStore.list('per-node');
-      expect(checkpoints.length).toBe(3);
-    });
-
-    it('per-node saves more checkpoints than per-iteration for parallel nodes', async () => {
-      const perIterationStore = new InMemoryCheckpointStore();
-      const perNodeStore = new InMemoryCheckpointStore();
-
-      const buildWorkflow = (name: string) =>
-        new WorkflowBuilder<TestState>(name)
-          .initialState({ value: 0, steps: [] })
-          .addNode('start', async () => ({}))
-          .addParallel('fanout', ['a', 'b', 'c'], { after: ['start'] })
-          .addNode('a', async () => ({ output: 'a' }))
-          .addNode('b', async () => ({ output: 'b' }))
-          .addNode('c', async () => ({ output: 'c' }))
-          .build();
-
-      const executor1 = new WorkflowExecutor(mockCogitator, perIterationStore);
-      await executor1.execute(buildWorkflow('per-iter-parallel'), undefined, {
-        checkpoint: true,
-        checkpointStrategy: 'per-iteration',
-      });
-
-      const executor2 = new WorkflowExecutor(mockCogitator, perNodeStore);
-      await executor2.execute(buildWorkflow('per-node-parallel'), undefined, {
-        checkpoint: true,
-        checkpointStrategy: 'per-node',
-      });
-
-      const perIterCheckpoints = await perIterationStore.list('per-iter-parallel');
-      const perNodeCheckpoints = await perNodeStore.list('per-node-parallel');
-
-      expect(perNodeCheckpoints.length).toBeGreaterThan(perIterCheckpoints.length);
-    });
-
-    it('per-node checkpoints capture incremental progress', async () => {
-      const checkpointStore = new InMemoryCheckpointStore();
-      const completionOrder: string[] = [];
-
-      const workflow = new WorkflowBuilder<TestState>('incremental')
-        .initialState({ value: 0, steps: [] })
-        .addNode('start', async () => ({}))
-        .addParallel('fanout', ['a', 'b'], { after: ['start'] })
-        .addNode('a', async () => {
-          completionOrder.push('a');
-          return { output: 'result-a' };
-        })
-        .addNode('b', async () => {
-          await new Promise((r) => setTimeout(r, 20));
-          completionOrder.push('b');
-          return { output: 'result-b' };
-        })
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator, checkpointStore);
-      await executor.execute(workflow, undefined, {
-        checkpoint: true,
-        checkpointStrategy: 'per-node',
-      });
-
-      const checkpoints = await checkpointStore.list('incremental');
-      checkpoints.sort((a, b) => a.timestamp - b.timestamp);
-
-      const secondCheckpoint = checkpoints[1];
-      expect(secondCheckpoint.completedNodes).toContain('start');
-      expect(secondCheckpoint.completedNodes.length).toBe(2);
-
-      const thirdCheckpoint = checkpoints[2];
-      expect(thirdCheckpoint.completedNodes.length).toBe(3);
-    });
-
-    it('per-node checkpoint stores completed nodes incrementally', async () => {
-      const checkpointStore = new InMemoryCheckpointStore();
-
-      const workflow = new WorkflowBuilder<TestState>('incremental-store')
-        .initialState({ value: 0, steps: [] })
-        .addNode('start', async () => ({}))
-        .addParallel('fanout', ['a', 'b'], { after: ['start'] })
-        .addNode('a', async () => {
-          await new Promise((r) => setTimeout(r, 10));
-          return { output: 'result-a' };
-        })
-        .addNode('b', async () => {
-          await new Promise((r) => setTimeout(r, 30));
-          return { output: 'result-b' };
-        })
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator, checkpointStore);
-      await executor.execute(workflow, undefined, {
-        checkpoint: true,
-        checkpointStrategy: 'per-node',
-      });
-
-      const checkpoints = await checkpointStore.list('incremental-store');
-      checkpoints.sort((a, b) => a.timestamp - b.timestamp);
-
-      expect(checkpoints[0].completedNodes).toEqual(['start']);
-
-      const secondCheckpoint = checkpoints[1];
-      expect(secondCheckpoint.completedNodes).toContain('start');
-      expect(secondCheckpoint.completedNodes.length).toBe(2);
-
-      const lastCheckpoint = checkpoints[checkpoints.length - 1];
-      expect(lastCheckpoint.completedNodes).toContain('start');
-      expect(lastCheckpoint.completedNodes).toContain('a');
-      expect(lastCheckpoint.completedNodes).toContain('b');
-    });
+    expect(result.error).toBeUndefined();
+    expect(result.workflowName).toBe('simple');
+    expect(result.state).toEqual({ value: 42, steps: ['step1', 'step2'] });
+    expect(heard).toEqual([
+      ['start', 'step1'],
+      ['complete', 'step1', 'step1', 'number'],
+      ['start', 'step2'],
+      ['complete', 'step2', 'step2', 'number'],
+    ]);
+    expect(workflow.initialState).toEqual({ value: 0, steps: [] });
   });
 
-  describe('parallel execution', () => {
-    it('executes independent nodes in parallel', async () => {
-      const events: string[] = [];
-      let release!: () => void;
-      const bothStarted = new Promise<void>((resolve) => (release = resolve));
-      const node = (name: string) => async () => {
-        events.push(`${name}:start`);
-        if (events.filter((e) => e.endsWith(':start')).length === 2) release();
-        await Promise.race([bothStarted, new Promise((r) => setTimeout(r, 2000))]);
-        events.push(`${name}:end`);
+  it('gives a node what the nodes before it returned', async () => {
+    const seen: Record<string, unknown> = {};
+    const look =
+      (name: string): NodeFn<TestState> =>
+      async (ctx) => {
+        seen[name] = 'input' in ctx ? ctx.input : 'none';
         return { output: name };
       };
+    const workflow = builder('inputs')
+      .addNode('a', look('a'))
+      .addNode('b', look('b'), { after: ['a'] })
+      .addNode('c', look('c'), { after: ['a'] })
+      .addNode('d', look('d'), { after: ['b', 'c'] })
+      .build();
+    await new WorkflowExecutor(cogitator).execute(workflow);
 
-      const workflow = new WorkflowBuilder<TestState>('parallel')
-        .initialState({ value: 0, steps: [] })
-        .addNode('start', async () => ({ output: 'started' }))
-        .addNode('a', node('a'), { after: ['start'] })
-        .addNode('b', node('b'), { after: ['start'] })
-        .addNode('merge', async () => ({ output: 'merged' }), {
-          after: ['a', 'b'],
-        })
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      await executor.execute(workflow);
-
-      expect(events.slice(0, 2).sort()).toEqual(['a:start', 'b:start']);
-    });
+    expect(seen).toEqual({ a: 'none', b: 'a', c: 'a', d: ['b', 'c'] });
   });
 
-  describe('parallel edge execution', () => {
-    it('executes parallel targets via ParallelEdge', async () => {
-      const started = new Set<string>();
-      const overlapped = new Set<string>();
-      let release!: () => void;
-      const allStarted = new Promise<void>((resolve) => {
-        release = resolve;
+  it('takes only the branch the state asks for', async () => {
+    const workflow = builder('conditional')
+      .addNode('start', step('start', 10))
+      .addConditional('router', (state) => (state.value > 5 ? 'high' : 'low'), {
+        after: ['start'],
+      })
+      .addNode('high', step('high'), { after: ['router'] })
+      .addNode('low', step('low'), { after: ['router'] })
+      .build();
+    const steps = async (value: number) =>
+      (await new WorkflowExecutor(cogitator).execute(workflow, { value })).state.steps;
+
+    expect(await steps(0)).toEqual(['start', 'high']);
+    expect(await steps(-10)).toEqual(['start', 'low']);
+  });
+
+  it('goes where a node says instead of following its edges', async () => {
+    const workflow = builder('jump')
+      .addNode('start', async () => ({ next: 'c' }))
+      .addNode('b', step('b'), { after: ['start'] })
+      .addNode('c', async (ctx) => ({ ...(await step('c')(ctx)), next: ['d', 'e'] }), {
+        after: ['b'],
+      })
+      .addNode('d', step('d'), { after: ['c'] })
+      .addNode('e', step('e'), { after: ['d'] })
+      .build();
+    const result = await new WorkflowExecutor(cogitator).execute(workflow);
+    expect(result.state.steps).toEqual(['c', 'd', 'e']);
+  });
+
+  it('stops an endless loop at maxIterations, but not a run that just fits', async () => {
+    const workflow = builder('infinite-loop')
+      .addNode('increment', step('increment'))
+      .addLoop('check', {
+        condition: (state) => state.value < 5,
+        back: 'increment',
+        exit: 'done',
+        after: ['increment'],
+      })
+      .addNode('done', step('done'))
+      .build();
+    const run = (maxIterations: number) =>
+      new WorkflowExecutor(cogitator).execute(workflow, undefined, { maxIterations });
+
+    const stopped = await run(10);
+    expect(stopped.error?.message).toBe('Workflow exceeded max iterations (10)');
+    expect(stopped.state.value).toBe(5);
+    expect((await run(11)).error).toBeUndefined();
+  });
+
+  it('reports the node that failed and runs nothing after it', async () => {
+    const failed = new Error('Node failed');
+    const after = vi.fn(async () => ({}));
+    const workflow = builder('error')
+      .addNode('failing', () => Promise.reject(failed))
+      .addNode('after', after, { after: ['failing'] })
+      .build();
+    const onNodeError = vi.fn();
+    const result = await new WorkflowExecutor(cogitator).execute(workflow, undefined, {
+      onNodeError,
+    });
+
+    expect(result.error).toBe(failed);
+    expect(onNodeError.mock.calls).toEqual([['failing', failed]]);
+    expect(after).not.toHaveBeenCalled();
+  });
+
+  it('fails the run when a condition throws', async () => {
+    const workflow = builder('broken-condition')
+      .addNode('start', step('start'))
+      .addConditional(
+        'router',
+        () => {
+          throw new Error('no such field');
+        },
+        { after: ['start'] }
+      )
+      .addNode('next', step('next'), { after: ['router'] })
+      .build();
+    const onNodeError = vi.fn();
+    const result = await new WorkflowExecutor(cogitator).execute(workflow, {}, { onNodeError });
+
+    expect(result.error?.message).toBe('no such field');
+    expect(result.state.steps).toEqual(['start']);
+    expect(onNodeError.mock.calls).toEqual([['router', result.error]]);
+  });
+
+  it('runs at most maxConcurrency nodes of a step at once, four by default', async () => {
+    let running = 0;
+    let most = 0;
+    const names = ['a', 'b', 'c', 'd', 'e'];
+    const fan = builder('concurrency').addParallel('fanout', names);
+    for (const name of names) {
+      fan.addNode(name, async () => {
+        most = Math.max(most, ++running);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        running--;
+        return {};
       });
-      const branch = (name: string) => async () => {
-        started.add(name);
-        if (started.size === 3) release();
-        const together = await Promise.race([
-          allStarted.then(() => true),
-          new Promise<false>((r) => setTimeout(() => r(false), 2_000)),
-        ]);
-        if (together) overlapped.add(name);
-        return { output: name };
-      };
+    }
+    const peak = async (options?: { maxConcurrency: number }) => {
+      most = 0;
+      await new WorkflowExecutor(cogitator).execute(fan.build(), undefined, options);
+      return most;
+    };
+    expect([await peak({ maxConcurrency: 2 }), await peak()]).toEqual([2, 4]);
+  });
+});
 
-      const workflow = new WorkflowBuilder<TestState>('parallel-edge')
-        .initialState({ value: 0, steps: [] })
-        .addNode('start', async () => ({ output: 'started' }))
-        .addParallel('fanout', ['a', 'b', 'c'], { after: ['start'] })
-        .addNode('a', branch('a'))
-        .addNode('b', branch('b'))
-        .addNode('c', branch('c'))
-        .build();
+describe('WorkflowExecutor retries and timeouts', () => {
+  const failing = (config: { retries: number; retryDelay: number }) => {
+    const attempts: number[] = [];
+    const workflow = builder('retries')
+      .addNode(
+        'down',
+        async () => {
+          attempts.push(Date.now());
+          throw new Error('down');
+        },
+        { config }
+      )
+      .build();
+    return { attempts, workflow };
+  };
 
-      const executor = new WorkflowExecutor(mockCogitator);
-      const result = await executor.execute(workflow);
+  it('waits retryDelay between attempts, then dead-letters the node with their number', async () => {
+    vi.useFakeTimers({ now: 0 });
+    const { attempts, workflow } = failing({ retries: 2, retryDelay: 1000 });
+    const deadLetterQueue = createInMemoryDLQ();
+    const running = new WorkflowExecutor(cogitator).execute(workflow, {}, { deadLetterQueue });
+    await vi.runAllTimersAsync();
 
-      expect(result.error).toBeUndefined();
-      expect(result.nodeResults.get('a')?.output).toBe('a');
-      expect(result.nodeResults.get('b')?.output).toBe('b');
-      expect(result.nodeResults.get('c')?.output).toBe('c');
-      expect(overlapped).toEqual(new Set(['a', 'b', 'c']));
+    expect((await running).error?.message).toBe('down');
+    expect(attempts).toEqual([0, 1000, 2000]);
+    expect(await deadLetterQueue.list()).toMatchObject([{ nodeId: 'down', attempts: 3 }]);
+  });
+
+  it('ends the wait and does not try again when the run is aborted', async () => {
+    vi.useFakeTimers({ now: 0 });
+    const { attempts, workflow } = failing({ retries: 5, retryDelay: 60_000 });
+    const controller = new AbortController();
+    const onNodeError = vi.fn();
+    const metricsCollector = createMetricsCollector();
+    const running = new WorkflowExecutor(cogitator).execute(
+      workflow,
+      {},
+      { signal: controller.signal, onNodeError, metricsCollector }
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    controller.abort();
+
+    expect(await running).toMatchObject({ duration: 10, error: { message: 'down' } });
+    expect(attempts).toEqual([0]);
+    expect(onNodeError).not.toHaveBeenCalled();
+    expect(metricsCollector.getWorkflowMetrics('retries')).toMatchObject({
+      cancelledCount: 1,
+      failureCount: 0,
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('leaves no timer behind once a node with a timeout is done', async () => {
+    vi.useFakeTimers();
+    const workflow = builder('quick')
+      .addNode('quick', step('quick'), { config: { timeout: 60_000 } })
+      .build();
+    await new WorkflowExecutor(cogitator).execute(workflow);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('WorkflowExecutor checkpoints', () => {
+  const workflow = () => {
+    let releaseB!: () => void;
+    const aFinished = new Promise<void>((resolve) => (releaseB = resolve));
+    return builder('fan')
+      .addNode('start', step('start'))
+      .addParallel('fanout', ['a', 'b'], { after: ['start'] })
+      .addNode('a', async () => {
+        releaseB();
+        return { output: 'result-a' };
+      })
+      .addNode('b', async () => {
+        await aFinished;
+        return { output: 'result-b' };
+      })
+      .build();
+  };
+  const oldestFirst = async (store: InMemoryCheckpointStore) =>
+    (await store.list('fan')).sort((a, b) => a.timestamp - b.timestamp);
+
+  it.each([
+    ['per-iteration', [['start'], ['start', 'fanout'], ['start', 'fanout', 'a', 'b']]],
+    [
+      'per-node',
+      [['start'], ['start', 'fanout'], ['start', 'fanout', 'a'], ['start', 'fanout', 'a', 'b']],
+    ],
+  ] as const)('saves the progress %s', async (checkpointStrategy, completed) => {
+    const store = new InMemoryCheckpointStore();
+    const result = await new WorkflowExecutor(cogitator, store).execute(workflow(), undefined, {
+      checkpoint: true,
+      checkpointStrategy,
+      workflowId: 'wf-1',
     });
 
-    it('respects maxConcurrency with parallel edges', async () => {
-      let concurrent = 0;
-      let maxConcurrent = 0;
-
-      const workflow = new WorkflowBuilder<TestState>('concurrency')
-        .initialState({ value: 0, steps: [] })
-        .addNode('start', async () => ({}))
-        .addParallel('fanout', ['a', 'b', 'c', 'd'], { after: ['start'] })
-        .addNode('a', async () => {
-          concurrent++;
-          maxConcurrent = Math.max(maxConcurrent, concurrent);
-          await new Promise((r) => setTimeout(r, 20));
-          concurrent--;
-          return { output: 'a' };
-        })
-        .addNode('b', async () => {
-          concurrent++;
-          maxConcurrent = Math.max(maxConcurrent, concurrent);
-          await new Promise((r) => setTimeout(r, 20));
-          concurrent--;
-          return { output: 'b' };
-        })
-        .addNode('c', async () => {
-          concurrent++;
-          maxConcurrent = Math.max(maxConcurrent, concurrent);
-          await new Promise((r) => setTimeout(r, 20));
-          concurrent--;
-          return { output: 'c' };
-        })
-        .addNode('d', async () => {
-          concurrent++;
-          maxConcurrent = Math.max(maxConcurrent, concurrent);
-          await new Promise((r) => setTimeout(r, 20));
-          concurrent--;
-          return { output: 'd' };
-        })
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      await executor.execute(workflow, undefined, { maxConcurrency: 2 });
-
-      expect(maxConcurrent).toBeLessThanOrEqual(2);
+    const saved = await oldestFirst(store);
+    expect(saved.map((checkpoint) => checkpoint.completedNodes)).toEqual(completed);
+    const last = saved[saved.length - 1];
+    expect(result.checkpointId).toBe(last.id);
+    expect(last).toMatchObject({
+      workflowId: 'wf-1',
+      workflowName: 'fan',
+      state: { value: 1, steps: ['start'] },
+      nodeResults: { start: 'start', a: 'result-a', b: 'result-b' },
+      nodeVisits: { start: 1, fanout: 1, a: 1, b: 1 },
+      frontier: { current: [], next: [] },
     });
+    expect(saved[1].frontier).toEqual({ current: [], next: ['a', 'b'] });
+  });
 
-    it('handles fan-in after parallel with merged inputs', async () => {
-      const workflow = new WorkflowBuilder<TestState>('fan-in')
-        .initialState({ value: 0, steps: [] })
-        .addNode('start', async () => ({ output: 'started' }))
-        .addParallel('fanout', ['a', 'b'], { after: ['start'] })
-        .addNode('a', async () => ({ output: 'result-a' }))
-        .addNode('b', async () => ({ output: 'result-b' }))
-        .addNode(
-          'merge',
-          async (ctx) => {
-            return { output: ctx.input };
-          },
-          { after: ['a', 'b'] }
-        )
-        .build();
+  it('saves nothing unless asked to', async () => {
+    const store = new InMemoryCheckpointStore();
+    const result = await new WorkflowExecutor(cogitator, store).execute(workflow());
+    expect(result.checkpointId).toBeUndefined();
+    expect(await store.list('fan')).toEqual([]);
+  });
 
-      const executor = new WorkflowExecutor(mockCogitator);
-      const result = await executor.execute(workflow);
-
-      expect(result.error).toBeUndefined();
-      const mergeOutput = result.nodeResults.get('merge')?.output as unknown[];
-      expect(mergeOutput).toContain('result-a');
-      expect(mergeOutput).toContain('result-b');
+  it('fails the run when a checkpoint cannot be saved', async () => {
+    const store = new InMemoryCheckpointStore();
+    vi.spyOn(store, 'save').mockRejectedValue(new Error('disk full'));
+    const result = await new WorkflowExecutor(cogitator, store).execute(workflow(), undefined, {
+      checkpoint: true,
     });
+    expect(result.error?.message).toBe('disk full');
+    expect(result.nodeResults.has('a')).toBe(false);
+  });
 
-    it('handles mixed sequential and parallel workflow', async () => {
-      const executionOrder: string[] = [];
+  it('refuses to resume a checkpoint that is gone or belongs to another workflow', async () => {
+    const store = new InMemoryCheckpointStore();
+    const other: WorkflowCheckpoint = {
+      id: 'cp',
+      workflowId: 'wf',
+      workflowName: 'other',
+      state: {},
+      completedNodes: [],
+      nodeResults: {},
+      timestamp: 1,
+    };
+    await store.save(other);
+    const executor = new WorkflowExecutor(cogitator, store);
 
-      const workflow = new WorkflowBuilder<TestState>('mixed')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => {
-          executionOrder.push('step1');
-          return {};
-        })
-        .addNode(
-          'step2',
-          async () => {
-            executionOrder.push('step2');
-            return {};
-          },
-          { after: ['step1'] }
-        )
-        .addParallel('fanout', ['a', 'b'], { after: ['step2'] })
-        .addNode('a', async () => {
-          executionOrder.push('a');
-          return { output: 'a' };
-        })
-        .addNode('b', async () => {
-          executionOrder.push('b');
-          return { output: 'b' };
-        })
-        .addNode(
-          'step3',
-          async () => {
-            executionOrder.push('step3');
-            return {};
-          },
-          { after: ['a', 'b'] }
-        )
-        .build();
-
-      const executor = new WorkflowExecutor(mockCogitator);
-      await executor.execute(workflow);
-
-      expect(executionOrder.indexOf('step1')).toBe(0);
-      expect(executionOrder.indexOf('step2')).toBe(1);
-      expect(executionOrder.indexOf('a')).toBeGreaterThan(executionOrder.indexOf('step2'));
-      expect(executionOrder.indexOf('b')).toBeGreaterThan(executionOrder.indexOf('step2'));
-      expect(executionOrder.indexOf('step3')).toBe(executionOrder.length - 1);
-    });
+    await expect(executor.resume(workflow(), 'gone')).rejects.toThrow(
+      "Checkpoint 'gone' not found"
+    );
+    await expect(executor.resume(workflow(), 'cp')).rejects.toThrow(
+      "Checkpoint workflow 'other' does not match 'fan'"
+    );
   });
 });

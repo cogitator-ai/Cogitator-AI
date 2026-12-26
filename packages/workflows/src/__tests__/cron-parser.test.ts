@@ -7,6 +7,7 @@ import {
   getNextCronOccurrences,
   createCronIterator,
   cronMatchesDate,
+  describeCronExpression,
   msUntilNextCronOccurrence,
 } from '../timers/cron-parser';
 
@@ -166,6 +167,23 @@ describe('cron-parser scheduling', () => {
     ).toEqual(['2026-01-12T00:00:00.000Z', '2026-02-09T00:00:00.000Z', '2026-03-09T00:00:00.000Z']);
   });
 
+  it.each([
+    [
+      'the 31st only in months that have one',
+      '0 0 31 * *',
+      ['2027-01-31', '2027-03-31', '2027-05-31'],
+    ],
+    ['February 29 only in leap years', '0 0 29 2 *', ['2028-02-29', '2032-02-29', '2036-02-29']],
+    ['the last day of February', '0 0 L 2 *', ['2027-02-28', '2028-02-29', '2029-02-28']],
+  ])('runs %s', (_name, expression, days) => {
+    const next = getNextCronOccurrences(expression, 3, {
+      currentDate: new Date('2027-01-01T00:00:00Z'),
+      timezone: 'UTC',
+    });
+
+    expect(iso(next)).toEqual(days.map((day) => `${day}T00:00:00.000Z`));
+  });
+
   it('walks backwards with the timezone applied', () => {
     const prev = getPreviousCronOccurrence('0 9 * * 1-5', {
       currentDate: new Date('2026-03-10T12:00:00Z'),
@@ -240,5 +258,42 @@ describe('cronMatchesDate', () => {
     expect(cronMatchesDate('0 0 15 * 1', new Date('2026-03-09T00:00:00Z'), 'UTC')).toBe(true);
     expect(cronMatchesDate('0 0 15 * 1', new Date('2026-03-15T00:00:00Z'), 'UTC')).toBe(true);
     expect(cronMatchesDate('0 0 15 * 1', new Date('2026-03-10T00:00:00Z'), 'UTC')).toBe(false);
+  });
+
+  it.each([
+    ['15 30 10 9 3 *', true],
+    ['16 30 10 9 3 *', false],
+    ['15 31 10 9 3 *', false],
+    ['15 30 11 9 3 *', false],
+    ['15 30 10 8 3 *', false],
+    ['15 30 10 9 4 *', false],
+    ['30 10 * * mon', true],
+    ['30 10 * * tue', false],
+  ])('checks every field of %s against the local time', (expression, matches) => {
+    expect(cronMatchesDate(expression, new Date(2026, 2, 9, 10, 30, 15))).toBe(matches);
+  });
+
+  it('takes the weekday of the zone on the far side of the date line', () => {
+    const date = new Date('2026-03-09T11:00:00Z');
+
+    expect(cronMatchesDate('0 0 * * 2', date, 'Pacific/Auckland')).toBe(true);
+    expect(cronMatchesDate('0 0 * * 1', date, 'Pacific/Auckland')).toBe(false);
+  });
+});
+
+describe('describeCronExpression', () => {
+  it.each([
+    ['@daily', 'At midnight every day'],
+    ['*/10 * * * *', 'Every 10 minutes'],
+    ['5 */2 * * *', 'Every 2 hours at minute 5'],
+    ['20 * * * *', 'At minute 20 of every hour'],
+    ['0 9 * * 1-5', 'At 9:00 Monday through Friday'],
+    ['0 9-17 * * *', 'Every hour from 9:00 to 17:00'],
+    ['5 9 * * 1,3', 'At 9:05 on Monday, Wednesday'],
+    ['30 5 9 1 1 *', 'At 9:05 on the 1st in January'],
+    ['5 9 2 3,4 *', 'At 9:05 on the 2nd in March, April'],
+    ['5 9 1-3 6-8 *', 'At 9:05 on days 1 through 3 from June to August'],
+  ])('reads %s', (expression, text) => {
+    expect(describeCronExpression(expression)).toBe(text);
   });
 });

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   type InMemoryRunStore,
   createInMemoryRunStore,
@@ -7,13 +7,14 @@ import {
   createJobScheduler,
   type DefaultWorkflowManager,
   createWorkflowManager,
+  type WorkflowManagerConfig,
 } from '../manager/index';
 import { WorkflowBuilder } from '../builder';
 import { InMemoryCheckpointStore } from '../checkpoint';
 import { createMetricsCollector } from '../observability/metrics';
 import type { ExtendedNodeContext } from '../nodes/base';
 import type { Cogitator } from '@cogitator-ai/core';
-import type { WorkflowRun, WorkflowState } from '@cogitator-ai/types';
+import type { NodeFn, WorkflowRun, WorkflowState } from '@cogitator-ai/types';
 
 interface TestState extends WorkflowState {
   value: number;
@@ -22,682 +23,199 @@ interface TestState extends WorkflowState {
 
 const mockCogitator = {} as Cogitator;
 
-describe('Workflow Manager', () => {
-  describe('InMemoryRunStore', () => {
-    let store: InMemoryRunStore;
+const single = (name: string, node: NodeFn<TestState> = async () => ({ state: { value: 1 } })) =>
+  new WorkflowBuilder<TestState>(name)
+    .initialState({ value: 0, steps: [] })
+    .addNode('step', node)
+    .build();
 
-    beforeEach(() => {
-      store = createInMemoryRunStore();
-    });
-
-    it('saves and retrieves runs', async () => {
-      const run: WorkflowRun = {
-        id: 'run-1',
-        workflowName: 'test-workflow',
-        status: 'pending',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        priority: 0,
-        tags: [],
-      };
-
-      await store.save(run);
-      const retrieved = await store.get('run-1');
-
-      expect(retrieved).toEqual(run);
-    });
-
-    function runFixture(id: string, startedAt?: number): WorkflowRun {
-      return {
-        id,
-        workflowName: 'test-workflow',
-        status: 'pending',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        priority: 0,
-        tags: [],
-        ...(startedAt !== undefined && { startedAt }),
-      };
+describe('PriorityQueue', () => {
+  const queued = (...items: [runId: string, scheduledFor: number, priority: number][]) => {
+    const queue = new PriorityQueue();
+    for (const [runId, scheduledFor, priority] of items) {
+      queue.enqueue({ runId, workflowName: 'wf', scheduledFor, priority });
     }
-
-    it('hands out copies, so changing a returned run leaves the stored one alone', async () => {
-      await store.save(runFixture('run-1'));
-
-      const first = await store.get('run-1');
-      first?.completedNodes.push('sneaky');
-      const [listed] = await store.list();
-      listed.tags.push('sneaky');
-
-      const stored = await store.get('run-1');
-      expect(stored?.completedNodes).toEqual([]);
-      expect(stored?.tags).toEqual([]);
-    });
-
-    it('lists newest first with or without filters', async () => {
-      await store.save(runFixture('old', 1000));
-      await store.save(runFixture('new', 3000));
-      await store.save(runFixture('mid', 2000));
-
-      expect((await store.list()).map((r) => r.id)).toEqual(['new', 'mid', 'old']);
-      expect((await store.list({})).map((r) => r.id)).toEqual(['new', 'mid', 'old']);
-    });
-
-    it('updates runs', async () => {
-      const run: WorkflowRun = {
-        id: 'run-2',
-        workflowName: 'test',
-        status: 'pending',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        priority: 0,
-        tags: [],
-      };
-
-      await store.save(run);
-      await store.update('run-2', { status: 'running', startedAt: Date.now() });
-
-      const updated = await store.get('run-2');
-      expect(updated?.status).toBe('running');
-      expect(updated?.startedAt).toBeDefined();
-    });
-
-    it('lists runs with filters', async () => {
-      await store.save({
-        id: 'run-1',
-        workflowName: 'workflow-a',
-        status: 'completed',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        priority: 0,
-        tags: ['test'],
-      });
-
-      await store.save({
-        id: 'run-2',
-        workflowName: 'workflow-b',
-        status: 'running',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        priority: 0,
-        tags: ['prod'],
-      });
-
-      await store.save({
-        id: 'run-3',
-        workflowName: 'workflow-a',
-        status: 'failed',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        priority: 0,
-        tags: ['test'],
-      });
-
-      const workflowARuns = await store.list({ workflowName: 'workflow-a' });
-      expect(workflowARuns).toHaveLength(2);
-
-      const completedRuns = await store.list({ status: ['completed'] });
-      expect(completedRuns).toHaveLength(1);
-
-      const testRuns = await store.list({ tags: ['test'] });
-      expect(testRuns).toHaveLength(2);
-    });
-
-    it('provides statistics', async () => {
-      const now = Date.now();
-
-      await store.save({
-        id: 'run-1',
-        workflowName: 'test',
-        status: 'completed',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        startedAt: now - 1000,
-        completedAt: now,
-        priority: 0,
-        tags: [],
-      });
-
-      await store.save({
-        id: 'run-2',
-        workflowName: 'test',
-        status: 'completed',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        startedAt: now - 2000,
-        completedAt: now - 500,
-        priority: 0,
-        tags: [],
-      });
-
-      await store.save({
-        id: 'run-3',
-        workflowName: 'test',
-        status: 'failed',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        priority: 0,
-        tags: [],
-      });
-
-      const stats = await store.getStats();
-
-      expect(stats.total).toBe(3);
-      expect(stats.byStatus.completed).toBe(2);
-      expect(stats.byStatus.failed).toBe(1);
-    });
-
-    it('counts runs', async () => {
-      await store.save({
-        id: 'run-1',
-        workflowName: 'test',
-        status: 'running',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        priority: 0,
-        tags: [],
-      });
-
-      await store.save({
-        id: 'run-2',
-        workflowName: 'test',
-        status: 'completed',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        priority: 0,
-        tags: [],
-      });
-
-      const runningCount = await store.count({ status: ['running'] });
-      expect(runningCount).toBe(1);
-
-      const totalCount = await store.count();
-      expect(totalCount).toBe(2);
-    });
-
-    it('cleans up old runs', async () => {
-      const now = Date.now();
-      const old = now - 86400000 * 10;
-
-      await store.save({
-        id: 'old-run',
-        workflowName: 'test',
-        status: 'completed',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        completedAt: old,
-        priority: 0,
-        tags: [],
-      });
-
-      await store.save({
-        id: 'new-run',
-        workflowName: 'test',
-        status: 'completed',
-        state: {},
-        currentNodes: [],
-        completedNodes: [],
-        failedNodes: [],
-        completedAt: now,
-        priority: 0,
-        tags: [],
-      });
-
-      const cleaned = await store.cleanup(86400000 * 7);
-      expect(cleaned).toBe(1);
-
-      const remaining = await store.count();
-      expect(remaining).toBe(1);
-    });
-  });
-
-  describe('PriorityQueue', () => {
-    it('returns items in priority order (scheduled time first, then priority)', () => {
-      const queue = new PriorityQueue();
-      const now = Date.now();
-
-      queue.enqueue({ runId: 'later', workflowName: 'wf', priority: 10, scheduledFor: now + 1000 });
-      queue.enqueue({ runId: 'sooner', workflowName: 'wf', priority: 1, scheduledFor: now });
-      queue.enqueue({ runId: 'also-now', workflowName: 'wf', priority: 5, scheduledFor: now });
-
-      const first = queue.dequeue();
-      expect(first?.runId).toBe('sooner');
-    });
-
-    it('peeks without removing', () => {
-      const queue = new PriorityQueue();
-      const now = Date.now();
-
-      queue.enqueue({ runId: 'item', workflowName: 'wf', priority: 5, scheduledFor: now });
-
-      expect(queue.peek()?.runId).toBe('item');
-      expect(queue.size()).toBe(1);
-    });
-
-    it('reports correct size', () => {
-      const queue = new PriorityQueue();
-      const now = Date.now();
-
-      expect(queue.size()).toBe(0);
-
-      queue.enqueue({ runId: '1', workflowName: 'wf', priority: 1, scheduledFor: now });
-      queue.enqueue({ runId: '2', workflowName: 'wf', priority: 2, scheduledFor: now });
-
-      expect(queue.size()).toBe(2);
-    });
-
-    it('clears all items', () => {
-      const queue = new PriorityQueue();
-      const now = Date.now();
-
-      queue.enqueue({ runId: '1', workflowName: 'wf', priority: 1, scheduledFor: now });
-      queue.enqueue({ runId: '2', workflowName: 'wf', priority: 2, scheduledFor: now });
-
-      queue.clear();
-
-      expect(queue.size()).toBe(0);
-    });
-
-    it('gets ready items', () => {
-      const queue = new PriorityQueue();
-      const now = Date.now();
-
-      queue.enqueue({ runId: 'past', workflowName: 'wf', priority: 1, scheduledFor: now - 1000 });
-      queue.enqueue({ runId: 'now', workflowName: 'wf', priority: 2, scheduledFor: now });
-      queue.enqueue({
-        runId: 'future',
-        workflowName: 'wf',
-        priority: 3,
-        scheduledFor: now + 10000,
-      });
-
-      const ready = queue.getReady(now);
-      expect(ready).toHaveLength(2);
-      expect(ready.map((i) => i.runId)).toContain('past');
-      expect(ready.map((i) => i.runId)).toContain('now');
-    });
-
-    it('removes items by runId', () => {
-      const queue = new PriorityQueue();
-      const now = Date.now();
-
-      queue.enqueue({ runId: '1', workflowName: 'wf', priority: 1, scheduledFor: now });
-      queue.enqueue({ runId: '2', workflowName: 'wf', priority: 2, scheduledFor: now });
-      queue.enqueue({ runId: '3', workflowName: 'wf', priority: 3, scheduledFor: now });
-
-      const removed = queue.remove('2');
-      expect(removed).toBe(true);
-      expect(queue.size()).toBe(2);
-    });
-  });
-
-  describe('JobScheduler', () => {
-    let scheduler: JobScheduler;
-    let store: InMemoryRunStore;
-    let onRunReady: Mock<(runId: string) => void>;
-
-    beforeEach(() => {
-      store = createInMemoryRunStore();
-      onRunReady = vi.fn<(runId: string) => void>();
-      scheduler = createJobScheduler({
-        runStore: store,
-        maxConcurrency: 2,
-        pollInterval: 10,
-        onRunReady,
-      });
-    });
-
-    afterEach(() => {
-      scheduler.dispose();
-    });
-
-    it('starts and stops', () => {
-      scheduler.start();
-      expect(scheduler.getRunningCount()).toBe(0);
-
-      scheduler.stop();
-    });
-
-    it('schedules runs for immediate execution', async () => {
-      const workflow = new WorkflowBuilder<TestState>('test')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .build();
-
-      scheduler.start();
-
-      const runId = await scheduler.scheduleRun(workflow);
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-
-      expect(onRunReady).toHaveBeenCalledWith(runId);
-    });
-
-    it('schedules runs for future execution', async () => {
-      const workflow = new WorkflowBuilder<TestState>('test')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .build();
-
-      scheduler.start();
-
-      const futureTime = Date.now() + 100;
-      const runId = await scheduler.scheduleRun(workflow, { at: futureTime });
-
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(onRunReady).not.toHaveBeenCalled();
-
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(onRunReady).toHaveBeenCalledWith(runId);
-    });
-
-    it('respects max concurrency', async () => {
-      const workflow = new WorkflowBuilder<TestState>('test')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .build();
-
-      const startedRuns: string[] = [];
-
-      scheduler.dispose();
-      scheduler = createJobScheduler({
-        runStore: store,
-        maxConcurrency: 2,
-        pollInterval: 10,
-        onRunReady: (runId) => {
-          onRunReady(runId);
-          startedRuns.push(runId);
-        },
-      });
-
-      scheduler.start();
-
-      await scheduler.scheduleRun(workflow);
-      await scheduler.scheduleRun(workflow);
-      await scheduler.scheduleRun(workflow);
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-
-      expect(onRunReady).toHaveBeenCalledTimes(2);
-      expect(startedRuns).toHaveLength(2);
-
-      scheduler.runCompleted(startedRuns[0]);
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-
-      expect(onRunReady).toHaveBeenCalledTimes(3);
-    });
-
-    it('cancels runs', async () => {
-      const workflow = new WorkflowBuilder<TestState>('test')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .build();
-
-      const futureTime = Date.now() + 500;
-      const runId = await scheduler.scheduleRun(workflow, { at: futureTime });
-
-      await scheduler.cancelRun(runId, 'Test cancellation');
-
-      const run = await store.get(runId);
-      expect(run?.status).toBe('cancelled');
-    });
-  });
-
-  describe('DefaultWorkflowManager', () => {
-    let manager: DefaultWorkflowManager;
-
-    beforeEach(() => {
-      manager = createWorkflowManager({ cogitator: mockCogitator });
-      manager.start();
-    });
-
-    afterEach(() => {
-      manager.dispose();
-    });
-
-    it('executes workflows immediately', async () => {
-      const workflow = new WorkflowBuilder<TestState>('immediate')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async (ctx) => ({
-          state: { value: ctx.state.value + 10, steps: [...ctx.state.steps, 'step1'] },
-        }))
-        .build();
-
-      const result = await manager.execute(workflow);
-
-      expect(result.state.value).toBe(10);
-      expect(result.state.steps).toEqual(['step1']);
-    });
-
-    it('tracks run status', async () => {
-      const workflow = new WorkflowBuilder<TestState>('tracked')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async (ctx) => ({
-          state: { value: ctx.state.value + 1 },
-        }))
-        .build();
-
-      await manager.execute(workflow);
-
-      const runs = await manager.listRuns({ workflowName: 'tracked' });
-      expect(runs).toHaveLength(1);
-      expect(runs[0].status).toBe('completed');
-    });
-
-    it('records every completed node by the time execute resolves', async () => {
-      const workflow = new WorkflowBuilder<TestState>('recorded')
-        .initialState({ value: 0, steps: [] })
-        .addNode('first', async () => ({ state: { value: 1 } }))
-        .addNode('second', async () => ({ state: { value: 2 } }), { after: ['first'] })
-        .build();
-
-      await manager.execute(workflow);
-
-      const [run] = await manager.listRuns({ workflowName: 'recorded' });
-      expect(run.completedNodes).toEqual(['first', 'second']);
-      expect(run.currentNodes).toEqual([]);
-    });
-
-    it('records the nodes of scheduled runs', async () => {
-      const workflow = new WorkflowBuilder<TestState>('scheduled-nodes')
-        .initialState({ value: 0, steps: [] })
-        .addNode('only', async () => ({ state: { value: 1 } }))
-        .build();
-
-      const runId = await manager.schedule(workflow, { at: Date.now() });
-
-      await vi.waitFor(
-        async () => {
-          const runs = await manager.listRuns({ workflowName: 'scheduled-nodes' });
-          expect(runs.find((r) => r.id === runId)?.status).toBe('completed');
-        },
-        { timeout: 5000 }
+    return queue;
+  };
+  const drain = (queue: PriorityQueue) => {
+    const order: string[] = [];
+    for (let item = queue.dequeue(); item; item = queue.dequeue()) order.push(item.runId);
+    return order;
+  };
+
+  it('hands out items by time, then by priority number, also after one is removed', () => {
+    const items: [string, number, number][] = [
+      ['f', 30, 0],
+      ['c', 10, 9],
+      ['e', 20, 7],
+      ['a', 10, 1],
+      ['g', 40, 0],
+      ['d', 20, 2],
+      ['b', 10, 5],
+    ];
+    expect(drain(queued(...items))).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+
+    for (const [removed] of items) {
+      const queue = queued(...items);
+      expect(queue.remove(removed)).toBe(true);
+      expect(queue.remove(removed)).toBe(false);
+      expect(drain(queue)).toEqual(
+        ['a', 'b', 'c', 'd', 'e', 'f', 'g'].filter((id) => id !== removed)
       );
-      const [run] = await manager.listRuns({ workflowName: 'scheduled-nodes' });
-      expect(run.completedNodes).toEqual(['only']);
+    }
+  });
+
+  it('takes out what is due and leaves the rest', () => {
+    const queue = queued(['future', 101, 0], ['now', 100, 0], ['past', 50, 0]);
+
+    expect(queue.getReady(100).map((item) => item.runId)).toEqual(['past', 'now']);
+    expect(queue.peek()?.runId).toBe('future');
+    expect(queue.size()).toBe(1);
+  });
+});
+
+describe('JobScheduler', () => {
+  let scheduler: JobScheduler;
+  let store: InMemoryRunStore;
+  let ready: string[];
+  const workflow = single('job');
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: new Date('2026-01-01T00:00:30Z') });
+    store = createInMemoryRunStore();
+    ready = [];
+    scheduler = createJobScheduler({
+      runStore: store,
+      maxConcurrency: 2,
+      pollInterval: 10,
+      onRunReady: (runId) => ready.push(runId),
+    });
+    scheduler.start();
+  });
+
+  afterEach(() => {
+    scheduler.dispose();
+    vi.useRealTimers();
+  });
+
+  it('stores a run with its options and starts it once it is due', async () => {
+    const at = Date.now() + 100;
+    const runId = await scheduler.scheduleRun(workflow, {
+      at,
+      input: { value: 7 },
+      priority: 3,
+      tags: ['eu'],
+      triggerId: 'cron:1',
+      timeout: 50,
+      maxRetries: 2,
+      baggage: { tenant: 'a' },
     });
 
-    it('handles workflow errors', async () => {
-      const workflow = new WorkflowBuilder<TestState>('failing')
-        .initialState({ value: 0, steps: [] })
-        .addNode('fail', async () => {
-          throw new Error('Intentional failure');
-        })
-        .build();
+    expect(await store.get(runId)).toMatchObject({
+      workflowName: 'job',
+      status: 'scheduled',
+      scheduledFor: at,
+      state: { value: 7 },
+      input: { value: 7 },
+      priority: 3,
+      tags: ['eu'],
+      triggerId: 'cron:1',
+      metadata: { timeout: 50, maxRetries: 2, baggage: { tenant: 'a' } },
+    });
+    await vi.advanceTimersByTimeAsync(99);
+    expect(ready).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ready).toEqual([runId]);
+  });
 
-      const result = await manager.execute(workflow);
-      expect(result.error).toBeDefined();
-      expect(result.error?.message).toBe('Intentional failure');
-
-      const runs = await manager.listRuns({ workflowName: 'failing' });
-      expect(runs[0].status).toBe('failed');
-      expect(runs[0].error?.message).toBe('Intentional failure');
+  it('schedules a run at the next occurrence of a cron expression in its time zone', async () => {
+    const runId = await scheduler.scheduleRun(workflow, {
+      cron: '0 9 * * *',
+      timezone: 'America/New_York',
     });
 
-    it('cancels running workflows', async () => {
-      const workflow = new WorkflowBuilder<TestState>('cancellable')
-        .initialState({ value: 0, steps: [] })
-        .addNode('slow', async () => {
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-          return { state: { value: 1 } };
-        })
-        .build();
+    expect((await store.get(runId))?.scheduledFor).toBe(Date.parse('2026-01-01T14:00:00Z'));
+    await expect(scheduler.scheduleRun(workflow, { cron: 'nope' })).rejects.toThrow('Invalid cron');
+  });
 
-      const resultPromise = manager.execute(workflow);
+  it('starts no more runs at once than maxConcurrency', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) ids.push(await scheduler.scheduleRun(workflow, { priority: i }));
 
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(ready).toEqual(ids.slice(0, 2));
 
-      const runs = await manager.listRuns({ workflowName: 'cancellable' });
-      await manager.cancel(runs[0].id, 'Test cancellation');
+    scheduler.runCompleted(ids[0]);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(ready).toEqual(ids.slice(0, 3));
+    expect(scheduler.getQueueSize()).toBe(1);
+  });
 
-      try {
-        await resultPromise;
-      } catch {}
+  it('never starts a run cancelled before it was due, and cancels no other kind', async () => {
+    const runId = await scheduler.scheduleRun(workflow, { at: Date.now() + 100 });
 
-      const updatedRuns = await manager.listRuns({ workflowName: 'cancellable' });
-      expect(['cancelled', 'completed', 'failed']).toContain(updatedRuns[0].status);
+    expect(await scheduler.cancelRun(runId, 'not needed')).toBe(true);
+    expect(await store.get(runId)).toMatchObject({
+      status: 'cancelled',
+      completedAt: Date.now(),
+      error: { name: 'CancelError', message: 'not needed' },
     });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(ready).toEqual([]);
 
-    it('refuses to pause without a checkpoint store to resume from', async () => {
-      let release!: () => void;
-      const workflow = new WorkflowBuilder<TestState>('unpausable')
-        .initialState({ value: 0, steps: [] })
-        .addNode('wait', () => new Promise((resolve) => (release = () => resolve({}))))
-        .build();
+    await store.update(runId, { status: 'running' });
+    expect(await scheduler.cancelRun(runId)).toBe(false);
+    expect(await scheduler.cancelRun('gone')).toBe(false);
+  });
 
-      const resultPromise = manager.execute(workflow);
-      const runId = await waitForRun(manager, 'unpausable', 'running');
+  it('starts nothing while stopped and takes nothing once disposed', async () => {
+    const runId = await scheduler.scheduleRun(workflow, { at: Date.now() + 10 });
+    scheduler.stop();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(ready).toEqual([]);
 
-      await expect(manager.pause(runId)).rejects.toThrow('no checkpointStore');
-      expect((await manager.getStatus(runId))?.status).toBe('running');
+    scheduler.start();
+    expect(ready).toEqual([runId]);
 
-      release();
-      await resultPromise;
+    scheduler.dispose();
+    await expect(scheduler.scheduleRun(workflow)).rejects.toThrow('disposed');
+  });
+
+  it('reports a cron job that could not store its run and keeps the job', async () => {
+    const onError = vi.fn();
+    scheduler.dispose();
+    scheduler = createJobScheduler({
+      runStore: store,
+      onRunReady: (runId) => ready.push(runId),
+      onError,
     });
+    scheduler.start();
+    const jobId = scheduler.registerCronJob(workflow, '* * * * *');
+    vi.spyOn(store, 'save').mockRejectedValueOnce(new Error('disk full'));
 
-    it('retries failed workflows', async () => {
-      let attempts = 0;
-
-      const workflow = new WorkflowBuilder<TestState>('retryable')
-        .initialState({ value: 0, steps: [] })
-        .addNode('maybe-fail', async () => {
-          attempts++;
-          if (attempts === 1) throw new Error('First attempt fails');
-          return { state: { value: 1 } };
-        })
-        .build();
-
-      const result = await manager.execute(workflow);
-      expect(result.error).toBeDefined();
-
-      const failedRuns = await manager.listRuns({ status: ['failed'] });
-      const failedRunId = failedRuns[0].id;
-
-      const newRunId = await manager.retry(failedRunId);
-      expect(newRunId).not.toBe(failedRunId);
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      const retryRun = await manager.getStatus(newRunId);
-      expect(retryRun).toBeDefined();
-    });
-
-    it('notifies on state changes', async () => {
-      const stateChanges: WorkflowRun[] = [];
-      manager.onRunStateChange((run) => {
-        stateChanges.push({ ...run });
-      });
-
-      const workflow = new WorkflowBuilder<TestState>('observable')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .build();
-
-      await manager.execute(workflow);
-
-      expect(stateChanges.length).toBeGreaterThanOrEqual(1);
-    });
-
-    it('provides statistics', async () => {
-      const workflow = new WorkflowBuilder<TestState>('stats-test')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .build();
-
-      await manager.execute(workflow);
-
-      const stats = await manager.getStats();
-      expect(stats.total).toBeGreaterThanOrEqual(1);
-    });
-
-    it('cleans up old runs', async () => {
-      const workflow = new WorkflowBuilder<TestState>('cleanup-test')
-        .initialState({ value: 0, steps: [] })
-        .addNode('step1', async () => ({ state: { value: 1 } }))
-        .build();
-
-      await manager.execute(workflow);
-
-      const cleaned = await manager.cleanup(86400000);
-      expect(cleaned).toBe(0);
-    });
-
-    it('counts active runs', async () => {
-      const workflow = new WorkflowBuilder<TestState>('active-test')
-        .initialState({ value: 0, steps: [] })
-        .addNode('slow', async () => {
-          await new Promise((resolve) => setTimeout(resolve, 200));
-          return { state: { value: 1 } };
-        })
-        .build();
-
-      const resultPromise = manager.execute(workflow);
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-
-      const activeCount = await manager.getActiveCount();
-      expect(activeCount).toBeGreaterThanOrEqual(0);
-
-      await resultPromise;
-    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: 'disk full' }),
+      jobId
+    );
+    await vi.advanceTimersByTimeAsync(62_000);
+    expect(ready).toHaveLength(1);
   });
 });
 
 async function waitForRun(
   manager: DefaultWorkflowManager,
   workflowName: string,
-  status: WorkflowRun['status'],
-  count = 1
+  status: WorkflowRun['status']
 ): Promise<string> {
-  for (;;) {
-    const runs = await manager.listRuns({ workflowName, status });
-    if (runs.length >= count) return runs[0].id;
-    await new Promise((resolve) => setTimeout(resolve, 2));
-  }
+  return vi.waitFor(
+    async () => {
+      const [run] = await manager.listRuns({ workflowName, status });
+      if (!run) throw new Error(`no ${status} run of ${workflowName}`);
+      return run.id;
+    },
+    { interval: 1 }
+  );
 }
 
 function untilRun(
@@ -715,12 +233,114 @@ function untilRun(
   });
 }
 
+const leftRun = (id: string, workflowName: string): WorkflowRun => ({
+  id,
+  workflowName,
+  status: 'running',
+  state: {},
+  currentNodes: [],
+  completedNodes: [],
+  failedNodes: [],
+  priority: 0,
+  tags: [],
+});
+
 describe('Workflow Manager run lifecycle', () => {
   let manager: DefaultWorkflowManager;
 
   afterEach(() => {
     manager.dispose();
-    vi.useRealTimers();
+  });
+
+  it('records a run with its options, its nodes and its result', async () => {
+    const statuses: string[] = [];
+    manager = createWorkflowManager({
+      cogitator: mockCogitator,
+      onRunStateChange: (run) => statuses.push(run.status),
+    });
+    const workflow = new WorkflowBuilder<TestState>('recorded')
+      .initialState({ value: 0, steps: [] })
+      .addNode('first', async (ctx) => ({ state: { value: ctx.state.value + 1 } }))
+      .addNode('second', async (ctx) => ({ state: { value: ctx.state.value * 10 } }), {
+        after: ['first'],
+      })
+      .build();
+
+    const result = await manager.execute(
+      workflow,
+      { value: 4 },
+      { priority: 2, tags: ['eu'], triggerId: 't', parentRunId: 'p', metadata: { by: 'ann' } }
+    );
+
+    expect(result.state.value).toBe(50);
+    const [run] = await manager.listRuns({ workflowName: 'recorded' });
+    expect(run).toMatchObject({
+      status: 'completed',
+      input: { value: 4 },
+      output: { value: 50 },
+      completedNodes: ['first', 'second'],
+      currentNodes: [],
+      failedNodes: [],
+      priority: 2,
+      tags: ['eu'],
+      triggerId: 't',
+      parentRunId: 'p',
+      metadata: { by: 'ann' },
+    });
+    expect(run.completedAt).toBeGreaterThanOrEqual(run.startedAt!);
+    expect(statuses).toEqual(['running', 'completed']);
+    expect(await manager.getActiveCount()).toBe(0);
+  });
+
+  it('records a failed run with its error and the node that failed', async () => {
+    manager = createWorkflowManager({ cogitator: mockCogitator });
+    const result = await manager.execute(
+      single('failing', async () => {
+        throw new TypeError('Intentional failure');
+      })
+    );
+
+    expect(result.error?.message).toBe('Intentional failure');
+    const [run] = await manager.listRuns({ workflowName: 'failing' });
+    expect(run).toMatchObject({
+      status: 'failed',
+      failedNodes: ['step'],
+      currentNodes: [],
+      error: { name: 'TypeError', message: 'Intentional failure' },
+    });
+  });
+
+  it('refuses to pause without a checkpoint store to resume from', async () => {
+    let release!: () => void;
+    manager = createWorkflowManager({ cogitator: mockCogitator });
+    const resultPromise = manager.execute(
+      single('unpausable', () => new Promise((resolve) => (release = () => resolve({}))))
+    );
+    const runId = await waitForRun(manager, 'unpausable', 'running');
+    await vi.waitFor(() => expect(release).toBeDefined());
+
+    await expect(manager.pause(runId)).rejects.toThrow('no checkpointStore');
+    expect((await manager.getStatus(runId))?.status).toBe('running');
+    expect(await manager.getActiveCount()).toBe(1);
+
+    release();
+    await resultPromise;
+  });
+
+  it('refuses what does not fit the status of a run', async () => {
+    manager = createWorkflowManager({
+      cogitator: mockCogitator,
+      checkpointStore: new InMemoryCheckpointStore(),
+    });
+    await manager.execute(single('done'));
+    const [{ id }] = await manager.listRuns();
+
+    await expect(manager.pause(id)).rejects.toThrow('Cannot pause run in status: completed');
+    await expect(manager.resume(id)).rejects.toThrow('Cannot resume run in status: completed');
+    await expect(manager.retry(id)).rejects.toThrow('Cannot retry run in status: completed');
+    await manager.cancel(id, 'too late');
+    expect((await manager.getStatus(id))?.status).toBe('completed');
+    await expect(manager.cancel('gone')).rejects.toThrow('Run not found: gone');
   });
 
   function gatedWorkflow(name: string, calls: string[]) {
@@ -768,7 +388,7 @@ describe('Workflow Manager run lifecycle', () => {
       onNodeComplete: (node) => completed.push(node),
     });
     const runId = await waitForRun(manager, 'pausable', 'running');
-    while (!calls.includes('b')) await new Promise((resolve) => setTimeout(resolve, 2));
+    await vi.waitFor(() => expect(calls).toContain('b'));
 
     await manager.pause(runId);
     const result = await resultPromise;
@@ -790,14 +410,88 @@ describe('Workflow Manager run lifecycle', () => {
     expect(finished.completedNodes).toEqual(['a', 'b', 'c']);
   });
 
+  it('refuses to resume a run whose paused nodes have not finished yet', async () => {
+    let release!: () => void;
+    manager = createWorkflowManager({
+      cogitator: mockCogitator,
+      checkpointStore: new InMemoryCheckpointStore(),
+    });
+    const running = manager.execute(
+      single('stubborn', () => new Promise((resolve) => (release = () => resolve({}))))
+    );
+    const runId = await waitForRun(manager, 'stubborn', 'running');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const pausing = manager.pause(runId);
+    await waitForRun(manager, 'stubborn', 'paused');
+
+    await expect(manager.resume(runId)).rejects.toThrow('have not finished');
+    release();
+    await Promise.all([pausing, running]);
+  });
+
+  it('recovers a run a stopped process left from the newest checkpoint of that run', async () => {
+    const calls: string[] = [];
+    const { workflow, open } = gatedWorkflow('left', calls);
+    open();
+    const checkpointStore = new InMemoryCheckpointStore();
+    const save = (id: string, workflowId: string, completedNodes: string[], timestamp: number) =>
+      checkpointStore.save({
+        id,
+        workflowId,
+        workflowName: 'left',
+        state: { value: 0, steps: [] },
+        completedNodes,
+        nodeResults: Object.fromEntries(completedNodes.map((node) => [node, `${node}-out`])),
+        timestamp,
+      });
+    await save('newest', 'left-run', ['a', 'b'], 2);
+    await save('older', 'left-run', ['a'], 1);
+    await save('of another run', 'other-run', ['a', 'b', 'c'], 3);
+    const runStore = createInMemoryRunStore();
+    await runStore.save(leftRun('left-run', 'left'));
+    manager = createWorkflowManager({ cogitator: mockCogitator, checkpointStore, runStore });
+    manager.registerWorkflow(workflow);
+
+    const done = untilRun(manager, 'left-run', 'completed');
+    expect(await manager.recoverRuns()).toEqual({ resumed: ['left-run'], skipped: [] });
+    await done;
+    expect(calls).toEqual(['c']);
+  });
+
+  it('recovers no run it cannot go on with or runs itself, and says why', async () => {
+    let release!: () => void;
+    const runStore = createInMemoryRunStore();
+    await runStore.save(leftRun('foreign', 'not-here'));
+    await runStore.save({ ...leftRun('lost', 'live'), checkpointId: 'gone' });
+    manager = createWorkflowManager({
+      cogitator: mockCogitator,
+      checkpointStore: new InMemoryCheckpointStore(),
+      runStore,
+    });
+    const node = vi.fn(() => new Promise<object>((resolve) => (release = () => resolve({}))));
+    const live = manager.execute(single('live', node));
+    await vi.waitFor(() => expect(release).toBeDefined());
+
+    const { resumed, skipped } = await manager.recoverRuns();
+    expect(resumed).toEqual([]);
+    expect(skipped).toHaveLength(2);
+    expect(skipped).toEqual(
+      expect.arrayContaining([
+        { runId: 'foreign', reason: 'workflow not-here is not registered' },
+        { runId: 'lost', reason: "Checkpoint 'gone' of run 'lost' not found" },
+      ])
+    );
+    release();
+    expect((await live).error).toBeUndefined();
+    expect(node).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps a cancelled run cancelled with its reason', async () => {
     manager = createWorkflowManager({ cogitator: mockCogitator });
     const { workflow } = gatedWorkflow('cancellable-run', []);
 
     const resultPromise = manager.execute(workflow);
     const runId = await waitForRun(manager, 'cancellable-run', 'running');
-    await new Promise((resolve) => setTimeout(resolve, 5));
-
     await manager.cancel(runId, 'not needed');
     const result = await resultPromise;
 
@@ -834,68 +528,112 @@ describe('Workflow Manager run lifecycle', () => {
     expect(run?.error).toEqual({ name: 'CancelError', message: 'not needed' });
     expect(statuses).not.toContain('completed');
   });
+});
+
+describe('Workflow Manager schedule', () => {
+  let manager: DefaultWorkflowManager;
+  const start = (config: Partial<WorkflowManagerConfig> = {}) => {
+    manager = createWorkflowManager({ cogitator: mockCogitator, ...config });
+    manager.start();
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    manager.dispose();
+    vi.useRealTimers();
+  });
 
   it('gives scheduled runs the checkpoint store, metrics and their timeout', async () => {
     const metrics = createMetricsCollector();
-    manager = createWorkflowManager({
-      cogitator: mockCogitator,
-      checkpointStore: new InMemoryCheckpointStore(),
-      metrics,
-      defaultTimeout: 10_000,
-    });
-    manager.start();
-    const quick = new WorkflowBuilder<TestState>('scheduled-quick')
-      .initialState({ value: 0, steps: [] })
-      .addNode('step', async () => ({ state: { value: 1 } }))
-      .build();
-    const slow = new WorkflowBuilder<TestState>('scheduled-slow')
-      .initialState({ value: 0, steps: [] })
-      .addNode('step', () => new Promise((resolve) => setTimeout(() => resolve({}), 500)))
-      .build();
+    start({ checkpointStore: new InMemoryCheckpointStore(), metrics, defaultTimeout: 10_000 });
+    const quick = single('quick');
+    const slow = single(
+      'slow',
+      () => new Promise((resolve) => setTimeout(() => resolve({}), 15_000))
+    );
 
-    const quickId = await manager.schedule(quick);
+    const quickId = await manager.schedule(quick, { input: { value: 0 } });
     const slowId = await manager.schedule(slow, { timeout: 20 });
-    const quickRun = await untilRun(manager, quickId, 'completed');
-    const slowRun = await untilRun(manager, slowId, 'failed');
+    const defaultId = await manager.schedule(slow);
+    await vi.advanceTimersByTimeAsync(20_000);
 
-    expect(quickRun.checkpointId).toBeDefined();
-    expect(metrics.getWorkflowMetrics('scheduled-quick')?.executionCount).toBe(1);
-    expect(slowRun.error?.message).toContain('timed out after 20ms');
+    const run = await manager.getStatus(quickId);
+    expect(run).toMatchObject({ status: 'completed', completedNodes: ['step'] });
+    expect(run?.checkpointId).toBeDefined();
+    expect(metrics.getWorkflowMetrics('quick')?.executionCount).toBe(1);
+    expect(await manager.getStatus(slowId)).toMatchObject({
+      status: 'failed',
+      error: { message: `Workflow run '${slowId}' timed out after 20ms` },
+    });
+    expect((await manager.getStatus(defaultId))?.error?.message).toContain('after 10000ms');
   });
 
   it('retries a failed scheduled run up to maxRetries times', async () => {
-    manager = createWorkflowManager({ cogitator: mockCogitator });
-    manager.start();
+    start();
     let attempts = 0;
-    const flaky = new WorkflowBuilder<TestState>('flaky')
-      .initialState({ value: 0, steps: [] })
-      .addNode('step', async () => {
-        attempts++;
-        throw new Error(`attempt ${attempts} failed`);
-      })
-      .build();
+    const flaky = single('flaky', async () => {
+      attempts++;
+      throw new Error(`attempt ${attempts} failed`);
+    });
 
     await manager.schedule(flaky, { maxRetries: 2 });
-    await waitForRun(manager, 'flaky', 'failed', 3);
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await vi.advanceTimersByTimeAsync(10_000);
 
     expect(attempts).toBe(3);
     const runs = await manager.listRuns({ workflowName: 'flaky' });
     expect(runs.map((r) => r.metadata?.retryAttempt ?? 0).sort()).toEqual([0, 1, 2]);
   });
 
+  it('retries a failed run by hand as a new run with the same input', async () => {
+    start();
+    const seen: number[] = [];
+    const workflow = single('by-hand', async (ctx) => {
+      seen.push(ctx.state.value);
+      if (seen.length === 1) throw new Error('First attempt fails');
+      return { state: { value: ctx.state.value + 1 } };
+    });
+    await manager.execute(workflow, { value: 5 }, { priority: 4, tags: ['eu'] });
+    const [failed] = await manager.listRuns({ status: 'failed' });
+
+    const retryId = await manager.retry(failed.id);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(seen).toEqual([5, 5]);
+    expect(await manager.getStatus(retryId)).toMatchObject({
+      status: 'completed',
+      output: { value: 6 },
+      parentRunId: failed.id,
+      priority: 4,
+      tags: ['eu', 'retry'],
+    });
+    expect((await manager.getStatus(failed.id))?.status).toBe('failed');
+  });
+
+  it('cancels a scheduled run before it starts and tells the listeners', async () => {
+    start();
+    const node = vi.fn(async () => ({}));
+    const statuses: string[] = [];
+    manager.onRunStateChange((run) => statuses.push(run.status));
+    const runId = await manager.schedule(single('later', node), { at: Date.now() + 5000 });
+
+    await manager.cancel(runId, 'not needed');
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(node).not.toHaveBeenCalled();
+    expect(statuses).toEqual(['cancelled']);
+  });
+
   it('runs registered cron jobs on every occurrence', async () => {
-    vi.useFakeTimers({ now: new Date('2026-01-01T00:00:30Z') });
-    manager = createWorkflowManager({ cogitator: mockCogitator });
-    manager.start();
+    vi.setSystemTime(new Date('2026-01-01T00:00:30Z'));
+    start();
     let runs = 0;
-    const tick = new WorkflowBuilder<TestState>('every-minute')
-      .initialState({ value: 0, steps: [] })
-      .addNode('step', async () => {
-        runs++;
-        return {};
-      })
-      .build();
+    const tick = single('every-minute', async () => {
+      runs++;
+      return {};
+    });
 
     const jobId = manager.registerCronJob(tick, '* * * * *');
     expect(manager.getCronJobs().map((job) => job.id)).toEqual([jobId]);
@@ -903,8 +641,16 @@ describe('Workflow Manager run lifecycle', () => {
     await vi.advanceTimersByTimeAsync(3 * 60_000);
     expect(runs).toBe(3);
 
-    expect(manager.unregisterCronJob(jobId)).toBe(true);
+    manager.setCronJobEnabled(jobId, false);
     await vi.advanceTimersByTimeAsync(2 * 60_000);
     expect(runs).toBe(3);
+
+    manager.setCronJobEnabled(jobId, true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(runs).toBe(4);
+
+    expect(manager.unregisterCronJob(jobId)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(runs).toBe(4);
   });
 });

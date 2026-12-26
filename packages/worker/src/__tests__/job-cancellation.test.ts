@@ -305,5 +305,7 @@ describe('WorkerPool cancellation', () => {
     await pool.forceStop();
 
     expect(workerInstances[0].cancelAllJobs).toHaveBeenCalled();
+    expect(workerInstances[0].close).toHaveBeenCalledWith(true);
+    expect(pool.isPoolRunning()).toBe(false);
   });
 });

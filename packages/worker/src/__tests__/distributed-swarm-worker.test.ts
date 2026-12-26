@@ -9,6 +9,8 @@ let published: { channel: string; message: string }[] = [];
 let redisTiming = { lrangeDelay: 0, lranges: 0, inLrange: 0, maxInLrange: 0 };
 const { executeSwarmAgentJob } = vi.hoisted(() => ({ executeSwarmAgentJob: vi.fn() }));
 
+const clients: MockRedis[] = [];
+
 /** Enough of Redis for the worker: lists, sets, strings, pub/sub */
 class MockRedis {
   private readonly db = { queues, sets, strings, published, redisTiming };
@@ -137,7 +139,11 @@ class MockRedis {
 
 vi.mock('@cogitator-ai/swarms', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
-  createSwarmRedis: () => new MockRedis(),
+  createSwarmRedis: () => {
+    const client = new MockRedis();
+    clients.push(client);
+    return client;
+  },
   closeSwarmRedis: async (client: MockRedis) => {
     await client.quit();
   },
@@ -182,13 +188,20 @@ function result(payload: SwarmAgentJobPayload, error?: string): SwarmAgentJobRes
   };
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
-  await vi.waitFor(
-    () => {
-      if (!predicate()) throw new Error('condition not met');
-    },
-    { timeout: timeoutMs, interval: 5 }
-  );
+/** Moves the clock on until `predicate` holds */
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let ms = 0; !predicate(); ms += 5) {
+    if (ms > 10_000) throw new Error('condition not met');
+    await vi.advanceTimersByTimeAsync(5);
+  }
+}
+
+/** Moves the clock on until the worker stopped */
+async function stop(worker: DistributedSwarmWorker): Promise<void> {
+  let stopped = false;
+  const stopping = worker.stop().finally(() => (stopped = true));
+  await waitFor(() => stopped);
+  await stopping;
 }
 
 describe('DistributedSwarmWorker', () => {
@@ -200,6 +213,8 @@ describe('DistributedSwarmWorker', () => {
   };
 
   beforeEach(() => {
+    vi.useFakeTimers();
+    clients.length = 0;
     queues = new Map();
     sets = new Map();
     strings = new Map();
@@ -209,7 +224,8 @@ describe('DistributedSwarmWorker', () => {
   });
 
   afterEach(async () => {
-    await Promise.allSettled(workers.splice(0).map((worker) => worker.stop()));
+    for (const worker of workers.splice(0)) await stop(worker);
+    vi.useRealTimers();
   });
 
   it('consumes jobs from the swarm queue and publishes results to the coordinator', async () => {
@@ -230,7 +246,7 @@ describe('DistributedSwarmWorker', () => {
     expect(JSON.parse(published[0].message)).toMatchObject({ jobId: 'j1', output: 'done' });
     expect(onJobCompleted).toHaveBeenCalled();
 
-    await worker.stop();
+    await stop(worker);
     expect(worker.isRunning()).toBe(false);
   });
 
@@ -254,7 +270,6 @@ describe('DistributedSwarmWorker', () => {
 
     await waitFor(() => published.length === 5);
     expect(peak).toBe(2);
-    await worker.stop();
   });
 
   it('reports failed turns and discards malformed payloads', async () => {
@@ -266,20 +281,28 @@ describe('DistributedSwarmWorker', () => {
     const worker = spawn({ pollTimeout: 0.1 }, { onJobFailed, onError });
 
     await worker.start();
-    queues.set(QUEUE, [
-      'not json',
-      JSON.stringify({ type: 'swarm-agent' }),
-      JSON.stringify(job('bad')),
-    ]);
+    const malformed = [
+      null,
+      'text',
+      ...['type', 'jobId', 'agentName', 'input', 'agentConfig', 'stateKeys'].map((field) => ({
+        ...job('odd'),
+        [field]: null,
+      })),
+      { ...job('odd'), stateKeys: { blackboard: 'b' } },
+    ].map((payload) => JSON.stringify(payload));
+    queues.set(QUEUE, ['not json', ...malformed, JSON.stringify(job('bad'))]);
 
     await waitFor(() => published.length === 1);
-    expect(onError).toHaveBeenCalledTimes(2);
+    expect(onError.mock.calls.map(([error]) => (error as Error).message)).toEqual([
+      'Discarded swarm job with invalid JSON',
+      ...malformed.map(() => 'Discarded malformed swarm job payload'),
+    ]);
+    expect(executeSwarmAgentJob).toHaveBeenCalledTimes(1);
     expect(onJobFailed).toHaveBeenCalledWith(
       expect.objectContaining({ jobId: 'bad' }),
       expect.objectContaining({ message: 'model offline' })
     );
     expect(JSON.parse(published[0].message)).toMatchObject({ error: 'model offline' });
-    await worker.stop();
   });
 
   it('waits for in-flight jobs when stopping', async () => {
@@ -293,7 +316,7 @@ describe('DistributedSwarmWorker', () => {
     queues.set(QUEUE, [JSON.stringify(job('slow'))]);
     await waitFor(() => worker.getActiveJobCount() === 1);
 
-    await worker.stop();
+    await stop(worker);
     expect(published).toHaveLength(1);
   });
 
@@ -311,7 +334,6 @@ describe('DistributedSwarmWorker', () => {
     await waitFor(() => onJobCancelled.mock.calls.length === 1);
     expect(executeSwarmAgentJob).not.toHaveBeenCalled();
     expect(published).toHaveLength(0);
-    await worker.stop();
   });
 
   it('aborts a running turn once the coordinator cancels it', async () => {
@@ -334,7 +356,6 @@ describe('DistributedSwarmWorker', () => {
     await waitFor(() => onJobCancelled.mock.calls.length === 1);
     expect(seen?.aborted).toBe(true);
     expect(published).toHaveLength(0);
-    await worker.stop();
   });
 
   it('keeps the result under its key for the job ttl before it publishes it', async () => {
@@ -356,7 +377,6 @@ describe('DistributedSwarmWorker', () => {
       value: published[0].message,
       px: 60_000,
     });
-    await worker.stop();
   });
 
   it('skips a turn whose result a worker already kept', async () => {
@@ -373,7 +393,6 @@ describe('DistributedSwarmWorker', () => {
 
     await waitFor(() => onJobCancelled.mock.calls.length === 1);
     expect(executeSwarmAgentJob).not.toHaveBeenCalled();
-    await worker.stop();
   });
 
   it('moves a turn onto its own list while it runs and off it once done', async () => {
@@ -399,7 +418,7 @@ describe('DistributedSwarmWorker', () => {
 
     release();
     await waitFor(() => queues.get(processing)?.length === 0);
-    await worker.stop();
+    await stop(worker);
     expect(sets.get(`${QUEUE}:workers`)?.has(worker.getWorkerId())).toBe(false);
     expect(strings.has(`${QUEUE}:heartbeat:${worker.getWorkerId()}`)).toBe(false);
   });
@@ -422,7 +441,6 @@ describe('DistributedSwarmWorker', () => {
     expect(onJobsRecovered).toHaveBeenCalledWith('dead', 1);
     expect(sets.get(`${QUEUE}:workers`)?.has('dead')).toBe(false);
     expect(queues.get(`${QUEUE}:processing:alive`)).toHaveLength(1);
-    await worker.stop();
   });
 
   it('recovers the turns of a worker that died while it runs, on its next beat', async () => {
@@ -437,7 +455,6 @@ describe('DistributedSwarmWorker', () => {
 
     await waitFor(() => published.length === 1);
     expect(JSON.parse(published[0].message)).toMatchObject({ jobId: 'late-orphan' });
-    await worker.stop();
   });
 
   it('hands back a turn on its own list it never got, after a second beat finds it', async () => {
@@ -453,7 +470,27 @@ describe('DistributedSwarmWorker', () => {
     await waitFor(() => published.length === 1);
     expect(JSON.parse(published[0].message)).toMatchObject({ jobId: 'lost' });
     expect(onJobsRecovered).toHaveBeenCalledWith(worker.getWorkerId(), 1);
-    await worker.stop();
+  });
+
+  it('hands back only the copy of a turn it does not run', async () => {
+    const release: (() => void)[] = [];
+    executeSwarmAgentJob.mockImplementation(
+      (payload: SwarmAgentJobPayload) =>
+        new Promise((resolve) => release.push(() => resolve(result(payload))))
+    );
+    const onJobsRecovered = vi.fn();
+    const worker = spawn({ pollTimeout: 0.1, heartbeatInterval: 100 }, { onJobsRecovered });
+    await worker.start();
+    const raw = JSON.stringify(job('twice'));
+    queues.set(QUEUE, [raw]);
+    await waitFor(() => release.length === 1);
+    queues.get(`${QUEUE}:processing:${worker.getWorkerId()}`)!.push(raw);
+
+    await waitFor(() => release.length === 2);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(onJobsRecovered.mock.calls).toEqual([[worker.getWorkerId(), 1]]);
+    expect(executeSwarmAgentJob).toHaveBeenCalledTimes(2);
+    for (const finish of release) finish();
   });
 
   it('never hands back a turn it runs, however many beats it takes', async () => {
@@ -470,7 +507,6 @@ describe('DistributedSwarmWorker', () => {
     expect(executeSwarmAgentJob).toHaveBeenCalledTimes(1);
     expect(onJobsRecovered).not.toHaveBeenCalled();
     expect(queues.get(QUEUE)).toEqual([]);
-    await worker.stop();
   });
 
   it('beats one at a time however slow Redis answers', async () => {
@@ -478,8 +514,8 @@ describe('DistributedSwarmWorker', () => {
     const worker = spawn({ pollTimeout: 0.1, heartbeatInterval: 100 });
 
     await worker.start();
-    await waitFor(() => redisTiming.lranges >= 3, 3_000);
-    await worker.stop();
+    await waitFor(() => redisTiming.lranges >= 3);
+    await stop(worker);
 
     expect(redisTiming.maxInLrange).toBe(1);
   });
@@ -495,7 +531,7 @@ describe('DistributedSwarmWorker', () => {
     await waitFor(() => worker.getActiveJobCount() === 1);
 
     const beatsBefore = redisTiming.lranges;
-    await worker.stop();
+    await stop(worker);
 
     expect(redisTiming.lranges).toBeGreaterThan(beatsBefore + 2);
     expect(published).toHaveLength(1);
@@ -522,6 +558,66 @@ describe('DistributedSwarmWorker', () => {
     spy.mockRestore();
 
     expect(sets.get(`${QUEUE}:workers`)?.has('revived')).toBe(true);
-    await worker.stop();
+  });
+
+  it('lets go of both connections when it cannot start', async () => {
+    const connect = vi
+      .spyOn(MockRedis.prototype, 'sadd')
+      .mockRejectedValueOnce(new Error('READONLY replica'));
+    const worker = spawn();
+
+    await expect(worker.start()).rejects.toThrow('READONLY replica');
+    connect.mockRestore();
+    expect(worker.isRunning()).toBe(false);
+    expect(clients.map((client) => client.status)).toEqual(['end', 'end']);
+  });
+
+  it('reports a failed poll and polls again a second later', async () => {
+    executeSwarmAgentJob.mockImplementation(async (payload: SwarmAgentJobPayload) =>
+      result(payload)
+    );
+    const poll = vi
+      .spyOn(MockRedis.prototype, 'blmove')
+      .mockRejectedValueOnce(new Error('connection reset'));
+    const onError = vi.fn();
+    queues.set(QUEUE, [JSON.stringify(job('j1'))]);
+    await spawn({ pollTimeout: 0.1 }, { onError }).start();
+
+    await vi.advanceTimersByTimeAsync(990);
+    expect(onError.mock.calls).toEqual([[new Error('connection reset')]]);
+    expect(published).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(published).toHaveLength(1);
+    poll.mockRestore();
+  });
+
+  it('reports a result it cannot publish instead of calling the turn done', async () => {
+    executeSwarmAgentJob.mockImplementation(async (payload: SwarmAgentJobPayload) =>
+      result(payload)
+    );
+    const events = { onError: vi.fn(), onJobCompleted: vi.fn(), onJobFailed: vi.fn() };
+    const worker = spawn({ pollTimeout: 0.1 }, events);
+    await worker.start();
+    clients[1].publish.mockRejectedValue(new Error('redis down'));
+    queues.set(QUEUE, [JSON.stringify(job('j1'))]);
+
+    await waitFor(() => events.onError.mock.calls.length === 1);
+    expect(events.onError).toHaveBeenCalledWith(new Error('redis down'));
+    expect(events.onJobCompleted).not.toHaveBeenCalled();
+    expect(events.onJobFailed).not.toHaveBeenCalled();
+  });
+
+  it('runs a turn whose cancellation it cannot look up', async () => {
+    executeSwarmAgentJob.mockImplementation(async (payload: SwarmAgentJobPayload) =>
+      result(payload)
+    );
+    const onError = vi.fn();
+    const worker = spawn({ pollTimeout: 0.1 }, { onError });
+    await worker.start();
+    clients[1].sismember.mockRejectedValue(new Error('redis slow'));
+    queues.set(QUEUE, [JSON.stringify(job('j1'))]);
+
+    await waitFor(() => published.length === 1);
+    expect(onError).toHaveBeenCalledWith(new Error('redis slow'));
   });
 });

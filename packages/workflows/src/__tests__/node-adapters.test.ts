@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Cogitator } from '@cogitator-ai/core';
 import type { TimerEntry, WorkflowNode, WorkflowState } from '@cogitator-ai/types';
 import { WorkflowBuilder } from '../builder';
@@ -10,7 +10,7 @@ import {
   subworkflowWorkflowNode,
   parallelSubworkflowsNode,
 } from '../nodes/adapters';
-import { delayNode, type TimerNodeResult } from '../timers/timer-node';
+import { delayNode } from '../timers/timer-node';
 import { InMemoryTimerStore } from '../timers/timer-store';
 import { InMemoryCheckpointStore } from '../checkpoint';
 import { approvalNode } from '../human/human-node';
@@ -22,38 +22,25 @@ import { fanOutFanIn } from '../subworkflows/parallel-subworkflows';
 const cogitator = {} as Cogitator;
 
 describe('timerWorkflowNode', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 0 });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('waits for the configured delay inside a workflow', async () => {
     const workflow = new WorkflowBuilder('timer')
       .addNode('wait', timerWorkflowNode(delayNode('wait', 20)))
       .build();
 
-    const started = Date.now();
-    const result = await new WorkflowExecutor(cogitator).execute(workflow);
+    const running = new WorkflowExecutor(cogitator).execute(workflow);
+    await vi.runAllTimersAsync();
+    const result = await running;
 
     expect(result.error).toBeUndefined();
-    expect(Date.now() - started).toBeGreaterThanOrEqual(15);
+    expect(result.duration).toBe(20);
     expect(result.nodeResults.get('wait')?.output).toMatchObject({ cancelled: false });
-  });
-
-  it('stops waiting when the run is aborted without completing the node', async () => {
-    const controller = new AbortController();
-    const workflow = new WorkflowBuilder('timer-abort')
-      .addNode('wait', timerWorkflowNode(delayNode('wait', 10_000)))
-      .build();
-
-    setTimeout(() => controller.abort(), 10);
-    const started = Date.now();
-    const result = await new WorkflowExecutor(cogitator).execute(
-      workflow,
-      {},
-      {
-        signal: controller.signal,
-      }
-    );
-
-    expect(Date.now() - started).toBeLessThan(1000);
-    expect(result.error).toBeDefined();
-    expect(result.nodeResults.has('wait')).toBe(false);
   });
 
   it('does not checkpoint an interrupted wait as completed, so resume waits again', async () => {
@@ -63,19 +50,19 @@ describe('timerWorkflowNode', () => {
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 30);
 
-    const paused = await executor.execute(
-      workflow,
-      {},
-      { signal: controller.signal, checkpoint: true }
-    );
+    const running = executor.execute(workflow, {}, { signal: controller.signal, checkpoint: true });
+    await vi.advanceTimersByTimeAsync(30);
+    const paused = await running;
     const checkpoint = await checkpointStore.load(paused.checkpointId!);
-    const resumedAt = Date.now();
-    const resumed = await executor.resume(workflow, paused.checkpointId!);
+    const resuming = executor.resume(workflow, paused.checkpointId!);
+    await vi.runAllTimersAsync();
+    const resumed = await resuming;
 
     expect(paused.error).toBeDefined();
+    expect(paused.nodeResults.has('embargo')).toBe(false);
     expect(checkpoint?.completedNodes).toEqual(['prepare']);
     expect(resumed.error).toBeUndefined();
-    expect(resumed.state.releasedAt! - resumedAt).toBeGreaterThanOrEqual(280);
+    expect(resumed.state.releasedAt).toBe(330);
   });
 
   it('resumes a persisted timer interrupted by an abort until its original firesAt', async () => {
@@ -89,7 +76,7 @@ describe('timerWorkflowNode', () => {
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 100);
 
-    const paused = await executor.execute(
+    const running = executor.execute(
       workflow,
       {},
       {
@@ -98,21 +85,23 @@ describe('timerWorkflowNode', () => {
         onTimerScheduled: (entry) => scheduled.push(entry),
       }
     );
-    const [original] = scheduled;
-    const interrupted = await timerStore.get(original.id);
-    const resumedAt = Date.now();
-    const resumed = await executor.resume(workflow, paused.checkpointId!, {
+    await vi.advanceTimersByTimeAsync(100);
+    const paused = await running;
+    const interrupted = await timerStore.get(scheduled[0].id);
+    const resuming = executor.resume(workflow, paused.checkpointId!, {
       onTimerScheduled: (entry) => scheduled.push(entry),
     });
-    const output = resumed.nodeResults.get('embargo')?.output as TimerNodeResult;
+    await vi.runAllTimersAsync();
+    const resumed = await resuming;
 
     expect(interrupted).toMatchObject({ cancelled: true, fired: false });
     expect(resumed.error).toBeUndefined();
-    expect(resumed.state.releasedAt).toBeGreaterThanOrEqual(original.firesAt);
-    expect(resumed.state.releasedAt! - resumedAt).toBeLessThan(380);
-    expect(output).toMatchObject({ firesAt: original.firesAt, cancelled: false });
-    expect(scheduled).toHaveLength(2);
-    expect(scheduled[1].firesAt).toBe(original.firesAt);
+    expect(resumed.state.releasedAt).toBe(400);
+    expect(resumed.nodeResults.get('embargo')?.output).toMatchObject({
+      firesAt: 400,
+      cancelled: false,
+    });
+    expect(scheduled.map((entry) => entry.firesAt)).toEqual([400, 400]);
     expect(await timerStore.get(scheduled[1].id)).toMatchObject({ fired: true });
   });
 });
@@ -188,6 +177,14 @@ describe('humanWorkflowNode', () => {
       withdrawn: true,
     });
   });
+});
+
+it('humanWorkflowNode fails its run when there is nowhere to ask', async () => {
+  const workflow = new WorkflowBuilder('nowhere')
+    .addNode('review', humanWorkflowNode(approvalNode('review', { title: 'Ship it?' })))
+    .build();
+  const result = await new WorkflowExecutor(cogitator).execute(workflow);
+  expect(result.error?.message).toContain("Human node 'review' needs an approvalStore");
 });
 
 describe('mapReduceWorkflowNode', () => {

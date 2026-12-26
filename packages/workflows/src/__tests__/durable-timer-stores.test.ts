@@ -383,6 +383,51 @@ describe('RedisTimerStore claims', () => {
     expect(ids(await first.getOverdue())).toEqual([id]);
   });
 
+  it('gives up a renewal that another worker overtook at the last moment', async () => {
+    const { client, second } = twoWorkers();
+    const slow = { ...client };
+    const first = new RedisTimerStore({ client: slow, keyPrefix: 'app', claimTtl: 1_000 });
+    const id = await first.schedule(timer({ firesAt: NOW - 10 }));
+    await first.getOverdue();
+
+    vi.setSystemTime(NOW + 999);
+    slow.zadd = async (...args) => {
+      slow.zadd = client.zadd;
+      vi.setSystemTime(NOW + 1_000);
+      expect(ids(await second.getOverdue())).toEqual([id]);
+      return client.zadd(...args);
+    };
+    expect(await first.renew(id)).toBe(false);
+    expect(await second.renew(id)).toBe(true);
+  });
+
+  it('gives up a claim when the owner renewed its lease at the last moment', async () => {
+    const { client } = twoWorkers();
+    const slowOwner = { ...client };
+    const slowRival = { ...client };
+    const first = new RedisTimerStore({ client: slowOwner, keyPrefix: 'app', claimTtl: 1_000 });
+    const second = new RedisTimerStore({ client: slowRival, keyPrefix: 'app', claimTtl: 1_000 });
+    const id = await first.schedule(timer({ firesAt: NOW - 10 }));
+    await first.getOverdue();
+
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    slowOwner.zadd = async (...args) => {
+      await gate;
+      return client.zadd(...args);
+    };
+    vi.setSystemTime(NOW + 999);
+    const renewal = first.renew(id);
+    slowRival.zadd = async (...args) => {
+      open();
+      expect(await renewal).toBe(true);
+      return client.zadd(...args);
+    };
+    vi.setSystemTime(NOW + 1_000);
+    expect(await second.getOverdue()).toEqual([]);
+    expect(await first.renew(id)).toBe(true);
+  });
+
   it('makes a released timer available at once, ignoring releases by non-owners', async () => {
     const { first, second } = twoWorkers();
     const id = await first.schedule(timer({ firesAt: NOW - 10 }));
