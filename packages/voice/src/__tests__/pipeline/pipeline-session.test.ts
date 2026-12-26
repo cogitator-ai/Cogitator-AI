@@ -1,473 +1,315 @@
+import { EventEmitter } from 'node:events';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { PipelineSession } from '../../pipeline/pipeline-session';
-import type { STTProvider, STTStream, TTSProvider, VADProvider, VADEvent } from '../../types';
+import type {
+  STTProvider,
+  STTStream,
+  TTSOptions,
+  TTSProvider,
+  VADEvent,
+  VADProvider,
+  VoiceAgentRunner,
+} from '../../types';
+import { EnergyVAD } from '../../vad/energy-vad';
+import { until } from '../helpers';
 
-function createMockStream(): STTStream {
-  const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
-  return {
-    write: vi.fn(),
-    close: vi.fn().mockResolvedValue({ text: 'final transcript' }),
-    on: vi.fn().mockImplementation(function (
-      this: STTStream,
-      event: string,
-      cb: (...args: unknown[]) => void
-    ) {
-      if (!listeners.has(event)) listeners.set(event, []);
-      listeners.get(event)!.push(cb);
-      return this;
-    }),
-    off: vi.fn().mockReturnThis(),
-    removeAllListeners: vi.fn().mockImplementation(function (this: STTStream) {
-      listeners.clear();
-      return this;
-    }),
-    _emit: (event: string, ...args: unknown[]) => {
-      for (const cb of listeners.get(event) ?? []) cb(...args);
-    },
-  } as STTStream & { _emit: (event: string, ...args: unknown[]) => void };
+class FakeStream extends EventEmitter implements STTStream {
+  readonly written: Buffer[] = [];
+  closes = 0;
+  failure: Error | undefined;
+
+  write(chunk: Buffer): void {
+    this.written.push(chunk);
+  }
+
+  async close() {
+    this.closes++;
+    if (this.failure) throw this.failure;
+    return { text: 'what was said' };
+  }
 }
 
-function createMockSTT(stream?: STTStream): STTProvider {
-  const mockStream = stream ?? createMockStream();
-  return {
-    name: 'mock-stt',
-    transcribe: vi.fn().mockResolvedValue({ text: 'Hello' }),
-    createStream: vi.fn().mockReturnValue(mockStream),
-  };
-}
-
-function createMockTTS(): TTSProvider {
-  return {
-    name: 'mock-tts',
-    synthesize: vi.fn().mockResolvedValue(Buffer.from('full-audio')),
-    streamSynthesize: vi.fn().mockImplementation(async function* () {
-      yield Buffer.from('chunk1');
-      yield Buffer.from('chunk2');
-    }),
-  };
-}
-
-function createMockAgent() {
-  return { run: vi.fn().mockResolvedValue({ content: 'Agent response' }) };
-}
-
-function createMockVAD(): VADProvider & { _event: VADEvent } {
-  const mock = {
-    name: 'mock-vad',
-    _event: { type: 'silence' } as VADEvent,
-    process: vi.fn().mockImplementation(() => mock._event),
-    reset: vi.fn(),
-  };
-  return mock;
-}
+const chunk = (value: number) => Buffer.from([value, 0]);
+const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 describe('PipelineSession', () => {
+  let streams: FakeStream[];
   let stt: STTProvider;
+  let synthesized: Array<[string, TTSOptions | undefined]>;
   let tts: TTSProvider;
-  let agent: ReturnType<typeof createMockAgent>;
-  let vad: ReturnType<typeof createMockVAD>;
-  let stream: STTStream & { _emit: (event: string, ...args: unknown[]) => void };
+  let agent: { run: ReturnType<typeof vi.fn<VoiceAgentRunner['run']>> };
+  let vadEvents: VADEvent[];
+  let vad: VADProvider & { resets: number };
   let session: PipelineSession;
 
   beforeEach(() => {
-    vi.clearAllMocks();
-    stream = createMockStream() as STTStream & {
-      _emit: (event: string, ...args: unknown[]) => void;
+    streams = [];
+    stt = {
+      name: 'fake',
+      transcribe: vi.fn(),
+      createStream: () => {
+        const stream = new FakeStream();
+        streams.push(stream);
+        return stream;
+      },
     };
-    stt = createMockSTT(stream);
-    tts = createMockTTS();
-    agent = createMockAgent();
-    vad = createMockVAD();
+    synthesized = [];
+    tts = {
+      name: 'fake',
+      synthesize: vi.fn(),
+      async *streamSynthesize(text, options) {
+        synthesized.push([text, options]);
+        yield Buffer.from('chunk1');
+        yield Buffer.from('chunk2');
+      },
+    };
+    agent = { run: vi.fn(async () => ({ content: 'the answer' })) };
+    vadEvents = [];
+    vad = {
+      name: 'scripted',
+      resets: 0,
+      process: () => vadEvents.shift() ?? { type: 'silence' },
+      reset() {
+        this.resets++;
+      },
+    };
   });
 
   afterEach(async () => {
-    if (session) await session.close();
+    await session.close();
   });
 
-  describe('with VAD', () => {
-    beforeEach(() => {
-      session = new PipelineSession({ stt, tts, agent, vad });
+  function record() {
+    const log: unknown[] = [];
+    session.on('speech_start', () => log.push('speech_start'));
+    session.on('speech_end', () => log.push('speech_end'));
+    session.on('transcript', (text, isFinal) => log.push([isFinal ? 'final' : 'partial', text]));
+    session.on('agent_response', (text) => log.push(['response', text]));
+    session.on('audio', (audio) => log.push(String(audio)));
+    session.on('turn_end', () => log.push('turn_end'));
+    session.on('error', (error) => log.push(['error', error.message]));
+    return log;
+  }
+
+  it('hears an utterance through the VAD, answers it and speaks the answer', async () => {
+    const ttsOptions = { format: 'pcm16' as const, speed: 1.2 };
+    session = new PipelineSession({ stt, tts, agent, vad, ttsOptions });
+    const log = record();
+
+    vadEvents = [
+      { type: 'silence' },
+      { type: 'speech_start' },
+      { type: 'speech', probability: 0.9 },
+      { type: 'speech_end', duration: 100 },
+      { type: 'silence' },
+    ];
+    for (let i = 0; i < 5; i++) session.pushAudio(chunk(i));
+    await until(() => expect(log).toContain('turn_end'));
+
+    expect(streams).toHaveLength(1);
+    expect(streams[0]!.written).toEqual([chunk(1), chunk(2), chunk(3)]);
+    expect(agent.run).toHaveBeenCalledOnce();
+    expect(agent.run).toHaveBeenCalledWith('what was said', {
+      sessionId: session.id,
+      signal: expect.any(AbortSignal),
     });
-
-    it('emits speech_start when VAD detects speech', async () => {
-      const handler = vi.fn();
-      session.on('speech_start', handler);
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(handler).toHaveBeenCalled());
-    });
-
-    it('emits speech_end when VAD detects end', async () => {
-      const handler = vi.fn();
-      session.on('speech_end', handler);
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 1500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(handler).toHaveBeenCalled());
-    });
-
-    it('does not feed audio to STT during silence', async () => {
-      vad._event = { type: 'silence' };
-      session.pushAudio(Buffer.alloc(320));
-
-      await new Promise((r) => setTimeout(r, 10));
-      expect(stt.createStream).not.toHaveBeenCalled();
-    });
-
-    it('opens STT stream on speech_start', async () => {
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(stt.createStream).toHaveBeenCalled());
-    });
-
-    it('feeds audio to STT stream during speech', async () => {
-      vad._event = { type: 'speech_start' };
-      const chunk = Buffer.alloc(320);
-      session.pushAudio(chunk);
-
-      await vi.waitFor(() => expect(stt.createStream).toHaveBeenCalled());
-
-      vad._event = { type: 'speech', probability: 0.9 };
-      const chunk2 = Buffer.alloc(320);
-      session.pushAudio(chunk2);
-
-      await vi.waitFor(() => expect(stream.write).toHaveBeenCalledWith(chunk2));
-    });
+    expect(synthesized).toEqual([['the answer', ttsOptions]]);
+    expect(log).toEqual([
+      'speech_start',
+      'speech_end',
+      ['response', 'the answer'],
+      'chunk1',
+      'chunk2',
+      'turn_end',
+    ]);
+    expect(session.currentState).toBe('idle');
   });
 
-  describe('without VAD', () => {
-    beforeEach(() => {
+  it('hears the next utterance after endAudio cut one short', async () => {
+    session = new PipelineSession({ stt, tts, agent, vad: new EnergyVAD() });
+    const log = record();
+    const loud = Buffer.alloc(320, 0x30);
+    for (let turn = 1; turn <= 2; turn++) {
+      session.pushAudio(loud);
+      session.pushAudio(loud);
+      session.endAudio();
+      await until(() => expect(log.filter((entry) => entry === 'turn_end')).toHaveLength(turn));
+    }
+    expect(agent.run).toHaveBeenCalledTimes(2);
+  });
+
+  it('without a VAD listens from the first chunk until endAudio', async () => {
+    session = new PipelineSession({ stt, tts, agent });
+    const log = record();
+    session.pushAudio(chunk(1));
+    session.pushAudio(chunk(2));
+    streams[0]!.emit('partial', 'wha');
+    streams[0]!.emit('final', { text: 'what was said' });
+    expect(session.currentState).toBe('listening');
+    session.endAudio();
+    session.endAudio();
+    await until(() => expect(log).toContain('turn_end'));
+
+    expect(streams).toHaveLength(1);
+    expect(streams[0]!.written).toEqual([chunk(1), chunk(2)]);
+    expect(streams[0]!.closes).toBe(1);
+    expect(log.slice(0, 3)).toEqual([
+      ['partial', 'wha'],
+      ['final', 'what was said'],
+      ['response', 'the answer'],
+    ]);
+  });
+
+  it('does nothing on endAudio when nobody spoke', async () => {
+    session = new PipelineSession({ stt, tts, agent });
+    session.endAudio();
+    await flush();
+    expect(streams).toHaveLength(0);
+    expect(agent.run).not.toHaveBeenCalled();
+    expect(session.currentState).toBe('idle');
+  });
+
+  it('interrupt() while speaking drops the rest of the audio and resets the VAD', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let returned = false;
+    tts.streamSynthesize = async function* () {
+      try {
+        yield Buffer.from('first');
+        await gate;
+        yield Buffer.from('never heard');
+      } finally {
+        returned = true;
+      }
+    };
+    session = new PipelineSession({ stt, tts, agent, vad });
+    const log = record();
+    const turn = session.sendText('hello');
+    await until(() => expect(log).toContain('first'));
+    const resets = vad.resets;
+
+    session.interrupt();
+    expect(session.currentState).toBe('idle');
+    expect(vad.resets).toBe(resets + 1);
+    release();
+    await turn;
+    await until(() => expect(returned).toBe(true));
+    expect(log).toEqual([['response', 'the answer'], 'first']);
+  });
+
+  it('interrupt() while listening drops the utterance', async () => {
+    session = new PipelineSession({ stt, tts, agent });
+    const log = record();
+    session.pushAudio(chunk(1));
+    session.interrupt();
+    streams[0]!.emit('final', { text: 'late' });
+    session.endAudio();
+    await flush();
+    expect(streams[0]!.closes).toBe(1);
+    expect(agent.run).not.toHaveBeenCalled();
+    expect(log).toEqual([]);
+
+    session.pushAudio(chunk(2));
+    expect(streams[1]!.written).toEqual([chunk(2)]);
+  });
+
+  it('close() aborts the turn in flight instead of waiting for a hung agent', async () => {
+    let signal: AbortSignal | undefined;
+    let answer!: (reply: { content: string }) => void;
+    agent.run.mockImplementation((_input, context) => {
+      signal = context?.signal;
+      return new Promise((resolve) => (answer = resolve));
+    });
+    session = new PipelineSession({ stt, tts, agent });
+    const log = record();
+    void session.sendText('hello');
+    await until(() => expect(signal).toBeDefined());
+    expect(signal!.aborted).toBe(false);
+
+    await session.close();
+    expect(signal!.aborted).toBe(true);
+    answer({ content: 'late' });
+    await flush();
+    expect(log).toEqual([]);
+    expect(synthesized).toEqual([]);
+  });
+
+  it('does nothing once closed, and lets go of the STT stream', async () => {
+    session = new PipelineSession({ stt, tts, agent });
+    session.pushAudio(chunk(1));
+    await session.close();
+    session.pushAudio(chunk(2));
+    session.endAudio();
+    await session.sendText('hello');
+    await flush();
+    expect(streams).toHaveLength(1);
+    expect(streams[0]!.written).toEqual([chunk(1)]);
+    expect(streams[0]!.closes).toBe(1);
+    expect(agent.run).not.toHaveBeenCalled();
+  });
+
+  describe('errors reach the caller and leave the session ready for the next turn', () => {
+    async function recovers(log: unknown[]) {
+      expect(session.currentState).toBe('idle');
+      log.length = 0;
+      await session.sendText('again');
+      expect(log).toEqual([['response', 'the answer'], 'chunk1', 'chunk2', 'turn_end']);
+    }
+
+    it('of the agent', async () => {
+      agent.run.mockRejectedValueOnce(new Error('agent down'));
       session = new PipelineSession({ stt, tts, agent });
-    });
-
-    it('starts listening immediately on pushAudio', () => {
-      session.pushAudio(Buffer.alloc(320));
-
-      expect(stt.createStream).toHaveBeenCalled();
-      expect(stream.write).toHaveBeenCalled();
-    });
-
-    it('feeds all audio chunks to STT stream', () => {
-      const chunk1 = Buffer.alloc(320);
-      const chunk2 = Buffer.alloc(320);
-      session.pushAudio(chunk1);
-      session.pushAudio(chunk2);
-
-      expect(stream.write).toHaveBeenCalledTimes(2);
-    });
-  });
-
-  describe('transcript events', () => {
-    beforeEach(() => {
-      session = new PipelineSession({ stt, tts, agent });
-    });
-
-    it('emits partial transcript from STT', () => {
-      const handler = vi.fn();
-      session.on('transcript', handler);
-
-      session.pushAudio(Buffer.alloc(320));
-      stream._emit('partial', 'Hel');
-
-      expect(handler).toHaveBeenCalledWith('Hel', false);
-    });
-
-    it('emits final transcript from STT', () => {
-      const handler = vi.fn();
-      session.on('transcript', handler);
-
-      session.pushAudio(Buffer.alloc(320));
-      stream._emit('final', { text: 'Hello world' });
-
-      expect(handler).toHaveBeenCalledWith('Hello world', true);
-    });
-  });
-
-  describe('agent processing', () => {
-    it('emits agent_response after processing transcript', async () => {
-      session = new PipelineSession({ stt, tts, agent, vad });
-      const handler = vi.fn();
-      session.on('agent_response', handler);
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 1000 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(handler).toHaveBeenCalledWith('Agent response'));
-    });
-
-    it('runs agent with the STT transcript', async () => {
-      (stream.close as ReturnType<typeof vi.fn>).mockResolvedValue({ text: 'Turn on the lights' });
-      agent.run.mockResolvedValue({ content: 'Done!' });
-
-      session = new PipelineSession({ stt, tts, agent, vad });
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() =>
-        expect(agent.run).toHaveBeenCalledWith(
-          'Turn on the lights',
-          expect.objectContaining({ sessionId: session.id })
-        )
-      );
-    });
-  });
-
-  describe('TTS audio output', () => {
-    it('emits audio chunks from TTS streaming', async () => {
-      session = new PipelineSession({ stt, tts, agent, vad });
-      const audioChunks: Buffer[] = [];
-      session.on('audio', (chunk: Buffer) => audioChunks.push(chunk));
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(audioChunks.length).toBeGreaterThanOrEqual(2));
-      expect(audioChunks[0]).toEqual(Buffer.from('chunk1'));
-      expect(audioChunks[1]).toEqual(Buffer.from('chunk2'));
-    });
-
-    it('uses streamSynthesize for lower latency', async () => {
-      session = new PipelineSession({ stt, tts, agent, vad });
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() =>
-        expect(tts.streamSynthesize).toHaveBeenCalledWith('Agent response', undefined)
-      );
-    });
-
-    it('passes ttsOptions to streamSynthesize', async () => {
-      const ttsOptions = { format: 'pcm16' as const, speed: 1.2 };
-      session = new PipelineSession({ stt, tts, agent, ttsOptions });
-
+      const log = record();
       await session.sendText('hello');
-
-      expect(tts.streamSynthesize).toHaveBeenCalledWith('Agent response', ttsOptions);
-    });
-  });
-
-  describe('interrupt()', () => {
-    it('stops current TTS output', async () => {
-      let yieldControl!: () => void;
-      const blockingPromise = new Promise<void>((resolve) => {
-        yieldControl = resolve;
-      });
-
-      (tts.streamSynthesize as ReturnType<typeof vi.fn>).mockImplementation(async function* () {
-        yield Buffer.from('first-chunk');
-        await blockingPromise;
-        yield Buffer.from('should-not-reach');
-      });
-
-      session = new PipelineSession({ stt, tts, agent, vad });
-      const audioChunks: Buffer[] = [];
-      session.on('audio', (chunk: Buffer) => audioChunks.push(chunk));
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(audioChunks.length).toBe(1));
-
-      session.interrupt();
-      yieldControl();
-
-      await new Promise((r) => setTimeout(r, 50));
-
-      expect(audioChunks).toHaveLength(1);
-      expect(audioChunks[0]).toEqual(Buffer.from('first-chunk'));
+      expect(log).toEqual([['error', 'agent down']]);
+      await recovers(log);
     });
 
-    it('resets state to idle after interrupt', async () => {
-      session = new PipelineSession({ stt, tts, agent, vad });
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(tts.streamSynthesize).toHaveBeenCalled());
-
-      session.interrupt();
-
-      await new Promise((r) => setTimeout(r, 50));
-
-      expect(vad.reset).toHaveBeenCalled();
-    });
-  });
-
-  describe('close()', () => {
-    it('cleans up resources', async () => {
-      session = new PipelineSession({ stt, tts, agent, vad });
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(stt.createStream).toHaveBeenCalled());
-
-      await session.close();
-
-      expect(stream.removeAllListeners).toHaveBeenCalled();
-    });
-
-    it('ignores pushAudio after close', async () => {
+    it('of the TTS', async () => {
+      const working = tts.streamSynthesize;
+      tts.streamSynthesize = async function* () {
+        yield Buffer.from('part');
+        throw new Error('tts quota');
+      };
       session = new PipelineSession({ stt, tts, agent });
-      session.pushAudio(Buffer.alloc(320));
-      await session.close();
-
-      const writeCalls = (stream.write as ReturnType<typeof vi.fn>).mock.calls.length;
-      session.pushAudio(Buffer.alloc(320));
-      expect((stream.write as ReturnType<typeof vi.fn>).mock.calls.length).toBe(writeCalls);
-    });
-  });
-
-  describe('error handling', () => {
-    it('emits error on agent failure', async () => {
-      agent.run.mockRejectedValue(new Error('Agent exploded'));
-
-      session = new PipelineSession({ stt, tts, agent, vad });
-      const errors: Error[] = [];
-      session.on('error', (err: Error) => errors.push(err));
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(errors.length).toBe(1));
-      expect(errors[0]!.message).toBe('Agent exploded');
+      const log = record();
+      await session.sendText('hello');
+      expect(log).toEqual([['response', 'the answer'], 'part', ['error', 'tts quota']]);
+      tts.streamSynthesize = working;
+      await recovers(log);
     });
 
-    it('emits error on STT stream failure', async () => {
-      (stream.close as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('STT crashed'));
-
-      session = new PipelineSession({ stt, tts, agent, vad });
-      const errors: Error[] = [];
-      session.on('error', (err: Error) => errors.push(err));
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(errors.length).toBe(1));
-      expect(errors[0]!.message).toBe('STT crashed');
-    });
-
-    it('emits error from STT stream error event', () => {
+    it('of a transcription that cannot start, told once', async () => {
+      const working = stt.createStream;
+      stt.createStream = () => {
+        throw new Error('no stream');
+      };
       session = new PipelineSession({ stt, tts, agent });
-      const errors: Error[] = [];
-      session.on('error', (err: Error) => errors.push(err));
-
-      session.pushAudio(Buffer.alloc(320));
-      stream._emit('error', new Error('Stream error'));
-
-      expect(errors.length).toBe(1);
-      expect(errors[0]!.message).toBe('Stream error');
-    });
-  });
-
-  describe('endAudio()', () => {
-    it('triggers finishListening when state is listening (no VAD mode)', async () => {
-      session = new PipelineSession({ stt, tts, agent });
-      const handler = vi.fn();
-      session.on('agent_response', handler);
-
-      session.pushAudio(Buffer.alloc(320));
+      const log = record();
+      session.pushAudio(chunk(1));
+      session.pushAudio(chunk(2));
       session.endAudio();
-
-      await vi.waitFor(() => expect(handler).toHaveBeenCalledWith('Agent response'));
-      expect(stream.close).toHaveBeenCalled();
-      expect(agent.run).toHaveBeenCalledWith(
-        'final transcript',
-        expect.objectContaining({ sessionId: session.id })
-      );
+      await until(() => expect(session.currentState).toBe('idle'));
+      expect(log).toEqual([['error', 'no stream']]);
+      stt.createStream = working;
+      session.pushAudio(chunk(3));
+      expect(streams[0]!.written).toEqual([chunk(3)]);
     });
 
-    it('is a no-op when state is idle', async () => {
+    it('of the transcription', async () => {
       session = new PipelineSession({ stt, tts, agent });
-
+      const log = record();
+      session.pushAudio(chunk(1));
+      streams[0]!.emit('error', new Error('lost the connection'));
+      streams[0]!.failure = new Error('no transcript');
       session.endAudio();
-
-      await new Promise((r) => setTimeout(r, 50));
-      expect(stt.createStream).not.toHaveBeenCalled();
+      await until(() => expect(log).toHaveLength(2));
+      expect(log).toEqual([
+        ['error', 'lost the connection'],
+        ['error', 'no transcript'],
+      ]);
       expect(agent.run).not.toHaveBeenCalled();
-    });
-
-    it('is a no-op when state is processing', async () => {
-      session = new PipelineSession({ stt, tts, agent, vad });
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      const agentCallsBefore = agent.run.mock.calls.length;
-      session.endAudio();
-
-      await vi.waitFor(() => expect(agent.run).toHaveBeenCalled());
-      expect(agent.run).toHaveBeenCalledTimes(agentCallsBefore === 0 ? 1 : agentCallsBefore);
-    });
-  });
-
-  describe('activeProcessing', () => {
-    it('close() aborts the in-flight turn instead of waiting for a hung agent', async () => {
-      let resolveAgent!: (value: { content: string }) => void;
-      let runSignal: AbortSignal | undefined;
-      agent.run.mockImplementation(
-        (_input: string, ctx?: { signal?: AbortSignal }) =>
-          new Promise((resolve) => {
-            runSignal = ctx?.signal;
-            resolveAgent = resolve;
-          })
-      );
-
-      session = new PipelineSession({ stt, tts, agent, vad });
-      const handler = vi.fn();
-      session.on('agent_response', handler);
-
-      vad._event = { type: 'speech_start' };
-      session.pushAudio(Buffer.alloc(320));
-
-      vad._event = { type: 'speech_end', duration: 500 };
-      session.pushAudio(Buffer.alloc(320));
-
-      await vi.waitFor(() => expect(agent.run).toHaveBeenCalled());
-      expect(runSignal?.aborted).toBe(false);
-
-      await session.close();
-      expect(runSignal?.aborted).toBe(true);
-
-      resolveAgent({ content: 'late response' });
-      await new Promise((r) => setTimeout(r, 10));
-      expect(handler).not.toHaveBeenCalled();
+      await recovers(log);
     });
   });
 });

@@ -1,610 +1,183 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserSessionConfig } from '@cogitator-ai/types';
+import { BrowserSession } from '../session';
+import { FakeBrowser, FakeContext, FakePage, launched } from './fake-playwright';
 
-function createPlaywrightMock() {
-  let currentUrl = 'about:blank';
-  let currentTitle = '';
-  const cookieStore: Array<Record<string, unknown>> = [];
+vi.mock('playwright', () => import('./fake-playwright'));
 
-  const makePage = () => {
-    let closed = false;
-    return {
-      goto: vi.fn().mockImplementation(async (url: string) => {
-        currentUrl = url;
-        currentTitle = 'Test Page';
-        return { status: () => 200 };
-      }),
-      close: vi.fn().mockImplementation(async () => {
-        closed = true;
-      }),
-      isClosed: vi.fn().mockImplementation(() => closed),
-      url: vi.fn().mockImplementation(() => currentUrl),
-      title: vi.fn().mockImplementation(async () => currentTitle),
-      setViewportSize: vi.fn().mockResolvedValue(undefined),
-      goBack: vi.fn().mockResolvedValue(null),
-      goForward: vi.fn().mockResolvedValue(null),
-      reload: vi.fn().mockResolvedValue(null),
-    };
-  };
-
-  const firstPage = makePage();
-
-  const contextListeners = new Map<string, Array<(arg?: unknown) => void>>();
-  const mockContext = {
-    pages: vi.fn().mockReturnValue([]),
-    on: vi.fn().mockImplementation((event: string, listener: (arg?: unknown) => void) => {
-      const list = contextListeners.get(event) ?? [];
-      list.push(listener);
-      contextListeners.set(event, list);
-    }),
-    emit: (event: string, arg?: unknown) => {
-      for (const listener of contextListeners.get(event) ?? []) listener(arg);
-    },
-    newPage: vi.fn().mockImplementation(async () => makePage()),
-    addCookies: vi.fn().mockImplementation(async (cookies: Array<Record<string, unknown>>) => {
-      cookieStore.push(...cookies);
-    }),
-    cookies: vi.fn().mockImplementation(async () => [...cookieStore]),
-    close: vi.fn().mockResolvedValue(undefined),
-    setDefaultNavigationTimeout: vi.fn(),
-    setDefaultTimeout: vi.fn(),
-    route: vi.fn().mockResolvedValue(undefined),
-  };
-
-  mockContext.newPage.mockResolvedValueOnce(firstPage);
-
-  const mockBrowser = {
-    newContext: vi.fn().mockResolvedValue(mockContext),
-    close: vi.fn().mockResolvedValue(undefined),
-    isConnected: vi.fn().mockReturnValue(true),
-  };
-
-  const mockChromium = {
-    launch: vi.fn().mockResolvedValue(mockBrowser),
-    launchPersistentContext: vi.fn().mockResolvedValue(mockContext),
-  };
-
-  const mockFirefox = {
-    launch: vi.fn().mockResolvedValue(mockBrowser),
-  };
-
-  const mockWebkit = {
-    launch: vi.fn().mockResolvedValue(mockBrowser),
-  };
-
-  return {
-    module: {
-      chromium: mockChromium,
-      firefox: mockFirefox,
-      webkit: mockWebkit,
-    },
-    mockBrowser,
-    mockContext,
-    firstPage,
-    makePage,
-    cookieStore,
-  };
-}
-
-vi.mock('playwright', () => {
-  return {
-    default: {},
-    chromium: { launch: vi.fn() },
-    firefox: { launch: vi.fn() },
-    webkit: { launch: vi.fn() },
-  };
+beforeEach(() => {
+  launched.browsers.length = 0;
+  launched.profiles.length = 0;
 });
 
-let pw: ReturnType<typeof createPlaywrightMock>;
-
-beforeEach(async () => {
-  vi.resetModules();
-  pw = createPlaywrightMock();
-
-  const playwright = await import('playwright');
-  Object.assign(playwright, pw.module);
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
-async function createAndStart(config?: BrowserSessionConfig) {
-  const { BrowserSession } = await import('../session');
+const contextOf = (session: BrowserSession) => session.context as unknown as FakeContext;
+const pageOf = (page: unknown) => page as FakePage;
+
+async function start(config?: BrowserSessionConfig) {
   const session = new BrowserSession(config);
   await session.start();
   return session;
 }
 
 describe('BrowserSession', () => {
-  it('creates session with default config', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession();
-
-    expect(session.config.headless).toBe(true);
-    expect(session.config.browser).toBe('chromium');
-    expect(session.config.viewport).toEqual({ width: 1280, height: 720 });
-    expect(session.config.timeout).toBe(30_000);
-    expect(session.config.actionTimeout).toBe(10_000);
-  });
-
-  it('creates session with custom config', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({
-      headless: false,
-      browser: 'firefox',
-      viewport: { width: 1920, height: 1080 },
-      timeout: 60_000,
+  describe('launch options', () => {
+    it('starts a headless Chromium at 1280x720 with 30 s and 10 s timeouts', async () => {
+      const session = await start();
+      const [browser] = launched.browsers;
+      expect([browser!.engine, browser!.options]).toEqual(['chromium', { headless: true }]);
+      expect(contextOf(session).options).toEqual({ viewport: { width: 1280, height: 720 } });
+      expect(contextOf(session).timeouts).toEqual({ navigation: 30_000, action: 10_000 });
     });
 
-    expect(session.config.headless).toBe(false);
-    expect(session.config.browser).toBe('firefox');
-    expect(session.config.viewport).toEqual({ width: 1920, height: 1080 });
-    expect(session.config.timeout).toBe(60_000);
-    expect(session.config.actionTimeout).toBe(10_000);
-  });
-
-  it('starts and closes browser successfully', async () => {
-    const session = await createAndStart();
-
-    expect(pw.module.chromium.launch).toHaveBeenCalledWith(
-      expect.objectContaining({ headless: true })
-    );
-    expect(pw.mockBrowser.newContext).toHaveBeenCalled();
-    expect(session.browser).toBe(pw.mockBrowser);
-    expect(session.context).toBe(pw.mockContext);
-
-    await session.close();
-
-    expect(pw.mockBrowser.close).toHaveBeenCalled();
-    expect(session.browser).toBeNull();
-    expect(session.context).toBeNull();
-  });
-
-  it('throws when accessing page before start', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession();
-
-    expect(() => session.page).toThrow('BrowserSession not started');
-  });
-
-  it('launches firefox when configured', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({ browser: 'firefox' });
-    await session.start();
-
-    expect(pw.module.firefox.launch).toHaveBeenCalled();
-  });
-
-  it('launches webkit when configured', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({ browser: 'webkit' });
-    await session.start();
-
-    expect(pw.module.webkit.launch).toHaveBeenCalled();
-  });
-
-  it('creates context with locale/timezone/geolocation/userAgent', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({
-      locale: 'en-US',
-      timezone: 'America/New_York',
-      geolocation: { latitude: 40.7128, longitude: -74.006 },
-      userAgent: 'CustomAgent/1.0',
-    });
-    await session.start();
-
-    expect(pw.mockBrowser.newContext).toHaveBeenCalledWith(
-      expect.objectContaining({
-        locale: 'en-US',
-        timezoneId: 'America/New_York',
-        geolocation: { latitude: 40.7128, longitude: -74.006 },
+    it('hands the config to the browser and its context', async () => {
+      const session = await start({
+        browser: 'firefox',
+        headless: false,
+        viewport: { width: 800, height: 600 },
+        timeout: 5_000,
+        actionTimeout: 1_000,
+        locale: 'en-GB',
+        timezone: 'Europe/London',
+        geolocation: { latitude: 51.5, longitude: 0 },
         userAgent: 'CustomAgent/1.0',
-      })
-    );
-  });
-
-  describe('tabs', () => {
-    it('starts with one tab', async () => {
-      const session = await createAndStart();
-      expect(session.tabs).toHaveLength(1);
-    });
-
-    it('returns a defensive copy of tabs', async () => {
-      const session = await createAndStart();
-      const tabs1 = session.tabs;
-      const tabs2 = session.tabs;
-      expect(tabs1).not.toBe(tabs2);
-      expect(tabs1).toEqual(tabs2);
-    });
-
-    it('creates new tab', async () => {
-      const session = await createAndStart();
-      await session.newTab();
-
-      expect(session.tabs).toHaveLength(2);
-      expect(pw.mockContext.newPage).toHaveBeenCalledTimes(2);
-    });
-
-    it('creates new tab with url', async () => {
-      const session = await createAndStart();
-      const page = await session.newTab('https://example.com');
-
-      expect(page.goto).toHaveBeenCalledWith('https://example.com', expect.any(Object));
-    });
-
-    it('new tab becomes active', async () => {
-      const session = await createAndStart();
-      const newPage = await session.newTab();
-      expect(session.page).toBe(newPage);
-    });
-
-    it('switches active tab', async () => {
-      const session = await createAndStart();
-      const firstPage = session.page;
-      await session.newTab();
-
-      session.switchTab(0);
-      expect(session.page).toBe(firstPage);
-    });
-
-    it('throws on invalid tab index', async () => {
-      const session = await createAndStart();
-
-      expect(() => session.switchTab(-1)).toThrow('Tab index -1 out of range');
-      expect(() => session.switchTab(5)).toThrow('Tab index 5 out of range');
-    });
-
-    it('closes a tab', async () => {
-      const session = await createAndStart();
-      await session.newTab();
-      expect(session.tabs).toHaveLength(2);
-
-      await session.closeTab(1);
-      expect(session.tabs).toHaveLength(1);
-    });
-
-    it('closes current tab and adjusts active index', async () => {
-      const session = await createAndStart();
-      const page1 = session.page;
-      await session.newTab();
-
-      await session.closeTab(1);
-      expect(session.page).toBe(page1);
-    });
-
-    it('closes active tab and falls back to previous', async () => {
-      const session = await createAndStart();
-      await session.newTab();
-      await session.newTab();
-
-      session.switchTab(1);
-      await session.closeTab(1);
-      expect(session.tabs).toHaveLength(2);
-    });
-
-    it('throws when closing last tab', async () => {
-      const session = await createAndStart();
-      await expect(session.closeTab(0)).rejects.toThrow('Cannot close the last tab');
-    });
-  });
-
-  describe('stealth', () => {
-    it('reports stealth disabled by default', async () => {
-      const { BrowserSession } = await import('../session');
-      const session = new BrowserSession();
-
-      expect(session.stealthEnabled).toBe(false);
-      expect(session.stealthConfig).toBeNull();
-    });
-
-    it('handles stealth: true with default config', async () => {
-      const { BrowserSession } = await import('../session');
-      const session = new BrowserSession({ stealth: true });
-
-      expect(session.stealthEnabled).toBe(true);
-      expect(session.stealthConfig).toEqual({
-        humanLikeTyping: true,
-        humanLikeMouse: true,
-        fingerprintRandomization: true,
-        blockWebDriver: true,
-        evasionScripts: [],
+        proxy: 'http://proxy.test:8080',
+        cookies: [{ name: 'token', value: 'xyz', domain: '.site.test' }],
       });
-    });
-
-    it('handles stealth object config', async () => {
-      const { BrowserSession } = await import('../session');
-      const stealthCfg = {
-        humanLikeTyping: true,
-        humanLikeMouse: false,
-        fingerprintRandomization: true,
-        blockWebDriver: false,
-        evasionScripts: ['custom.js'],
-      };
-      const session = new BrowserSession({ stealth: stealthCfg });
-
-      expect(session.stealthEnabled).toBe(true);
-      expect(session.stealthConfig).toEqual(stealthCfg);
-    });
-
-    it('fills omitted stealth options with documented defaults', async () => {
-      const { BrowserSession } = await import('../session');
-      const session = new BrowserSession({ stealth: { humanLikeMouse: false } });
-
-      expect(session.stealthConfig).toEqual({
-        humanLikeTyping: true,
-        humanLikeMouse: false,
-        fingerprintRandomization: true,
-        blockWebDriver: true,
-        evasionScripts: [],
+      const [browser] = launched.browsers;
+      expect(browser!.engine).toBe('firefox');
+      expect(browser!.options).toEqual({
+        headless: false,
+        proxy: { server: 'http://proxy.test:8080' },
       });
-    });
-  });
-
-  describe('proxy', () => {
-    it('handles string proxy config', async () => {
-      const { BrowserSession } = await import('../session');
-      const session = new BrowserSession({ proxy: 'http://proxy.example.com:8080' });
-      await session.start();
-
-      expect(pw.module.chromium.launch).toHaveBeenCalledWith(
-        expect.objectContaining({
-          proxy: { server: 'http://proxy.example.com:8080' },
-        })
-      );
-    });
-
-    it('handles object proxy config', async () => {
-      const { BrowserSession } = await import('../session');
-      const session = new BrowserSession({
-        proxy: {
-          server: 'http://proxy.example.com:8080',
-          username: 'user',
-          password: 'pass',
-        },
+      const context = contextOf(session);
+      expect(context.options).toEqual({
+        viewport: { width: 800, height: 600 },
+        locale: 'en-GB',
+        timezoneId: 'Europe/London',
+        geolocation: { latitude: 51.5, longitude: 0 },
+        permissions: ['geolocation'],
+        userAgent: 'CustomAgent/1.0',
       });
-      await session.start();
-
-      expect(pw.module.chromium.launch).toHaveBeenCalledWith(
-        expect.objectContaining({
-          proxy: {
-            server: 'http://proxy.example.com:8080',
-            username: 'user',
-            password: 'pass',
-          },
-        })
-      );
-    });
-  });
-
-  describe('robots', () => {
-    const robots = {
-      allows: vi.fn(async (url: string) => !new URL(url).pathname.startsWith('/private')),
-    };
-
-    function routeHandler() {
-      const call = pw.mockContext.route.mock.calls[0] as unknown as
-        [string, (route: unknown) => Promise<void>] | undefined;
-      if (!call) throw new Error('no route registered');
-      return call;
-    }
-
-    function fakeRoute(url: string, navigation: boolean) {
-      return {
-        request: () => ({ url: () => url, isNavigationRequest: () => navigation }),
-        fallback: vi.fn().mockResolvedValue(undefined),
-        abort: vi.fn().mockResolvedValue(undefined),
-      };
-    }
-
-    it('blocks navigations the site disallows and passes everything else on', async () => {
-      await createAndStart({ robots });
-      const [pattern, handler] = routeHandler();
-      expect(pattern).toBe('**/*');
-
-      const blocked = fakeRoute('https://site.test/private/x', true);
-      await handler(blocked);
-      expect(blocked.abort).toHaveBeenCalledWith('blockedbyclient');
-
-      const allowed = fakeRoute('https://site.test/news', true);
-      await handler(allowed);
-      expect(allowed.fallback).toHaveBeenCalled();
-
-      const image = fakeRoute('https://site.test/private/logo.png', false);
-      await handler(image);
-      expect(image.fallback).toHaveBeenCalled();
-    });
-
-    it('explains a disallowed tab instead of opening it', async () => {
-      const session = await createAndStart({ robots });
-      await expect(session.newTab('https://site.test/private/x')).rejects.toThrow(
-        'robots.txt does not allow visiting https://site.test/private/x'
-      );
-      expect(session.tabs).toHaveLength(1);
-    });
-
-    it('registers no route without a checker', async () => {
-      await createAndStart();
-      expect(pw.mockContext.route).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('cookies', () => {
-    it('gets cookies from context', async () => {
-      const session = await createAndStart();
-      const cookies = await session.getCookies();
-
-      expect(pw.mockContext.cookies).toHaveBeenCalled();
-      expect(cookies).toEqual([]);
-    });
-
-    it('sets cookies on context', async () => {
-      const session = await createAndStart();
-      const cookies = [{ name: 'session', value: 'abc123', domain: '.example.com', path: '/' }];
-
-      await session.setCookies(cookies);
-      expect(pw.mockContext.addCookies).toHaveBeenCalledWith(cookies);
-    });
-
-    it('applies initial cookies on start', async () => {
-      const cookies = [{ name: 'token', value: 'xyz', domain: '.example.com', path: '/' }];
-
-      const { BrowserSession } = await import('../session');
-      const session = new BrowserSession({ cookies });
-      await session.start();
-
-      expect(pw.mockContext.addCookies).toHaveBeenCalledWith(cookies);
-    });
-
-    it('saves and loads cookies to/from file', async () => {
-      const { join } = await import('node:path');
-      const { mkdtemp, readFile, rm } = await import('node:fs/promises');
-      const { tmpdir } = await import('node:os');
-
-      const tmpDir = await mkdtemp(join(tmpdir(), 'cogitator-test-'));
-      const filePath = join(tmpDir, 'cookies.json');
-
-      try {
-        const session = await createAndStart();
-
-        await session.setCookies([
-          { name: 'test', value: 'val', domain: '.example.com', path: '/' },
-        ]);
-
-        await session.saveCookies(filePath);
-
-        const saved = JSON.parse(await readFile(filePath, 'utf-8'));
-        expect(saved).toHaveLength(1);
-        expect(saved[0].name).toBe('test');
-
-        pw.cookieStore.length = 0;
-
-        await session.loadCookies(filePath);
-        expect(pw.mockContext.addCookies).toHaveBeenCalledWith(
-          expect.arrayContaining([expect.objectContaining({ name: 'test', value: 'val' })])
-        );
-      } finally {
-        await rm(tmpDir, { recursive: true });
-      }
-    });
-  });
-
-  it('close is safe to call multiple times', async () => {
-    const session = await createAndStart();
-    await session.close();
-    await session.close();
-
-    expect(pw.mockBrowser.close).toHaveBeenCalledTimes(1);
-  });
-
-  it('throws when start() is called twice without close()', async () => {
-    const session = await createAndStart();
-
-    await expect(session.start()).rejects.toThrow('Session already started');
-  });
-
-  it('recovers to an open page when active page is closed', async () => {
-    const session = await createAndStart();
-    const secondPage = await session.newTab();
-
-    const firstPage = session.tabs[0];
-    (firstPage.isClosed as ReturnType<typeof vi.fn>).mockReturnValue(true);
-
-    session.switchTab(0);
-    expect(session.page).toBe(secondPage);
-  });
-
-  it('throws when all pages are closed', async () => {
-    const session = await createAndStart();
-    const firstPage = session.tabs[0];
-    (firstPage.isClosed as ReturnType<typeof vi.fn>).mockReturnValue(true);
-
-    expect(() => session.page).toThrow('All pages are closed');
-  });
-
-  describe('loadCookies validation', () => {
-    it('filters out invalid entries from cookie file', async () => {
-      const { join } = await import('node:path');
-      const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
-      const { tmpdir } = await import('node:os');
-
-      const tmpDir = await mkdtemp(join(tmpdir(), 'cogitator-test-'));
-      const filePath = join(tmpDir, 'cookies.json');
-
-      try {
-        const session = await createAndStart();
-
-        const mixedData = [
-          { name: 'valid', value: 'cookie', domain: '.example.com', path: '/' },
-          { garbage: true },
-          42,
-          null,
-          'string-entry',
-          { name: 'also-valid', value: 'v2', domain: '.test.com', path: '/' },
-        ];
-        await writeFile(filePath, JSON.stringify(mixedData), 'utf-8');
-
-        await session.loadCookies(filePath);
-
-        expect(pw.mockContext.addCookies).toHaveBeenCalledWith([
-          expect.objectContaining({ name: 'valid', value: 'cookie' }),
-          expect.objectContaining({ name: 'also-valid', value: 'v2' }),
-        ]);
-      } finally {
-        await rm(tmpDir, { recursive: true });
-      }
-    });
-  });
-
-  describe('lifecycle hardening', () => {
-    it('launches a single browser when ensureStarted is called concurrently', async () => {
-      const { BrowserSession } = await import('../session');
-      const session = new BrowserSession();
-
-      await Promise.all([
-        session.ensureStarted(),
-        session.ensureStarted(),
-        session.ensureStarted(),
+      expect(context.timeouts).toEqual({ navigation: 5_000, action: 1_000 });
+      expect(context.jar).toEqual([
+        { name: 'token', value: 'xyz', domain: '.site.test', path: '/' },
       ]);
+    });
 
-      expect(pw.module.chromium.launch).toHaveBeenCalledTimes(1);
+    it('passes the credentials of a proxy', async () => {
+      const proxy = { server: 'http://proxy.test:8080', username: 'user', password: 'pass' };
+      await start({ proxy });
+      expect(launched.browsers[0]!.options.proxy).toEqual(proxy);
+    });
+  });
+
+  describe('lifecycle', () => {
+    it('closes its browser once and can start again', async () => {
+      const session = await start();
+      const [browser] = launched.browsers;
+      expect(session.started).toBe(true);
+      expect(session.browser).toBe(browser);
+      await session.close();
+      await session.close();
+      expect(browser!.closes).toBe(1);
+      expect([session.started, session.browser, session.context]).toEqual([false, null, null]);
+
+      await session.start();
+      expect(launched.browsers).toHaveLength(2);
+      expect(session.tabs).toHaveLength(1);
+    });
+
+    it('closes with "await using"', async () => {
+      const session = await start();
+      await session[Symbol.asyncDispose]();
+      expect(launched.browsers[0]!.closes).toBe(1);
+    });
+
+    it('refuses work before the start, and a second start', async () => {
+      const session = new BrowserSession();
+      expect(() => session.page).toThrow('BrowserSession not started');
+      await expect(session.newTab()).rejects.toThrow('BrowserSession not started');
+      await expect(session.getCookies()).rejects.toThrow('BrowserSession not started');
+      await expect(session.setCookies([])).rejects.toThrow('BrowserSession not started');
+      const starting = session.start();
+      await expect(session.start()).rejects.toThrow('Session already started');
+      await starting;
+      await expect(session.start()).rejects.toThrow('Session already started');
+      expect(launched.browsers).toHaveLength(1);
+    });
+
+    it('launches a single browser for concurrent ensureStarted calls', async () => {
+      const session = new BrowserSession();
+      await Promise.all([session.ensureStarted(), session.ensureStarted()]);
+      await session.ensureStarted();
+      expect(launched.browsers).toHaveLength(1);
       expect(session.started).toBe(true);
     });
 
-    it('closes the launched browser and resets state when context creation fails', async () => {
-      const { BrowserSession } = await import('../session');
+    it('closes a browser that is still starting', async () => {
       const session = new BrowserSession();
-      pw.mockBrowser.newContext.mockRejectedValueOnce(new Error('context boom'));
-
-      await expect(session.start()).rejects.toThrow('context boom');
-
-      expect(pw.mockBrowser.close).toHaveBeenCalledTimes(1);
+      const starting = session.start();
+      await session.close();
+      await starting;
+      expect(launched.browsers.map((browser) => browser.closes)).toEqual([1]);
       expect(session.started).toBe(false);
-      expect(session.browser).toBeNull();
+    });
 
+    it.each([
+      ['the context', () => vi.spyOn(FakeBrowser.prototype, 'newContext')],
+      ['the first page', () => vi.spyOn(FakeContext.prototype, 'newPage')],
+      ['the cookies', () => vi.spyOn(FakeContext.prototype, 'addCookies')],
+      ['the stealth scripts', () => vi.spyOn(FakeContext.prototype, 'addInitScript')],
+    ])('leaves no browser behind when %s fails, and can start again', async (_step, spy) => {
+      spy().mockRejectedValueOnce(new Error('boom'));
+      const session = new BrowserSession({
+        browser: 'webkit',
+        stealth: true,
+        cookies: [{ name: 'a', value: 'b', domain: 'site.test', path: '/' }],
+      });
+      await expect(session.start()).rejects.toThrow('boom');
+      expect(launched.browsers.map((browser) => browser.closes)).toEqual([1]);
+      expect(session.started).toBe(false);
       await session.start();
       expect(session.started).toBe(true);
     });
 
-    it('resets when the context closes unexpectedly so ensureStarted relaunches', async () => {
-      const session = await createAndStart();
-
-      pw.mockContext.emit('close');
+    it('starts anew after the browser went away by itself', async () => {
+      const session = await start();
+      await contextOf(session).close();
       expect(session.started).toBe(false);
       expect(() => session.page).toThrow('BrowserSession not started');
-
       await session.ensureStarted();
-      expect(pw.module.chromium.launch).toHaveBeenCalledTimes(2);
+      expect(launched.browsers).toHaveLength(2);
     });
 
-    it('notifies onStart listeners on start and immediately when already started', async () => {
-      const { BrowserSession } = await import('../session');
+    it('is not reset by the late close of a context it left', async () => {
+      const session = await start();
+      const old = contextOf(session);
+      await session.close();
+      await session.start();
+      old.emit('close');
+      old.emit('page', {});
+      expect(session.started).toBe(true);
+      expect(session.tabs).toHaveLength(1);
+    });
+
+    it('tells onStart listeners of every start, and at once of a running context', async () => {
       const session = new BrowserSession();
       const before = vi.fn();
       const unsubscribe = session.onStart(before);
-
       await session.start();
-      expect(before).toHaveBeenCalledWith(pw.mockContext);
-
+      expect(before).toHaveBeenCalledExactlyOnceWith(session.context);
       const after = vi.fn();
       session.onStart(after);
-      expect(after).toHaveBeenCalledWith(pw.mockContext);
+      expect(after).toHaveBeenCalledExactlyOnceWith(session.context);
 
       unsubscribe();
       await session.close();
@@ -615,125 +188,325 @@ describe('BrowserSession', () => {
   });
 
   describe('persistentContext', () => {
-    it('launches a persistent context and reuses its initial page', async () => {
-      const existingPage = pw.makePage();
-      pw.mockContext.pages.mockReturnValue([existingPage]);
-
-      const { BrowserSession } = await import('../session');
-      const session = new BrowserSession({
+    it('opens the profile with the options of both, uses its page, and closes it', async () => {
+      const session = await start({
         persistentContext: '/tmp/profile',
         locale: 'de-DE',
-        proxy: 'http://proxy:8080',
+        proxy: 'http://proxy.test:8080',
       });
-      await session.start();
-
-      expect(pw.module.chromium.launch).not.toHaveBeenCalled();
-      expect(pw.module.chromium.launchPersistentContext).toHaveBeenCalledWith(
-        '/tmp/profile',
-        expect.objectContaining({
-          headless: true,
-          locale: 'de-DE',
-          proxy: { server: 'http://proxy:8080' },
-          viewport: { width: 1280, height: 720 },
-        })
-      );
+      const [profile, context] = launched.profiles[0]!;
+      expect(profile).toBe('/tmp/profile');
+      expect(context.options).toEqual({
+        headless: true,
+        proxy: { server: 'http://proxy.test:8080' },
+        viewport: { width: 1280, height: 720 },
+        locale: 'de-DE',
+      });
+      expect(launched.browsers).toEqual([]);
       expect(session.browser).toBeNull();
-      expect(session.page).toBe(existingPage);
-      expect(pw.mockContext.newPage).not.toHaveBeenCalled();
+      expect(session.tabs).toEqual(context.opened);
+      expect(context.opened).toHaveLength(1);
 
       await session.close();
-      expect(pw.mockContext.close).toHaveBeenCalledTimes(1);
+      expect(context.closed).toBe(true);
       expect(session.started).toBe(false);
     });
-  });
 
-  describe('pool.maxPages', () => {
-    it('rejects invalid maxPages', async () => {
-      const { BrowserSession } = await import('../session');
-      expect(() => new BrowserSession({ pool: { maxPages: 0 } })).toThrow('pool.maxPages');
-      expect(() => new BrowserSession({ pool: { maxPages: 1.5 } })).toThrow('pool.maxPages');
-    });
-
-    it('refuses to open more tabs than maxPages', async () => {
-      const session = await createAndStart({ pool: { maxPages: 2 } });
-      await session.newTab();
-
-      await expect(session.newTab()).rejects.toThrow('Tab limit reached: pool.maxPages is 2');
-      expect(session.tabs).toHaveLength(2);
-    });
-  });
-
-  describe('tab tracking', () => {
-    it('tracks pages opened by the site (popups, target=_blank)', async () => {
-      const session = await createAndStart();
-      const popup = pw.makePage();
-
-      pw.mockContext.emit('page', popup);
-
-      expect(session.tabs).toHaveLength(2);
-      expect(session.tabs[1]).toBe(popup);
-      expect(session.activeTabIndex).toBe(0);
-    });
-
-    it('does not duplicate pages created through newTab', async () => {
-      const session = await createAndStart();
-      const page = pw.makePage();
-      pw.mockContext.newPage.mockImplementationOnce(async () => {
-        pw.mockContext.emit('page', page);
-        return page;
+    it('is closed when the start fails halfway', async () => {
+      vi.spyOn(FakeContext.prototype, 'addCookies').mockRejectedValueOnce(new Error('bad cookie'));
+      const session = new BrowserSession({
+        persistentContext: '/tmp/profile',
+        cookies: [{ name: 'a', value: 'b', domain: 'site.test', path: '/' }],
       });
+      await expect(session.start()).rejects.toThrow('bad cookie');
+      expect(launched.profiles[0]![1].closed).toBe(true);
+    });
+  });
 
+  describe('stealth', () => {
+    const defaults = {
+      humanLikeTyping: true,
+      humanLikeMouse: true,
+      fingerprintRandomization: true,
+      blockWebDriver: true,
+      evasionScripts: [],
+    };
+
+    it.each([
+      [undefined, null],
+      [false, null],
+      [true, defaults],
+      [{ humanLikeMouse: false }, { ...defaults, humanLikeMouse: false }],
+    ])('with stealth %j has the config %j', (stealth, config) => {
+      const session = new BrowserSession({ stealth });
+      expect(session.stealthConfig).toEqual(config);
+      expect(session.stealthEnabled).toBe(config !== null);
+    });
+
+    it('names the version that runs in the user agent and hides the automation', async () => {
+      const session = await start({ browser: 'webkit', stealth: true, locale: 'de-DE' });
+      const { options, initScripts } = contextOf(session);
+      expect(options.userAgent).toContain('Version/147.0 Safari');
+      expect(initScripts.join('\n')).toContain('["de-DE","de"]');
+      expect(initScripts.join('\n')).toContain('MacIntel');
+    });
+
+    it('makes the client hints of Chromium agree with its user agent, unless it is the real one', async () => {
+      const disguised = await start({ stealth: true });
+      const [hints] = contextOf(disguised).initScripts;
+      expect(hints).toContain('"version":"147"');
+      const real = await start({ stealth: { fingerprintRandomization: false } });
+      expect(contextOf(real).initScripts.join('\n')).not.toContain('"version":"147"');
+      const commands = launched.browsers.map((browser) => browser.protocol.commands.length > 0);
+      expect(commands).toEqual([true, false]);
+    });
+
+    it('asks a short-lived browser for the version before opening a profile', async () => {
+      await start({ browser: 'firefox', stealth: true, persistentContext: '/tmp/profile' });
+      expect(launched.profiles[0]![1].options.userAgent).toContain('Firefox/147.0');
+      expect(launched.browsers.map((browser) => browser.closes)).toEqual([1]);
+    });
+
+    it('keeps the user agent of the config, and the real one without randomization', async () => {
+      const own = await start({ browser: 'webkit', stealth: true, userAgent: 'X11; Linux Own/1' });
+      expect(contextOf(own).options.userAgent).toBe('X11; Linux Own/1');
+      expect(contextOf(own).initScripts.join('\n')).toContain('Linux x86_64');
+      const real = await start({
+        browser: 'webkit',
+        stealth: { fingerprintRandomization: false },
+      });
+      expect(contextOf(real).options).not.toHaveProperty('userAgent');
+    });
+
+    it('adds no scripts without stealth', async () => {
+      expect(contextOf(await start()).initScripts).toEqual([]);
+    });
+  });
+
+  describe('robots', () => {
+    const robots = {
+      allows: async (url: string) => !new URL(url).pathname.startsWith('/private'),
+    };
+
+    it.each([
+      ['https://site.test/private/x', true, ['blockedbyclient']],
+      ['https://site.test/news', true, 'passed'],
+      ['https://site.test/private/logo.png', false, 'passed'],
+    ])('for %s, a navigation: %s, does %j', async (url, navigation, expected) => {
+      const session = await start({ robots });
+      const [[pattern, handler]] = contextOf(session).routes as [[string, never]];
+      expect(pattern).toBe('**/*');
+      const done: unknown[] = [];
+      await (handler as (route: unknown) => Promise<void>)({
+        request: () => ({ url: () => url, isNavigationRequest: () => navigation }),
+        fallback: async () => done.push('passed'),
+        abort: async (reason: string) => done.push([reason]),
+      });
+      expect(done).toEqual([expected]);
+    });
+
+    it('explains a disallowed tab and closes it again', async () => {
+      const session = await start({ robots });
+      await expect(session.newTab('https://site.test/private/x')).rejects.toThrow(
+        'robots.txt does not allow visiting https://site.test/private/x'
+      );
+      expect(session.tabs).toHaveLength(1);
+      expect(contextOf(session).pages()).toHaveLength(1);
+    });
+
+    it('intercepts nothing without a checker', async () => {
+      expect(contextOf(await start()).routes).toEqual([]);
+    });
+  });
+
+  describe('tabs', () => {
+    /** A session with pages 0, 1 and 2, the last one active */
+    async function threeTabs() {
+      const session = await start();
       await session.newTab();
+      await session.newTab();
+      return { session, pages: session.tabs };
+    }
+
+    it('opens a tab at a URL within the navigation timeout and makes it active', async () => {
+      const session = await start({ timeout: 5_000 });
+      const page = await session.newTab('https://site.test/');
+      expect(pageOf(page).visited).toEqual([['https://site.test/', { timeout: 5_000 }]]);
       expect(session.tabs).toHaveLength(2);
       expect(session.page).toBe(page);
     });
 
-    it('switchTab indexes the pruned tab list after a tab closed externally', async () => {
-      const session = await createAndStart();
-      const second = await session.newTab();
-      const third = await session.newTab();
-
-      await second.close();
-      session.switchTab(1);
-
-      expect(session.page).toBe(third);
+    it('closes a tab whose page does not open', async () => {
+      const session = await start();
+      const [first] = session.tabs;
+      await expect(session.newTab('https://unreachable.test/')).rejects.toThrow(
+        'ERR_NAME_NOT_RESOLVED'
+      );
+      expect(session.tabs).toEqual([first]);
+      expect(session.page).toBe(first);
+      expect(contextOf(session).pages()).toEqual([first]);
     });
 
-    it('closeTab keeps the active page when closing a tab before it', async () => {
-      const session = await createAndStart();
-      await session.newTab();
-      const third = await session.newTab();
+    it('tracks popups without leaving the active tab', async () => {
+      const session = await start();
+      const popup = await contextOf(session).newPage();
+      expect(session.tabs[1]).toBe(popup);
+      expect(session.activeTabIndex).toBe(0);
+    });
 
-      await session.closeTab(0);
-      expect(session.page).toBe(third);
+    it('hands out a copy of the tab list', async () => {
+      const session = await start();
+      session.tabs.pop();
+      expect(session.tabs).toHaveLength(1);
+    });
+
+    it.each([
+      { active: 2, close: undefined, page: 1, left: [0, 1] },
+      { active: 2, close: 0, page: 2, left: [1, 2] },
+      { active: 0, close: undefined, page: 1, left: [1, 2] },
+      { active: 0, close: 2, page: 0, left: [0, 1] },
+      { active: 1, close: 1, page: 2, left: [0, 2] },
+    ])(
+      'with tab $active active, closing tab $close leaves page $page active',
+      async ({ active, close, page, left }) => {
+        const { session, pages } = await threeTabs();
+        session.switchTab(active);
+        await session.closeTab(close);
+        expect(session.tabs).toEqual(left.map((index) => pages[index]));
+        expect(session.page).toBe(pages[page]);
+        expect(contextOf(session).pages()).toHaveLength(2);
+      }
+    );
+
+    it.each([
+      { active: 2, gone: [1], page: 2 },
+      { active: 0, gone: [0], page: 1 },
+      { active: 2, gone: [2], page: 1 },
+      { active: 1, gone: [1, 2], page: 0 },
+    ])(
+      'with tab $active active and $gone closed by the site, page $page is active',
+      async ({ active, gone, page }) => {
+        const { session, pages } = await threeTabs();
+        session.switchTab(active);
+        for (const index of gone) await pages[index]!.close();
+        expect(session.tabs).toHaveLength(3 - gone.length);
+        expect(session.page).toBe(pages[page]);
+      }
+    );
+
+    it('goes back to the tab that was active when a new one does not open', async () => {
+      const session = await start();
+      const first = session.page;
+      await session.newTab();
+      session.switchTab(0);
+      vi.spyOn(FakePage.prototype, 'goto').mockRejectedValueOnce(new Error('no such site'));
+      await expect(session.newTab('https://gone.test')).rejects.toThrow('no such site');
+      expect(session.page).toBe(first);
+      expect(session.tabs).toHaveLength(2);
+    });
+
+    it('counts tabs without those the site closed', async () => {
+      const { session, pages } = await threeTabs();
+      await pages[1]!.close();
+      session.switchTab(1);
+      expect(session.page).toBe(pages[2]);
       expect(session.activeTabIndex).toBe(1);
+    });
+
+    it('refuses an index it has no tab for, and closing the last tab', async () => {
+      const { session, pages } = await threeTabs();
+      for (const index of [-1, 3, 0.5]) {
+        expect(() => session.switchTab(index)).toThrow(`Tab index ${index} out of range [0..2]`);
+        await expect(session.closeTab(index)).rejects.toThrow('out of range');
+      }
+      await session.closeTab();
+      await session.closeTab();
+      await expect(session.closeTab()).rejects.toThrow('Cannot close the last tab');
+      await pages[0]!.close();
+      expect(() => session.page).toThrow('All pages are closed');
+    });
+
+    it('opens at most pool.maxPages tabs, counting only open ones', async () => {
+      const session = await start({ pool: { maxPages: 2 } });
+      const second = await session.newTab();
+      await expect(session.newTab()).rejects.toThrow('Tab limit reached: pool.maxPages is 2');
+      expect(contextOf(session).pages()).toHaveLength(2);
+      await second.close();
+      await session.newTab();
+      const wider = await start({ pool: { maxPages: 3 } });
+      const opened = await Promise.allSettled([1, 2, 3].map(() => wider.newTab()));
+      expect(opened.map(({ status }) => status)).toEqual(['fulfilled', 'fulfilled', 'rejected']);
+      expect(wider.tabs).toHaveLength(3);
+      for (const maxPages of [0, 1.5]) {
+        expect(() => new BrowserSession({ pool: { maxPages } })).toThrow('pool.maxPages');
+      }
     });
   });
 
-  describe('cookie normalization', () => {
-    it('defaults path to / for domain cookies without a path', async () => {
-      const session = await createAndStart();
-      await session.setCookies([{ name: 'a', value: 'b', domain: '.example.com' }]);
+  describe('cookies', () => {
+    let folder: string;
 
-      expect(pw.mockContext.addCookies).toHaveBeenLastCalledWith([
-        { name: 'a', value: 'b', domain: '.example.com', path: '/' },
+    beforeEach(async () => {
+      folder = await mkdtemp(join(tmpdir(), 'cogitator-cookies-'));
+    });
+
+    afterEach(async () => {
+      await rm(folder, { recursive: true });
+    });
+
+    it('sets path / for a domain cookie without one', async () => {
+      const session = await start();
+      const complete = { name: 'c', value: '3', domain: '.site.test', path: '/app' };
+      await session.setCookies([
+        { name: 'a', value: '1', domain: '.site.test' },
+        { name: 'b', value: '2', domain: 'site.test', path: '/' },
+        complete,
+      ]);
+      expect(await session.getCookies()).toEqual([
+        { name: 'a', value: '1', domain: '.site.test', path: '/' },
+        { name: 'b', value: '2', domain: 'site.test', path: '/' },
+        complete,
       ]);
     });
 
-    it('rejects cookie files that do not contain an array', async () => {
-      const { join } = await import('node:path');
-      const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
-      const { tmpdir } = await import('node:os');
-      const tmpDir = await mkdtemp(join(tmpdir(), 'cogitator-test-'));
-      const filePath = join(tmpDir, 'cookies.json');
+    it('carries the cookies over to another session through a file', async () => {
+      const file = join(folder, 'cookies.json');
+      const cookies = [
+        { name: 'sid', value: 'ü;=', domain: '.site.test', path: '/', httpOnly: true, expires: 9 },
+      ];
+      const first = await start({ cookies });
+      await writeFile(file, 'an older file', { mode: 0o644 });
+      await first.saveCookies(file);
+      if (process.platform !== 'win32') expect((await stat(file)).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(await readFile(file, 'utf-8'))).toEqual(cookies);
 
-      try {
-        const session = await createAndStart();
-        await writeFile(filePath, JSON.stringify({ name: 'x', value: 'y' }), 'utf-8');
-        await expect(session.loadCookies(filePath)).rejects.toThrow('must contain a JSON array');
-      } finally {
-        await rm(tmpDir, { recursive: true });
-      }
+      const second = await start();
+      await second.loadCookies(file);
+      expect(await second.getCookies()).toEqual(cookies);
+    });
+
+    it('takes only cookies from a file, which must hold an array', async () => {
+      const file = join(folder, 'cookies.json');
+      const session = await start();
+      const valid = [
+        { name: 'a', value: '1', domain: '.site.test', path: '/' },
+        { name: 'b', value: '', domain: 'site.test', path: '/' },
+      ];
+      const invalid = [
+        42,
+        null,
+        'text',
+        {},
+        { name: 'no-value', url: 'https://site.test' },
+        { value: 'no-name', url: 'https://site.test' },
+        { name: 'no-site', value: 'x' },
+      ];
+      await writeFile(file, JSON.stringify([...invalid, ...valid]));
+      await session.loadCookies(file);
+      expect(await session.getCookies()).toEqual(valid);
+
+      await writeFile(file, JSON.stringify(valid[0]));
+      await expect(session.loadCookies(file)).rejects.toThrow('must contain a JSON array');
     });
   });
 });

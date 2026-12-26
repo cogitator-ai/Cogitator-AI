@@ -175,7 +175,9 @@ function resolveModelName(agent: Agent, provider: string): string {
   const prefix = `${provider}/`;
   return model.startsWith(prefix) ? model.slice(prefix.length) : model;
 }
+
 const DEFAULT_MAX_TOOL_ROUNDS = 10;
+const MAX_CHECKPOINTS = 10;
 
 export class SelfModifyingAgent {
   private readonly agent: Agent;
@@ -195,6 +197,8 @@ export class SelfModifyingAgent {
   private readonly parameterOptimizer: ParameterOptimizer;
   private readonly modificationValidator: ModificationValidator;
   private readonly rollbackManager: RollbackManager;
+  /** The part of the run's configuration a checkpoint of the manager has no place for */
+  private readonly checkpointConfigs = new Map<string, ArchitectureConfig>();
 
   private currentContext: RunContext | null = null;
   private runQueue: Promise<unknown> = Promise.resolve();
@@ -258,7 +262,7 @@ export class SelfModifyingAgent {
     });
 
     this.rollbackManager = new RollbackManager({
-      maxCheckpoints: 10,
+      maxCheckpoints: MAX_CHECKPOINTS,
     });
   }
 
@@ -320,7 +324,10 @@ export class SelfModifyingAgent {
       return null;
     }
 
-    return this.generateAndRegisterTool(gap, this.currentContext?.tools ?? this.getAgentTools());
+    return this.generateAndRegisterTool(
+      gap,
+      this.currentContext?.tools ?? (await this.loadAvailableTools())
+    );
   }
 
   async recordToolUsage(toolId: string, success: boolean, executionTime: number): Promise<void> {
@@ -355,18 +362,27 @@ export class SelfModifyingAgent {
       [...ctx.appliedModifications]
     );
 
+    this.checkpointConfigs.set(checkpoint.id, { ...ctx.currentConfig });
+    for (const id of [...this.checkpointConfigs.keys()].slice(0, -MAX_CHECKPOINTS)) {
+      this.checkpointConfigs.delete(id);
+    }
     ctx.checkpoints.push(checkpoint);
     this.emit('checkpoint_created', ctx.runId, { checkpointId: checkpoint.id });
 
     return checkpoint;
   }
 
+  /**
+   * Goes back to a checkpoint: the generated tools made since are taken out of use, during a run
+   * also its configuration is restored.
+   */
   async rollbackToCheckpoint(checkpointId: string, reason = 'Manual rollback'): Promise<boolean> {
     const checkpoint = await this.rollbackManager.getCheckpoint(checkpointId);
     const restored = await this.rollbackManager.rollbackTo(checkpointId);
     if (!checkpoint || !restored) return false;
 
     const ctx = this.currentContext;
+    const restoredNames = new Set(restored.tools.map((t) => t.name));
     if (ctx) {
       ctx.tools = restored.tools;
       ctx.currentConfig = {
@@ -374,15 +390,15 @@ export class SelfModifyingAgent {
         model: restored.agentConfig.model ?? ctx.currentConfig.model,
         temperature: restored.agentConfig.temperature ?? ctx.currentConfig.temperature,
         maxTokens: restored.agentConfig.maxTokens ?? ctx.currentConfig.maxTokens,
+        ...this.checkpointConfigs.get(checkpointId),
       };
       ctx.appliedModifications = [...checkpoint.modifications];
-
-      const restoredNames = new Set(restored.tools.map((t) => t.name));
-      const discarded = ctx.generatedTools.filter((t) => !restoredNames.has(t.name));
-      for (const tool of discarded) {
-        await this.toolStore.deprecate(tool.id, `Rolled back to checkpoint ${checkpointId}`);
-      }
       ctx.generatedTools = ctx.generatedTools.filter((t) => restoredNames.has(t.name));
+    }
+
+    for (const tool of await this.toolStore.list({ status: 'active' })) {
+      if (restoredNames.has(tool.name)) continue;
+      await this.toolStore.deprecate(tool.id, `Rolled back to checkpoint ${checkpointId}`);
     }
 
     this.emit('rollback_performed', ctx?.runId ?? 'manual', { checkpointId, reason });
@@ -618,7 +634,12 @@ export class SelfModifyingAgent {
         target: 'architecture',
         changes: result.recommendedConfig,
         reason: result.reasoning,
-        payload: { candidateId: candidate.id, changedKeys: Object.keys(candidate.config) },
+        payload: {
+          ...result.recommendedConfig,
+          candidateId: candidate.id,
+          changedKeys: Object.keys(candidate.config),
+          tokensUsed: ctx.tokensUsed,
+        },
       });
 
       if (!valid) {
@@ -749,7 +770,8 @@ export class SelfModifyingAgent {
     tool: GeneratedTool,
     existingTools: Tool[]
   ): Promise<string | null> {
-    if (existingTools.some((t) => t.name === tool.name)) {
+    const generated = await this.toolStore.list({ status: 'active' });
+    if ([...existingTools, ...generated].some((t) => t.name === tool.name)) {
       return `A tool named "${tool.name}" already exists`;
     }
 
@@ -764,6 +786,8 @@ export class SelfModifyingAgent {
         linesOfCode,
         complexity: linesOfCode,
         modificationDepth: 1,
+        activeTools: generated.length + 1,
+        tokensUsed: this.currentContext?.tokensUsed ?? 0,
       },
     });
 
@@ -779,7 +803,11 @@ export class SelfModifyingAgent {
     const maxAttempts = metaEnabled ? Math.max(1, this.config.metaReasoning.maxAdaptations + 1) : 1;
     const contextAdditions: string[] = [];
     let modeAdapted = false;
-    let pendingAdaptation: { adaptation: MetaAdaptation; confidence: number } | null = null;
+    let pendingAdaptation: {
+      adaptation: MetaAdaptation;
+      confidence: number;
+      modeAdaptedBefore: boolean;
+    } | null = null;
 
     if (metaEnabled) {
       const modeConfig = this.metaReasoner.initializeRun(runId);
@@ -807,11 +835,12 @@ export class SelfModifyingAgent {
       this.metaReasoner.recordConfidence(runId, confidence);
 
       if (pendingAdaptation) {
-        this.metaReasoner.recordOutcome(runId, pendingAdaptation.adaptation.id, {
+        const undone = this.metaReasoner.recordOutcome(runId, pendingAdaptation.adaptation.id, {
           improved: step.complete || confidence > pendingAdaptation.confidence,
           progressDelta: step.complete ? 1 : 0,
           confidenceDelta: confidence - pendingAdaptation.confidence,
         });
+        if (undone) modeAdapted = pendingAdaptation.modeAdaptedBefore;
         pendingAdaptation = null;
       }
 
@@ -844,7 +873,7 @@ export class SelfModifyingAgent {
       if (!adaptation) continue;
 
       ctx.adaptations.push(adaptation);
-      pendingAdaptation = { adaptation, confidence };
+      pendingAdaptation = { adaptation, confidence, modeAdaptedBefore: modeAdapted };
 
       if (adaptation.type === 'context_injection' && assessment.recommendation.contextAddition) {
         contextAdditions.push(assessment.recommendation.contextAddition);
@@ -1128,9 +1157,7 @@ export class SelfModifyingAgent {
   private async autoRollback(ctx: RunContext, reason: string): Promise<void> {
     const now = Date.now();
     const window = this.config.constraints.rollbackWindow;
-    const target = ctx.checkpoints
-      .filter((c) => now - c.timestamp.getTime() <= window)
-      .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())[0];
+    const target = ctx.checkpoints.filter((c) => now - c.timestamp.getTime() <= window).at(-1);
 
     if (target) {
       await this.rollbackToCheckpoint(target.id, reason);

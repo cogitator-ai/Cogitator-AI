@@ -492,10 +492,8 @@ describe('the dispatcher inside the daemon', () => {
 });
 
 describe('the command line', () => {
-  it('has the bridge commands, and --bridge on the daemon', async () => {
-    const program = await createProgram();
-    const bridge = program.commands.find((command) => command.name() === 'bridge');
-    const daemon = program.commands.find((command) => command.name() === 'daemon');
+  it('has the bridge commands that hooks, agents and people call', async () => {
+    const [bridge] = (await createProgram(['bridge'])).commands;
 
     expect(bridge?.commands.map((command) => command.name()).sort()).toEqual([
       'accept',
@@ -535,9 +533,5 @@ describe('the command line', () => {
       'uninstall',
       'wait',
     ]);
-    for (const name of ['start', 'restart', 'install']) {
-      const sub = daemon?.commands.find((command) => command.name() === name);
-      expect(sub?.options.map((option) => option.long)).toContain('--bridge');
-    }
   });
 });

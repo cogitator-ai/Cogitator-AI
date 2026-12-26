@@ -926,15 +926,10 @@ export class PostgresGraphAdapter implements GraphAdapter {
       for (const sourceId of mergeIds) {
         await client.query(
           `UPDATE ${this.schema}.graph_edges
-           SET source_node_id = $1
-           WHERE source_node_id = $2 AND target_node_id != $1`,
-          [targetNodeId, sourceId]
-        );
-
-        await client.query(
-          `UPDATE ${this.schema}.graph_edges
-           SET target_node_id = $1
-           WHERE target_node_id = $2 AND source_node_id != $1`,
+           SET source_node_id = CASE WHEN source_node_id = $2 THEN $1 ELSE source_node_id END,
+               target_node_id = CASE WHEN target_node_id = $2 THEN $1 ELSE target_node_id END
+           WHERE $2 IN (source_node_id, target_node_id)
+             AND $1 NOT IN (source_node_id, target_node_id)`,
           [targetNodeId, sourceId]
         );
 

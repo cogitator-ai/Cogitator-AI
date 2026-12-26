@@ -107,7 +107,7 @@ session.on('error', (error: Error) => {
 | `speech_start` | —                 | Server-side VAD detected speech / user barged in            |
 | `tool_call`    | `(name, args)`    | Model invoked a tool                                        |
 | `turn_end`     | —                 | Model finished its turn                                     |
-| `error`        | `(error: Error)`  | Connection or processing error                              |
+| `error`        | `(error: Error)`  | Connection or processing error, or a response that failed   |
 
 ## OpenAI Realtime API
 

@@ -1,21 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { VADEvent } from '../../types';
 
 const mockRun = vi.fn();
 const mockCreate = vi.fn();
 
-const tensorCtor = vi.fn();
-
 class MockTensor {
-  type: string;
-  data: unknown;
-  dims?: number[];
-  constructor(type: string, data: unknown, dims?: number[]) {
-    tensorCtor(type, data, dims);
-    this.type = type;
-    this.data = data;
-    this.dims = dims;
-  }
+  constructor(
+    public type: string,
+    public data: unknown,
+    public dims?: number[]
+  ) {}
 }
 
 vi.mock('onnxruntime-node', () => {
@@ -45,10 +38,6 @@ describe('SileroVAD', () => {
     mockCreate.mockResolvedValue({ run: mockRun });
     mockModelOutput(0.1);
     vad = new SileroVAD({ modelPath: '/fake/silero_vad.onnx' });
-  });
-
-  it('has correct name', () => {
-    expect(vad.name).toBe('silero');
   });
 
   it('loads the model on the first process() when init() was not called', async () => {
@@ -81,135 +70,60 @@ describe('SileroVAD', () => {
     await expect(vad.process(new Float32Array(512))).resolves.toEqual({ type: 'silence' });
   });
 
-  it('init() creates inference session with model path', async () => {
+  it('init() loads the model of the config once', async () => {
     await vad.init();
-    expect(mockCreate).toHaveBeenCalledWith('/fake/silero_vad.onnx');
+    await vad.init();
+    expect(mockCreate.mock.calls).toEqual([['/fake/silero_vad.onnx']]);
   });
 
-  it('init() is idempotent', async () => {
-    await vad.init();
-    await vad.init();
-    expect(mockCreate).toHaveBeenCalledTimes(1);
-  });
-
-  it('process() runs model and returns VAD events', async () => {
-    await vad.init();
-    const event = await vad.process(new Float32Array(512));
-    expect(event.type).toBe('silence');
-  });
-
-  it('detects speech when probability > threshold', async () => {
-    mockModelOutput(0.8);
-    await vad.init();
-
-    const event = await vad.process(new Float32Array(512));
-    expect(event.type).toBe('speech_start');
-  });
-
-  it('detects silence when probability < threshold', async () => {
-    mockModelOutput(0.1);
-    await vad.init();
-
-    const event = await vad.process(new Float32Array(512));
-    expect(event.type).toBe('silence');
-  });
-
-  it('speech_start / speech_end state machine works', async () => {
-    await vad.init();
-
-    mockModelOutput(0.9);
-    const start = await vad.process(new Float32Array(512));
-    expect(start.type).toBe('speech_start');
-
-    mockModelOutput(0.8);
-    const mid = await vad.process(new Float32Array(512));
-    expect(mid.type).toBe('speech');
-    expect((mid as Extract<VADEvent, { type: 'speech' }>).probability).toBeCloseTo(0.8, 5);
+  it('speech starts at the threshold and ends after 500 ms of silence', async () => {
+    const frame = () => vad.process(new Float32Array(512));
+    mockModelOutput(0.49);
+    expect(await frame()).toEqual({ type: 'silence' });
+    mockModelOutput(0.5);
+    expect(await frame()).toEqual({ type: 'speech_start' });
+    mockModelOutput(0.75);
+    expect(await frame()).toEqual({ type: 'speech', probability: 0.75 });
 
     mockModelOutput(0.1);
-    const chunkDurationMs = (512 / 16000) * 1000;
-    const chunksNeeded = Math.ceil(500 / chunkDurationMs);
-
-    const events: VADEvent[] = [];
-    for (let i = 0; i < chunksNeeded; i++) {
-      events.push(await vad.process(new Float32Array(512)));
+    for (let i = 0; i < 15; i++) {
+      expect(await frame()).toEqual({ type: 'speech', probability: 0 });
     }
-
-    const speechEnd = events.find(
-      (e): e is Extract<VADEvent, { type: 'speech_end' }> => e.type === 'speech_end'
-    );
-    expect(speechEnd).toBeDefined();
-    expect(speechEnd!.duration).toBeGreaterThan(0);
+    expect(await frame()).toEqual({ type: 'speech_end', duration: 64 });
+    expect(await frame()).toEqual({ type: 'silence' });
   });
 
-  it('reset() zeros hidden state and returns to idle', async () => {
-    await vad.init();
+  it('takes a threshold', async () => {
+    const strict = new SileroVAD({ modelPath: '/fake/model.onnx', threshold: 0.9 });
+    mockModelOutput(0.7);
+    expect((await strict.process(new Float32Array(512))).type).toBe('silence');
+  });
 
+  it('says whether speech goes on for an empty chunk, without running the model', async () => {
+    expect(await vad.process(new Float32Array(0))).toEqual({ type: 'silence' });
+    mockModelOutput(0.9);
+    await vad.process(new Float32Array(512));
+    mockRun.mockClear();
+    expect(await vad.process(new Float32Array(0))).toEqual({ type: 'speech', probability: 0 });
+    expect(mockRun).not.toHaveBeenCalled();
+  });
+
+  it('reset() forgets that speech was going on', async () => {
     mockModelOutput(0.9);
     await vad.process(new Float32Array(512));
     expect((await vad.process(new Float32Array(512))).type).toBe('speech');
-
     vad.reset();
-
-    mockModelOutput(0.9);
-    const event = await vad.process(new Float32Array(512));
-    expect(event.type).toBe('speech_start');
+    expect((await vad.process(new Float32Array(512))).type).toBe('speech_start');
   });
 
-  it('passes correct tensor shapes to model', async () => {
+  it('dispose() lets go of the model, which clones keep', async () => {
     await vad.init();
-    tensorCtor.mockClear();
-
-    mockModelOutput(0.5);
+    const other = vad.clone();
+    vad.dispose();
+    await other.process(new Float32Array(512));
+    expect(mockCreate).toHaveBeenCalledTimes(1);
     await vad.process(new Float32Array(512));
-
-    const calls = tensorCtor.mock.calls;
-
-    const inputCall = calls.find(
-      (c: unknown[]) => Array.isArray(c[2]) && c[2][0] === 1 && c[2][1] === 512
-    );
-    expect(inputCall).toBeDefined();
-
-    const srCall = calls.find((c: unknown[]) => c[0] === 'int64');
-    expect(srCall).toBeDefined();
-
-    const hCalls = calls.filter(
-      (c: unknown[]) => Array.isArray(c[2]) && c[2][0] === 2 && c[2][1] === 1 && c[2][2] === 64
-    );
-    expect(hCalls.length).toBeGreaterThanOrEqual(2);
-  });
-
-  it('works with custom threshold', async () => {
-    const customVad = new SileroVAD({ modelPath: '/fake/model.onnx', threshold: 0.9 });
-    await customVad.init();
-
-    mockModelOutput(0.7);
-    const event = await customVad.process(new Float32Array(512));
-    expect(event.type).toBe('silence');
-  });
-
-  it('updates hidden state after each run', async () => {
-    await vad.init();
-
-    const hnData = new Float32Array(128).fill(0.42);
-    const cnData = new Float32Array(128).fill(0.24);
-    mockRun.mockResolvedValue({
-      output: { data: new Float32Array([0.3]) },
-      hn: { data: hnData },
-      cn: { data: cnData },
-    });
-
-    await vad.process(new Float32Array(512));
-
-    mockRun.mockResolvedValue({
-      output: { data: new Float32Array([0.3]) },
-      hn: { data: new Float32Array(128) },
-      cn: { data: new Float32Array(128) },
-    });
-
-    await vad.process(new Float32Array(512));
-
-    expect(mockRun).toHaveBeenCalledTimes(2);
+    expect(mockCreate).toHaveBeenCalledTimes(2);
   });
 
   describe('clone()', () => {

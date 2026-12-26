@@ -143,7 +143,7 @@ voiceAgent.attachTwilio(server, { authToken, streamUrl, tokens });
 
 Audio goes to Twilio faster than it is played, so "sent" is not "heard". After each spoken sentence the pipeline session sends a `mark`, and Twilio echoes it once the audio before it was played. A mark whose echo does not come within the duration of the audio before it plus `markTimeoutMargin` (3 seconds) counts as not played, so a lost echo cannot hang a call. The session uses that:
 
-- A turn stays `speaking` until its last mark comes back, so in pipeline mode `turn_end` means the caller heard the whole answer, and a barge-in while Twilio is still playing stops it. In realtime mode `turn_end` means the model finished its answer.
+- A turn stays `speaking` until its last mark comes back, or its time is up, so in pipeline mode `turn_end` means the caller heard the answer, and a barge-in while Twilio is still playing stops it. In realtime mode `turn_end` means the model finished its answer.
 - A barge-in (with `bargeIn` and a VAD) or an interruption sends `clear`, which drops the audio Twilio still holds. The marks still pending come back as not played.
 - A streamed turn settles with the sentences whose marks were played, up to the first that was not. With `createCogitatorRunner`, the conversation keeps only those, marked `metadata.interrupted`.
 

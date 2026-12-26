@@ -394,11 +394,12 @@ export class MetaReasoner {
     return rollback;
   }
 
+  /** Notes how an adaptation went and returns the rollback, when it did not help and was undone. */
   recordOutcome(
     runId: string,
     adaptationId: string,
     outcome: { improved: boolean; progressDelta: number; confidenceDelta: number }
-  ): void {
+  ): MetaAdaptation | null {
     const runAdaptations = this.adaptations.get(runId) ?? [];
     const adaptation = runAdaptations.find((a) => a.id === adaptationId);
 
@@ -406,9 +407,10 @@ export class MetaReasoner {
       adaptation.outcome = outcome;
 
       if (this.config.rollbackOnDecline && !outcome.improved && adaptation.rollbackable) {
-        this.rollback(runId, adaptationId);
+        return this.rollback(runId, adaptationId);
       }
     }
+    return null;
   }
 
   getCurrentConfig(runId: string): ReasoningModeConfig {

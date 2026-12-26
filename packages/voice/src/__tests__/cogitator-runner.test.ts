@@ -4,6 +4,7 @@ import { Agent, tool } from '@cogitator-ai/core';
 import { createCogitatorRunner, type CogitatorRunnerRunOptions } from '../cogitator-runner';
 import { VERSION } from '../index';
 import packageJson from '../../package.json' with { type: 'json' };
+import { until } from './helpers';
 
 describe('createCogitatorRunner', () => {
   const agent = { instructions: 'Be brief.' };
@@ -127,7 +128,7 @@ describe('createCogitatorRunner streaming and tools', () => {
       Symbol.asyncIterator
     ]();
     const pending = iterator.next();
-    await vi.waitFor(() => expect(run).toHaveBeenCalled());
+    await until(() => expect(run).toHaveBeenCalled());
 
     controller.abort(new Error('interrupted'));
 

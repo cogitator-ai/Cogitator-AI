@@ -4,7 +4,7 @@ import type {
   LLMBackend,
   ToolSelfGenerationConfig,
 } from '@cogitator-ai/types';
-import { ToolSandbox, type SandboxTestCase } from './tool-sandbox';
+import { IMPORT_KEYWORD, ToolSandbox, type SandboxTestCase } from './tool-sandbox';
 import { buildToolValidationPrompt, parseValidationResponse, type ToolReview } from './prompts';
 import { llmChat, requireModelForLLM } from '../utils/llm-helper';
 
@@ -46,7 +46,7 @@ const STATIC_VALIDATION_RULES: ValidationRule[] = [
     name: 'No dynamic imports',
     severity: 'error',
     check: (code) => {
-      if (/\bimport\s*\(/.test(code)) return 'Uses dynamic import()';
+      if (IMPORT_KEYWORD.test(code)) return 'Uses import';
       if (/\brequire\s*\(/.test(code)) return 'Uses require()';
       return null;
     },
@@ -226,7 +226,8 @@ export class ToolValidator {
    * makes the tool invalid whatever a review says. When `requireLLMValidation` is on, the
    * reviewer's verdict decides the rest: an approving review keeps its security and logic
    * notes as suggestions, while a review that recommends a revision or rejects the tool makes
-   * it invalid and its findings become the issues to fix.
+   * it invalid and its findings become the issues to fix. A review that fails or cannot be read
+   * approves nothing, so the tool is invalid then too.
    *
    * Without `testCases`, the tool runs on the example inputs it was generated with (they must
    * succeed) and on inputs synthesized from its parameters schema (they only prove the tool
@@ -282,8 +283,10 @@ export class ToolValidator {
 
     let advisoryNotes = 0;
     if (this.llm && this.config.requireLLMValidation) {
-      const review = await this.runLLMValidation(tool, effectiveTestCases);
-      if (review) {
+      const review = await this.runLLMValidation(this.llm, tool, effectiveTestCases);
+      if ('failure' in review) {
+        logicIssues.push(review.failure);
+      } else {
         edgeCases.push(...review.edgeCases);
         suggestions.push(...review.suggestions);
 
@@ -352,28 +355,28 @@ export class ToolValidator {
   }
 
   private async runLLMValidation(
+    llm: LLMBackend,
     tool: GeneratedTool,
     testCases: SandboxTestCase[]
-  ): Promise<ToolReview | null> {
-    if (!this.llm) return null;
-
+  ): Promise<ToolReview | { failure: string }> {
     try {
       const prompt = buildToolValidationPrompt(
         tool,
         testCases.map((tc) => ({
           input: tc.input,
-          expectedBehavior: tc.expectedOutput
-            ? `Should return ${JSON.stringify(tc.expectedOutput)}`
-            : tc.shouldThrow
-              ? 'Should throw an error'
-              : tc.allowThrow
-                ? 'Should either return a result or throw a descriptive error'
-                : 'Should execute successfully',
+          expectedBehavior:
+            tc.expectedOutput !== undefined
+              ? `Should return ${JSON.stringify(tc.expectedOutput)}`
+              : tc.shouldThrow
+                ? 'Should throw an error'
+                : tc.allowThrow
+                  ? 'Should either return a result or throw a descriptive error'
+                  : 'Should execute successfully',
         }))
       );
 
       const content = await llmChat(
-        this.llm,
+        llm,
         [
           {
             role: 'system',
@@ -386,9 +389,15 @@ Be thorough but practical - focus on real issues.`,
         { model: this.model, temperature: 0.2, maxTokens: this.maxTokens }
       );
 
-      return parseValidationResponse(content);
-    } catch {
-      return null;
+      return (
+        parseValidationResponse(content) ?? {
+          failure: 'The required review gave no verdict that can be read',
+        }
+      );
+    } catch (error) {
+      return {
+        failure: `The required review failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
     }
   }
 

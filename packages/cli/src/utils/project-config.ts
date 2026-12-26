@@ -61,6 +61,15 @@ export function findProjectConfig(cwd: string = process.cwd()): string | null {
   return null;
 }
 
+/** What is wrong with a config, one line for each problem. */
+export function describeConfigIssues(error: {
+  issues: ReadonlyArray<{ path: readonly PropertyKey[]; message: string }>;
+}): string {
+  return error.issues
+    .map((issue) => `  - ${issue.path.map(String).join('.') || '(root)'}: ${issue.message}`)
+    .join('\n');
+}
+
 export function runtimeConfigMessage(path: string): string {
   return (
     `${path} is a runtime config for @cogitator-ai/config, loaded by your project's code — ` +

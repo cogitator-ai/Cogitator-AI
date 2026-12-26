@@ -32,27 +32,35 @@ describe('twilioStreamTwiml', () => {
     expect(twiml).not.toContain('<script>');
   });
 
-  it('refuses URLs Twilio cannot stream to', () => {
-    expect(() => twilioStreamTwiml({ url: 'ws://voice.example.com/twilio' })).toThrow('wss://');
-    expect(() => twilioStreamTwiml({ url: 'wss://voice.example.com/twilio?x=1' })).toThrow(
-      'query string'
-    );
-    expect(() => twilioStreamTwiml({ url: 'not a url' })).toThrow('not a URL');
-    expect(() => twilioStreamTwiml({ url: 'wss://voice.example.com/twilio#x' })).toThrow(
-      'fragment'
-    );
-    expect(() => twilioStreamTwiml({ url: 'wss://user:pass@voice.example.com/twilio' })).toThrow(
-      'credentials'
-    );
-    expect(() =>
-      twilioStreamTwiml({ url: 'wss://a.example/s', statusCallback: 'javascript:alert(1)' })
-    ).toThrow('http');
+  it.each([
+    ['ws://a.example/s', 'wss://'],
+    ['wss://a.example/s?x=1', 'query string'],
+    ['wss://a.example/s?', 'query string'],
+    ['wss://a.example/s#x', 'fragment'],
+    ['wss://a.example/s#', 'fragment'],
+    ['wss://user:pass@a.example/s', 'credentials'],
+    ['wss://user@a.example/s', 'credentials'],
+    ['not a url', 'not a URL'],
+  ])('refuses to stream to %s', (url, message) => {
+    expect(() => twilioStreamTwiml({ url })).toThrow(message);
   });
 
-  it('refuses parameters that are too long or take the token name', () => {
-    expect(() =>
-      twilioStreamTwiml({ url: 'wss://a.example/s', parameters: { k: 'v'.repeat(500) } })
-    ).toThrow('too long');
+  it('takes http and https status callbacks only', () => {
+    const url = 'wss://a.example/s';
+    expect(twilioStreamTwiml({ url, statusCallback: 'http://a.example/cb' })).toContain(
+      'statusCallback="http://a.example/cb"'
+    );
+    expect(() => twilioStreamTwiml({ url, statusCallback: 'javascript:alert(1)' })).toThrow('http');
+    expect(() => twilioStreamTwiml({ url, statusCallback: '/cb' })).toThrow('not a URL');
+  });
+
+  it('refuses parameters that are too long, have no name or take the token name', () => {
+    const url = 'wss://a.example/s';
+    expect(() => twilioStreamTwiml({ url, parameters: { k: 'v'.repeat(500) } })).toThrow(
+      'too long'
+    );
+    expect(() => twilioStreamTwiml({ url, parameters: { k: 'v'.repeat(499) } })).not.toThrow();
+    expect(() => twilioStreamTwiml({ url, parameters: { '': 'v' } })).toThrow('cannot be empty');
     expect(() =>
       twilioStreamTwiml({
         url: 'wss://a.example/s',
@@ -62,11 +70,17 @@ describe('twilioStreamTwiml', () => {
     ).toThrow('reserved');
   });
 
-  it('refuses control characters XML cannot hold', () => {
-    expect(() => escapeXml('a\u0001b')).toThrow('control characters');
-    expect(() => escapeXml('a\ud800b')).toThrow('unpaired surrogates');
-    expect(() => escapeXml('a\udc00')).toThrow('unpaired surrogates');
-    expect(escapeXml('emoji \ud83d\ude00')).toBe('emoji \ud83d\ude00');
-    expect(escapeXml('tab\tline\n')).toBe('tab\tline\n');
+  it.each(['\u0001', '\u001f', '\ufffe', '\uffff', '\ud800b', '\udbff', '\udc00', '\udfff'])(
+    'refuses %j, which XML cannot hold',
+    (value) => {
+      expect(() => escapeXml(`a${value}`)).toThrow(
+        'cannot contain control characters or unpaired surrogates'
+      );
+    }
+  );
+
+  it('keeps text XML can hold', () => {
+    const text = 'tab\tline\r\n \u{10000} \u{1f600} \u{10ffff} \ue000 \ufffd';
+    expect(escapeXml(text)).toBe(text);
   });
 });

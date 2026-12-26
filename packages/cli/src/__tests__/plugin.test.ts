@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { experimental_memorySecretStore, experimental_PluginInstaller } from '@cogitator-ai/core';
-import { createProgram } from '../program.js';
 import {
   parseOptionPairs,
   runInstall,
@@ -34,7 +33,7 @@ function context(answers: { confirm?: boolean; secret?: string } = {}): PluginCo
   };
 }
 
-function marketplace(): string {
+function marketplace(permissions?: { allow: string[]; deny: string[] }): string {
   const root = join(base, 'market');
   const plugin = join(root, 'plugins', 'greeter');
   mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
@@ -44,6 +43,13 @@ function marketplace(): string {
     JSON.stringify({ name: 'greeter', version: '1.0.0', description: 'Greets' })
   );
   writeFileSync(join(plugin, 'commands', 'hello.md'), 'Say hello.');
+  if (permissions) {
+    mkdirSync(join(plugin, '.cogitator-plugin'), { recursive: true });
+    writeFileSync(
+      join(plugin, '.cogitator-plugin', 'plugin.json'),
+      JSON.stringify({ permissions })
+    );
+  }
   mkdirSync(join(root, '.claude-plugin'), { recursive: true });
   writeFileSync(
     join(root, '.claude-plugin', 'marketplace.json'),
@@ -54,6 +60,26 @@ function marketplace(): string {
     })
   );
   return root;
+}
+
+type Confirm = NonNullable<
+  NonNullable<ConstructorParameters<typeof experimental_PluginInstaller>[0]>['confirm']
+>;
+
+/** The answer the installer gets for a question, without running the command it asks about. */
+function confirmOf(flags: { yes?: boolean }, answer: boolean | undefined): Confirm {
+  let confirm: Confirm | undefined;
+  const base = context({ confirm: answer });
+  void runList(flags, {
+    ...base,
+    installer: (options) => {
+      confirm = options.confirm;
+      return base.installer(options);
+    },
+  });
+  if (!confirm) throw new Error('the installer got nobody to ask');
+  printed.length = 0;
+  return confirm;
 }
 
 describe('cogitator plugin', () => {
@@ -70,22 +96,6 @@ describe('cogitator plugin', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     rmSync(base, { recursive: true, force: true });
-  });
-
-  it('is mounted with its subcommands', async () => {
-    const plugin = (await createProgram()).commands.find((command) => command.name() === 'plugin');
-    expect(plugin?.commands.map((command) => command.name())).toEqual([
-      'install',
-      'uninstall',
-      'enable',
-      'disable',
-      'update',
-      'list',
-      'configure',
-      'validate',
-      'marketplace',
-      'eval',
-    ]);
   });
 
   it('adds a marketplace, installs, lists, disables and uninstalls a plugin', async () => {
@@ -147,6 +157,72 @@ describe('cogitator plugin', () => {
       outcome: 'failed',
       failureCode: 'PLUGIN_NOT_FOUND',
     });
+  });
+
+  it.each([
+    ['--yes', { yes: true }, undefined, 0],
+    ['a yes', {}, true, 0],
+    ['a no', {}, false, 1],
+    ['no terminal to ask in', {}, undefined, 1],
+  ] as const)(
+    'shows the permissions a plugin asks for and installs it only when agreed: %s',
+    async (_case, flags, confirm, code) => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const answers = context({ confirm });
+      await runMarketplace(
+        'add',
+        marketplace({ allow: ['Bash(git push:*)'], deny: ['Read(.env)'] }),
+        {},
+        answers
+      );
+
+      expect(await runInstall('greeter@local-tools', flags, answers)).toBe(code);
+
+      expect(printed.join('\n')).toMatch(/allow Bash\(git push:\*\)\n.*deny {2}Read\(\.env\)/);
+      logged.length = 0;
+      await runList({ json: true }, answers);
+      expect(JSON.parse(logged.join('\n'))).toHaveLength(code === 0 ? 1 : 0);
+    }
+  );
+
+  it('shows them next to the JSON, not in it', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await runMarketplace(
+      'add',
+      marketplace({ allow: ['Bash(git push:*)'], deny: [] }),
+      {},
+      context()
+    );
+    printed.length = 0;
+    logged.length = 0;
+
+    expect(await runInstall('greeter@local-tools', { yes: true, json: true }, context())).toBe(0);
+
+    expect(errors.mock.calls.flat().join('\n')).toContain('allow Bash(git push:*)');
+    expect(printed).toEqual([]);
+    expect(() => void JSON.parse(logged.join('\n'))).not.toThrow();
+  });
+
+  it.each([
+    ['--yes', { yes: true }, undefined, true],
+    ['a yes', {}, true, true],
+    ['a no', {}, false, false],
+  ] as const)(
+    'shows the command a plugin is installed by and answers for the person: %s',
+    async (_case, flags, answer, agreed) => {
+      const asked = confirmOf(flags, answer);
+      expect(
+        await asked({ kind: 'command', plugin: 'p', command: 'make -C x', sha256: 'c0de' })
+      ).toBe(agreed);
+      expect(printed.join('\n')).toMatch(/make -C x\n.*sha256 c0de/);
+    }
+  );
+
+  it('runs no install command when there is nobody to ask', async () => {
+    const asked = confirmOf({}, undefined);
+    await expect(
+      asked({ kind: 'command', plugin: 'p', command: 'make', sha256: 'c0de' })
+    ).rejects.toThrow('only displayed');
   });
 
   it('refuses a secret it cannot read from a terminal', async () => {

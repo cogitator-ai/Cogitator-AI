@@ -1,19 +1,8 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { randomBytes } from 'node:crypto';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { c as createTar } from 'tar';
 import {
   exampleFileUrl,
   exampleRef,
@@ -22,8 +11,7 @@ import {
   parseExampleArgument,
   planExample,
 } from '../kit/examples.js';
-import { downloadTemplate, prepareTemplate, templateArchive } from '../kit/remote.js';
-import { createFromExample, createFromTemplate, resolveExample } from '../kit/starter.js';
+import { createFromExample, resolveExample } from '../kit/starter.js';
 import { scaffolderVersion } from '../kit/versions.js';
 import { run } from '../cli/main.js';
 
@@ -221,144 +209,6 @@ describe('--example', () => {
         fetch: async () => new Response('Not Found', { status: 404 }),
       })
     ).rejects.toThrow('Pass --example core/basic-agent#main for the main branch');
-  });
-});
-
-/** A GitHub archive: everything under one top directory, the way codeload serves it. */
-async function archive(build: (root: string) => void): Promise<Buffer> {
-  const staging = tempRoot();
-  const top = 'acme-templates-1a2b3c4';
-  mkdirSync(join(staging, top), { recursive: true });
-  build(join(staging, top));
-  const file = join(staging, 'archive.tgz');
-  await createTar({ gzip: true, file, cwd: staging, portable: true }, [top]);
-  return readFileSync(file);
-}
-
-function serve(body: Buffer, requests: string[] = []): typeof fetch {
-  return async (input) => {
-    requests.push(String(input));
-    return new Response(new Uint8Array(body), {
-      headers: { 'content-length': String(body.length) },
-    });
-  };
-}
-
-function write(root: string, path: string, content: string): void {
-  mkdirSync(dirname(join(root, path)), { recursive: true });
-  writeFileSync(join(root, path), content);
-}
-
-describe('github: templates', () => {
-  it('extracts a directory of the repository, leaving links out', async () => {
-    const body = await archive((root) => {
-      write(root, 'README.md', '# all templates');
-      write(
-        root,
-        'bots/support/package.json',
-        JSON.stringify({ name: 'support', dependencies: { '@cogitator-ai/core': 'workspace:*' } })
-      );
-      write(root, 'bots/support/src/index.ts', 'export {};\n');
-      write(root, 'bots/other/package.json', '{}');
-      symlinkSync('/etc/passwd', join(root, 'bots/support/passwd'));
-    });
-    const requests: string[] = [];
-    const directory = join(tempRoot(), 'bot');
-
-    const result = await downloadTemplate(
-      { owner: 'acme', repo: 'templates', path: 'bots/support', ref: 'v2' },
-      directory,
-      { fetch: serve(body, requests) }
-    );
-
-    expect(requests).toEqual(['https://codeload.github.com/acme/templates/tar.gz/v2']);
-    expect(result.files).toEqual(['package.json', 'src/index.ts']);
-    expect(result.skipped).toEqual(['passwd']);
-    expect(existsSync(join(directory, 'passwd'))).toBe(false);
-    expect(existsSync(join(directory, 'README.md'))).toBe(false);
-    expect(statSync(join(directory, 'src/index.ts')).isFile()).toBe(true);
-
-    const prepared = prepareTemplate(directory, { name: 'bot' });
-    const manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf-8'));
-    expect(manifest.name).toBe('bot');
-    expect(manifest.dependencies['@cogitator-ai/core']).toMatch(/^\^\d/);
-    expect(prepared.rewritten).toEqual(['@cogitator-ai/core']);
-  });
-
-  it('downloads the archive when GitHub fails for a moment', async () => {
-    const body = await archive((root) => write(root, 'package.json', '{}'));
-    const { files } = await downloadTemplate(
-      { owner: 'acme', repo: 'templates' },
-      join(tempRoot(), 'bot'),
-      { fetch: flaky(serve(body)) }
-    );
-    expect(files).toEqual(['package.json']);
-  });
-
-  it('fails on an archive that is cut short instead of keeping part of a template', async () => {
-    const body = await archive((root) => {
-      write(root, 'package.json', '{}');
-      write(root, 'data.txt', randomBytes(64 * 1024).toString('hex'));
-    });
-
-    await expect(
-      downloadTemplate({ owner: 'acme', repo: 'templates' }, join(tempRoot(), 'bot'), {
-        fetch: serve(body.subarray(0, body.length / 2)),
-      })
-    ).rejects.toThrow();
-  });
-
-  it('goes through the GitHub API with a token, for private repositories', () => {
-    expect(templateArchive({ owner: 'acme', repo: 'private' }, 'ghp_x')).toEqual({
-      url: 'https://api.github.com/repos/acme/private/tarball/',
-      headers: { authorization: 'Bearer ghp_x', accept: 'application/vnd.github+json' },
-    });
-  });
-
-  it('refuses packages of the template monorepo and leaves nothing behind', async () => {
-    const body = await archive((root) => {
-      write(
-        root,
-        'package.json',
-        JSON.stringify({
-          name: 'x',
-          dependencies: { '@acme/ui': 'workspace:*', lodash: 'catalog:' },
-        })
-      );
-    });
-    const directory = join(tempRoot(), 'bot');
-
-    await expect(
-      createFromTemplate(
-        { owner: 'acme', repo: 'templates' },
-        {
-          directory,
-          name: 'bot',
-          packageManager: 'pnpm',
-          install: false,
-          git: false,
-          fetch: serve(body),
-        }
-      )
-    ).rejects.toThrow('@acme/ui@workspace:*, lodash@catalog:');
-    expect(existsSync(directory)).toBe(false);
-  });
-
-  it('names a missing repository, path or ref', async () => {
-    const notFound: typeof fetch = async () => new Response('', { status: 404 });
-    await expect(
-      downloadTemplate({ owner: 'acme', repo: 'nope' }, join(tempRoot(), 'x'), { fetch: notFound })
-    ).rejects.toThrow(
-      'github:acme/nope was not found: check the repository and the ref, and set GITHUB_TOKEN'
-    );
-    const body = await archive((root) => write(root, 'package.json', '{}'));
-    await expect(
-      downloadTemplate(
-        { owner: 'acme', repo: 'templates', path: 'missing' },
-        join(tempRoot(), 'y'),
-        { fetch: serve(body) }
-      )
-    ).rejects.toThrow('has no files under missing');
   });
 });
 

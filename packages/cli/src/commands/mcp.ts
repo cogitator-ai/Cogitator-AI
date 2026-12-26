@@ -16,6 +16,7 @@ import {
 import { runDoctor } from '../utils/doctor.js';
 import { inspectRegistry } from '../utils/registry.js';
 import { examplesHelp } from '../utils/cli.js';
+import { loadDotenvInto } from '../utils/env.js';
 
 /** The `cogitator` field create-cogitator-app writes to package.json, when the project has one. */
 function scaffoldManifest(projectDir: string): unknown {
@@ -112,9 +113,11 @@ export function projectTools(projectDir: string): Tool[] {
     }),
     sideEffects: ['network'],
     execute: async ({ online }) => {
+      const env = { ...process.env };
+      loadDotenvInto(join(projectDir, '.env'), env);
       const checks = await runDoctor({
         projectDir,
-        env: process.env,
+        env,
         nodeVersion: process.version,
         probe: online === true,
       });

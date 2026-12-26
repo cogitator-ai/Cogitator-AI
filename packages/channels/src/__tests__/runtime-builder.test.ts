@@ -345,6 +345,18 @@ const connectMcp = vi.hoisted(() =>
 
 vi.mock('@cogitator-ai/mcp', () => ({ MCPClient: { connect: connectMcp } }));
 
+const browserConfigs = vi.hoisted(() => [] as unknown[]);
+
+vi.mock('@cogitator-ai/browser', () => ({
+  BrowserSession: class {
+    constructor(config: unknown) {
+      browserConfigs.push(config);
+    }
+    close = async () => undefined;
+  },
+  browserTools: () => [],
+}));
+
 const minimalConfig = {
   name: 'test-bot',
   personality: 'Helpful assistant',
@@ -1097,6 +1109,22 @@ describe('RuntimeBuilder', () => {
       'whatsapp:15550001111',
     ]);
     await built.cleanup();
+  });
+
+  it('opens the browser as the config says, with the folders it may upload from', async () => {
+    vi.stubEnv('PLAYWRIGHT_BROWSERS_PATH', process.cwd());
+    const uploadDirs = ['/srv/reports'];
+    for (const browser of [true, { headless: false, stealth: true, uploadDirs }]) {
+      const config = { ...minimalConfig, capabilities: { browser } };
+      const built = await new RuntimeBuilder(config, { GOOGLE_API_KEY: 'k' }).build();
+      expect(toolNames(built.agent)).toContain('browser_visit');
+      await built.cleanup();
+    }
+    vi.unstubAllEnvs();
+    expect(browserConfigs).toEqual([
+      { headless: true },
+      { headless: false, stealth: true, uploadDirs },
+    ]);
   });
 
   it('keeps same-named tools of several MCP servers apart and names them to the model', async () => {

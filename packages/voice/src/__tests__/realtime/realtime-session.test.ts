@@ -1,291 +1,159 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { EventEmitter } from 'node:events';
-import type { RealtimeSessionConfig } from '../../types.js';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { RealtimeSessionConfig } from '../../types';
+import { FakeWebSocket } from './fake-ws';
 
-type MockAdapter = EventEmitter & {
-  connect: ReturnType<typeof vi.fn>;
-  isConnected: boolean;
-  pushAudio: ReturnType<typeof vi.fn>;
-  sendText: ReturnType<typeof vi.fn>;
-  interrupt: ReturnType<typeof vi.fn>;
-  close: ReturnType<typeof vi.fn>;
-};
+vi.mock('ws', async () => (await import('./fake-ws')).fakeWsModule);
 
-let lastOpenAIAdapter: MockAdapter;
-let lastGeminiAdapter: MockAdapter;
-let openAIConstructorArgs: unknown[];
-let geminiConstructorArgs: unknown[];
-
-vi.mock('../../realtime/openai-realtime', () => {
-  return {
-    OpenAIRealtimeAdapter: class extends EventEmitter {
-      isConnected = false;
-      connect = vi.fn().mockImplementation(async () => {
-        this.isConnected = true;
-        this.emit('connected');
-      });
-      pushAudio = vi.fn();
-      sendText = vi.fn();
-      interrupt = vi.fn();
-      close = vi.fn();
-      constructor(...args: unknown[]) {
-        super();
-        openAIConstructorArgs = args;
-        lastOpenAIAdapter = this as unknown as MockAdapter;
-      }
-    },
-  };
-});
-
-vi.mock('../../realtime/gemini-realtime', () => {
-  return {
-    GeminiRealtimeAdapter: class extends EventEmitter {
-      isConnected = false;
-      connect = vi.fn().mockImplementation(async () => {
-        this.isConnected = true;
-        this.emit('connected');
-      });
-      pushAudio = vi.fn();
-      sendText = vi.fn();
-      interrupt = vi.fn();
-      close = vi.fn();
-      constructor(...args: unknown[]) {
-        super();
-        geminiConstructorArgs = args;
-        lastGeminiAdapter = this as unknown as MockAdapter;
-      }
-    },
-  };
-});
-
-import { RealtimeSession } from '../../realtime/realtime-session.js';
-
-function createConfig(overrides?: Partial<RealtimeSessionConfig>): RealtimeSessionConfig {
-  return {
-    provider: 'openai',
-    apiKey: 'test-key',
-    ...overrides,
-  };
-}
+import { RealtimeSession } from '../../realtime/realtime-session';
 
 describe('RealtimeSession', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    openAIConstructorArgs = [];
-    geminiConstructorArgs = [];
+  let session: RealtimeSession;
+
+  afterEach(() => {
+    session.close();
   });
 
-  describe('adapter routing', () => {
-    it('creates OpenAI adapter when provider is openai', () => {
-      new RealtimeSession(createConfig({ provider: 'openai' }));
+  function create(config: Partial<RealtimeSessionConfig> = {}) {
+    session = new RealtimeSession({ provider: 'openai', apiKey: 'key', ...config });
+    return session;
+  }
 
-      expect(openAIConstructorArgs).toHaveLength(1);
-      expect(geminiConstructorArgs).toHaveLength(0);
-    });
+  async function connect() {
+    const connecting = session.connect();
+    const ws = FakeWebSocket.last;
+    ws.accept();
+    if (session.provider === 'gemini') ws.receive({ setupComplete: {} });
+    await connecting;
+    ws.sent();
+    return ws;
+  }
 
-    it('creates Gemini adapter when provider is gemini', () => {
-      new RealtimeSession(createConfig({ provider: 'gemini' }));
-
-      expect(geminiConstructorArgs).toHaveLength(1);
-      expect(openAIConstructorArgs).toHaveLength(0);
-    });
-
-    it('passes config to adapter constructor', () => {
-      const tools = [
-        {
-          name: 'test_tool',
-          description: 'A test tool',
-          parameters: { type: 'object' },
-          execute: vi.fn(),
-        },
-      ];
-      const config = createConfig({
-        provider: 'openai',
-        model: 'gpt-4o-realtime-preview',
-        instructions: 'Be helpful',
-        tools,
-        voice: 'alloy',
-      });
-
-      new RealtimeSession(config);
-
-      expect(openAIConstructorArgs[0]).toEqual(config);
-    });
+  it.each([
+    ['openai', 'api.openai.com'],
+    ['gemini', 'generativelanguage.googleapis.com'],
+  ] as const)('talks to %s', async (provider, host) => {
+    create({ provider });
+    const ws = await connect();
+    expect(new URL(ws.url).host).toBe(host);
+    expect(session.provider).toBe(provider);
+    expect(session.isConnected).toBe(true);
   });
 
-  describe('provider getter', () => {
-    it('returns openai when configured with openai', () => {
-      const session = new RealtimeSession(createConfig({ provider: 'openai' }));
-      expect(session.provider).toBe('openai');
-    });
-
-    it('returns gemini when configured with gemini', () => {
-      const session = new RealtimeSession(createConfig({ provider: 'gemini' }));
-      expect(session.provider).toBe('gemini');
-    });
+  it('refuses a provider it does not know', () => {
+    expect(() => new RealtimeSession({ provider: 'other' as 'openai', apiKey: 'k' })).toThrow(
+      'Unknown realtime provider: other'
+    );
   });
 
-  describe('method delegation', () => {
-    it('connect() delegates to adapter', async () => {
-      const session = new RealtimeSession(createConfig());
-      await session.connect();
+  it('passes audio, text, interruptions and truncations on, and every event back', async () => {
+    create();
+    const log: unknown[] = [];
+    const events = [
+      'connected',
+      'disconnected',
+      'speech_start',
+      'transcript',
+      'audio',
+      'tool_call',
+      'turn_end',
+      'error',
+    ] as const;
+    for (const event of events) {
+      session.on(event, (...args: unknown[]) => log.push([event, ...args]));
+    }
+    const ws = await connect();
 
-      expect(lastOpenAIAdapter.connect).toHaveBeenCalledOnce();
+    ws.receive({ type: 'response.created' });
+    ws.receive({ type: 'input_audio_buffer.speech_started' });
+    ws.receive({ type: 'response.output_audio.delta', item_id: 'i', delta: 'AQID' });
+    ws.receive({ type: 'response.output_audio_transcript.done', transcript: 'Hi' });
+    session.interrupt();
+    session.truncate(0);
+    ws.receive({ type: 'response.done' });
+    ws.receive({ type: 'error', error: { message: 'oops' } });
+    session.pushAudio(Buffer.from([1]));
+    session.sendText('hello');
+    ws.receive({
+      type: 'response.done',
+      response: {
+        status: 'completed',
+        output: [{ type: 'function_call', name: 'x', call_id: 'c', arguments: '{}' }],
+      },
     });
+    ws.drop(1006, 'gone');
 
-    it('pushAudio() delegates to adapter once connected', async () => {
-      const session = new RealtimeSession(createConfig());
-      await session.connect();
-      const chunk = Buffer.from([0x01, 0x02]);
-      session.pushAudio(chunk);
+    expect(ws.sent().map((message) => message.type)).toEqual([
+      'response.cancel',
+      'conversation.item.truncate',
+      'input_audio_buffer.append',
+      'conversation.item.create',
+      'response.create',
+    ]);
+    expect(log).toEqual([
+      ['connected'],
+      ['speech_start'],
+      ['audio', Buffer.from([1, 2, 3])],
+      ['transcript', 'Hi', 'assistant'],
+      ['turn_end'],
+      ['error', new Error('oops')],
+      ['tool_call', 'x', {}],
+      ['disconnected', 1006, 'gone'],
+    ]);
+  });
 
-      expect(lastOpenAIAdapter.pushAudio).toHaveBeenCalledWith(chunk);
-    });
+  describe('before the connection is up', () => {
+    async function flushed() {
+      const connecting = session.connect();
+      const ws = FakeWebSocket.last;
+      ws.accept();
+      await connecting;
+      return ws.sent().slice(1);
+    }
 
-    it('buffers audio pushed before connect and flushes it in order on connected', async () => {
-      const session = new RealtimeSession(createConfig());
-      const connected = vi.fn();
-      session.on('connected', connected);
-      const a = Buffer.from([1]);
-      const b = Buffer.from([2]);
-      session.pushAudio(a);
-      session.pushAudio(b);
-      expect(lastOpenAIAdapter.pushAudio).not.toHaveBeenCalled();
-
-      await session.connect();
-
-      expect(lastOpenAIAdapter.pushAudio.mock.calls).toEqual([[a], [b]]);
-      expect(connected).toHaveBeenCalledOnce();
-    });
-
-    it('caps pre-connect buffering at 1MB by dropping the oldest audio', async () => {
-      const session = new RealtimeSession(createConfig());
-      const chunk = () => Buffer.alloc(256 * 1024);
-      const chunks = [chunk(), chunk(), chunk(), chunk(), chunk()];
-      for (const c of chunks) session.pushAudio(c);
-
-      await session.connect();
-
-      const flushed = lastOpenAIAdapter.pushAudio.mock.calls.map((c) => c[0] as Buffer);
-      expect(flushed).toHaveLength(4);
-      expect(flushed[0]).toBe(chunks[1]);
-    });
-
-    it('drops buffered audio on close and rejects connect() afterwards', async () => {
-      const session = new RealtimeSession(createConfig());
-      session.pushAudio(Buffer.from([1]));
-      session.close();
-
-      await expect(session.connect()).rejects.toThrow('closed');
-      expect(lastOpenAIAdapter.pushAudio).not.toHaveBeenCalled();
-    });
-
-    it('queues text sent before connect and flushes it after buffered audio', async () => {
-      const session = new RealtimeSession(createConfig());
-      const order: string[] = [];
-      lastOpenAIAdapter.pushAudio.mockImplementation(() => order.push('audio'));
-      lastOpenAIAdapter.sendText.mockImplementation((t: string) => order.push(`text:${t}`));
+    it('keeps audio and text, and sends them in order before anyone hears "connected"', async () => {
+      create();
       session.pushAudio(Buffer.from([1]));
       session.sendText('early');
-      expect(order).toEqual([]);
+      session.pushAudio(Buffer.from([2]));
+      session.on('connected', () => session.pushAudio(Buffer.from([3])));
 
-      await session.connect();
-      expect(order).toEqual(['audio', 'text:early']);
+      expect((await flushed()).map((message) => message.audio ?? message.type)).toEqual([
+        'AQ==',
+        'conversation.item.create',
+        'response.create',
+        'Ag==',
+        'Aw==',
+      ]);
     });
 
-    it('sendText() delegates to adapter once connected', async () => {
-      const session = new RealtimeSession(createConfig());
-      await session.connect();
-      session.sendText('hello');
+    it('keeps the newest 1 MB of audio, and every text', async () => {
+      create();
+      session.sendText('first');
+      for (const value of [1, 2, 3, 4, 5]) session.pushAudio(Buffer.alloc(256 * 1024, value));
 
-      expect(lastOpenAIAdapter.sendText).toHaveBeenCalledWith('hello');
-    });
-
-    it('interrupt() delegates to adapter', () => {
-      const session = new RealtimeSession(createConfig());
-      session.interrupt();
-
-      expect(lastOpenAIAdapter.interrupt).toHaveBeenCalledOnce();
-    });
-
-    it('close() delegates to adapter', () => {
-      const session = new RealtimeSession(createConfig());
-      session.close();
-
-      expect(lastOpenAIAdapter.close).toHaveBeenCalledOnce();
-    });
-
-    it('delegates to Gemini adapter when provider is gemini', async () => {
-      const session = new RealtimeSession(createConfig({ provider: 'gemini' }));
-      await session.connect();
-      session.sendText('hi');
-
-      expect(lastGeminiAdapter.connect).toHaveBeenCalledOnce();
-      expect(lastGeminiAdapter.sendText).toHaveBeenCalledWith('hi');
+      const sent = await flushed();
+      expect(sent[0]!.type).toBe('conversation.item.create');
+      expect(sent.slice(2).map((m) => Buffer.from(m.audio as string, 'base64')[0])).toEqual([
+        2, 3, 4, 5,
+      ]);
     });
   });
 
-  describe('event forwarding', () => {
-    it('forwards connected events from adapter', () => {
-      const session = new RealtimeSession(createConfig());
-      const handler = vi.fn();
-      session.on('connected', handler);
-
-      lastOpenAIAdapter.emit('connected');
-
-      expect(handler).toHaveBeenCalledOnce();
-    });
-
-    it('forwards audio events from adapter', () => {
-      const session = new RealtimeSession(createConfig());
-      const handler = vi.fn();
-      session.on('audio', handler);
-
-      const chunk = Buffer.from('audio-data');
-      lastOpenAIAdapter.emit('audio', chunk);
-
-      expect(handler).toHaveBeenCalledWith(chunk);
-    });
-
-    it('forwards transcript events from adapter', () => {
-      const session = new RealtimeSession(createConfig());
-      const handler = vi.fn();
-      session.on('transcript', handler);
-
-      lastOpenAIAdapter.emit('transcript', 'Hello world', 'assistant');
-
-      expect(handler).toHaveBeenCalledWith('Hello world', 'assistant');
-    });
-
-    it('forwards error events from adapter', () => {
-      const session = new RealtimeSession(createConfig());
-      const handler = vi.fn();
-      session.on('error', handler);
-
-      const err = new Error('connection lost');
-      lastOpenAIAdapter.emit('error', err);
-
-      expect(handler).toHaveBeenCalledWith(err);
-    });
-
-    it('forwards speech_start events from adapter', () => {
-      const session = new RealtimeSession(createConfig());
-      const handler = vi.fn();
-      session.on('speech_start', handler);
-
-      lastOpenAIAdapter.emit('speech_start');
-
-      expect(handler).toHaveBeenCalledOnce();
-    });
-
-    it('forwards tool_call events from adapter', () => {
-      const session = new RealtimeSession(createConfig());
-      const handler = vi.fn();
-      session.on('tool_call', handler);
-
-      lastOpenAIAdapter.emit('tool_call', 'get_weather', { city: 'London' });
-
-      expect(handler).toHaveBeenCalledWith('get_weather', { city: 'London' });
-    });
+  it('does nothing once closed: no events, nothing sent, no new connection', async () => {
+    create();
+    const ws = await connect();
+    const heard = vi.fn();
+    session.on('error', heard);
+    session.on('disconnected', heard);
+    session.close();
+    expect(ws.closed).toBe(true);
+    session.pushAudio(Buffer.from([1]));
+    session.sendText('late');
+    session.truncate(0);
+    ws.receive({ type: 'error' });
+    ws.drop(1000);
+    expect(ws.sent()).toEqual([]);
+    expect(heard).not.toHaveBeenCalled();
+    await expect(session.connect()).rejects.toThrow('closed');
   });
 });

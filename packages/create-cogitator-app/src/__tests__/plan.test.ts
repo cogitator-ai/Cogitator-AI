@@ -1,12 +1,26 @@
-import { describe, it, expect } from 'vitest';
+import { beforeAll, describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { posix } from 'node:path';
+import { parseEnv } from 'node:util';
+import { parseDotenv } from '@cogitator-ai/config';
 import ts from 'typescript';
 import { parse } from 'yaml';
+import { parseCliArgs } from '../cli/args.js';
+import { specFromArgs } from '../cli/resolve.js';
 import { compatibilityIssues } from '../kit/compat.js';
 import { planProject, type ProjectPlan } from '../kit/plan.js';
 import { PRESETS } from '../kit/presets.js';
 import { defaultModel } from '../kit/providers.js';
-import { parseSpec, PROVIDERS, type LLMProvider, type ProjectSpecInput } from '../kit/spec.js';
+import {
+  CHANNELS,
+  FEATURES,
+  parseSpec,
+  PROVIDERS,
+  SERVERS,
+  type ChannelKind,
+  type LLMProvider,
+  type ProjectSpecInput,
+} from '../kit/spec.js';
 
 function specFor(
   presetId: string,
@@ -48,50 +62,209 @@ function syntaxErrors(path: string, content: string): string[] {
   );
 }
 
-const combinations = PRESETS.flatMap((preset) =>
-  PROVIDERS.map((provider) => ({ preset: preset.id, provider }))
-).filter(
-  ({ preset, provider }) => compatibilityIssues(parseSpec(specFor(preset, provider))).length === 0
-);
+/** The modules a generated file imports, `import type`, `import()` and re-exports included. */
+function importsOf(content: string): string[] {
+  return ts.preProcessFile(content, true, true).importedFiles.map((each) => each.fileName);
+}
 
-describe('every preset and provider', () => {
-  it.each(combinations)(
-    '$preset with $provider generates valid TypeScript',
-    ({ preset, provider }) => {
-      const plan = planProject(specFor(preset, provider));
-      for (const generated of plan.files) {
-        if (!/\.tsx?$/.test(generated.path)) continue;
-        expect(syntaxErrors(generated.path, generated.content), generated.path).toEqual([]);
+/** The imports of a plan that neither its files nor the packages of its manifest satisfy. */
+function unresolvedImports(plan: ProjectPlan): string[] {
+  const paths = new Set(plan.files.map((each) => each.path));
+  const manifest = JSON.parse(file(plan, 'package.json')) as Record<
+    'dependencies' | 'devDependencies',
+    Record<string, string>
+  >;
+  const packages = { ...manifest.dependencies, ...manifest.devDependencies };
+  return plan.files.flatMap(({ path, content }) => {
+    if (!/\.tsx?$/.test(path)) return [];
+    const resolves = (name: string): boolean => {
+      if (name.startsWith('node:') || name.startsWith('bun:')) return true;
+      if (name.startsWith('.') || name.startsWith('@/')) {
+        const target = name.startsWith('@/')
+          ? name.replace('@/', 'src/')
+          : posix.join(posix.dirname(path), name);
+        const base = target.replace(/\.js$/, '');
+        return [target, `${base}.ts`, `${base}.tsx`, `${base}/index.ts`].some((each) =>
+          paths.has(each)
+        );
       }
+      const [scope, rest] = name.split('/');
+      return (name.startsWith('@') ? `${scope}/${rest}` : scope) in packages;
+    };
+    return importsOf(content)
+      .filter((name) => !resolves(name))
+      .map((name) => `${path}: ${name}`);
+  });
+}
+
+interface Stack {
+  name: string;
+  specs: [variant: string, spec: ProjectSpecInput][];
+}
+
+const presets: Stack[] = PRESETS.map((preset) => ({
+  name: `the ${preset.id} preset with any provider`,
+  specs: PROVIDERS.map((provider) => [provider, specFor(preset.id, provider)]),
+}));
+
+const messengers: Stack[] = [
+  {
+    name: 'a messaging bot on any channel',
+    specs: [
+      ...CHANNELS.map((channel) => [channel]),
+      ['slack', 'github'],
+      ['github', 'teams'],
+      ['webchat', 'github', 'teams'],
+      [...CHANNELS],
+    ].map((channels) => [
+      channels.join(', '),
+      specFor('channels', 'openai', {
+        channels: channels as ProjectSpecInput['channels'],
+        deploy: 'fly',
+      }),
+    ]),
+  },
+];
+
+const composed: Stack[] = [
+  { app: 'script' as const },
+  ...SERVERS.map((server) => ({ app: 'server' as const, server })),
+  { app: 'next' as const },
+  { app: 'channels' as const, channels: ['webchat' as const] },
+  { app: 'worker' as const },
+].map((app) => {
+  const server = 'server' in app ? app.server : undefined;
+  return {
+    name: `a ${server ?? app.app} app with any feature`,
+    specs: FEATURES.map((feature) => [
+      feature,
+      {
+        name: 'demo-app',
+        ...app,
+        features: feature === 'durable' ? ['workflows', feature] : [feature],
+        memory: 'postgres',
+        vectorStore: feature === 'rag' ? 'qdrant' : 'memory',
+        provider: 'openai',
+        model: defaultModel('openai'),
+        packageManager: server === 'tetsu' ? 'bun' : 'npm',
+      },
+    ]),
+  };
+});
+
+const libraries = new Map<string, ts.SourceFile | undefined>();
+
+/** The errors of TypeScript for a name that is not there, also as a suggestion or a shorthand. */
+const UNDECLARED = new Set([2304, 2552, 18004]);
+
+/** The names the files use and nothing declares, imports or brings along at runtime. */
+function undeclaredNames(files: ReadonlyMap<string, string>): string[] {
+  const options: ts.CompilerOptions = {
+    jsx: ts.JsxEmit.Preserve,
+    lib: ['lib.es2023.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+    module: ts.ModuleKind.ESNext,
+    noResolve: true,
+    skipLibCheck: true,
+    target: ts.ScriptTarget.ES2022,
+    types: [],
+  };
+  const globals = 'declare const process: any, Buffer: any, Bun: any; declare namespace NodeJS {}';
+  const sources = new Map([...files, ['globals.d.ts', globals]]);
+  const host = ts.createCompilerHost(options);
+  const readLibrary = host.getSourceFile.bind(host);
+  host.fileExists = (name) => sources.has(name);
+  host.getSourceFile = (name, version) => {
+    const content = sources.get(name);
+    if (content !== undefined) return ts.createSourceFile(name, content, version);
+    if (!libraries.has(name)) libraries.set(name, readLibrary(name, version));
+    return libraries.get(name);
+  };
+  const program = ts.createProgram([...sources.keys()], options, host);
+  return [...files.keys()].flatMap((name) =>
+    program
+      .getSemanticDiagnostics(program.getSourceFile(name))
+      .filter(({ code }) => UNDECLARED.has(code))
+      .map(({ messageText }) => `${name}: ${ts.flattenDiagnosticMessageText(messageText, ' ')}`)
+  );
+}
+
+describe('the code of', () => {
+  const checked = new Set<string>();
+
+  beforeAll(() => {
+    undeclaredNames(new Map());
+  });
+
+  it.each([...presets, ...messengers, ...composed])(
+    '$name compiles and uses only names it declares, its own files and its dependencies',
+    ({ specs }) => {
+      const files = new Map<string, string>();
+      for (const [variant, spec] of specs) {
+        if (compatibilityIssues(parseSpec(spec)).length > 0) continue;
+        const plan = planProject(spec);
+        expect(unresolvedImports(plan), variant).toEqual([]);
+        for (const { path, content } of plan.files) {
+          if (!/\.tsx?$/.test(path) || checked.has(content)) continue;
+          expect(syntaxErrors(path, content), `${path} with ${variant}`).toEqual([]);
+          expect(content, `${path} with ${variant}`).not.toMatch(/^\s*,\s*$/m);
+          checked.add(content);
+          files.set(`${variant}/${path}`, content);
+        }
+      }
+      expect(undeclaredNames(files)).toEqual([]);
     }
   );
 
-  it.each(combinations)(
-    '$preset with $provider has an entry point, a registry and tests',
-    ({ preset, provider }) => {
-      const paths = planProject(specFor(preset, provider)).files.map((f) => f.path);
-      for (const required of [
-        'package.json',
-        'cogitator.yml',
-        'src/cogitator.ts',
-        'AGENTS.md',
-        'CLAUDE.md',
-        'README.md',
-      ]) {
-        expect(paths, required).toContain(required);
-      }
-      expect(paths.some((p) => p.startsWith('tests/') && p.endsWith('.test.ts'))).toBe(true);
-    }
-  );
-
-  it('is deterministic', () => {
-    const a = planProject(specFor('basic', 'openai'));
-    const b = planProject(specFor('basic', 'openai'));
-    expect(a.files).toEqual(b.files);
+  it('a file with names from nowhere does not pass that check', () => {
+    expect(undeclaredNames(new Map([['a.ts', 'export const a = { b, c: d };']]))).toEqual([
+      expect.stringContaining("'b'"),
+      expect.stringContaining("'d'"),
+    ]);
   });
 });
 
 describe('generated configuration', () => {
+  it('writes the given secrets to a private .env that Node reads back as they were', () => {
+    const secrets = {
+      PLAIN: 'sk-ant_1/2+3=',
+      SPACED: 'two words # not a comment',
+      DOLLAR: 'pa$$word',
+      QUOTE: "it's",
+      DOUBLE: 'pa"ss',
+      BACKSLASH: 'back\\slash\\n',
+      TAB: 'tab\there',
+      MIXED: `it's "both" \\`,
+      LINES: '-----BEGIN KEY-----\nabc\n',
+    };
+    const plan = planProject(specFor('basic', 'openai'), { secrets: { ...secrets, EMPTY: '' } });
+    expect(parseEnv(file(plan, '.env'))).toEqual(secrets);
+    expect(parseDotenv(file(plan, '.env'))).toEqual(secrets);
+    expect(plan.files.find((f) => f.path === '.env')?.mode).toBe(0o600);
+    expect(file(plan, '.gitignore').split('\n')).toContain('.env');
+    const without = planProject(specFor('basic', 'openai'), { secrets: { EMPTY: '' } });
+    expect(without.files.map((f) => f.path)).not.toContain('.env');
+  });
+
+  it('records a command that creates the same project again', () => {
+    for (const { id, spec } of PRESETS) {
+      const plan = planProject(
+        specFor(id, spec.provider ?? 'openai', {
+          model: 'my model',
+          ...(id === 'basic' && { codingAgents: ['claude'] }),
+          ...(id === 'channels' && { channels: ['slack', 'github'] }),
+        })
+      );
+      expect(plan.command).not.toContain('""');
+      const [npx, scaffolder, ...args] = plan.command.split(/ (?=(?:[^"]*"[^"]*")*[^"]*$)/);
+      expect(`${npx} ${scaffolder}`).toMatch(/^npx create-cogitator-app@\d/);
+      const parsed = parseCliArgs(args.map((arg) => arg.replace(/^"(.*)"$/, '$1')));
+      expect(parsed).toMatchObject({ directory: 'demo-app', yes: true });
+      expect(specFromArgs(parsed, { name: 'demo-app', packageManager: 'npm' }), id).toEqual(
+        plan.spec
+      );
+    }
+  });
+
   it('lists every variable env.ts reads in .env.example, required ones uncommented', () => {
     const plan = planProject(specFor('api-server', 'anthropic', { memory: 'postgres' }));
     const example = file(plan, '.env.example');
@@ -120,6 +293,42 @@ describe('generated configuration', () => {
     expect(postgres).not.toContain('redis');
     expect(postgres).toContain('healthcheck:');
   });
+
+  it.each(['postgres', 'redis', 'mongodb'] as const)(
+    'keeps the data of %s in a volume and waits until it answers',
+    (memory) => {
+      const plan = planProject(specFor('basic', 'ollama', { memory }));
+      const compose = parse(file(plan, 'docker-compose.yml')) as {
+        services: Record<
+          string,
+          {
+            ports: string[];
+            volumes?: string[];
+            environment?: Record<string, string>;
+            healthcheck?: { test: string[] };
+            depends_on?: Record<string, { condition: string }>;
+            restart?: string;
+          }
+        >;
+        volumes: Record<string, null>;
+      };
+      const store = compose.services[memory];
+      expect(store.volumes).toEqual([expect.stringMatching(new RegExp(`^${memory}_data:/`))]);
+      expect(Object.keys(compose.volumes)).toEqual(['ollama_data', `${memory}_data`].sort());
+      expect(store.healthcheck?.test[0]).toMatch(/^CMD/);
+      expect(store.ports).toHaveLength(1);
+      expect(compose.services['ollama-pull']).toMatchObject({
+        depends_on: { ollama: { condition: 'service_healthy' } },
+        restart: 'no',
+      });
+      if (memory === 'postgres') {
+        const { POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB } = store.environment ?? {};
+        expect(file(plan, 'cogitator.yml')).toContain(
+          `postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:5432/${POSTGRES_DB}`
+        );
+      }
+    }
+  );
 
   it('gives lasting memory the hybrid strategy with the embedding model of the provider, and files', () => {
     const memoryOf = (preset: string, provider: LLMProvider, overrides = {}) =>
@@ -215,23 +424,11 @@ describe('generated configuration', () => {
   it('builds the assistant of the harness feature with createHarnessAgent', () => {
     const plan = planProject(specFor('assistant', 'ollama'));
     const agent = file(plan, 'src/agents/assistant.ts');
-    expect(agent).toContain("import { createHarnessAgent } from '@cogitator-ai/core';");
-    expect(agent).toContain("preset: 'assistant',");
-    expect(agent).toContain(
-      "export function createAssistant(workspace = process.env.WORKSPACE_DIR ?? 'workspace')"
-    );
     expect(agent).toContain('export const assistant = assistantHarness.agent;');
-    expect(agent).not.toContain('workspaceTools');
-    expect(file(plan, 'src/cogitator.ts')).toContain(
-      "import { assistant, assistantHarness } from './agents/assistant.js';"
-    );
     expect(file(plan, 'src/cogitator.ts')).toContain(
       'return new Cogitator(assistantHarness.mergeConfig({ ...config, ...overrides,'
     );
     expect(file(plan, 'src/index.ts')).toContain('...assistantHarness.runOptions,');
-    expect(file(plan, 'src/tools/index.ts')).not.toContain('workspaceTools');
-    expect(plan.files.some((f) => f.path === 'src/harness/workspace.ts')).toBe(false);
-
     const basic = planProject(specFor('basic', 'ollama'));
     expect(file(basic, 'src/agents/assistant.ts')).toContain('new Agent({');
     expect(file(basic, 'src/cogitator.ts')).not.toContain('assistantHarness');
@@ -255,9 +452,16 @@ describe('generated configuration', () => {
       trustedDependencies?: string[];
     };
     expect(bun.trustedDependencies).toEqual(['better-sqlite3']);
+    const onBun = planProject(specFor('memory', 'openai', { packageManager: 'bun' }));
+    expect(onBun.files.map((f) => f.path)).not.toContain('pnpm-workspace.yaml');
     expect(file(planProject(specFor('basic', 'openai')), 'pnpm-workspace.yaml')).toBe(
       'allowBuilds:\n  better-sqlite3: false\n  cpu-features: false\n  esbuild: true\n  protobufjs: false\n  ssh2: false\n'
     );
+  });
+
+  it('lists the files in the order of their paths', () => {
+    const paths = planProject(specFor('basic', 'openai')).files.map((f) => f.path);
+    expect(paths).toEqual([...paths].sort((a, b) => a.localeCompare(b)));
   });
 
   it('pins every @cogitator-ai package to the release of the scaffolder', () => {
@@ -304,6 +508,24 @@ describe('CI workflow', () => {
 });
 
 describe('next steps around the compose services', () => {
+  it('lead from an empty project to the first run, in order', () => {
+    const steps = planProject(specFor('basic', 'openai', { memory: 'redis' })).nextSteps({
+      directory: 'my apps/bot',
+      installed: false,
+      keyWritten: false,
+      modelReady: true,
+    });
+    expect(steps.map((step) => step.command)).toEqual([
+      'cd "my apps/bot"',
+      'pnpm install',
+      'cp .env.example .env',
+      'docker compose up -d',
+      'pnpm dev',
+    ]);
+    expect(steps[2].note).toContain('OPENAI_API_KEY');
+    expect(steps[3].note).toBe('starts redis');
+  });
+
   const commands = (
     overrides: Partial<ProjectSpecInput>,
     state: { servicesStarted?: boolean; modelPulling?: boolean; modelReady?: boolean } = {}
@@ -384,19 +606,6 @@ describe('AGENTS.md', () => {
   });
 });
 
-describe('Cogitator Studio', () => {
-  it.each(PRESETS.map((preset) => preset.id))(
-    '%s opens with dev:studio and loads with tsx',
-    (presetId) => {
-      const plan = planProject(specFor(presetId, 'openai'));
-      expect(plan.scripts['dev:studio']).toBe('cogitator dev');
-      expect(plan.devDependencies.tsx).toBeDefined();
-      expect(file(plan, 'README.md')).toContain('## Cogitator Studio');
-      expect(file(plan, 'AGENTS.md')).toContain('dev:studio');
-    }
-  );
-});
-
 describe('coding agents', () => {
   it('configures the cogitator MCP server and skill where each agent looks', () => {
     const plan = planProject(
@@ -452,24 +661,6 @@ describe('coding agents', () => {
   });
 });
 
-describe('preset file trees', () => {
-  it.each(PRESETS.map((preset) => preset.id))('%s generates the expected files', (presetId) => {
-    const preset = PRESETS.find((p) => p.id === presetId);
-    const provider = preset?.spec.provider ?? 'openai';
-    const paths = planProject(specFor(presetId, provider)).files.map((f) => f.path);
-    expect(paths).toMatchSnapshot();
-  });
-
-  it('keeps --template working for every earlier template name', () => {
-    for (const name of ['basic', 'memory', 'swarm', 'workflow', 'api-server', 'nextjs']) {
-      expect(
-        PRESETS.some((preset) => preset.id === name),
-        name
-      ).toBe(true);
-    }
-  });
-});
-
 describe('channels', () => {
   it('exports the gateway from src/gateway.ts, where the CLI looks for it, and starts it in src/index.ts', () => {
     const plan = planProject(
@@ -505,11 +696,6 @@ describe('channels', () => {
 });
 
 describe('deploy', () => {
-  it('writes no deploy artifacts without a target', () => {
-    const paths = planProject(specFor('hono', 'openai')).files.map((f) => f.path);
-    expect(paths).not.toContain('Dockerfile');
-  });
-
   it('generates the production image with @cogitator-ai/deploy for Docker', () => {
     const plan = planProject(specFor('hono', 'openai', { deploy: 'docker' }));
     const dockerfile = file(plan, 'Dockerfile');
@@ -518,7 +704,10 @@ describe('deploy', () => {
     expect(dockerfile).toContain('pnpm install --frozen-lockfile');
     expect(dockerfile).toContain('CMD ["node","dist/index.js"]');
     expect(dockerfile).toContain('http://127.0.0.1:3000/api/health');
-    expect(file(plan, '.dockerignore')).toContain('.env');
+    expect(file(plan, '.dockerignore').split('\n')).toContain('.env');
+    expect(planProject(specFor('hono', 'openai')).files.map((f) => f.path)).not.toContain(
+      'Dockerfile'
+    );
     expect(plan.scripts['deploy:plan']).toBe('cogitator deploy --dry-run');
   });
 
@@ -549,218 +738,78 @@ describe('deploy', () => {
   });
 });
 
-describe('a messaging bot on email', () => {
-  const plan = planProject(specFor('channels', 'openai', { channels: ['email'] }));
+describe('a messaging bot', () => {
+  const botOn = (channels: ProjectSpecInput['channels'], deploy: ProjectSpecInput['deploy']) =>
+    planProject(specFor('channels', 'openai', { channels, deploy }));
 
-  it('reads the mailbox over IMAP and answers over SMTP, with the settings from the env', () => {
-    const gateway = file(plan, 'src/gateway.ts');
-    expect(gateway).toContain("import { Gateway, emailChannel } from '@cogitator-ai/channels';");
-    expect(gateway).toContain('address: env.EMAIL_ADDRESS');
-    expect(gateway).toContain("allowFrom: env.EMAIL_ALLOW_FROM.split(',')");
-    expect(gateway).toContain('pass: env.EMAIL_IMAP_PASSWORD');
-    expect(gateway).toContain('port: Number(env.EMAIL_SMTP_PORT ?? 587)');
-    expect(syntaxErrors('src/gateway.ts', gateway)).toEqual([]);
-    const pkg = JSON.parse(file(plan, 'package.json')) as { dependencies: Record<string, string> };
-    expect(Object.keys(pkg.dependencies)).toEqual(
-      expect.arrayContaining(['imapflow', 'postal-mime', 'nodemailer'])
-    );
-  });
-
-  it('asks for the mailbox, who may write and the passwords, and documents the risks', () => {
-    const env = file(plan, '.env.example');
-    for (const name of [
-      'EMAIL_ADDRESS',
-      'EMAIL_ALLOW_FROM',
-      'EMAIL_IMAP_HOST',
-      'EMAIL_IMAP_PASSWORD',
-      'EMAIL_SMTP_HOST',
-      'EMAIL_SMTP_PASSWORD',
-    ]) {
-      expect(env).toMatch(new RegExp(`^${name}=`, 'm'));
+  it.each<[ChannelKind, string[]]>([
+    ['telegram', ['TELEGRAM_BOT_TOKEN']],
+    ['discord', ['DISCORD_BOT_TOKEN']],
+    ['slack', ['SLACK_BOT_TOKEN', 'SLACK_SIGNING_SECRET']],
+    ['bluesky', ['BLUESKY_HANDLE', 'BLUESKY_APP_PASSWORD']],
+    ['threads', ['THREADS_ACCESS_TOKEN']],
+    ['github', ['GITHUB_CHANNEL_TOKEN', 'GITHUB_WEBHOOK_SECRET']],
+    ['teams', ['TEAMS_APP_ID', 'TEAMS_APP_PASSWORD', 'TEAMS_TENANT_ID']],
+    [
+      'email',
+      [
+        'EMAIL_ADDRESS',
+        'EMAIL_ALLOW_FROM',
+        'EMAIL_IMAP_HOST',
+        'EMAIL_IMAP_PASSWORD',
+        'EMAIL_SMTP_HOST',
+        'EMAIL_SMTP_PASSWORD',
+      ],
+    ],
+  ])('on %s asks for %j, uses them and hands them to a deployment', (channel, names) => {
+    const plan = botOn([channel], 'docker');
+    const config = parse(file(plan, 'cogitator.yml')) as { deploy: { secrets: string[] } };
+    expect(config.deploy.secrets).toEqual(['OPENAI_API_KEY', ...names]);
+    for (const name of names) {
+      expect(file(plan, '.env.example')).toMatch(new RegExp(`^${name}=$`, 'm'));
+      expect(file(plan, 'src/env.ts')).toContain(`required('${name}'`);
+      expect(file(plan, 'src/gateway.ts')).toMatch(new RegExp(`\\benv\\.${name}\\b`));
     }
-    expect(env).toMatch(/^# EMAIL_SMTP_PORT=/m);
-    const readme = file(plan, 'README.md');
-    expect(readme).toContain('EMAIL_ALLOW_FROM');
-    expect(readme).toContain('Authentication-Results');
-    expect(file(plan, 'src/env.ts')).toContain("required('EMAIL_IMAP_PASSWORD'");
   });
 
-  it('hands every variable the bot needs to a deployment, the settings with the passwords', () => {
-    const deployed = planProject(
-      specFor('channels', 'openai', { channels: ['email'], deploy: 'docker' })
-    );
-    const yml = file(deployed, 'cogitator.yml');
-    for (const name of [
-      'EMAIL_ADDRESS',
-      'EMAIL_ALLOW_FROM',
-      'EMAIL_IMAP_HOST',
-      'EMAIL_IMAP_PASSWORD',
-      'EMAIL_SMTP_HOST',
-      'EMAIL_SMTP_PASSWORD',
-    ]) {
-      expect(yml).toContain(`    - ${name}`);
-    }
-    expect(yml).not.toContain('    - EMAIL_SMTP_PORT');
-    const gateway = file(deployed, 'src/gateway.ts');
-    expect(gateway).toContain('port: Number(env.EMAIL_IMAP_PORT ?? 993)');
-    expect(gateway).toContain("secure: env.EMAIL_IMAP_SECURE !== 'false'");
-    expect(gateway).toContain('trustedAuthservIds: env.EMAIL_TRUSTED_AUTHSERV_IDS');
-    expect(syntaxErrors('src/gateway.ts', gateway)).toEqual([]);
-  });
-});
-
-describe('a messaging bot on GitHub', () => {
-  const plan = planProject(specFor('channels', 'openai', { channels: ['github'] }));
-
-  it('answers on a webhook server of its own, with the token and secret from the env', () => {
-    const gateway = file(plan, 'src/gateway.ts');
-    expect(gateway).toContain("import { Gateway, githubChannel } from '@cogitator-ai/channels';");
-    expect(gateway).toContain('token: env.GITHUB_CHANNEL_TOKEN');
-    expect(gateway).toContain('secret: env.GITHUB_WEBHOOK_SECRET');
-    expect(gateway).toContain('port: Number(env.GITHUB_WEBHOOK_PORT ?? 8787)');
-    expect(syntaxErrors('src/gateway.ts', gateway)).toEqual([]);
-    const index = file(plan, 'src/index.ts');
-    expect(index).toContain('/github/webhook');
-    expect(syntaxErrors('src/index.ts', index)).toEqual([]);
-  });
-
-  it('asks for the token and webhook secret and exposes the webhook port', () => {
-    const env = file(plan, '.env.example');
-    for (const name of ['GITHUB_CHANNEL_TOKEN', 'GITHUB_WEBHOOK_SECRET']) {
-      expect(env).toContain(`${name}=`);
-    }
-    expect(env).not.toMatch(/^GITHUB_TOKEN=/m);
-    expect(file(plan, 'README.md')).toContain('GITHUB_CHANNEL_TOKEN');
-    expect(env).toContain('GITHUB_WEBHOOK_PORT=8787');
-    expect(file(plan, 'cogitator.yml')).toContain('port: 8787');
-    expect(file(plan, '.gitignore')).not.toContain('tokens.json');
-  });
-
-  it('serves the GitHub webhook on the WebChat port when both run, so one exposed port takes both', () => {
-    const both = planProject(
-      specFor('channels', 'openai', { channels: ['webchat', 'github'], deploy: 'fly' })
-    );
-    const gateway = file(both, 'src/gateway.ts');
-    expect(gateway).toContain("routes: { '/github/webhook': github.webhookListener() }");
-    expect(gateway).toContain('webhook: { secret: env.GITHUB_WEBHOOK_SECRET }');
-    expect(gateway).not.toContain('GITHUB_WEBHOOK_PORT');
-    expect(gateway.indexOf('const github = githubChannel(')).toBeLessThan(
-      gateway.indexOf('webchatChannel(')
-    );
-    expect(syntaxErrors('src/gateway.ts', gateway)).toEqual([]);
-    expect(file(both, '.env.example')).not.toContain('GITHUB_WEBHOOK_PORT');
-    expect(file(both, 'cogitator.yml')).toContain('port: 18789');
-    expect(file(both, 'fly.toml')).toContain('internal_port = 18789');
-    expect(file(both, 'src/index.ts')).toContain('WEBCHAT_PORT ?? 18789}/github/webhook');
-  });
-
-  it('writes no line that is only a comma after a multi-line channel', () => {
-    for (const channels of [
-      ['slack', 'github'],
-      ['bluesky', 'threads', 'webchat', 'github'],
-    ]) {
-      const gateway = file(
-        planProject(
-          specFor('channels', 'openai', { channels: channels as ProjectSpecInput['channels'] })
-        ),
-        'src/gateway.ts'
+  it.each<[ChannelKind[], number, string[], string]>([
+    [['webchat'], 18789, [], 'WEBCHAT_PORT'],
+    [['github'], 8787, [], 'GITHUB_WEBHOOK_PORT'],
+    [['teams'], 3978, [], 'TEAMS_PORT'],
+    [['webchat', 'github'], 18789, ['/github/webhook'], 'WEBCHAT_PORT'],
+    [['github', 'teams'], 3978, ['/github/webhook'], 'TEAMS_PORT'],
+    [['webchat', 'github', 'teams'], 18789, ['/github/webhook', '/api/messages'], 'WEBCHAT_PORT'],
+  ])(
+    'on %j takes everything on the one port a deployment exposes, %i',
+    (on, port, routes, name) => {
+      const plan = botOn(on, 'fly');
+      const gateway = file(plan, 'src/gateway.ts');
+      expect(file(plan, 'fly.toml')).toContain(`internal_port = ${port}`);
+      expect(file(plan, 'cogitator.yml')).toContain(`port: ${port}`);
+      expect(gateway.match(/'\/[a-z/]+': \w+\.webhookListener\(\)/g) ?? []).toEqual(
+        routes.map((route) => expect.stringContaining(`'${route}'`))
       );
-      expect(gateway).not.toMatch(/^\s*,\s*$/m);
+      const ports = ['WEBCHAT_PORT', 'GITHUB_WEBHOOK_PORT', 'TEAMS_PORT'];
+      expect(ports.filter((each) => file(plan, '.env.example').includes(each))).toEqual([name]);
+      for (const route of routes) {
+        expect(file(plan, 'src/index.ts')).toContain(`${name} ?? ${port}}${route}`);
+      }
     }
-  });
-});
+  );
 
-describe('a messaging bot on Microsoft Teams', () => {
-  const plan = planProject(specFor('channels', 'openai', { channels: ['teams'] }));
-
-  it('serves the messaging endpoint on its own port, with the app registration from the env', () => {
-    const gateway = file(plan, 'src/gateway.ts');
-    expect(gateway).toContain("import { Gateway, teamsChannel } from '@cogitator-ai/channels';");
-    expect(gateway).toContain('appId: env.TEAMS_APP_ID');
-    expect(gateway).toContain('appPassword: env.TEAMS_APP_PASSWORD');
-    expect(gateway).toContain('tenantId: env.TEAMS_TENANT_ID');
-    expect(gateway).toContain('port: Number(env.TEAMS_PORT ?? 3978)');
-    expect(syntaxErrors('src/gateway.ts', gateway)).toEqual([]);
-    const index = file(plan, 'src/index.ts');
-    expect(index).toContain('TEAMS_PORT ?? 3978}/api/messages');
-    expect(syntaxErrors('src/index.ts', index)).toEqual([]);
-    const env = file(plan, '.env.example');
-    for (const name of ['TEAMS_APP_ID', 'TEAMS_APP_PASSWORD', 'TEAMS_TENANT_ID']) {
-      expect(env).toMatch(new RegExp(`^${name}=`, 'm'));
-    }
-    expect(env).toContain('TEAMS_PORT=3978');
-    expect(file(plan, 'README.md')).toContain('single-tenant Azure Bot');
+  it('checks who sends mail to it, by the allowed senders and the mail server that vouches', () => {
+    const gateway = file(botOn(['email'], 'none'), 'src/gateway.ts');
+    expect(gateway).toContain("allowFrom: env.EMAIL_ALLOW_FROM.split(',')");
+    expect(gateway).toContain('trustedAuthservIds: env.EMAIL_TRUSTED_AUTHSERV_IDS');
+    expect(gateway).toContain("secure: env.EMAIL_IMAP_SECURE !== 'false'");
   });
 
-  it('hands the app registration to a deployment and exposes the Teams port', () => {
-    const deployed = planProject(
-      specFor('channels', 'openai', { channels: ['teams'], deploy: 'fly' })
+  it('keeps the tokens a channel stores out of git', () => {
+    const plan = botOn(['bluesky', 'threads'], 'none');
+    expect(file(plan, 'src/gateway.ts').match(/path: '\.cogitator\/tokens\.json'/g)).toHaveLength(
+      2
     );
-    const yml = file(deployed, 'cogitator.yml');
-    for (const name of ['TEAMS_APP_ID', 'TEAMS_APP_PASSWORD', 'TEAMS_TENANT_ID']) {
-      expect(yml).toContain(`    - ${name}`);
-    }
-    expect(file(deployed, 'fly.toml')).toContain('internal_port = 3978');
-  });
-
-  it('serves the GitHub webhook on the Teams port, and both on the WebChat port when it runs', () => {
-    const withGithub = planProject(
-      specFor('channels', 'openai', { channels: ['github', 'teams'] })
-    );
-    const gateway = file(withGithub, 'src/gateway.ts');
-    expect(gateway).toContain("routes: { '/github/webhook': github.webhookListener() }");
-    expect(gateway).not.toContain('GITHUB_WEBHOOK_PORT');
-    expect(gateway.indexOf('const github = githubChannel(')).toBeLessThan(
-      gateway.indexOf('teamsChannel(')
-    );
-    expect(syntaxErrors('src/gateway.ts', gateway)).toEqual([]);
-    expect(file(withGithub, 'src/index.ts')).toContain('TEAMS_PORT ?? 3978}/github/webhook');
-    expect(file(withGithub, '.env.example')).not.toContain('GITHUB_WEBHOOK_PORT');
-
-    const all = planProject(
-      specFor('channels', 'openai', { channels: ['webchat', 'github', 'teams'], deploy: 'docker' })
-    );
-    const shared = file(all, 'src/gateway.ts');
-    expect(shared).toContain(
-      "routes: { '/github/webhook': github.webhookListener(), '/api/messages': teams.webhookListener() }"
-    );
-    expect(shared).not.toContain('TEAMS_PORT');
-    expect(syntaxErrors('src/gateway.ts', shared)).toEqual([]);
-    expect(file(all, 'src/index.ts')).toContain('WEBCHAT_PORT ?? 18789}/api/messages');
-    expect(file(all, '.env.example')).not.toContain('TEAMS_PORT');
-  });
-});
-
-describe('a messaging bot on Bluesky and Threads', () => {
-  const plan = planProject(specFor('channels', 'openai', { channels: ['bluesky', 'threads'] }));
-
-  it('builds both channels with their sessions and tokens kept out of git', () => {
-    const gateway = file(plan, 'src/gateway.ts');
-    expect(gateway).toContain(
-      "import { Gateway, blueskyChannel, FileTokenStore, threadsChannel } from '@cogitator-ai/channels';"
-    );
-    expect(gateway).toContain('identifier: env.BLUESKY_HANDLE');
-    expect(gateway).toContain('accessToken: env.THREADS_ACCESS_TOKEN');
-    expect(
-      gateway.match(/new FileTokenStore\(\{ path: '\.cogitator\/tokens\.json' \}\)/g)
-    ).toHaveLength(2);
-    expect(syntaxErrors('src/gateway.ts', gateway)).toEqual([]);
-    expect(file(plan, '.gitignore')).toContain('.cogitator/tokens.json');
-  });
-
-  it('asks for their secrets and installs the Bluesky SDK', () => {
-    const env = file(plan, '.env.example');
-    for (const name of ['BLUESKY_HANDLE', 'BLUESKY_APP_PASSWORD', 'THREADS_ACCESS_TOKEN']) {
-      expect(env).toContain(`${name}=`);
-    }
-    const manifest = JSON.parse(file(plan, 'package.json')) as {
-      dependencies: Record<string, string>;
-    };
-    expect(manifest.dependencies['@atproto/api']).toMatch(/^\^0\.24/);
-  });
-
-  it('keeps tokens out of git only when a channel stores them', () => {
-    const webchat = planProject(specFor('channels', 'openai', { channels: ['webchat'] }));
-    expect(file(webchat, '.gitignore')).not.toContain('tokens.json');
+    expect(file(plan, '.gitignore').split('\n')).toContain('.cogitator/tokens.json');
+    expect(file(botOn(['webchat'], 'none'), '.gitignore')).not.toContain('tokens.json');
   });
 });

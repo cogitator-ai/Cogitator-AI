@@ -44,6 +44,7 @@ interface BrowserSessionConfig {
   actionTimeout?: number; // action timeout, default: 10000ms
   pool?: { maxPages: number }; // max open tabs for newTab(), positive integer
   robots?: RobotsChecker; // block navigations the site's robots.txt disallows
+  uploadDirs?: string[]; // folders browser_upload_file may use besides the working directory
 }
 ```
 
@@ -63,6 +64,16 @@ await session.start();
 ```typescript
 const session = new BrowserSession({ pool: { maxPages: 3 } });
 ```
+
+### Upload Folders
+
+A page can talk an agent into uploading a file it should not see, such as a private key. So `browser_upload_file` takes only files of the working directory, with symbolic links followed. `uploadDirs` opens more folders, relative ones are resolved against the working directory.
+
+```typescript
+const session = new BrowserSession({ uploadDirs: ['/srv/reports', '../shared'] });
+```
+
+The working directory itself is always open, so run the agent in a folder without secrets when it visits pages you do not trust.
 
 ### robots.txt
 
@@ -177,7 +188,7 @@ Sessions support multiple tabs. New tabs automatically become the active tab. Pa
 
 ### `newTab(url?)`
 
-Opens a new tab, optionally navigating to a URL. Returns the Playwright `Page` object. If navigation fails the tab is closed and the error is rethrown. Respects `pool.maxPages`.
+Opens a new tab, optionally navigating to a URL. Returns the Playwright `Page` object. If navigation fails the tab is closed, the tab active before is active again and the error is rethrown. Respects `pool.maxPages`.
 
 ```typescript
 const page = await session.newTab('https://example.com');
@@ -229,7 +240,7 @@ await session.setCookies([{ name: 'session', value: 'abc123', domain: '.example.
 
 ### `saveCookies(filePath)` / `loadCookies(filePath)`
 
-Persist cookies to a JSON file and restore them later. Useful for maintaining login state across sessions. `loadCookies` requires a JSON array and skips entries without `name`, `value`, and `url` or `domain`.
+Persist cookies to a JSON file and restore them later. The file is readable by its owner only (mode 0600). Useful for maintaining login state across sessions. `loadCookies` requires a JSON array and skips entries without `name`, `value`, and `url` or `domain`.
 
 ```typescript
 await session.saveCookies('./cookies.json');

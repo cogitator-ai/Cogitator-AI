@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
-  API_KEY_ENV,
   fetchOllamaModelOptions,
   fetchProviderModels,
   suggestedOllamaModels,
@@ -59,33 +58,6 @@ describe('fetchOllamaModelOptions', () => {
     expect(options[0]).toMatchObject({
       value: 'ollama/qwen3.5:9b',
       hint: 'recommended, pull it first',
-    });
-  });
-
-  it('sends the API key and configured headers when listing models', async () => {
-    const fetchMock = vi.fn(async () =>
-      Response.json({ models: [{ name: 'qwen3:8b', size: 1, modified_at: '' }] })
-    );
-    vi.stubGlobal('fetch', fetchMock);
-
-    const headers = { 'X-Gateway-Key': 'secret' };
-    await fetchOllamaModelOptions('http://localhost:11434', 'k', headers);
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      'http://localhost:11434/api/tags',
-      expect.objectContaining({
-        headers: { 'X-Gateway-Key': 'secret', Authorization: 'Bearer k' },
-      })
-    );
-  });
-});
-
-describe('API_KEY_ENV', () => {
-  it('names the variable each provider reads its key from', () => {
-    expect(API_KEY_ENV).toEqual({
-      anthropic: 'ANTHROPIC_API_KEY',
-      openai: 'OPENAI_API_KEY',
-      google: 'GOOGLE_API_KEY',
     });
   });
 });

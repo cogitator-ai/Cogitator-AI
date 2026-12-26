@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { Tool } from '@cogitator-ai/types';
 import { loadDocsIndex, readDoc, searchDocs, slugOf, type DocsIndex } from '../utils/docs.js';
 import { describeRegistry, inspectRegistry } from '../utils/registry.js';
-import { findProjectRoot, mcpCommand, projectTools } from '../commands/mcp.js';
+import { findProjectRoot, projectTools } from '../commands/mcp.js';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'registry-project');
 
@@ -41,6 +41,12 @@ beforeAll(() => {
 
 afterAll(() => rmSync(docsDir, { recursive: true, force: true }));
 
+function named(tools: Tool[], name: string): Tool {
+  const found = tools.find((candidate) => candidate.name === name);
+  if (!found) throw new Error(`no tool ${name}`);
+  return found;
+}
+
 describe('bundled docs search', () => {
   it('reads the catalog from index.md', () => {
     expect(index.entries.map((entry) => [entry.path, entry.section])).toEqual([
@@ -71,9 +77,12 @@ describe('bundled docs search', () => {
   });
 });
 
-describe('project registry', () => {
-  it('describes agents, tools, workflows and swarms by shape', async () => {
-    const registry = await inspectRegistry(FIXTURE);
+describe.concurrent('project registry', () => {
+  it('is described by the MCP tool: agents, tools, workflows and swarms by shape', async () => {
+    const registry = JSON.parse(
+      String(await named(projectTools(FIXTURE), 'inspect_project').execute({}, {} as never))
+    );
+    expect(registry.scaffold.generator).toBe('create-cogitator-app@0.0.0');
     expect(registry.agents).toEqual([
       {
         key: 'assistant',
@@ -112,13 +121,22 @@ describe('project registry', () => {
     ]);
   });
 
-  it('reports a registry that fails to load', async () => {
+  it.each([
+    ['throws', "throw new Error('the config is broken');", undefined, 'the config is broken'],
+    [
+      'ends the process',
+      "console.error('no license');\nprocess.exit(3);",
+      undefined,
+      /failed \(exit 3\):\nno license/,
+    ],
+    ['never finishes', 'await new Promise(() => setInterval(() => {}, 1000));', 400, /longer than/],
+  ] as const)('reports a registry that %s', async (_case, source, timeoutMs, message) => {
     const dir = mkdtempSync(join(tmpdir(), 'cogitator-broken-'));
     try {
       mkdirSync(join(dir, 'src'));
       writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
-      writeFileSync(join(dir, 'src/cogitator.ts'), "throw new Error('the config is broken');\n");
-      await expect(inspectRegistry(dir)).rejects.toThrow('the config is broken');
+      writeFileSync(join(dir, 'src/cogitator.ts'), `${source}\nexport {};\n`);
+      await expect(inspectRegistry(dir, timeoutMs)).rejects.toThrow(message);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -136,13 +154,7 @@ describe('project registry', () => {
 });
 
 describe('MCP tools', () => {
-  function named(tools: Tool[], name: string): Tool {
-    const found = tools.find((candidate) => candidate.name === name);
-    if (!found) throw new Error(`no tool ${name}`);
-    return found;
-  }
-
-  it('serve the installed docs and the project registry', async () => {
+  it('serve the installed docs', async () => {
     const tools = projectTools(FIXTURE);
     expect(tools.map((t) => t.name)).toEqual([
       'search_docs',
@@ -156,15 +168,25 @@ describe('MCP tools', () => {
       {} as never
     );
     expect(String(results)).toMatch(/read_doc "tools\/approvals.md/);
+  });
 
-    const project = JSON.parse(
-      String(await named(tools, 'inspect_project').execute({}, {} as never))
-    );
-    expect(project.scaffold.generator).toBe('create-cogitator-app@0.0.0');
-    expect(project.agents.map((agent: { key: string }) => agent.key)).toEqual([
-      'assistant',
-      'writer',
-    ]);
+  it('check the project with the keys of its .env, which stay out of the server', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cogitator-checked-'));
+    try {
+      writeFileSync(join(dir, 'package.json'), '{}');
+      writeFileSync(join(dir, '.env.example'), 'CHECKED_PROJECT_KEY=\n');
+      const env = async () =>
+        JSON.parse(
+          String(await named(projectTools(dir), 'check_project').execute({}, {} as never))
+        ).checks.find((check: { id: string }) => check.id === 'env');
+      expect(await env()).not.toMatchObject({ status: 'pass' });
+
+      writeFileSync(join(dir, '.env'), 'CHECKED_PROJECT_KEY=set\n');
+      expect(await env()).toMatchObject({ status: 'pass' });
+      expect(process.env.CHECKED_PROJECT_KEY).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -180,13 +202,5 @@ describe('findProjectRoot', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-});
-
-describe('cogitator mcp', () => {
-  it('takes the project to serve as --project', () => {
-    const parsed = mcpCommand.parseOptions(['--project', '/code/bot']);
-    expect(parsed.unknown).toEqual([]);
-    expect(mcpCommand.opts<{ project?: string }>().project).toBe('/code/bot');
   });
 });

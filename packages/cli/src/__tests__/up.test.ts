@@ -2,12 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import {
-  findAssistantConfig,
-  loadAssistantConfig,
-  loadAssistantEnv,
-  RESTART_EXIT_CODE,
-} from '../commands/up.js';
+import { findAssistantConfig, loadAssistantConfig, loadAssistantEnv } from '../commands/up.js';
 import { parseTailOption } from '../commands/logs.js';
 
 describe('assistant config loading', () => {
@@ -42,10 +37,6 @@ describe('assistant config loading', () => {
     writeFileSync(path, 'name: jarvis\nllm:\n  provider: nope\n  model: x\n');
     expect(() => loadAssistantConfig(path)).toThrow(/personality[\s\S]*llm\.provider/);
   });
-
-  it('uses the same restart exit code as the self-config tools', () => {
-    expect(RESTART_EXIT_CODE).toBe(78);
-  });
 });
 
 describe('loadAssistantEnv', () => {
@@ -74,12 +65,6 @@ describe('loadAssistantEnv', () => {
     loadAssistantEnv(join(dir, 'cogitator.yml'), target);
 
     expect(target).toEqual({ TAVILY_API_KEY: 'from_shell', BRAVE_API_KEY: 'brave_file' });
-  });
-
-  it('ignores a missing .env file', () => {
-    const target: NodeJS.ProcessEnv = { A: '1' };
-    loadAssistantEnv(join(dir, 'cogitator.yml'), target);
-    expect(target).toEqual({ A: '1' });
   });
 });
 

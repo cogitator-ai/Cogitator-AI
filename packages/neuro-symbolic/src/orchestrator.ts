@@ -104,7 +104,7 @@ export class NeuroSymbolic {
     this.resolver = createResolver(this.knowledgeBase, this.config.logic);
     this.actionRegistry = new ActionRegistry();
     this.invariantChecker = createInvariantChecker(this.actionRegistry);
-    this.planRepairer = createPlanRepairer(this.actionRegistry);
+    this.planRepairer = this.newPlanRepairer();
 
     if (this.graphAdapter) {
       this.reasoningEngine = createReasoningEngine(this.graphAdapter, this.agentId, {
@@ -160,7 +160,7 @@ export class NeuroSymbolic {
     return {
       success: result.success,
       data: result,
-      error: result.explanation,
+      error: result.success ? undefined : result.explanation,
       duration: Date.now() - startTime,
     };
   }
@@ -179,10 +179,11 @@ export class NeuroSymbolic {
 
   getLogicSolutions(queryString: string): string {
     const result = this.queryLogic(queryString);
-    if (!result.success || !result.data) {
+    if (!result.data || result.error) {
       return 'Error: ' + (result.error || 'Unknown error');
     }
-    return formatSolutions(result.data);
+    const note = result.data.explanation;
+    return formatSolutions(result.data) + (note ? `\n% ${note}` : '');
   }
 
   async queryGraph(query: GraphQuery): Promise<NeuroSymbolicResult<GraphQueryResult>> {
@@ -322,6 +323,12 @@ export class NeuroSymbolic {
     return this.actionRegistry.getAll();
   }
 
+  private newPlanRepairer(): PlanRepairer {
+    return createPlanRepairer(this.actionRegistry, {
+      maxPlanLength: this.config.planning?.maxPlanLength,
+    });
+  }
+
   private validationConfig(): { maxSteps: number } | undefined {
     const maxPlanLength = this.config.planning?.maxPlanLength;
     return maxPlanLength !== undefined ? { maxSteps: maxPlanLength } : undefined;
@@ -458,6 +465,7 @@ export class NeuroSymbolic {
 
     if (config.planning) {
       this.config.planning = { ...this.config.planning, ...config.planning };
+      this.planRepairer = this.newPlanRepairer();
     }
 
     if (config.knowledgeGraph) {
@@ -475,7 +483,7 @@ export class NeuroSymbolic {
     this.actionRegistry.clear();
     this.resolver = createResolver(this.knowledgeBase, this.config.logic);
     this.invariantChecker = createInvariantChecker(this.actionRegistry);
-    this.planRepairer = createPlanRepairer(this.actionRegistry);
+    this.planRepairer = this.newPlanRepairer();
   }
 }
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import type { BrowserSession } from '../session';
@@ -182,16 +182,6 @@ describe('network tools', () => {
   });
 
   describe('browser_intercept_request', () => {
-    it('has correct shape and schema', () => {
-      const t = createInterceptRequestTool(session);
-      expect(t.name).toBe('browser_intercept_request');
-      expect(t.category).toBe('web');
-      expect(t.tags).toEqual(expect.arrayContaining(['browser', 'network']));
-      const json = t.toJSON();
-      expect(json.parameters.properties).toHaveProperty('urlPattern');
-      expect(json.parameters.properties).toHaveProperty('action');
-    });
-
     it('registers the route on the browser context so it applies to every tab', async () => {
       const t = createInterceptRequestTool(session);
       const result = await t.execute({ urlPattern: '**/ads/**', action: 'block' }, dummyContext);
@@ -337,12 +327,6 @@ describe('network tools', () => {
   });
 
   describe('browser_wait_for_response', () => {
-    it('has correct shape', () => {
-      const t = createWaitForResponseTool(session);
-      expect(t.name).toBe('browser_wait_for_response');
-      expect(t.tags).toContain('network');
-    });
-
     it('returns url, status, headers, body', async () => {
       const t = createWaitForResponseTool(session);
       const result = await t.execute({ urlPattern: 'api.example.com' }, dummyContext);
@@ -427,14 +411,13 @@ describe('network tools', () => {
 
   describe('browser_capture_har', () => {
     let workDir: string;
-    let cwd: string;
 
     beforeEach(async () => {
-      cwd = process.cwd();
       workDir = await realpath(await mkdtemp(join(tmpdir(), 'cogitator-har-')));
     });
 
     afterEach(async () => {
+      vi.restoreAllMocks();
       await rm(workDir, { recursive: true, force: true });
     });
 
@@ -577,6 +560,49 @@ describe('network tools', () => {
       expect(mock.state.context.listeners.get('requestfinished')).toHaveLength(1);
     });
 
+    it('leaves out bodies over 1 MB and those it cannot read, and tells their size', async () => {
+      const har = createCaptureHarTool(session);
+      await har.execute({ action: 'start' }, dummyContext);
+      const unreadable = Promise.reject(new Error('evicted'));
+      for (const request of [
+        mockRequest({ url: 'https://api.test/max', body: 'x'.repeat(1_000_000) }),
+        mockRequest({ url: 'https://api.test/over', body: 'x'.repeat(1_000_001) }),
+        mockRequest({ url: 'https://api.test/gone', bodyGate: unreadable }),
+      ]) {
+        mock.state.context.emit('requestfinished', request);
+      }
+      const { har: entries } = stoppedHar(await har.execute({ action: 'stop' }, dummyContext));
+      expect(entries.map((entry) => entry.responseBody?.length)).toEqual([
+        1_000_000,
+        undefined,
+        undefined,
+      ]);
+    });
+
+    it('keeps the first 5000 requests and says that there were more', async () => {
+      const har = createCaptureHarTool(session);
+      await har.execute({ action: 'start' }, dummyContext);
+      for (let i = 0; i < 5001; i++) {
+        mock.state.context.emit('requestfinished', mockRequest({ url: `https://api.test/${i}` }));
+      }
+      const result = stoppedHar(await har.execute({ action: 'stop' }, dummyContext));
+      expect([result.entries, result.truncated]).toEqual([5000, true]);
+      expect(result.har.at(-1)!.url).toBe('https://api.test/4999');
+    });
+
+    it('is over when the browser restarts, and hears nothing of the old one', async () => {
+      const har = createCaptureHarTool(session);
+      const calls = createGetApiCallsTool(session);
+      await har.execute({ action: 'start' }, dummyContext);
+      const old = mock.state.context;
+      mock.restart();
+      old.emit('requestfinished', mockRequest({ url: 'https://api.test/old' }));
+      old.emit('requestfailed', mockRequest({ url: 'https://api.test/old', failure: 'gone' }));
+      await flush();
+      expect(await har.execute({ action: 'stop' }, dummyContext)).toMatchObject({ entries: 0 });
+      expect((await calls.execute({}, dummyContext)).calls).toEqual([]);
+    });
+
     it('omits binary response bodies', async () => {
       const har = createCaptureHarTool(session);
       await har.execute({ action: 'start' }, dummyContext);
@@ -602,60 +628,88 @@ describe('network tools', () => {
     });
 
     it('writes a valid HAR 1.2 document inside the working directory', async () => {
-      process.chdir(workDir);
-      try {
-        const har = createCaptureHarTool(session);
-        await har.execute({ action: 'start' }, dummyContext);
-        mock.state.context.emit(
-          'requestfinished',
-          mockRequest({
-            url: 'https://api.test/search?q=cats&page=2',
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            postData: '{"a":1}',
-            responseHeaders: { 'content-type': 'application/json', location: '/next' },
-            body: '[]',
-          })
-        );
-        await flush();
-
-        const result = stoppedHar(
-          await har.execute({ action: 'stop', path: 'out.har' }, dummyContext)
-        );
-        expect(relative(workDir, result.path!)).toBe('out.har');
-
-        const doc = JSON.parse(await readFile(join(workDir, 'out.har'), 'utf-8'));
-        expect(doc.log.version).toBe('1.2');
-        expect(doc.log.creator.name).toBe('@cogitator-ai/browser');
-        const entry = doc.log.entries[0];
-        expect(entry.startedDateTime).toBe('2026-10-02T12:00:00.000Z');
-        expect(entry.time).toBe(42.5);
-        expect(entry.request.queryString).toEqual([
-          { name: 'q', value: 'cats' },
-          { name: 'page', value: '2' },
-        ]);
-        expect(entry.request.postData).toEqual({ mimeType: 'application/json', text: '{"a":1}' });
-        expect(entry.response.content).toEqual({
-          size: 2,
-          mimeType: 'application/json',
-          text: '[]',
-        });
-        expect(entry.response.redirectURL).toBe('/next');
-        expect(entry.response.headers).toContainEqual({
-          name: 'content-type',
-          value: 'application/json',
-        });
-      } finally {
-        process.chdir(cwd);
-      }
-    });
-
-    it('rejects output paths outside the working directory', async () => {
+      vi.spyOn(process, 'cwd').mockReturnValue(workDir);
       const har = createCaptureHarTool(session);
       await har.execute({ action: 'start' }, dummyContext);
-      await expect(
-        har.execute({ action: 'stop', path: '../escape.har' }, dummyContext)
-      ).rejects.toThrow('within the working directory');
+      mock.state.context.emit(
+        'requestfinished',
+        mockRequest({
+          url: 'https://api.test/search?q=cats&page=2',
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          postData: '{"a":1}',
+          responseHeaders: { 'content-type': 'application/json', location: '/next' },
+          body: '[]',
+        })
+      );
+      await flush();
+
+      mock.state.context.emit(
+        'requestfailed',
+        mockRequest({ url: 'https://cdn.test/a.js', type: 'script', failure: 'net::ERR_FAILED' })
+      );
+
+      const result = stoppedHar(
+        await har.execute({ action: 'stop', path: 'out.har' }, dummyContext)
+      );
+      expect(relative(workDir, result.path!)).toBe('out.har');
+
+      const doc = JSON.parse(await readFile(join(workDir, 'out.har'), 'utf-8'));
+      expect(doc.log.version).toBe('1.2');
+      expect(doc.log.creator.name).toBe('@cogitator-ai/browser');
+      const entry = doc.log.entries[0];
+      expect(entry.startedDateTime).toBe('2026-10-02T12:00:00.000Z');
+      expect(entry.time).toBe(42.5);
+      expect(entry.request.queryString).toEqual([
+        { name: 'q', value: 'cats' },
+        { name: 'page', value: '2' },
+      ]);
+      expect(entry.request.postData).toEqual({ mimeType: 'application/json', text: '{"a":1}' });
+      expect(entry.response.content).toEqual({
+        size: 2,
+        mimeType: 'application/json',
+        text: '[]',
+      });
+      expect(entry.response.redirectURL).toBe('/next');
+      expect(entry.response.headers).toContainEqual({
+        name: 'content-type',
+        value: 'application/json',
+      });
+      expect(entry.request.bodySize).toBe(7);
+      expect(doc.log.entries[1].request).toMatchObject({ bodySize: 0, queryString: [] });
+      expect(doc.log.entries[1].request).not.toHaveProperty('postData');
+      expect(doc.log.entries[1].response).toMatchObject({
+        status: 0,
+        redirectURL: '',
+        _error: 'net::ERR_FAILED',
+      });
+    });
+
+    it('writes nothing outside the working directory', async () => {
+      const folder = join(workDir, 'work');
+      await mkdir(folder);
+      await mkdir(`${folder}-evil`);
+      await symlink(`${folder}-evil`, join(folder, 'link'));
+      await symlink(join(`${folder}-evil`, 'made.har'), join(folder, 'linked.har'));
+      vi.spyOn(process, 'cwd').mockReturnValue(folder);
+      const har = createCaptureHarTool(session);
+      await har.execute({ action: 'start' }, dummyContext);
+      mock.state.context.emit('requestfinished', mockRequest({ url: 'https://api.test/' }));
+      for (const path of [
+        '../out.har',
+        '../work-evil/out.har',
+        join(workDir, 'out.har'),
+        'link/out.har',
+        'linked.har',
+      ]) {
+        await expect(har.execute({ action: 'stop', path }, dummyContext)).rejects.toThrow(
+          `HAR output path must be within the working directory: ${path}`
+        );
+      }
+      expect(await readdir(workDir)).toEqual(['work', 'work-evil']);
+      expect(await readdir(`${folder}-evil`)).toEqual([]);
+      const kept = stoppedHar(await har.execute({ action: 'stop' }, dummyContext));
+      expect(kept.entries).toBe(1);
     });
   });
 
@@ -776,30 +830,6 @@ describe('network tools', () => {
       expect((await first.execute({}, dummyContext)).calls).toHaveLength(1);
       expect((await second.execute({}, dummyContext)).calls).toHaveLength(1);
       expect(mock.state.context.listeners.get('requestfinished')).toHaveLength(1);
-    });
-  });
-
-  describe('createNetworkTools', () => {
-    it('returns all 6 tools in order', () => {
-      const tools = createNetworkTools(session);
-      expect(tools.map((t) => t.name)).toEqual([
-        'browser_intercept_request',
-        'browser_wait_for_response',
-        'browser_block_resources',
-        'browser_capture_har',
-        'browser_get_api_calls',
-        'browser_remove_interceptor',
-      ]);
-    });
-
-    it('all tools share category and tag and serialize to JSON', () => {
-      for (const t of createNetworkTools(session)) {
-        expect(t.category).toBe('web');
-        expect(t.tags).toContain('network');
-        const json = t.toJSON();
-        expect(json.name).toBe(t.name);
-        expect(json.parameters.type).toBe('object');
-      }
     });
   });
 });

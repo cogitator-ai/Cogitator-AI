@@ -82,7 +82,7 @@ session.pushAudio(pcm16Chunk);
 If the pipeline has a VAD provider, the session automatically detects when speech starts and ends. Without VAD, it streams to STT immediately and the turn is committed with `endAudio()`.
 
 ```typescript
-session.endAudio(); // commit buffered audio (no-VAD mode)
+session.endAudio(); // commit the audio so far as one utterance, with a VAD too
 await session.sendText('Hi there'); // run a turn from text, bypassing STT
 ```
 

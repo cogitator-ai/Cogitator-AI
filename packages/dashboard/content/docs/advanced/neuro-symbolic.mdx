@@ -91,6 +91,8 @@ ns.getLogicSolutions('price(mouse, P), tier(P, Tier)?');
 - Operators follow ISO precedence (`X is 2 + 3 * 4` gives `14`), `mod`/`//` follow ISO semantics.
 - Cut is local to its clause; `( C -> T ; E )` commits to the first solution of `C`.
 - Control constructs: `\+`, `not/1`, `call/N`, `findall/3`, `forall/2`, `between/3`.
+- A search cut off at `maxDepth` proves nothing: `\+`, `forall/2` and an else branch fail then, and an answer that may be incomplete says so in `data.explanation`.
+- Your clauses answer where a builtin of the same name has no answer (`length(amazon, 6400)`). A fact named like a control construct or an operator is an error.
 - Queries may end with `.` or `?`; `_`-prefixed variables are not reported.
 - Set `config.logic.traceExecution = true` to get a proof tree (`formatProofTree`, `proofTreeToMermaid`).
 - `getLogicSolutions` returns the solutions as text; `queryLogic(query, { maxSolutions })` returns them as data and `proveLogic(query)` as a boolean. `assertFact('parent', 'tom', 'bob')` adds a single fact.
@@ -114,6 +116,8 @@ if (result.data?.status === 'sat') {
 ```
 
 With `solver: 'z3'` (the default) the Z3 backend is used whenever `z3-solver` loads; it supports ints, reals (mixed expressions are coerced), booleans and unsigned bit-vectors, plus `minimize`/`maximize` and weighted `soft()` constraints. Without Z3 the built-in solver searches finite domains exhaustively (exact `sat`/`unsat` and optimal objectives) and falls back to local search for real or unbounded variables.
+
+Both solvers read a problem the same way: division of integers is whole and leaves no negative remainder, bit-vectors wrap around at their width (32 bits by default), and an undeclared variable or an operand of a wrong type is an `error`, not `unsat`. An objective without a bound gives `unknown`.
 
 ## Knowledge Graph Queries
 

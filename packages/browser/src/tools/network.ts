@@ -3,6 +3,7 @@ import { tool, toolset } from '@cogitator-ai/core';
 import type { HarEntry } from '@cogitator-ai/types';
 import type { BrowserContext, Request, Response, Route } from 'playwright';
 import type { BrowserSession } from '../session';
+import { isWithin } from '../utils/paths';
 import {
   interceptRequestSchema,
   removeInterceptorSchema,
@@ -520,6 +521,32 @@ export function createBlockResourcesTool(session: BrowserSession) {
   });
 }
 
+/**
+ * The file a HAR capture may be written to: inside the working directory, also once the links on
+ * the way there are followed
+ */
+async function harTarget(requested: string): Promise<string> {
+  const { lstat, realpath } = await import('node:fs/promises');
+  const path = await import('node:path');
+  const basePath = process.cwd();
+  const target = path.resolve(basePath, path.normalize(requested));
+  const refused = new Error(`HAR output path must be within the working directory: ${requested}`);
+  if (target === basePath || !isWithin(basePath, target)) throw refused;
+
+  const real = path.join(await realpath(path.dirname(target)), path.basename(target));
+  if (!isWithin(await realpath(basePath), real)) throw refused;
+  const existing = await lstat(target).catch(() => null);
+  if (existing?.isSymbolicLink()) throw refused;
+  return target;
+}
+
+/** Writes a file without following a link that stands in its place */
+async function writeOwnFile(target: string, content: string): Promise<void> {
+  const { constants, writeFile } = await import('node:fs/promises');
+  const { O_CREAT, O_NOFOLLOW, O_TRUNC, O_WRONLY } = constants;
+  await writeFile(target, content, { flag: O_WRONLY | O_CREAT | O_TRUNC | (O_NOFOLLOW ?? 0) });
+}
+
 export function createCaptureHarTool(session: BrowserSession) {
   const state = networkStateFor(session);
   return tool({
@@ -535,21 +562,10 @@ export function createCaptureHarTool(session: BrowserSession) {
         return { capturing: true, entries: 0 };
       }
 
+      const savedPath = params.path ? await harTarget(params.path) : undefined;
       const har = await state.stopHar();
       const entries = har?.entries ?? [];
-
-      let savedPath: string | undefined;
-      if (params.path) {
-        const { writeFile } = await import('node:fs/promises');
-        const path = await import('node:path');
-        const basePath = process.cwd();
-        const target = path.resolve(basePath, path.normalize(params.path));
-        if (target !== basePath && !target.startsWith(basePath + path.sep)) {
-          throw new Error(`HAR output path must be within the working directory: ${params.path}`);
-        }
-        await writeFile(target, JSON.stringify(toHarLog(entries), null, 2));
-        savedPath = target;
-      }
+      if (savedPath) await writeOwnFile(savedPath, JSON.stringify(toHarLog(entries), null, 2));
 
       return {
         capturing: false,

@@ -74,6 +74,8 @@ export class SileroVAD implements VADProvider {
   private speechSamples = 0;
   private silenceMs = 0;
   private lastSpeechDurationMs = 0;
+  /** Counts the resets: audio pushed before one is dropped, also while the model evaluates it */
+  private resets = 0;
 
   constructor(config: SileroVADConfig) {
     const sampleRate = config.sampleRate ?? 16000;
@@ -119,7 +121,8 @@ export class SileroVAD implements VADProvider {
    * `init()` was not called.
    */
   process(samples: Float32Array): Promise<VADEvent> {
-    const result = this.queue.then(() => this.processNow(samples));
+    const { resets } = this;
+    const result = this.queue.then(() => this.processNow(samples, resets));
     this.queue = result.then(
       () => undefined,
       () => undefined
@@ -127,7 +130,8 @@ export class SileroVAD implements VADProvider {
     return result;
   }
 
-  private async processNow(samples: Float32Array): Promise<VADEvent> {
+  private async processNow(samples: Float32Array, resets: number): Promise<VADEvent> {
+    if (resets !== this.resets) return { type: 'silence' };
     if (!this.session && this.shared.model) this.adopt(this.shared.model);
     if (!this.session) await this.init();
     if (!this.session || !this.ort) {
@@ -151,6 +155,7 @@ export class SileroVAD implements VADProvider {
       const frame = buffered.subarray(offset, offset + this.frameSize);
       offset += this.frameSize;
       const probability = await this.infer(frame);
+      if (resets !== this.resets) return { type: 'silence' };
       const event = this.evaluate(probability, frame.length);
       if (event.type === 'speech_start' || event.type === 'speech_end') {
         transitioned = true;
@@ -165,6 +170,7 @@ export class SileroVAD implements VADProvider {
   }
 
   reset(): void {
+    this.resets++;
     this.state = 'idle';
     this.speechSamples = 0;
     this.silenceMs = 0;
@@ -222,6 +228,7 @@ export class SileroVAD implements VADProvider {
 
   private async infer(frame: Float32Array): Promise<number> {
     const { Tensor } = this.ort!;
+    const { resets } = this;
     const sr = new Tensor('int64', BigInt64Array.from([BigInt(this.sampleRate)]), []);
 
     if (this.version === 'v5') {
@@ -236,7 +243,7 @@ export class SileroVAD implements VADProvider {
         sr,
       });
       const stateN = result.stateN?.data;
-      if (stateN) this.stateV5 = Float32Array.from(stateN);
+      if (stateN && resets === this.resets) this.stateV5 = Float32Array.from(stateN);
       return Number(result.output?.data[0] ?? 0);
     }
 
@@ -248,8 +255,10 @@ export class SileroVAD implements VADProvider {
     });
     const hn = result.hn?.data;
     const cn = result.cn?.data;
-    if (hn) this.hn = Float32Array.from(hn);
-    if (cn) this.cn = Float32Array.from(cn);
+    if (resets === this.resets) {
+      if (hn) this.hn = Float32Array.from(hn);
+      if (cn) this.cn = Float32Array.from(cn);
+    }
     return Number(result.output?.data[0] ?? 0);
   }
 

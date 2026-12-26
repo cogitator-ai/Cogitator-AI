@@ -1,7 +1,10 @@
+import type { Locator, Page } from 'playwright';
 import { tool, toolset } from '@cogitator-ai/core';
 import type { BrowserSession } from '../session';
 import { humanLikeClick, humanLikeHover, humanLikeScroll } from '../stealth/human-like';
 import { humanTypingDelay, usesHumanLikeMouse, usesHumanLikeTyping } from '../utils/human-mode';
+import { isWithin } from '../utils/paths';
+import { wholeLabel, wholeWords } from '../utils/words';
 import {
   clickSchema,
   typeSchema,
@@ -193,9 +196,19 @@ function buildFieldSelectors(key: string): string[] {
     `input[aria-label="${k}"]`,
     `textarea[name="${k}"]`,
     `select[name="${k}"]`,
-    `label:has-text("${k}") input`,
-    `label:has-text("${k}") textarea`,
-    `label:has-text("${k}") select`,
+  ];
+}
+
+/**
+ * Where a field may be, the surest place first: its attributes, a control whose whole label is
+ * the key, then one with the key as whole words of its label, so "Name" is never "Username"
+ */
+function fieldLocators(page: Page, key: string): Locator[] {
+  const controls = page.locator('input, textarea, select');
+  return [
+    ...buildFieldSelectors(key).map((selector) => page.locator(selector)),
+    controls.and(page.getByLabel(wholeLabel(key))),
+    controls.and(page.getByLabel(wholeWords(key))),
   ];
 }
 
@@ -214,10 +227,7 @@ export function createFillFormTool(session: BrowserSession) {
 
       for (const [key, value] of Object.entries(params.fields)) {
         try {
-          const selectors = buildFieldSelectors(key);
-
-          for (const sel of selectors) {
-            const loc = page.locator(sel);
+          for (const loc of fieldLocators(page, key)) {
             const count = await loc.count();
             if (count === 0) continue;
 
@@ -260,24 +270,43 @@ export function createFillFormTool(session: BrowserSession) {
   });
 }
 
+/**
+ * The real paths of files a page may be given: a page can talk an agent into uploading any file,
+ * so only the working directory and `uploadDirs` are open, wherever links lead
+ */
+async function uploadablePaths(filePaths: string[], uploadDirs: string[] = []): Promise<string[]> {
+  const { realpath } = await import('node:fs/promises');
+  const { resolve } = await import('node:path');
+  const folders: string[] = [];
+  for (const folder of ['.', ...uploadDirs]) {
+    const real = await realpath(resolve(folder)).catch(() => null);
+    if (real !== null) folders.push(real);
+  }
+
+  const uploadable: string[] = [];
+  for (const filePath of filePaths) {
+    const real = await realpath(resolve(filePath)).catch(() => null);
+    if (real === null) throw new Error(`Upload file not found: ${resolve(filePath)}`);
+    if (!folders.some((folder) => isWithin(folder, real))) {
+      throw new Error(
+        `Upload file must be within the working directory or uploadDirs of the session: ${filePath}`
+      );
+    }
+    uploadable.push(real);
+  }
+  return uploadable;
+}
+
 export function createUploadFileTool(session: BrowserSession) {
   return tool({
     name: 'browser_upload_file',
-    description: 'Upload files to a file input element.',
+    description:
+      'Upload files to a file input element. Takes files of the working directory and of the folders the session allows.',
     category: 'web' as const,
     tags: ['browser', 'interaction'],
     parameters: uploadFileSchema,
     execute: async (params: UploadFileInput) => {
-      const { access } = await import('node:fs/promises');
-      const { resolve } = await import('node:path');
-      const filePaths = params.filePaths.map((p) => resolve(p));
-      for (const filePath of filePaths) {
-        try {
-          await access(filePath);
-        } catch {
-          throw new Error(`Upload file not found: ${filePath}`);
-        }
-      }
+      const filePaths = await uploadablePaths(params.filePaths, session.config.uploadDirs);
       await session.page.setInputFiles(params.selector, filePaths);
       return { uploaded: true };
     },

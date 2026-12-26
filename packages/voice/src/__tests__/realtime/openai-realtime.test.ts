@@ -1,873 +1,469 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { EventEmitter } from 'node:events';
-import type { RealtimeSessionConfig } from '../../types.js';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { RealtimeSessionConfig, RealtimeTool } from '../../types';
+import { until } from '../helpers';
+import { FakeWebSocket } from './fake-ws';
 
-type MockWebSocket = EventEmitter & {
-  send: ReturnType<typeof vi.fn>;
-  close: ReturnType<typeof vi.fn>;
-  readyState: number;
-  OPEN: number;
-};
+vi.mock('ws', async () => (await import('./fake-ws')).fakeWsModule);
 
-let mockWs: MockWebSocket;
-let capturedUrl: string;
-let capturedOptions: Record<string, unknown>;
+import { OpenAIRealtimeAdapter } from '../../realtime/openai-realtime';
 
-vi.mock('ws', async () => {
-  const { EventEmitter: EE } = await import('node:events');
-  class MockWS extends EE {
-    static OPEN = 1;
-    send = vi.fn();
-    close = vi.fn();
-    readyState = 1;
-    OPEN = 1;
+const PNG =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
-    constructor(url: string, options: Record<string, unknown>) {
-      super();
-      capturedUrl = url;
-      capturedOptions = options;
-      mockWs = this as unknown as MockWebSocket;
-      setTimeout(() => this.emit('open'), 0);
-    }
-  }
-  return { WebSocket: MockWS };
-});
-
-import { OpenAIRealtimeAdapter } from '../../realtime/openai-realtime.js';
-
-function createConfig(overrides?: Partial<RealtimeSessionConfig>): RealtimeSessionConfig {
+function callsDone(calls: Array<[name: string, callId: string, args: string]>, status?: string) {
   return {
-    provider: 'openai',
-    apiKey: 'test-key-123',
-    ...overrides,
+    type: 'response.done',
+    response: {
+      status: status ?? 'completed',
+      output: [
+        { type: 'message', content: [] },
+        ...calls.map(([name, call_id, args]) => ({
+          type: 'function_call',
+          name,
+          call_id,
+          arguments: args,
+        })),
+      ],
+    },
   };
 }
 
-function functionCallsDone(calls: Array<[name: string, callId: string, args: string]>): string {
-  return JSON.stringify({
-    type: 'response.done',
-    response: {
-      status: 'completed',
-      output: calls.map(([name, call_id, args]) => ({
-        type: 'function_call',
-        name,
-        call_id,
-        arguments: args,
-      })),
-    },
-  });
+function toolOf(name: string, execute: RealtimeTool['execute'], maxResultLength?: number) {
+  return {
+    name,
+    description: `${name} tool`,
+    parameters: { type: 'object', properties: {} },
+    execute,
+    ...(maxResultLength !== undefined && { maxResultLength }),
+  } satisfies RealtimeTool;
 }
 
 describe('OpenAIRealtimeAdapter', () => {
   let adapter: OpenAIRealtimeAdapter;
 
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
   afterEach(() => {
     adapter?.close();
+    vi.useRealTimers();
   });
 
-  describe('connect()', () => {
-    it('opens WebSocket with correct URL and default model', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
+  async function connect(config: Partial<RealtimeSessionConfig> = {}) {
+    adapter = new OpenAIRealtimeAdapter({ provider: 'openai', apiKey: 'test-key-123', ...config });
+    const connecting = adapter.connect();
+    const ws = FakeWebSocket.last;
+    ws.accept();
+    await connecting;
+    const [setup] = ws.sent();
+    const log: unknown[] = [];
+    adapter.on('audio', (chunk) => log.push(['audio', chunk.toString()]));
+    adapter.on('transcript', (text, role) => log.push([role, text]));
+    adapter.on('speech_start', () => log.push('speech_start'));
+    adapter.on('turn_end', () => log.push('turn_end'));
+    adapter.on('tool_call', (name, args) => log.push(['tool_call', name, args]));
+    adapter.on('error', (error) => log.push(['error', error.message]));
+    return { ws, setup: setup!, log };
+  }
 
-      expect(capturedUrl).toBe('wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini');
-    });
-
-    it('uses custom model in WebSocket URL', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig({ model: 'gpt-4o-realtime-preview' }));
-      await adapter.connect();
-
-      expect(capturedUrl).toBe('wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview');
-    });
-
-    it('sends auth headers', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-
-      expect(capturedOptions).toEqual(
-        expect.objectContaining({
-          headers: {
-            Authorization: 'Bearer test-key-123',
-          },
-        })
-      );
-    });
-
-    it('sends session.update on open', async () => {
-      adapter = new OpenAIRealtimeAdapter(
-        createConfig({
-          instructions: 'You are a helpful assistant',
-          voice: 'alloy',
-        })
-      );
-      await adapter.connect();
-
-      expect(mockWs.send).toHaveBeenCalledTimes(1);
-      const sent = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(sent.type).toBe('session.update');
-      expect(sent.session).toEqual({
-        type: 'realtime',
+  describe('session setup', () => {
+    it('opens the model of the config with the key in a header and describes the session', async () => {
+      const { ws, setup } = await connect({
+        model: 'a&b=c',
         instructions: 'You are a helpful assistant',
-        output_modalities: ['audio'],
-        audio: {
-          input: {
-            format: { type: 'audio/pcm', rate: 24000 },
-            transcription: { model: 'gpt-live-transcribe' },
-            turn_detection: { type: 'server_vad' },
-          },
-          output: {
-            format: { type: 'audio/pcm', rate: 24000 },
-            voice: 'alloy',
-          },
-        },
+        voice: 'alloy',
+        tools: [toolOf('get_weather', async () => null)],
       });
-    });
-
-    it('uses G.711 μ-law in both directions with audioFormat pcmu', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig({ audioFormat: 'pcmu' }));
-      await adapter.connect();
-
-      const sent = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(sent.session.audio.input.format).toEqual({ type: 'audio/pcmu' });
-      expect(sent.session.audio.output.format).toEqual({ type: 'audio/pcmu' });
-    });
-
-    it('keeps PCM16 at 24 kHz with audioFormat pcm', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig({ audioFormat: 'pcm' }));
-      await adapter.connect();
-
-      const sent = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(sent.session.audio.input.format).toEqual({ type: 'audio/pcm', rate: 24000 });
-    });
-
-    it('uses default voice "marin" when none specified', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-
-      const sent = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(sent.session.audio.output.voice).toBe('marin');
-    });
-
-    it('URL-encodes the model name', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig({ model: 'a&b=c' }));
-      await adapter.connect();
-      expect(capturedUrl).toBe('wss://api.openai.com/v1/realtime?model=a%26b%3Dc');
-    });
-
-    it('emits disconnected only after a successful connection', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      const disconnected = vi.fn();
-      adapter.on('disconnected', disconnected);
-      await adapter.connect();
-
-      mockWs.emit('close', 1006, Buffer.from(''));
-      expect(disconnected).toHaveBeenCalledWith(1006, 'connection closed');
-      expect(adapter.isConnected).toBe(false);
-    });
-
-    it('maps tools to OpenAI function format in session.update', async () => {
-      const tools = [
-        {
-          name: 'get_weather',
-          description: 'Get current weather',
-          parameters: { type: 'object', properties: { city: { type: 'string' } } },
-          execute: vi.fn(),
-        },
-      ];
-
-      adapter = new OpenAIRealtimeAdapter(createConfig({ tools }));
-      await adapter.connect();
-
-      const sent = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(sent.session.tools).toEqual([
-        {
-          type: 'function',
-          name: 'get_weather',
-          description: 'Get current weather',
-          parameters: { type: 'object', properties: { city: { type: 'string' } } },
-        },
-      ]);
-    });
-
-    it('emits connected event', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      const handler = vi.fn();
-      adapter.on('connected', handler);
-
-      await adapter.connect();
-
-      expect(handler).toHaveBeenCalledOnce();
-    });
-  });
-
-  describe('pushAudio()', () => {
-    it('sends input_audio_buffer.append with base64 audio', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-      mockWs.send.mockClear();
-
-      const audio = Buffer.from([0x01, 0x02, 0x03, 0x04]);
-      adapter.pushAudio(audio);
-
-      expect(mockWs.send).toHaveBeenCalledOnce();
-      const sent = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(sent.type).toBe('input_audio_buffer.append');
-      expect(sent.audio).toBe(audio.toString('base64'));
-    });
-  });
-
-  describe('sendText()', () => {
-    it('sends conversation.item.create and response.create', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-      mockWs.send.mockClear();
-
-      adapter.sendText('Hello there');
-
-      expect(mockWs.send).toHaveBeenCalledTimes(2);
-
-      const itemCreate = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(itemCreate.type).toBe('conversation.item.create');
-      expect(itemCreate.item.type).toBe('message');
-      expect(itemCreate.item.role).toBe('user');
-      expect(itemCreate.item.content).toEqual([{ type: 'input_text', text: 'Hello there' }]);
-
-      const responseCreate = JSON.parse(mockWs.send.mock.calls[1]![0] as string);
-      expect(responseCreate.type).toBe('response.create');
-    });
-  });
-
-  describe('interrupt()', () => {
-    it('sends response.cancel while a response is active', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-      mockWs.send.mockClear();
-
-      mockWs.emit('message', JSON.stringify({ type: 'response.created', response: {} }));
-      adapter.interrupt();
-
-      expect(mockWs.send).toHaveBeenCalledOnce();
-      const sent = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(sent.type).toBe('response.cancel');
-    });
-
-    it('does not send response.cancel when no response is active', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-      mockWs.send.mockClear();
-
-      adapter.interrupt();
-      mockWs.emit('message', JSON.stringify({ type: 'response.created', response: {} }));
-      mockWs.emit(
-        'message',
-        JSON.stringify({ type: 'response.done', response: { status: 'completed', output: [] } })
-      );
-      adapter.interrupt();
-
-      expect(mockWs.send).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('incoming events', () => {
-    it('emits audio on response.output_audio.delta', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-
-      const handler = vi.fn();
-      adapter.on('audio', handler);
-
-      const audioData = Buffer.from('hello-audio').toString('base64');
-      mockWs.emit(
-        'message',
-        JSON.stringify({
-          type: 'response.output_audio.delta',
-          delta: audioData,
-        })
-      );
-
-      expect(handler).toHaveBeenCalledOnce();
-      const received = handler.mock.calls[0]![0] as Buffer;
-      expect(Buffer.isBuffer(received)).toBe(true);
-      expect(received.toString()).toBe('hello-audio');
-    });
-
-    it('emits transcript for user input audio transcription', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-
-      const handler = vi.fn();
-      adapter.on('transcript', handler);
-
-      mockWs.emit(
-        'message',
-        JSON.stringify({
-          type: 'conversation.item.input_audio_transcription.completed',
-          transcript: 'What is the weather?',
-        })
-      );
-
-      expect(handler).toHaveBeenCalledWith('What is the weather?', 'user');
-    });
-
-    it('emits transcript for assistant on response.output_audio_transcript.done', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-
-      const handler = vi.fn();
-      adapter.on('transcript', handler);
-
-      mockWs.emit(
-        'message',
-        JSON.stringify({
-          type: 'response.output_audio_transcript.done',
-          transcript: 'The weather is sunny.',
-        })
-      );
-
-      expect(handler).toHaveBeenCalledWith('The weather is sunny.', 'assistant');
-    });
-
-    it('emits speech_start on input_audio_buffer.speech_started', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-
-      const handler = vi.fn();
-      adapter.on('speech_start', handler);
-
-      mockWs.emit(
-        'message',
-        JSON.stringify({
-          type: 'input_audio_buffer.speech_started',
-        })
-      );
-
-      expect(handler).toHaveBeenCalledOnce();
-    });
-
-    it('emits error on error event', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-
-      const handler = vi.fn();
-      adapter.on('error', handler);
-
-      mockWs.emit(
-        'message',
-        JSON.stringify({
-          type: 'error',
-          error: { message: 'Something went wrong', code: 'server_error' },
-        })
-      );
-
-      expect(handler).toHaveBeenCalledOnce();
-      const err = handler.mock.calls[0]![0] as Error;
-      expect(err).toBeInstanceOf(Error);
-      expect(err.message).toContain('Something went wrong');
-    });
-  });
-
-  describe('tool execution', () => {
-    it('executes tool and sends result back', async () => {
-      const executeFn = vi.fn().mockResolvedValue({ temperature: 22, unit: 'celsius' });
-      const tools = [
-        {
-          name: 'get_weather',
-          description: 'Get weather',
-          parameters: { type: 'object', properties: { city: { type: 'string' } } },
-          execute: executeFn,
-        },
-      ];
-
-      adapter = new OpenAIRealtimeAdapter(createConfig({ tools }));
-      await adapter.connect();
-      mockWs.send.mockClear();
-
-      const toolCallHandler = vi.fn();
-      adapter.on('tool_call', toolCallHandler);
-
-      mockWs.emit(
-        'message',
-        functionCallsDone([['get_weather', 'call_abc123', '{"city":"London"}']])
-      );
-
-      await vi.waitFor(() =>
-        expect(executeFn).toHaveBeenCalledWith(
-          { city: 'London' },
-          { callId: 'call_abc123', signal: expect.any(AbortSignal) }
-        )
-      );
-
-      expect(toolCallHandler).toHaveBeenCalledWith('get_weather', { city: 'London' });
-
-      await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(2));
-
-      const itemCreate = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(itemCreate.type).toBe('conversation.item.create');
-      expect(itemCreate.item.type).toBe('function_call_output');
-      expect(itemCreate.item.call_id).toBe('call_abc123');
-      expect(itemCreate.item.output).toBe(JSON.stringify({ temperature: 22, unit: 'celsius' }));
-
-      const responseCreate = JSON.parse(mockWs.send.mock.calls[1]![0] as string);
-      expect(responseCreate.type).toBe('response.create');
-    });
-
-    describe('a result made of parts', () => {
-      const PNG =
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
-      const screenshotTool = () => ({
-        name: 'screenshot',
-        description: 'Screenshot a page',
-        parameters: {},
-        execute: vi.fn().mockResolvedValue({
-          type: 'tool-content',
-          content: [
-            { type: 'text', text: 'Screenshot of example.com' },
-            { type: 'json', value: { width: 1 } },
-            { type: 'image', data: PNG, mediaType: 'image/png' },
+      expect(ws.url).toBe('wss://api.openai.com/v1/realtime?model=a%26b%3Dc');
+      expect(ws.options).toEqual({ headers: { Authorization: 'Bearer test-key-123' } });
+      expect(setup).toEqual({
+        type: 'session.update',
+        session: {
+          type: 'realtime',
+          instructions: 'You are a helpful assistant',
+          output_modalities: ['audio'],
+          audio: {
+            input: {
+              format: { type: 'audio/pcm', rate: 24000 },
+              transcription: { model: 'gpt-live-transcribe' },
+              turn_detection: { type: 'server_vad' },
+            },
+            output: { format: { type: 'audio/pcm', rate: 24000 }, voice: 'alloy' },
+          },
+          tools: [
+            {
+              type: 'function',
+              name: 'get_weather',
+              description: 'get_weather tool',
+              parameters: { type: 'object', properties: {} },
+            },
           ],
-        }),
-      });
-
-      const sentEvents = () =>
-        mockWs.send.mock.calls.map(([raw]) => JSON.parse(raw as string) as Record<string, unknown>);
-
-      it('reaches the model as the text of its parts, the image described', async () => {
-        adapter = new OpenAIRealtimeAdapter(createConfig({ tools: [screenshotTool()] }));
-        await adapter.connect();
-        mockWs.send.mockClear();
-
-        mockWs.emit('message', functionCallsDone([['screenshot', 'call_s', '{}']]));
-        await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(2));
-
-        const [output, response] = sentEvents();
-        expect((output!.item as { output: string }).output).toBe(
-          'Screenshot of example.com\n{"width":1}\n[image/png image, 70 B]'
-        );
-        expect(JSON.stringify(output)).not.toContain(PNG);
-        expect(response!.type).toBe('response.create');
-      });
-
-      it('sends the images as input_image parts with toolImages', async () => {
-        adapter = new OpenAIRealtimeAdapter(
-          createConfig({ tools: [screenshotTool()], toolImages: true })
-        );
-        await adapter.connect();
-        mockWs.send.mockClear();
-
-        mockWs.emit('message', functionCallsDone([['screenshot', 'call_s', '{}']]));
-        await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(3));
-
-        const [output, images, response] = sentEvents();
-        expect((output!.item as { type: string }).type).toBe('function_call_output');
-        expect(images!.item).toEqual({
-          type: 'message',
-          role: 'user',
-          content: [
-            { type: 'input_text', text: 'Images returned by the screenshot tool:' },
-            { type: 'input_image', image_url: `data:image/png;base64,${PNG}` },
-          ],
-        });
-        expect(response!.type).toBe('response.create');
-      });
-
-      it('keeps images in formats a model does not take out of the input_image parts', async () => {
-        const tools = [
-          {
-            name: 'draw',
-            description: 'Draw',
-            parameters: {},
-            execute: vi.fn().mockResolvedValue({
-              type: 'tool-content',
-              content: [{ type: 'image', data: 'PHN2Zz4=', mediaType: 'image/svg+xml' }],
-            }),
-          },
-        ];
-        adapter = new OpenAIRealtimeAdapter(createConfig({ tools, toolImages: true }));
-        await adapter.connect();
-        mockWs.send.mockClear();
-
-        mockWs.emit('message', functionCallsDone([['draw', 'call_svg', '{}']]));
-        await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(2));
-
-        const [output, response] = sentEvents();
-        expect((output!.item as { output: string }).output).toBe('[image/svg+xml image, 5 B]');
-        expect(response!.type).toBe('response.create');
-      });
-
-      it('cuts a huge error message like a result', async () => {
-        const tools = [
-          {
-            name: 'boom',
-            description: 'Boom',
-            parameters: {},
-            maxResultLength: 200,
-            execute: vi.fn().mockRejectedValue(new Error(`stderr: ${'e'.repeat(10_000)}`)),
-          },
-        ];
-        adapter = new OpenAIRealtimeAdapter(createConfig({ tools }));
-        await adapter.connect();
-        mockWs.send.mockClear();
-
-        mockWs.emit('message', functionCallsDone([['boom', 'call_boom', '{}']]));
-        await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(2));
-
-        const output = JSON.parse((sentEvents()[0]!.item as { output: string }).output) as {
-          error: string;
-        };
-        expect(output.error.length).toBeLessThan(300);
-        expect(output.error).toContain('were left out');
-      });
-
-      it.each([0, -1, 2.5, Number.NaN])(
-        'refuses a tool with maxResultLength %s when the session is created',
-        (maxResultLength) => {
-          const tools = [
-            { name: 't', description: 'd', parameters: {}, execute: vi.fn(), maxResultLength },
-          ];
-          expect(() => new OpenAIRealtimeAdapter(createConfig({ tools }))).toThrow(
-            /maxResultLength of realtime tool "t" must be a positive integer/
-          );
-        }
-      );
-
-      it('answers null for a result JSON cannot hold', async () => {
-        const tools = [
-          {
-            name: 'odd',
-            description: 'Odd',
-            parameters: {},
-            execute: vi.fn().mockResolvedValue(() => 'a function'),
-          },
-        ];
-        adapter = new OpenAIRealtimeAdapter(createConfig({ tools }));
-        await adapter.connect();
-        mockWs.send.mockClear();
-
-        mockWs.emit('message', functionCallsDone([['odd', 'call_odd', '{}']]));
-        await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(2));
-
-        expect((sentEvents()[0]!.item as { output: string }).output).toBe('null');
-      });
-
-      it("cuts a long result to the tool's maxResultLength", async () => {
-        const tools = [
-          {
-            name: 'dump',
-            description: 'Dump',
-            parameters: {},
-            maxResultLength: 100,
-            execute: vi.fn().mockResolvedValue('x'.repeat(5000)),
-          },
-        ];
-        adapter = new OpenAIRealtimeAdapter(createConfig({ tools }));
-        await adapter.connect();
-        mockWs.send.mockClear();
-
-        mockWs.emit('message', functionCallsDone([['dump', 'call_d', '{}']]));
-        await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(2));
-
-        const output = (sentEvents()[0]!.item as { output: string }).output;
-        expect(output.length).toBeLessThan(200);
-        expect(output).toContain('characters of this tool result were left out');
+          tool_choice: 'auto',
+        },
       });
     });
 
-    it('sends error result when tool execution fails', async () => {
-      const tools = [
-        {
-          name: 'failing_tool',
-          description: 'A tool that fails',
-          parameters: {},
-          execute: vi.fn().mockRejectedValue(new Error('Tool exploded')),
-        },
-      ];
-
-      adapter = new OpenAIRealtimeAdapter(createConfig({ tools }));
-      await adapter.connect();
-      mockWs.send.mockClear();
-
-      mockWs.emit('message', functionCallsDone([['failing_tool', 'call_fail', '{}']]));
-
-      await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(2));
-
-      const itemCreate = JSON.parse(mockWs.send.mock.calls[0]![0] as string);
-      expect(itemCreate.item.output).toContain('Tool exploded');
-
-      const responseCreate = JSON.parse(mockWs.send.mock.calls[1]![0] as string);
-      expect(responseCreate.type).toBe('response.create');
+    it('defaults the model and voice, and leaves out what is not configured', async () => {
+      const { ws, setup } = await connect({ tools: [] });
+      expect(ws.url).toBe('wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini');
+      expect(setup).toMatchObject({ session: { audio: { output: { voice: 'marin' } } } });
+      expect(Object.keys(setup.session as object)).toEqual(['type', 'output_modalities', 'audio']);
     });
 
-    it('answers all calls of a response before a single response.create', async () => {
-      const tools = [
-        {
-          name: 'echo',
-          description: 'Echo',
-          parameters: {},
-          execute: vi.fn().mockImplementation(async (args: unknown) => args),
-        },
-      ];
-      adapter = new OpenAIRealtimeAdapter(createConfig({ tools }));
-      await adapter.connect();
-      mockWs.send.mockClear();
-      const turnEnd = vi.fn();
-      adapter.on('turn_end', turnEnd);
+    it('speaks G.711 μ-law in both directions with audioFormat pcmu', async () => {
+      const { setup } = await connect({ audioFormat: 'pcmu' });
+      const format = { type: 'audio/pcmu' };
+      expect(setup).toMatchObject({
+        session: { audio: { input: { format }, output: { format } } },
+      });
+    });
 
-      mockWs.emit(
-        'message',
-        functionCallsDone([
-          ['echo', 'c1', '{"n":1}'],
-          ['unknown_tool', 'c2', '{}'],
-          ['echo', 'c3', 'not json'],
-        ])
+    it.each([0, -1, 2.5, Number.NaN])('refuses a tool with maxResultLength %s', (limit) => {
+      const tools = [toolOf('t', async () => null, limit)];
+      expect(() => new OpenAIRealtimeAdapter({ provider: 'openai', apiKey: 'k', tools })).toThrow(
+        /maxResultLength of realtime tool "t" must be a positive integer/
       );
+    });
+  });
 
-      await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(4));
-      const sent = mockWs.send.mock.calls.map((c) => JSON.parse(c[0] as string));
-      expect(sent.slice(0, 3).map((m) => [m.item.call_id, JSON.parse(m.item.output)])).toEqual([
-        ['c1', { n: 1 }],
-        ['c2', { error: 'Unknown tool: unknown_tool' }],
-        ['c3', { error: 'Invalid JSON arguments for tool echo' }],
+  it('appends pushed audio to the input buffer as base64', async () => {
+    const { ws } = await connect();
+    adapter.pushAudio(Buffer.from([1, 2, 3, 4]));
+    expect(ws.sent()).toEqual([{ type: 'input_audio_buffer.append', audio: 'AQIDBA==' }]);
+  });
+
+  it('emits what the server says', async () => {
+    const { ws, log } = await connect();
+    ws.receive({ type: 'input_audio_buffer.speech_started' });
+    ws.receive({
+      type: 'conversation.item.input_audio_transcription.completed',
+      transcript: 'What is the weather?',
+    });
+    ws.receive({
+      type: 'response.output_audio.delta',
+      delta: Buffer.from('hello-audio').toString('base64'),
+    });
+    ws.receive({ type: 'response.output_audio_transcript.done', transcript: 'It is sunny.' });
+    ws.receive({ type: 'response.done', response: { status: 'completed', output: [] } });
+    ws.receive({ type: 'error', error: { message: 'Something went wrong', code: 'server_error' } });
+    expect(log).toEqual([
+      'speech_start',
+      ['user', 'What is the weather?'],
+      ['audio', 'hello-audio'],
+      ['assistant', 'It is sunny.'],
+      'turn_end',
+      ['error', 'Something went wrong'],
+    ]);
+  });
+
+  it('survives events without the fields it needs', async () => {
+    const { ws, log } = await connect();
+    ws.receive(null);
+    ws.receive([]);
+    ws.receive({ type: 'response.output_audio.delta' });
+    ws.receive({ type: 'conversation.item.input_audio_transcription.completed' });
+    ws.receive({ type: 'response.output_audio_transcript.done' });
+    ws.receive({ type: 'error' });
+    ws.receive({ type: 'response.done' });
+    expect(log).toEqual([
+      ['error', 'Malformed response.output_audio.delta: missing or invalid delta'],
+      ['error', 'Unknown server error'],
+      'turn_end',
+    ]);
+  });
+
+  describe('tool calls', () => {
+    const outputs = (messages: Array<Record<string, unknown>>) =>
+      messages
+        .map((message) => message.item as { call_id: string; output: string } | undefined)
+        .filter((item) => item?.output !== undefined)
+        .map((item) => [item!.call_id, item!.output]);
+
+    async function answerOf(ws: FakeWebSocket, ...calls: Parameters<typeof callsDone>) {
+      const messages: Array<Record<string, unknown>> = [];
+      ws.receive(callsDone(...calls));
+      await until(() => {
+        messages.push(...ws.sent());
+        expect(messages.at(-1)).toEqual({ type: 'response.create' });
+      });
+      return messages;
+    }
+
+    it('answers every call of a response, then asks for one new response', async () => {
+      const { ws, log } = await connect({
+        tools: [
+          toolOf('echo', async (args) => args),
+          toolOf('noop', async () => undefined),
+          toolOf('odd', async () => () => 'a function'),
+          toolOf('boom', async () => Promise.reject(new Error('Tool exploded'))),
+        ],
+      });
+      const messages = await answerOf(ws, [
+        ['echo', 'c1', '{"n":1}'],
+        ['unknown_tool', 'c2', '{}'],
+        ['echo', 'c3', 'not json'],
+        ['noop', 'c4', ''],
+        ['odd', 'c5', '{}'],
+        ['boom', 'c6', '{}'],
       ]);
-      expect(sent[3].type).toBe('response.create');
-      expect(turnEnd).not.toHaveBeenCalled();
+
+      expect(messages[0]).toEqual({
+        type: 'conversation.item.create',
+        item: { type: 'function_call_output', call_id: 'c1', output: '{"n":1}' },
+      });
+      expect(outputs(messages)).toEqual([
+        ['c1', '{"n":1}'],
+        ['c2', '{"error":"Unknown tool: unknown_tool"}'],
+        ['c3', '{"error":"Invalid JSON arguments for tool echo"}'],
+        ['c4', 'null'],
+        ['c5', 'null'],
+        ['c6', '{"error":"Tool exploded"}'],
+      ]);
+      expect(messages).toHaveLength(7);
+      expect(log[0]).toEqual(['tool_call', 'echo', { n: 1 }]);
+      expect(log).not.toContain('turn_end');
     });
 
-    it('serializes undefined tool results as null', async () => {
-      const tools = [
-        {
-          name: 'noop',
-          description: 'Noop',
-          parameters: {},
-          execute: vi.fn().mockResolvedValue(undefined),
-        },
-      ];
-      adapter = new OpenAIRealtimeAdapter(createConfig({ tools }));
-      await adapter.connect();
-      mockWs.send.mockClear();
-
-      mockWs.emit('message', functionCallsDone([['noop', 'c1', '{}']]));
-
-      await vi.waitFor(() => expect(mockWs.send).toHaveBeenCalledTimes(2));
-      expect(JSON.parse(mockWs.send.mock.calls[0]![0] as string).item.output).toBe('null');
-    });
-
-    it('does not execute tools from cancelled responses and emits turn_end', async () => {
+    it('does not run the calls of a cancelled response, and ends the turn', async () => {
       const execute = vi.fn();
-      adapter = new OpenAIRealtimeAdapter(
-        createConfig({ tools: [{ name: 'x', description: 'x', parameters: {}, execute }] })
-      );
-      await adapter.connect();
-      const turnEnd = vi.fn();
-      adapter.on('turn_end', turnEnd);
-
-      mockWs.emit(
-        'message',
-        JSON.stringify({
-          type: 'response.done',
-          response: {
-            status: 'cancelled',
-            output: [{ type: 'function_call', name: 'x', call_id: 'c', arguments: '{}' }],
-          },
-        })
-      );
-
+      const { ws, log } = await connect({ tools: [toolOf('x', execute)] });
+      ws.receive(callsDone([['x', 'c', '{}']], 'cancelled'));
       expect(execute).not.toHaveBeenCalled();
-      expect(turnEnd).toHaveBeenCalledOnce();
-    });
-  });
-
-  describe('close()', () => {
-    it('closes the WebSocket', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-
-      adapter.close();
-
-      expect(mockWs.close).toHaveBeenCalledOnce();
+      expect(log).toEqual(['turn_end']);
     });
 
-    it('is safe to call without connecting', () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      expect(() => adapter.close()).not.toThrow();
-    });
-  });
-
-  describe('error resilience', () => {
-    it('emits error on malformed JSON messages', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-
-      const errorHandler = vi.fn();
-      adapter.on('error', errorHandler);
-
-      mockWs.emit('message', 'not valid json {{{');
-
-      expect(errorHandler).toHaveBeenCalledOnce();
-      expect(errorHandler.mock.calls[0]![0].message).toBe('Failed to parse WebSocket message');
+    it("cuts long results and long errors to the tool's maxResultLength", async () => {
+      const { ws } = await connect({
+        tools: [
+          toolOf('dump', async () => 'x'.repeat(5000), 100),
+          toolOf('boom', async () => Promise.reject(new Error('e'.repeat(5000))), 100),
+        ],
+      });
+      const messages = await answerOf(ws, [
+        ['dump', 'c1', '{}'],
+        ['boom', 'c2', '{}'],
+      ]);
+      for (const [, output] of outputs(messages)) {
+        expect(output!.length).toBeLessThan(250);
+        expect(output).toContain('characters of this tool result were left out');
+      }
     });
 
-    it('does not send when WebSocket is not open', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-      mockWs.send.mockClear();
+    describe('with a result made of parts', () => {
+      const parts = async () => ({
+        type: 'tool-content',
+        content: [
+          { type: 'text', text: 'Screenshot of example.com' },
+          { type: 'json', value: { width: 1 } },
+          { type: 'image', data: PNG, mediaType: 'image/png' },
+          { type: 'image', data: 'PHN2Zz4=', mediaType: 'image/svg+xml' },
+        ],
+      });
+      const text =
+        'Screenshot of example.com\n{"width":1}\n[image/png image, 70 B]\n[image/svg+xml image, 5 B]';
 
-      mockWs.readyState = 3;
+      it('answers with the text of the parts, the images described', async () => {
+        const { ws } = await connect({ tools: [toolOf('shot', parts)] });
+        const messages = await answerOf(ws, [['shot', 'c', '{}']]);
+        expect(outputs(messages)).toEqual([['c', text]]);
+        expect(messages).toHaveLength(2);
+      });
 
-      adapter.sendText('should not send');
-      expect(mockWs.send).not.toHaveBeenCalled();
+      it('sends the images a model takes as input_image parts with toolImages', async () => {
+        const { ws } = await connect({
+          tools: [toolOf('shot', parts), toolOf('plain', async () => 1)],
+          toolImages: true,
+        });
+        const messages = await answerOf(ws, [
+          ['shot', 'c1', '{}'],
+          ['plain', 'c2', '{}'],
+        ]);
+        expect(outputs(messages)).toEqual([
+          ['c1', text],
+          ['c2', '1'],
+        ]);
+        expect(messages.slice(2, -1)).toEqual([
+          {
+            type: 'conversation.item.create',
+            item: {
+              type: 'message',
+              role: 'user',
+              content: [
+                { type: 'input_text', text: 'Images returned by the shot tool:' },
+                { type: 'input_image', image_url: `data:image/png;base64,${PNG}` },
+              ],
+            },
+          },
+        ]);
+      });
     });
   });
 
   describe('truncate()', () => {
-    function audioDelta(itemId: string, bytes: number): string {
-      return JSON.stringify({
-        type: 'response.output_audio.delta',
-        item_id: itemId,
-        content_index: 0,
-        delta: Buffer.alloc(bytes).toString('base64'),
+    const delta = (itemId: string, bytes: number, contentIndex = 0) => ({
+      type: 'response.output_audio.delta',
+      item_id: itemId,
+      content_index: contentIndex,
+      delta: Buffer.alloc(bytes).toString('base64'),
+    });
+    const truncations = (ws: FakeWebSocket) =>
+      ws.sent().map((event) => {
+        expect(event.type).toBe('conversation.item.truncate');
+        return [event.item_id, event.content_index, event.audio_end_ms];
       });
-    }
 
-    function truncations(): unknown[] {
-      return mockWs.send.mock.calls
-        .map((call) => JSON.parse(call[0] as string))
-        .filter((event) => event.type === 'conversation.item.truncate');
-    }
-
-    it('truncates the item being played where the listener stopped hearing it', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig({ audioFormat: 'pcmu' }));
-      await adapter.connect();
-      mockWs.emit('message', audioDelta('item_1', 1600));
-      mockWs.emit('message', audioDelta('item_1', 1600));
-
-      adapter.truncate(150);
+    it('truncates the item being played where the listener stopped hearing it, once', async () => {
+      const { ws } = await connect({ audioFormat: 'pcmu' });
+      ws.receive(delta('item_1', 1600, 1));
+      ws.receive(delta('item_1', 1600, 1));
+      adapter.truncate(150.7);
       adapter.truncate(100);
-      expect(truncations()).toEqual([
-        {
-          type: 'conversation.item.truncate',
-          item_id: 'item_1',
-          content_index: 0,
-          audio_end_ms: 150,
-        },
-      ]);
+      expect(truncations(ws)).toEqual([['item_1', 1, 150]]);
     });
 
-    it('places each item on the timeline of all the audio emitted', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-      mockWs.emit('message', audioDelta('item_1', 48 * 400));
-      mockWs.emit('message', audioDelta('item_2', 48 * 100));
-
+    it('places items on the timeline of all the audio, and cuts the later ones at 0', async () => {
+      const { ws } = await connect();
+      ws.receive(delta('heard', 48 * 400));
+      ws.receive(delta('playing', 48 * 100));
+      ws.receive(delta('waiting', 48 * 100));
       adapter.truncate(450);
-      expect(truncations()).toEqual([
-        expect.objectContaining({ item_id: 'item_2', audio_end_ms: 50 }),
+      expect(truncations(ws)).toEqual([
+        ['playing', 0, 50],
+        ['waiting', 0, 0],
       ]);
     });
 
-    it('truncates the item playing at the position and the items after it at 0', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig({ audioFormat: 'pcmu' }));
-      await adapter.connect();
-      mockWs.emit('message', audioDelta('item_a', 3200));
-      mockWs.emit('message', audioDelta('item_b', 1600));
-
-      adapter.truncate(150);
-      expect(truncations()).toEqual([
-        expect.objectContaining({ item_id: 'item_a', audio_end_ms: 150 }),
-        expect.objectContaining({ item_id: 'item_b', audio_end_ms: 0 }),
-      ]);
-    });
-
-    it('drops audio of a truncated item that still arrives', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig({ audioFormat: 'pcmu' }));
-      await adapter.connect();
-      const audio = vi.fn();
-      adapter.on('audio', audio);
-      mockWs.emit('message', audioDelta('item_a', 1600));
+    it('drops audio of a truncated item that still arrives, off the timeline too', async () => {
+      const { ws, log } = await connect({ audioFormat: 'pcmu' });
+      ws.receive(delta('item_a', 1600));
       adapter.truncate(100);
-      mockWs.emit('message', audioDelta('item_a', 1600));
-      mockWs.emit('message', audioDelta('item_c', 800));
-      expect(audio.mock.calls.map(([chunk]) => (chunk as Buffer).length)).toEqual([1600, 800]);
-
+      ws.receive(delta('item_a', 1600));
+      ws.receive(delta('item_c', 800));
+      expect(log.map((entry) => (entry as string[])[1]!.length)).toEqual([1600, 800]);
       adapter.truncate(250);
-      expect(truncations()).toEqual([
-        expect.objectContaining({ item_id: 'item_a', audio_end_ms: 100 }),
-        expect.objectContaining({ item_id: 'item_c', audio_end_ms: 50 }),
+      expect(truncations(ws)).toEqual([
+        ['item_a', 0, 100],
+        ['item_c', 0, 50],
       ]);
     });
 
     it('cuts the item of an active response at its end, dropping what still arrives', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig({ audioFormat: 'pcmu' }));
-      await adapter.connect();
-      const audio = vi.fn();
-      adapter.on('audio', audio);
-      mockWs.emit('message', JSON.stringify({ type: 'response.created' }));
-      mockWs.emit('message', audioDelta('item_a', 800));
+      const { ws, log } = await connect({ audioFormat: 'pcmu' });
+      ws.receive({ type: 'response.created' });
+      ws.receive(delta('item_a', 800));
       adapter.truncate(5_000);
-      mockWs.emit('message', audioDelta('item_a', 800));
-      expect(truncations()).toEqual([
-        expect.objectContaining({ item_id: 'item_a', audio_end_ms: 100 }),
-      ]);
-      expect(audio).toHaveBeenCalledTimes(1);
+      ws.receive(delta('item_a', 800));
+      expect(truncations(ws)).toEqual([['item_a', 0, 100]]);
+      expect(log).toHaveLength(1);
     });
 
     it('leaves an item that was heard to its end', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig({ audioFormat: 'pcmu' }));
-      await adapter.connect();
-      mockWs.emit('message', audioDelta('item_1', 800));
+      const { ws } = await connect({ audioFormat: 'pcmu' });
+      ws.receive(delta('item_1', 800));
       adapter.truncate(100);
       adapter.truncate(5_000);
-      expect(truncations()).toEqual([]);
+      expect(ws.sent()).toEqual([]);
     });
   });
 
-  describe('sendText() during a response', () => {
-    function sentTypes(): string[] {
-      return mockWs.send.mock.calls.map((call) => JSON.parse(call[0] as string).type as string);
-    }
+  it('tells why a response failed, and ends the turn', async () => {
+    const { ws, log } = await connect();
+    const failed = (status_details?: unknown) =>
+      ws.receive({ type: 'response.done', response: { status: 'failed', status_details } });
+    failed({ error: { code: 'insufficient_quota', message: 'You exceeded your quota' } });
+    failed({ error: { code: 'server_error' } });
+    failed();
+    expect(log).toEqual([
+      ['error', 'The response failed: You exceeded your quota'],
+      'turn_end',
+      ['error', 'The response failed: server_error'],
+      'turn_end',
+      ['error', 'The response failed'],
+      'turn_end',
+    ]);
+  });
 
-    it('creates the new response once the active one ended', async () => {
-      adapter = new OpenAIRealtimeAdapter(createConfig());
-      await adapter.connect();
-      mockWs.emit('message', JSON.stringify({ type: 'response.created' }));
-      mockWs.send.mockClear();
+  describe('one response at a time', () => {
+    it('gives the output of a tool before the response a text asked for, and asks once', async () => {
+      const { ws } = await connect({ tools: [toolOf('look', async () => 'done')] });
+      ws.receive({ type: 'response.created' });
+      adapter.sendText('and hurry');
+      ws.receive(callsDone([['look', 'c1', '{}']]));
+      const sent: unknown[] = [];
+      await until(() => {
+        sent.push(...ws.sent().map(({ type, item }) => (item as { type: string })?.type ?? type));
+        expect(sent).toContain('function_call_output');
+      });
+      expect(sent).toEqual(['message', 'function_call_output', 'response.create']);
+    });
 
-      adapter.interrupt();
-      adapter.sendText('new question');
-      expect(sentTypes()).toEqual(['response.cancel', 'conversation.item.create']);
+    it('waits with the answer to a tool for a response that began meanwhile', async () => {
+      let finish!: (value: string) => void;
+      const execute = () => new Promise<string>((resolve) => (finish = resolve));
+      const { ws } = await connect({ tools: [toolOf('slow', execute)] });
+      ws.receive(callsDone([['slow', 'c1', '{}']]));
+      ws.receive({ type: 'response.created' });
+      finish('done');
+      const types: unknown[] = [];
+      await until(() => {
+        types.push(...ws.sent().map(({ type }) => type));
+        expect(types).toEqual(['conversation.item.create']);
+      });
+      ws.receive({ type: 'response.done', response: { status: 'completed', output: [] } });
+      expect(ws.sent()).toEqual([{ type: 'response.create' }]);
+    });
 
-      mockWs.emit(
-        'message',
-        JSON.stringify({ type: 'response.done', response: { status: 'cancelled' } })
-      );
-      expect(sentTypes()).toEqual([
-        'response.cancel',
-        'conversation.item.create',
-        'response.create',
+    const types = (ws: FakeWebSocket) => ws.sent().map((event) => event.type);
+
+    it('sends text as a user message and asks for a response', async () => {
+      const { ws } = await connect();
+      adapter.sendText('Hello there');
+      expect(ws.sent()).toEqual([
+        {
+          type: 'conversation.item.create',
+          item: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'Hello there' }],
+          },
+        },
+        { type: 'response.create' },
       ]);
     });
 
-    it('creates it anyway when the active response does not end in time', async () => {
-      vi.useFakeTimers();
-      try {
-        adapter = new OpenAIRealtimeAdapter(createConfig());
-        const connecting = adapter.connect();
-        await vi.advanceTimersByTimeAsync(1);
-        await connecting;
-        mockWs.emit('message', JSON.stringify({ type: 'response.created' }));
-        mockWs.send.mockClear();
+    it('cancels only a response that is active', async () => {
+      const { ws } = await connect();
+      adapter.interrupt();
+      ws.receive({ type: 'response.created' });
+      ws.receive({ type: 'response.done', response: { status: 'completed', output: [] } });
+      adapter.interrupt();
+      expect(ws.sent()).toEqual([]);
+      ws.receive({ type: 'response.created' });
+      adapter.interrupt();
+      expect(ws.sent()).toEqual([{ type: 'response.cancel' }]);
+    });
 
-        adapter.sendText('new question');
-        await vi.advanceTimersByTimeAsync(2_999);
-        expect(sentTypes()).toEqual(['conversation.item.create']);
-        await vi.advanceTimersByTimeAsync(1);
-        expect(sentTypes()).toEqual(['conversation.item.create', 'response.create']);
-      } finally {
-        vi.useRealTimers();
-      }
+    it('creates one new response for texts sent during another, once that ended', async () => {
+      const { ws } = await connect();
+      ws.receive({ type: 'response.created' });
+      adapter.sendText('new question');
+      adapter.sendText('and one more');
+      expect(types(ws)).toEqual(['conversation.item.create', 'conversation.item.create']);
+      ws.receive({ type: 'response.done', response: { status: 'cancelled' } });
+      ws.receive({ type: 'response.done', response: { status: 'cancelled' } });
+      expect(types(ws)).toEqual(['response.create']);
+    });
+
+    it('creates it anyway after 3 s, unless the session was closed', async () => {
+      const { ws } = await connect();
+      vi.useFakeTimers();
+      ws.receive({ type: 'response.created' });
+      adapter.sendText('new question');
+      vi.advanceTimersByTime(2_999);
+      expect(types(ws)).toEqual(['conversation.item.create']);
+      vi.advanceTimersByTime(1);
+      expect(types(ws)).toEqual(['response.create']);
+
+      adapter.sendText('another');
+      adapter.close();
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 });

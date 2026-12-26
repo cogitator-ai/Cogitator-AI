@@ -68,8 +68,9 @@ A generated tool's `description` is what the model wrote about the tool. When it
 ### Validation
 
 - **Static checks** are authoritative: a security rule hit (`eval`, `require`, `process.`, prototype tricks, shell or file system access) makes the tool invalid with score 0, whatever a review says.
+- **The sandbox** is a `vm` context without host objects in a worker thread, bounded by `maxExecutionTime` and `maxMemory`. It keeps honest mistakes and simple attacks in, it is not a boundary for code of an attacker: run the whole agent in a container when strangers can steer what it generates.
 - **Sandbox tests** are authoritative too: any failed case makes the tool invalid. Without explicit test cases, the tool runs on the example inputs it was generated with (they must succeed) and on inputs synthesized from its parameters schema. Synthesized inputs only prove the tool runs, so a descriptive error is accepted for them, while leaving out a required parameter must throw.
-- **LLM review** (`requireLLMValidation`) follows the reviewer's verdict. An approving review keeps the tool valid and its security and logic notes become `suggestions`. A review that recommends `revise` or `reject` makes the tool invalid, and its findings are what the next iteration fixes.
+- **LLM review** (`requireLLMValidation`) follows the reviewer's verdict. An approving review keeps the tool valid and its security and logic notes become `suggestions`. A review that recommends `revise` or `reject` makes the tool invalid, and its findings are what the next iteration fixes. A review that fails or cannot be read approves nothing: the tool is invalid then too.
 
 Generated code runs in a worker thread inside a fresh `vm` context without host objects (`process`, `require`, timers, host constructors) and with string code generation disabled. Parameters and results cross the boundary as JSON.
 
@@ -312,7 +313,7 @@ const result = await validator.validate({
 });
 ```
 
-The default safety constraints carry `appliesTo: ['tool_generation', 'tool_creation']`, so configuration changes are not checked against tool-only rules. Rules support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, numbers, booleans, `null` and quoted strings. A rule whose field is missing from the `payload` fails, so a tool request checked by the default constraints needs `sandboxExecution`, `linesOfCode` and `modificationDepth`. `SelfModifyingAgent` fills them in by itself.
+The default safety constraints carry `appliesTo: ['tool_generation', 'tool_creation']`, so configuration changes are not checked against tool-only rules. Rules support `=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, numbers, booleans, `null` and quoted strings. A rule whose field is missing from the `payload` fails, so a tool request checked by the default constraints needs `sandboxExecution`, `linesOfCode` and `modificationDepth`. `SelfModifyingAgent` fills them in by itself, together with `complexity`, `activeTools` (the generated tools in use, the new one included) and `tokensUsed`. For a `config_change` the payload holds the new values, such as `temperature`.
 
 ### Rollback Manager
 

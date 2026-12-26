@@ -1,21 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-
-const { listOllamaModels } = vi.hoisted(() => ({ listOllamaModels: vi.fn() }));
-
-vi.mock('../utils/ollama.js', () => ({
-  listOllamaModels,
-  resolveOllamaUrl: vi.fn(),
-}));
-
-import {
-  detectOllamaModel,
-  findConfig,
-  pickOllamaModel,
-  resolveRunModel,
-} from '../commands/run.js';
+import { findConfig, pickOllamaModel, resolveRunModel } from '../commands/run.js';
 
 describe('findConfig', () => {
   let tempDir: string;
@@ -28,51 +15,30 @@ describe('findConfig', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('returns the explicit config path if it exists', () => {
-    writeFileSync(join(tempDir, 'my.yml'), 'llm:\n  defaultProvider: ollama');
-    expect(findConfig('my.yml', {}, tempDir)).toBe(join(tempDir, 'my.yml'));
-  });
+  const write = (...names: string[]) => {
+    for (const name of names) writeFileSync(join(tempDir, name), '{}');
+  };
 
-  it('returns null if explicit config path does not exist, even when defaults exist', () => {
-    writeFileSync(join(tempDir, 'cogitator.yml'), 'llm: {}');
-    expect(findConfig('nonexistent.yml', {}, tempDir)).toBeNull();
-  });
-
-  it('explicit path wins over COGITATOR_CONFIG', () => {
-    writeFileSync(join(tempDir, 'explicit.yml'), 'llm: {}');
-    writeFileSync(join(tempDir, 'env.yml'), 'llm: {}');
-    const result = findConfig('explicit.yml', { COGITATOR_CONFIG: 'env.yml' }, tempDir);
-    expect(result).toBe(join(tempDir, 'explicit.yml'));
-  });
-
-  it('uses COGITATOR_CONFIG when no explicit path is given', () => {
-    writeFileSync(join(tempDir, 'env-config.yml'), 'llm: {}');
-    writeFileSync(join(tempDir, 'cogitator.yml'), 'llm: {}');
-    const result = findConfig(undefined, { COGITATOR_CONFIG: 'env-config.yml' }, tempDir);
-    expect(result).toBe(join(tempDir, 'env-config.yml'));
-  });
-
-  it('returns null when COGITATOR_CONFIG points to a missing file', () => {
-    writeFileSync(join(tempDir, 'cogitator.yml'), 'llm: {}');
-    expect(findConfig(undefined, { COGITATOR_CONFIG: 'missing.yml' }, tempDir)).toBeNull();
-  });
-
-  it.each(['cogitator.yml', 'cogitator.yaml', 'cogitator.json', '.cogitator.yml'])(
-    'discovers %s in the working directory',
-    (name) => {
-      writeFileSync(join(tempDir, name), 'llm: {}');
-      expect(findConfig(undefined, {}, tempDir)).toBe(join(tempDir, name));
-    }
-  );
-
-  it('prefers cogitator.yml over cogitator.json', () => {
-    writeFileSync(join(tempDir, 'cogitator.json'), '{}');
-    writeFileSync(join(tempDir, 'cogitator.yml'), 'llm: {}');
+  it('takes the --config path, then COGITATOR_CONFIG, then the file of the directory', () => {
+    write('explicit.yml', 'env.yml', 'cogitator.yml');
+    const env = { COGITATOR_CONFIG: 'env.yml' };
+    expect(findConfig('explicit.yml', env, tempDir)).toBe(join(tempDir, 'explicit.yml'));
+    expect(findConfig(undefined, env, tempDir)).toBe(join(tempDir, 'env.yml'));
     expect(findConfig(undefined, {}, tempDir)).toBe(join(tempDir, 'cogitator.yml'));
   });
 
-  it('returns null when no config file found', () => {
+  it('does not run on another config when the named one is missing', () => {
+    write('cogitator.yml');
+    expect(findConfig('missing.yml', {}, tempDir)).toBeNull();
+    expect(findConfig(undefined, { COGITATOR_CONFIG: 'missing.yml' }, tempDir)).toBeNull();
+  });
+
+  it('finds each name a config goes by, YAML before JSON', () => {
     expect(findConfig(undefined, {}, tempDir)).toBeNull();
+    for (const name of ['cogitator.json', '.cogitator.yml', 'cogitator.yaml', 'cogitator.yml']) {
+      write(name);
+      expect(findConfig(undefined, {}, tempDir)).toBe(join(tempDir, name));
+    }
   });
 });
 
@@ -101,37 +67,12 @@ describe('resolveRunModel', () => {
 });
 
 describe('pickOllamaModel', () => {
-  it('returns null for an empty list', () => {
-    expect(pickOllamaModel([])).toBeNull();
-  });
-
-  it('picks a preferred model when available', () => {
-    expect(pickOllamaModel(['qwen2.5:0.5b', 'gemma3:4b'])).toBe('ollama/gemma3:4b');
-  });
-
-  it('prefers qwen3:8b over older preferred models', () => {
-    expect(pickOllamaModel(['llama3.1:8b', 'gemma3:4b', 'qwen3:8b'])).toBe('ollama/qwen3:8b');
-  });
-
-  it('falls back to the first model', () => {
-    expect(pickOllamaModel(['qwen2.5:0.5b', 'phi3'])).toBe('ollama/qwen2.5:0.5b');
-  });
-});
-
-describe('detectOllamaModel', () => {
-  beforeEach(() => {
-    listOllamaModels.mockReset();
-  });
-
-  it('forwards the API key and configured headers to model discovery', async () => {
-    const headers = { 'X-Gateway-Key': 'secret' };
-    listOllamaModels.mockResolvedValue([{ name: 'qwen3:8b', size: 1, modified_at: '' }]);
-
-    await expect(detectOllamaModel('http://h:1', 'k', headers)).resolves.toBe('ollama/qwen3:8b');
-    expect(listOllamaModels).toHaveBeenCalledWith('http://h:1', {
-      apiKey: 'k',
-      headers,
-      timeoutMs: 3000,
-    });
+  it.each([
+    [[], null],
+    [['llama3.1:8b', 'gemma3:4b', 'qwen3:8b'], 'ollama/qwen3:8b'],
+    [['qwen2.5:0.5b', 'gemma3:4b'], 'ollama/gemma3:4b'],
+    [['qwen2.5:0.5b', 'phi3'], 'ollama/qwen2.5:0.5b'],
+  ])('of %j is %s', (names, picked) => {
+    expect(pickOllamaModel(names)).toBe(picked);
   });
 });

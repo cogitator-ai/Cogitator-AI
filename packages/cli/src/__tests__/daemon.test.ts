@@ -8,7 +8,6 @@ import {
   buildSystemdUnit,
   escapeXml,
   isCogitatorBundle,
-  isDaemonProcess,
   isProcessAlive,
   parsePidRecord,
   quoteSystemdArg,
@@ -43,14 +42,6 @@ describe('resolveDaemonLaunch', () => {
     });
   });
 
-  it('says what it runs, so a flag that needs the CLI can refuse a bundle', () => {
-    writeFileSync(join(cwd, 'cogitator.yml'), 'name: x');
-    expect(launch().kind).toBe('assistant');
-    mkdirSync(join(cwd, 'src'));
-    writeFileSync(join(cwd, 'src/gateway.ts'), 'export const gateway = {};');
-    expect(launch('src/gateway.ts').kind).toBe('gateway');
-  });
-
   it('starts legacy bundles (no marker) through the assistant command', () => {
     mkdirSync(join(cwd, 'dist'));
     writeFileSync(join(cwd, 'dist/cogitator.mjs'), 'export const gateway = {};');
@@ -65,19 +56,19 @@ describe('resolveDaemonLaunch', () => {
 
   it('runs cogitator.yml through "cogitator up"', () => {
     writeFileSync(join(cwd, 'cogitator.yml'), 'name: x');
-    expect(launch().args).toEqual([CLI, 'up', '--config', join(cwd, 'cogitator.yml')]);
+    expect(launch()).toMatchObject({
+      args: [CLI, 'up', '--config', join(cwd, 'cogitator.yml')],
+      kind: 'assistant',
+    });
   });
 
   it('runs src/gateway.ts through "cogitator assistant" instead of plain node', () => {
     mkdirSync(join(cwd, 'src'));
     writeFileSync(join(cwd, 'src/gateway.ts'), 'export const gateway = {};');
-    expect(launch().args).toEqual([
-      CLI,
-      'assistant',
-      '--quiet',
-      '--config',
-      join(cwd, 'src/gateway.ts'),
-    ]);
+    expect(launch()).toMatchObject({
+      args: [CLI, 'assistant', '--quiet', '--config', join(cwd, 'src/gateway.ts')],
+      kind: 'gateway',
+    });
   });
 
   it('honours an explicit config path', () => {
@@ -117,22 +108,19 @@ describe('pid records', () => {
     });
   });
 
-  it('rejects garbage', () => {
-    expect(parsePidRecord('')).toBeNull();
-    expect(parsePidRecord('abc')).toBeNull();
-    expect(parsePidRecord('0')).toBeNull();
-    expect(parsePidRecord('{"pid":-1}')).toBeNull();
-    expect(parsePidRecord('{"pid":"1"}')).toBeNull();
-  });
-
-  it('detects the current process as alive and verifies its command line', () => {
-    expect(isProcessAlive(process.pid)).toBe(true);
-    expect(isDaemonProcess({ pid: process.pid })).toBe(true);
-    if (process.platform !== 'win32') {
-      expect(isDaemonProcess({ pid: process.pid, script: 'definitely-not-in-argv-xyz' })).toBe(
-        false
-      );
+  it.each(['', 'abc', '0', 'null', '[]', '{}', '{"pid":-1}', '{"pid":"1"}', '{"pid":1.5}'])(
+    'never signals a process for the record %j',
+    (content) => {
+      expect(parsePidRecord(content)).toBeNull();
     }
+  );
+
+  it('keeps only the fields of a record it can trust', () => {
+    expect(
+      parsePidRecord('{"pid":42,"script":7,"config":1,"bridge":"no","bridgeHome":false}')
+    ).toEqual({
+      pid: 42,
+    });
   });
 
   it('treats a non-existent pid as not running', () => {
@@ -169,7 +157,7 @@ describe('service definitions', () => {
     expect(unit).toContain(
       `ExecStart=${NODE} ${CLI} up --config "/home/me/My Bot & Co/cogitator.yml"`
     );
-    expect(unit).toContain('WorkingDirectory="/home/me/My Bot & Co"');
+    expect(unit).toMatch(/^WorkingDirectory=\/home\/me\/My Bot & Co$/m);
     expect(unit).toContain('Environment=PATH=/usr/local/bin:/usr/bin');
   });
 

@@ -29,6 +29,8 @@ export const BRIDGE_HOME_ENV = 'COGITATOR_BRIDGE_HOME';
 export interface DaemonPidRecord {
   pid: number;
   script?: string;
+  /** The entry `--config` named, so a restart runs it again instead of looking for one */
+  config?: string;
   /** The daemon was started with `--bridge`, so a restart hosts the bridge dispatcher again */
   bridge?: boolean;
   /** The folder of the bridge the daemon was started with, when `COGITATOR_BRIDGE_HOME` moved it */
@@ -126,12 +128,20 @@ export function parsePidRecord(content: string): DaemonPidRecord | null {
     if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null;
     const script =
       'script' in parsed && typeof parsed.script === 'string' ? parsed.script : undefined;
+    const config =
+      'config' in parsed && typeof parsed.config === 'string' ? parsed.config : undefined;
     const bridge = 'bridge' in parsed && parsed.bridge === true;
     const bridgeHome =
       'bridgeHome' in parsed && typeof parsed.bridgeHome === 'string'
         ? parsed.bridgeHome
         : undefined;
-    return { pid, script, ...(bridge && { bridge }), ...(bridgeHome && { bridgeHome }) };
+    return {
+      pid,
+      script,
+      ...(config && { config }),
+      ...(bridge && { bridge }),
+      ...(bridgeHome && { bridgeHome }),
+    };
   } catch {
     return null;
   }
@@ -246,6 +256,7 @@ export function quoteSystemdArg(arg: string): string {
   return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`;
 }
 
+/** A path setting: systemd takes the rest of the line as it is and would keep quotes in it. */
 function systemdPathValue(path: string): string {
   return path.replace(/%/g, '%%');
 }
@@ -267,7 +278,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${quoteSystemdArg(def.cwd)}
+WorkingDirectory=${systemdPathValue(def.cwd)}
 ExecStart=${execStart}
 Restart=always
 RestartSec=5
