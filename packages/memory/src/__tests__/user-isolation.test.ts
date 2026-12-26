@@ -20,6 +20,8 @@ async function userEmbeddings(): Promise<InMemoryEmbeddingAdapter> {
   await add('alice', 'alice pays with a corporate card', { agentId: 'support', userId: 'alice' });
   await add('bob', 'bob lives in Lisbon', { agentId: 'support', userId: 'bob' });
   await add('handbook', 'refunds take five days', { agentId: 'support' });
+  await add('sales', 'sales has a secret discount', { agentId: 'sales' });
+  await add('office', 'the office is in Porto', { agentId: null, userId: null });
   return adapter;
 }
 
@@ -72,6 +74,8 @@ describe('memory isolation between users of one agent', () => {
     expect(semantic.success && semantic.data.map((r) => r.sourceId).sort()).toEqual([
       'alice',
       'handbook',
+      'office',
+      'sales',
     ]);
     expect(keyword.success && keyword.data).toEqual([]);
   });
@@ -106,7 +110,7 @@ describe('memory isolation between users of one agent', () => {
     expect(context.semanticResults.map((r) => r.sourceId)).toEqual(['mine']);
   });
 
-  it('puts only the user’s own and shared memories into their context', async () => {
+  it("puts only the user's own and shared memories into their context", async () => {
     const builder = await builderFor({
       embeddingAdapter: await userEmbeddings(),
       embeddingService: embeddings,
@@ -129,10 +133,15 @@ describe('memory isolation between users of one agent', () => {
       'Alice prefers email',
       'Support hours are 9 to 5',
     ]);
-    expect(alice.semanticResults.map((r) => r.sourceId).sort()).toEqual(['alice', 'handbook']);
+    expect(alice.semanticResults.map((r) => r.sourceId).sort()).toEqual([
+      'alice',
+      'handbook',
+      'office',
+    ]);
     expect(system).toContain('corporate card');
     expect(system).not.toContain('Bob');
     expect(system).not.toContain('Lisbon');
+    expect(system).not.toContain('secret discount');
   });
 
   it('keeps user-owned memories out of a context built for no user', async () => {
@@ -152,7 +161,22 @@ describe('memory isolation between users of one agent', () => {
     });
 
     expect(anonymous.facts.map((f) => f.content)).toEqual(['Support hours are 9 to 5']);
-    expect(anonymous.semanticResults.map((r) => r.sourceId)).toEqual(['handbook']);
+    expect(anonymous.semanticResults.map((r) => r.sourceId)).toEqual(['handbook', 'office']);
+  });
+
+  it('builds from the history alone when there is no other memory to read', async () => {
+    const builder = await builderFor({});
+
+    const context = await builder.build({
+      threadId: 't1',
+      agentId: 'support',
+      userId: 'alice',
+      currentInput: 'refunds?',
+    });
+
+    expect(context).toMatchObject({ messages: [], facts: [], semanticResults: [] });
+    expect(context.graphContext).toBeUndefined();
+    expect(context.errors).toBeUndefined();
   });
 
   it("leaves other users' knowledge graph nodes and their edges out", async () => {

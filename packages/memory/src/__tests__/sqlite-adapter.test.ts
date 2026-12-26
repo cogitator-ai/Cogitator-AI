@@ -1,602 +1,225 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import type BetterSqlite3 from 'better-sqlite3';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import type { MemoryResult, NewMemoryEntry } from '@cogitator-ai/types';
 import { SQLiteAdapter } from '../adapters/sqlite';
-import type { Message } from '@cogitator-ai/types';
 
-type StatementSurface = Pick<BetterSqlite3.Statement<unknown[]>, 'run' | 'get' | 'all'>;
-type DatabaseSurface = Pick<BetterSqlite3.Database, 'exec' | 'close' | 'pragma'> & {
-  prepare(source: string): StatementSurface;
-};
+function unwrap<T>(result: MemoryResult<T>): T {
+  if (!result.success) throw new Error(result.error);
+  return result.data;
+}
 
-const mockStmt = {
-  run: vi.fn<StatementSurface['run']>().mockReturnValue({ changes: 1, lastInsertRowid: 1 }),
-  get: vi.fn<StatementSurface['get']>(),
-  all: vi.fn<StatementSurface['all']>().mockReturnValue([]),
-} satisfies StatementSurface;
-
-const mockDb = {
-  prepare: vi.fn<DatabaseSurface['prepare']>().mockReturnValue(mockStmt),
-  exec: vi.fn<DatabaseSurface['exec']>(),
-  close: vi.fn<DatabaseSurface['close']>(),
-  pragma: vi.fn<DatabaseSurface['pragma']>(),
-} satisfies DatabaseSurface;
-
-vi.mock('better-sqlite3', () => {
-  class Database {
-    prepare = mockDb.prepare;
-    exec = mockDb.exec;
-    close = mockDb.close;
-    pragma = mockDb.pragma;
-  }
-  return { default: Database };
+const said = (content: string, fields: Partial<NewMemoryEntry> = {}): NewMemoryEntry => ({
+  threadId: 't',
+  message: { role: 'user', content },
+  tokenCount: 1,
+  ...fields,
 });
 
-const returnInsertedThread = () =>
-  mockStmt.get.mockImplementationOnce((id, agentId, metadata, createdAt, updatedAt) => ({
-    id,
-    agent_id: agentId,
-    metadata,
-    created_at: createdAt,
-    updated_at: updatedAt,
-  }));
+describe('SQLiteAdapter on a database file', () => {
+  let dir: string;
+  let path: string;
+  const open: { disconnect(): Promise<unknown> }[] = [];
 
-describe('the mocked better-sqlite3 driver', () => {
-  it('only stubs methods the real better-sqlite3 has', async () => {
-    const { default: Database } = await vi.importActual<{ default: typeof BetterSqlite3 }>(
-      'better-sqlite3'
-    );
-    const db = new Database(':memory:');
-    try {
-      const statement = db.prepare('SELECT 1');
-      for (const method of Object.keys(mockDb)) {
-        expect(typeof Reflect.get(db, method), `Database.${method}`).toBe('function');
-      }
-      for (const method of Object.keys(mockStmt)) {
-        expect(typeof Reflect.get(statement, method), `Statement.${method}`).toBe('function');
-      }
-    } finally {
-      db.close();
-    }
-  });
-});
-
-describe('SQLiteAdapter', () => {
-  let adapter: SQLiteAdapter;
-
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    mockStmt.get.mockReturnValue(undefined);
-    mockStmt.all.mockReturnValue([]);
-
-    adapter = new SQLiteAdapter({
-      provider: 'sqlite',
-      path: ':memory:',
-    });
-    await adapter.connect();
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'cogitator-sqlite-'));
+    path = join(dir, 'memory.db');
   });
 
   afterEach(async () => {
-    await adapter.disconnect();
+    for (const adapter of open.splice(0)) await adapter.disconnect();
+    rmSync(dir, { recursive: true, force: true });
   });
 
-  describe('connect/disconnect', () => {
-    it('connects and creates tables', async () => {
-      const newAdapter = new SQLiteAdapter({
-        provider: 'sqlite',
-        path: ':memory:',
-      });
+  async function connected(walMode?: boolean) {
+    const adapter = new SQLiteAdapter({ provider: 'sqlite', path, walMode });
+    open.push(adapter);
+    unwrap(await adapter.connect());
+    return adapter;
+  }
 
-      const result = await newAdapter.connect();
+  /** Runs `work` on the file as another process would */
+  function outside<T>(work: (db: Database.Database) => T): T {
+    const db = new Database(path);
+    try {
+      return work(db);
+    } finally {
+      db.close();
+    }
+  }
 
-      expect(result.success).toBe(true);
-      expect(mockDb.exec).toHaveBeenCalledWith(
-        expect.stringContaining('CREATE TABLE IF NOT EXISTS threads')
-      );
-      expect(mockDb.exec).toHaveBeenCalledWith(
-        expect.stringContaining('CREATE TABLE IF NOT EXISTS entries')
-      );
-    });
+  it('gives back after a restart everything it was given', async () => {
+    const first = await connected();
+    const thread = unwrap(await first.createThread('agent', { topic: 'x' }, 't'));
+    const added = unwrap(
+      await first.addEntry(
+        said('look it up', {
+          message: { role: 'assistant', content: 'look it up' },
+          tokenCount: 7,
+          toolCalls: [{ id: 'c1', name: 'search', arguments: { q: 'x' } }],
+          toolResults: [{ callId: 'c1', name: 'search', result: { hits: 1 } }],
+          metadata: { source: 'web' },
+        })
+      )
+    );
+    expect(existsSync(`${path}-wal`)).toBe(true);
+    unwrap(await first.disconnect());
+    expect(existsSync(`${path}-wal`)).toBe(false);
 
-    it('enables WAL mode for file databases', async () => {
-      vi.clearAllMocks();
-      const newAdapter = new SQLiteAdapter({
-        provider: 'sqlite',
-        path: '/tmp/test.db',
-        walMode: true,
-      });
-
-      await newAdapter.connect();
-
-      expect(mockDb.pragma).toHaveBeenCalledWith('journal_mode = WAL');
-    });
-
-    it('skips WAL mode for :memory: database', async () => {
-      vi.clearAllMocks();
-      const newAdapter = new SQLiteAdapter({
-        provider: 'sqlite',
-        path: ':memory:',
-        walMode: true,
-      });
-
-      await newAdapter.connect();
-
-      expect(mockDb.pragma).toHaveBeenCalledWith('foreign_keys = ON');
-      expect(mockDb.pragma).not.toHaveBeenCalledWith('journal_mode = WAL');
-    });
-
-    it('can disable WAL mode', async () => {
-      vi.clearAllMocks();
-      const newAdapter = new SQLiteAdapter({
-        provider: 'sqlite',
-        path: '/tmp/test.db',
-        walMode: false,
-      });
-
-      await newAdapter.connect();
-
-      expect(mockDb.pragma).toHaveBeenCalledWith('foreign_keys = ON');
-      expect(mockDb.pragma).not.toHaveBeenCalledWith('journal_mode = WAL');
-    });
-
-    it('disconnects and closes database', async () => {
-      await adapter.disconnect();
-
-      expect(mockDb.close).toHaveBeenCalled();
-    });
-
-    it('handles multiple connect calls', async () => {
-      const result = await adapter.connect();
-
-      expect(result.success).toBe(true);
-    });
+    const second = await connected();
+    expect(unwrap(await second.getEntry(added.id))).toEqual(added);
+    const { toolCalls: _calls, toolResults: _results, ...bare } = added;
+    expect(unwrap(await second.getPath({ threadId: 't', includeToolCalls: true }))).toEqual([
+      added,
+    ]);
+    expect(unwrap(await second.getPath({ threadId: 't' }))).toEqual([bare]);
+    expect(unwrap(await second.getThread('t'))).toEqual({ ...thread, activeLeafId: added.id });
+    expect(unwrap(await second.addEntry(said('next'))).parentId).toBe(added.id);
   });
 
-  describe('thread operations', () => {
-    it('creates a thread', async () => {
-      returnInsertedThread();
-      const result = await adapter.createThread('agent1', { foo: 'bar' });
+  it.each([
+    [undefined, 'wal'],
+    [false, 'delete'],
+  ])('with walMode %s keeps its journal as %s', async (walMode, journal) => {
+    await connected(walMode);
 
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^thread_/);
-        expect(result.data.agentId).toBe('agent1');
-        expect(result.data.metadata).toEqual({ foo: 'bar' });
-        expect(result.data.createdAt).toBeInstanceOf(Date);
-      }
-      expect(mockDb.prepare).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO threads'));
-    });
-
-    it('creates thread with custom id', async () => {
-      returnInsertedThread();
-      const result = await adapter.createThread('agent1', {}, 'custom-thread-id');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toBe('custom-thread-id');
-      }
-    });
-
-    it('gets a thread', async () => {
-      const now = new Date().toISOString();
-      mockStmt.get.mockReturnValueOnce({
-        id: 'thread_123',
-        agent_id: 'agent1',
-        metadata: '{"key":"value"}',
-        created_at: now,
-        updated_at: now,
-      });
-
-      const result = await adapter.getThread('thread_123');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.id).toBe('thread_123');
-        expect(result.data?.agentId).toBe('agent1');
-        expect(result.data?.metadata).toEqual({ key: 'value' });
-        expect(result.data?.createdAt).toBeInstanceOf(Date);
-      }
-    });
-
-    it('returns null for non-existent thread', async () => {
-      mockStmt.get.mockReturnValueOnce(undefined);
-
-      const result = await adapter.getThread('nonexistent');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toBeNull();
-      }
-    });
-
-    it('updates thread metadata', async () => {
-      const now = new Date().toISOString();
-      mockStmt.get.mockReturnValueOnce({
-        id: 'thread_123',
-        agent_id: 'agent1',
-        metadata: '{"a":1}',
-        created_at: now,
-        updated_at: now,
-      });
-
-      const result = await adapter.updateThread('thread_123', { b: 2 });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.metadata).toEqual({ a: 1, b: 2 });
-      }
-      expect(mockDb.prepare).toHaveBeenCalledWith(expect.stringContaining('UPDATE threads'));
-    });
-
-    it('reads and writes an update in one immediate transaction', async () => {
-      const now = new Date().toISOString();
-      mockStmt.get.mockReturnValueOnce({
-        id: 'thread_123',
-        agent_id: 'agent1',
-        metadata: '{}',
-        created_at: now,
-        updated_at: now,
-      });
-
-      await adapter.updateThread('thread_123', { b: 2 });
-
-      const statements = mockDb.exec.mock.calls.map(([sql]) => sql);
-      expect(statements.slice(-2)).toEqual(['BEGIN IMMEDIATE', 'COMMIT']);
-    });
-
-    it('rolls back when the thread to update is missing', async () => {
-      await adapter.updateThread('nonexistent', { b: 2 });
-
-      expect(mockDb.exec.mock.calls.map(([sql]) => sql).slice(-1)).toEqual(['ROLLBACK']);
-    });
-
-    it('lists threads by a quoted JSON path, checking the type of the value', async () => {
-      const result = await adapter.listThreads({
-        agentId: 'agent1',
-        metadata: { 'user.id': 'u1', archived: false, n: 1 },
-        limit: 5,
-      });
-
-      expect(result.success).toBe(true);
-      const sql = mockDb.prepare.mock.calls.map(([source]) => source).at(-1) ?? '';
-      expect(sql).toContain("json_type(metadata, ?) IN ('text') AND json_extract(metadata, ?) = ?");
-      expect(sql).toContain("json_type(metadata, ?) IN ('integer', 'real')");
-      expect(sql).toContain('ORDER BY updated_at DESC, id DESC LIMIT ?');
-      expect(mockStmt.all).toHaveBeenLastCalledWith(
-        'agent1',
-        '$."user.id"',
-        '$."user.id"',
-        'u1',
-        '$."archived"',
-        'false',
-        '$."n"',
-        '$."n"',
-        1,
-        6
-      );
-    });
-
-    it('returns error for updating non-existent thread', async () => {
-      mockStmt.get.mockReturnValueOnce(undefined);
-
-      const result = await adapter.updateThread('nonexistent', {});
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('not found');
-      }
-    });
-
-    it('deletes thread and its entries via CASCADE', async () => {
-      const result = await adapter.deleteThread('thread_123');
-
-      expect(result.success).toBe(true);
-      expect(mockDb.prepare).toHaveBeenCalledWith(expect.stringContaining('DELETE FROM threads'));
-    });
+    expect(outside((db) => db.pragma('journal_mode', { simple: true }))).toBe(journal);
   });
 
-  describe('entry operations', () => {
-    it('adds an entry', async () => {
-      mockStmt.get.mockReturnValueOnce({ active_leaf_id: null }).mockReturnValueOnce({ seq: 1 });
-      const message: Message = { role: 'user', content: 'Hello' };
-      const result = await adapter.addEntry({
-        threadId: 'thread_123',
-        message,
-        tokenCount: 10,
-      });
+  it('keeps one chain when two connections append in turns', async () => {
+    const [one, two] = [await connected(), await connected()];
+    unwrap(await one.createThread('agent', {}, 't'));
 
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^entry_/);
-        expect(result.data.message).toEqual(message);
-        expect(result.data.tokenCount).toBe(10);
-        expect(result.data.createdAt).toBeInstanceOf(Date);
-      }
-    });
+    await Promise.all(
+      Array.from({ length: 10 }, (_, i) => (i % 2 ? one : two).addEntry(said(`m${i}`)))
+    );
 
-    it('adds entry with tool calls', async () => {
-      mockStmt.get.mockReturnValueOnce({ active_leaf_id: null }).mockReturnValueOnce({ seq: 1 });
-      const message: Message = { role: 'assistant', content: 'Running...' };
-      const result = await adapter.addEntry({
-        threadId: 'thread_123',
-        message,
-        tokenCount: 15,
-        toolCalls: [{ id: 'call_1', name: 'test', arguments: {} }],
-        toolResults: [{ callId: 'call_1', name: 'test', result: 'ok' }],
-        metadata: { source: 'test' },
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.toolCalls).toHaveLength(1);
-        expect(result.data.toolResults).toHaveLength(1);
-        expect(result.data.metadata).toEqual({ source: 'test' });
-      }
-    });
-
-    it('gets entries for thread', async () => {
-      const now = new Date().toISOString();
-      mockStmt.all.mockReturnValueOnce([
-        {
-          id: 'entry_1',
-          thread_id: 'thread_123',
-          message: '{"role":"user","content":"Hello"}',
-          tool_calls: null,
-          tool_results: null,
-          token_count: 10,
-          created_at: now,
-          metadata: null,
-        },
-        {
-          id: 'entry_2',
-          thread_id: 'thread_123',
-          message: '{"role":"assistant","content":"Hi!"}',
-          tool_calls: null,
-          tool_results: null,
-          token_count: 5,
-          created_at: now,
-          metadata: '{"source":"test"}',
-        },
-      ]);
-
-      const result = await adapter.getEntries({ threadId: 'thread_123' });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(2);
-        expect(result.data[0].message.role).toBe('user');
-        expect(result.data[1].metadata).toEqual({ source: 'test' });
-      }
-    });
-
-    it('gets entries with time filter', async () => {
-      mockStmt.all.mockReturnValueOnce([]);
-
-      await adapter.getEntries({
-        threadId: 'thread_123',
-        before: new Date('2024-12-31'),
-        after: new Date('2024-01-01'),
-      });
-
-      expect(mockDb.prepare).toHaveBeenCalledWith(expect.stringContaining('created_at <'));
-      expect(mockDb.prepare).toHaveBeenCalledWith(expect.stringContaining('created_at >'));
-    });
-
-    it('gets entries with limit', async () => {
-      mockStmt.all.mockReturnValueOnce([]);
-
-      await adapter.getEntries({ threadId: 'thread_123', limit: 5 });
-
-      expect(mockDb.prepare).toHaveBeenCalledWith(expect.stringContaining('LIMIT'));
-    });
-
-    it('excludes tool calls when not requested', async () => {
-      const now = new Date().toISOString();
-      mockStmt.all.mockReturnValueOnce([
-        {
-          id: 'entry_123',
-          thread_id: 'thread_123',
-          message: '{"role":"assistant","content":"Done"}',
-          tool_calls: '[{"id":"call_1"}]',
-          tool_results: '[{"toolCallId":"call_1"}]',
-          token_count: 10,
-          created_at: now,
-          metadata: null,
-        },
-      ]);
-
-      const result = await adapter.getEntries({
-        threadId: 'thread_123',
-        includeToolCalls: false,
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data[0].toolCalls).toBeUndefined();
-        expect(result.data[0].toolResults).toBeUndefined();
-      }
-    });
-
-    it('includes tool calls when requested', async () => {
-      const now = new Date().toISOString();
-      mockStmt.all.mockReturnValueOnce([
-        {
-          id: 'entry_123',
-          thread_id: 'thread_123',
-          message: '{"role":"assistant","content":"Done"}',
-          tool_calls: '[{"id":"call_1","name":"test","arguments":{}}]',
-          tool_results: '[{"toolCallId":"call_1","result":"ok"}]',
-          token_count: 10,
-          created_at: now,
-          metadata: null,
-        },
-      ]);
-
-      const result = await adapter.getEntries({
-        threadId: 'thread_123',
-        includeToolCalls: true,
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data[0].toolCalls).toHaveLength(1);
-        expect(result.data[0].toolResults).toHaveLength(1);
-      }
-    });
-
-    it('gets single entry', async () => {
-      const now = new Date().toISOString();
-      mockStmt.get.mockReturnValueOnce({
-        id: 'entry_123',
-        thread_id: 'thread_123',
-        message: '{"role":"user","content":"Hello"}',
-        tool_calls: null,
-        tool_results: null,
-        token_count: 10,
-        created_at: now,
-        metadata: '{"source":"test"}',
-      });
-
-      const result = await adapter.getEntry('entry_123');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.id).toBe('entry_123');
-        expect(result.data?.metadata).toEqual({ source: 'test' });
-      }
-    });
-
-    it('returns null for non-existent entry', async () => {
-      mockStmt.get.mockReturnValueOnce(undefined);
-
-      const result = await adapter.getEntry('nonexistent');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toBeNull();
-      }
-    });
-
-    it('parses tool calls from JSON', async () => {
-      const now = new Date().toISOString();
-      mockStmt.get.mockReturnValueOnce({
-        id: 'entry_123',
-        thread_id: 'thread_123',
-        message: '{"role":"assistant","content":"Running"}',
-        tool_calls: '[{"id":"call_1","name":"calc","arguments":{"x":1}}]',
-        tool_results: '[{"toolCallId":"call_1","result":{"value":2}}]',
-        token_count: 15,
-        created_at: now,
-        metadata: null,
-      });
-
-      const result = await adapter.getEntry('entry_123');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.toolCalls?.[0].name).toBe('calc');
-        expect(result.data?.toolResults?.[0].result).toEqual({ value: 2 });
-      }
-    });
-
-    it('deletes entry', async () => {
-      mockStmt.get.mockReturnValueOnce({ thread_id: 'thread_123', parent_id: null });
-      const result = await adapter.deleteEntry('entry_123');
-
-      expect(result.success).toBe(true);
-      expect(mockDb.prepare).toHaveBeenCalledWith(
-        expect.stringContaining('DELETE FROM entries WHERE id')
-      );
-    });
-
-    it('clears thread entries', async () => {
-      const result = await adapter.clearThread('thread_123');
-
-      expect(result.success).toBe(true);
-      expect(mockDb.prepare).toHaveBeenCalledWith(
-        expect.stringContaining('DELETE FROM entries WHERE thread_id')
-      );
-    });
+    const entries = unwrap(await two.getEntries({ threadId: 't' }));
+    expect(entries.map((entry) => entry.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(unwrap(await one.getPath({ threadId: 't' }))).toHaveLength(10);
   });
 
-  describe('error handling', () => {
-    it('returns error when not connected', async () => {
-      const disconnectedAdapter = new SQLiteAdapter({
-        provider: 'sqlite',
-        path: ':memory:',
-      });
+  it('goes on writing after a write it refused', async () => {
+    const adapter = await connected();
+    unwrap(await adapter.createThread('agent', {}, 't'));
+    unwrap(await adapter.createThread('agent', {}, 'other'));
+    const foreign = unwrap(await adapter.addEntry(said('x', { threadId: 'other' })));
 
-      const result = await disconnectedAdapter.createThread('agent1');
+    for (const missing of [
+      await adapter.updateThread('missing', { a: 1 }),
+      await adapter.addEntry(said('x', { threadId: 'missing' })),
+      await adapter.getPath({ threadId: 'missing' }),
+    ]) {
+      expect(missing).toEqual({ success: false, error: 'Thread not found: missing' });
+    }
+    for (const refused of [
+      await adapter.addEntry(said('x', { parentId: foreign.id })),
+      await adapter.addEntry(said('x', { id: foreign.id })),
+    ]) {
+      expect(refused.success).toBe(false);
+    }
 
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Not connected');
-      }
-    });
-
-    it('handles database errors', async () => {
-      mockDb.prepare.mockImplementationOnce(() => {
-        throw new Error('Database is locked');
-      });
-
-      const result = await adapter.createThread('agent1');
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Database is locked');
-      }
-    });
-
-    it('handles JSON parse errors gracefully', async () => {
-      const now = new Date().toISOString();
-      mockStmt.get.mockReturnValueOnce({
-        id: 'entry_123',
-        thread_id: 'thread_123',
-        message: '{"role":"user","content":"test"}',
-        tool_calls: 'invalid json',
-        tool_results: null,
-        token_count: 10,
-        created_at: now,
-        metadata: null,
-      });
-
-      const result = await adapter.getEntry('entry_123');
-
-      expect(result.success).toBe(false);
-    });
+    unwrap(await adapter.addEntry(said('kept')));
+    const entries = unwrap(await adapter.getEntries({ threadId: 't' }));
+    expect(entries.map((entry) => entry.message.content)).toEqual(['kept']);
   });
 
-  describe('provider', () => {
-    it('returns sqlite as provider', () => {
-      expect(adapter.provider).toBe('sqlite');
-    });
+  it('changes nothing when a write fails half way, and says why', async () => {
+    const adapter = await connected();
+    unwrap(await adapter.createThread('agent', {}, 't'));
+    const entry = unwrap(await adapter.addEntry(said('kept')));
+    const child = unwrap(await adapter.addEntry(said('child')));
+    outside((db) =>
+      db.exec(`CREATE TRIGGER broken BEFORE UPDATE OF active_leaf_id, metadata ON threads
+               BEGIN SELECT RAISE(ABORT, 'disk is full'); END`)
+    );
+
+    const failed = { success: false, error: 'disk is full' };
+    expect(await adapter.addEntry(said('lost'))).toEqual(failed);
+    expect(await adapter.deleteEntry(child.id)).toEqual(failed);
+    expect(await adapter.clearThread('t')).toEqual(failed);
+    expect(await adapter.updateThread('t', { a: 1 })).toEqual(failed);
+    expect(await adapter.checkout('t', entry.id)).toEqual(failed);
+
+    outside((db) => db.exec('DROP TRIGGER broken'));
+    expect(unwrap(await adapter.getPath({ threadId: 't' }))).toEqual([entry, child]);
+    expect(unwrap(await adapter.updateThread('t', { b: 2 })).metadata).toEqual({ b: 2 });
   });
 
-  describe('healthCheck', () => {
-    it('returns success on connected adapter', async () => {
-      mockStmt.get.mockReturnValueOnce({ '1': 1 });
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(true);
-      expect(mockDb.prepare).toHaveBeenCalledWith('SELECT 1');
+  it('fails instead of throwing when the database is damaged', async () => {
+    const adapter = await connected();
+    unwrap(await adapter.createThread('agent', {}, 't'));
+    const entry = unwrap(await adapter.addEntry(said('x')));
+
+    outside((db) => {
+      db.prepare('UPDATE entries SET message = ?').run('{"role":');
+      db.prepare('UPDATE threads SET metadata = ?').run('{');
+    });
+    expect((await adapter.getEntry(entry.id)).success).toBe(false);
+    expect((await adapter.getEntries({ threadId: 't' })).success).toBe(false);
+    expect((await adapter.getThread('t')).success).toBe(false);
+    expect((await adapter.listThreads()).success).toBe(false);
+
+    outside((db) => db.exec('DROP TABLE entries; DROP TABLE threads'));
+    expect((await adapter.deleteThread('t')).success).toBe(false);
+    expect((await adapter.createThread('agent')).success).toBe(false);
+  });
+});
+
+describe('SQLiteAdapter that is not connected', () => {
+  it('is not healthy once its database does not answer', async () => {
+    const adapter = new SQLiteAdapter({ provider: 'sqlite', path: ':memory:' });
+    unwrap(await adapter.connect());
+    const prepare = vi.spyOn(Database.prototype, 'prepare').mockImplementationOnce(() => {
+      throw new Error('The database connection is not open');
     });
 
-    it('returns failure when not connected', async () => {
-      const unconnected = new SQLiteAdapter({ provider: 'sqlite', path: ':memory:' });
-      const result = await unconnected.healthCheck();
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toBe('Not connected');
-      }
-    });
+    const result = await adapter.healthCheck();
+    prepare.mockRestore();
 
-    it('returns failure when query fails', async () => {
-      mockStmt.get.mockImplementationOnce(() => {
-        throw new Error('disk I/O error');
-      });
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('disk I/O error');
-      }
-    });
+    expect(result).toEqual({ success: false, error: 'The database connection is not open' });
+    unwrap(await adapter.healthCheck());
+    unwrap(await adapter.disconnect());
+  });
+
+  it('refuses every operation, also after a disconnect', async () => {
+    const adapter = new SQLiteAdapter({ provider: 'sqlite', path: ':memory:' });
+    unwrap(await adapter.connect());
+    unwrap(await adapter.connect());
+    unwrap(await adapter.healthCheck());
+    unwrap(await adapter.disconnect());
+    unwrap(await adapter.disconnect());
+
+    const refused = await Promise.all([
+      adapter.healthCheck(),
+      adapter.createThread('agent'),
+      adapter.getThread('t'),
+      adapter.listThreads(),
+      adapter.updateThread('t', {}),
+      adapter.deleteThread('t'),
+      adapter.addEntry(said('x')),
+      adapter.getEntries({ threadId: 't' }),
+      adapter.getEntry('e'),
+      adapter.getPath({ threadId: 't' }),
+      adapter.deleteEntry('e'),
+      adapter.clearThread('t'),
+      adapter.getItem('i'),
+      adapter.findItems({ agentId: 'agent' }),
+      adapter.deleteItems(['i']),
+      adapter.countRetrieved(['i'], new Date()),
+      adapter.findEntities({ agentId: 'agent' }),
+      adapter.deleteEntities(['e']),
+      adapter.putFileVersions([]),
+      adapter.findFileVersions({ agentId: 'agent' }),
+      adapter.findFileHeads({ agentId: 'agent' }),
+      adapter.withdrawFileVersions(['v'], new Date()),
+      adapter.deleteFileVersions(['v']),
+    ]);
+
+    for (const result of refused) {
+      expect(result).toEqual({ success: false, error: 'Not connected' });
+    }
   });
 });

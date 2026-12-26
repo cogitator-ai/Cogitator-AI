@@ -1,15 +1,17 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { MEMORY_FILE_CONFLICT } from '@cogitator-ai/types';
-import type { MemoryFileVersion } from '@cogitator-ai/types';
+import type { MemoryFileAdapter, MemoryFileVersion } from '@cogitator-ai/types';
 import { InMemoryAdapter } from '../adapters/memory';
 import {
   MemoryFiles,
   MemoryFileError,
+  isMemoryFileAdapter,
   REDACTED_CONTENT,
   MAX_FILE_BYTES,
   memoryPath,
   sha256Of,
   type MemoryFileAccess,
+  type MemoryFileCommand,
 } from '../memory-files';
 
 describe('memoryPath', () => {
@@ -53,6 +55,9 @@ describe('MemoryFiles', () => {
     await files.create(guarded, '/memories/notes.md', 'mine');
     await expect(
       files.rename(guarded, '/memories/notes.md', '/memories/playbook.md')
+    ).rejects.toThrow('read-only');
+    await expect(
+      files.rename(guarded, '/memories/observations/ana.md', '/memories/ana.md')
     ).rejects.toThrow('read-only');
     expect(await files.view(guarded, '/memories/observations/ana.md')).toContain('kept by memory');
   });
@@ -471,6 +476,8 @@ describe('MemoryFiles', () => {
     const readOnly = { ...access, readOnly: true };
 
     for (const change of [
+      () => files.create(readOnly, '/memories/b.md', 'x'),
+      () => files.put(readOnly, '/memories/a.md', 'x'),
       () => files.strReplace(readOnly, '/memories/a.md', 'one', 'two'),
       () => files.insert(readOnly, '/memories/a.md', 0, 'x'),
       () => files.delete(readOnly, '/memories/a.md'),
@@ -519,12 +526,8 @@ describe('MemoryFiles', () => {
     ]);
   });
 
-  it('refuses changes to read-only memory, and edits of a file changed since it was viewed', async () => {
+  it('refuses edits of a file changed since it was viewed', async () => {
     await files.create(access, '/memories/a.md', 'one');
-    await expect(
-      files.create({ ...access, readOnly: true }, '/memories/b.md', 'x')
-    ).rejects.toThrow('The memory at /memories/b.md is read-only');
-
     const viewed = sha256Of('one');
     await files.strReplace(access, '/memories/a.md', 'one', 'two');
 
@@ -637,12 +640,204 @@ describe('MemoryFiles', () => {
     );
   });
 
-  it('runs a command as the tool sends it', async () => {
-    await files.run(access, { command: 'create', path: '/memories/a.md', file_text: 'x' });
+  it('runs every command as the tool sends it', async () => {
+    const run = (command: MemoryFileCommand) => files.run(access, command);
+    const path = '/memories/a.md';
 
-    expect(await files.run(access, { command: 'view', path: '/memories/a.md' })).toContain('1\tx');
-    await expect(files.run(access, { command: 'view', path: '/tmp/a.md' })).rejects.toBeInstanceOf(
+    await run({ command: 'create', path, file_text: 'one\ntwo' });
+    await run({ command: 'str_replace', path, old_str: 'two', new_str: 'TWO' });
+    await run({ command: 'insert', path, insert_line: 1, insert_text: 'half' });
+    expect(await run({ command: 'view', path, view_range: [2, 3] })).toBe(
+      `Here's the content of ${path} with line numbers:\n     2\thalf\n     3\tTWO`
+    );
+    await run({ command: 'rename', old_path: path, new_path: '/memories/b.md' });
+    await run({ command: 'delete', path: '/memories/b.md' });
+
+    expect(await files.list(access)).toEqual([]);
+    await expect(run({ command: 'view', path: '/tmp/a.md' })).rejects.toBeInstanceOf(
       MemoryFileError
     );
+  });
+
+  it('shows the lines of a range the file has', async () => {
+    await files.create(access, '/memories/a.md', 'l1\nl2\nl3');
+    const lines = async (range: number[]) =>
+      (await files.view(access, '/memories/a.md', range)).split('\n').slice(1);
+
+    expect(await lines([0, 1])).toEqual(['     1\tl1']);
+    expect(await lines([2, 99])).toEqual(['     2\tl2', '     3\tl3']);
+    expect(await lines([3, -1])).toEqual(['     3\tl3']);
+  });
+
+  it('lists one directory without what is hidden, a long one in part', async () => {
+    await files.create(access, '/memories/docs/.secret/key.md', 'x'.repeat(512));
+    await files.create(access, '/memories/docs/.env', 'x'.repeat(512));
+    await files.create(access, '/memories/docs/big.md', 'x'.repeat(1536));
+    await files.create(access, '/memories/docsy.md', 'elsewhere');
+
+    expect((await files.view(access, '/memories/docs/')).split('\n').slice(1)).toEqual([
+      '2.5K\t/memories/docs',
+      '1.5K\t/memories/docs/big.md',
+    ]);
+
+    const now = new Date();
+    const added = await adapter.putFileVersions(
+      Array.from({ length: 502 }, (_, i): MemoryFileVersion => ({
+        id: `v${i}`,
+        scope: access.scope,
+        path: `/memories/many/${String(i).padStart(3, '0')}.md`,
+        sequence: 1,
+        content: 'x',
+        sha256: sha256Of('x'),
+        previousId: null,
+        author: 'user',
+        createdAt: now,
+      }))
+    );
+    expect(added.success).toBe(true);
+    const lines = (await files.view(access, '/memories/many')).split('\n');
+    expect(lines.at(-2)).toBe('1B\t/memories/many/499.md');
+    expect(lines.at(-1)).toBe('... and 2 more, view a directory to see them');
+  });
+
+  it('never takes a directory for a file, nor puts one thing over another', async () => {
+    await files.create(access, '/memories/dir/a.md', 'a');
+    await files.create(access, '/memories/b.md', 'b');
+    const refused: [Promise<unknown>, string][] = [
+      [files.create(access, '/memories/dir', 'x'), 'File /memories/dir already exists'],
+      [files.put(access, '/memories/dir', 'x'), 'The path /memories/dir is not a file'],
+      [files.put(access, '/memories/b.md/c', 'x'), '/memories/b.md is a file'],
+      [files.strReplace(access, '/memories/dir', 'a', 'x'), 'The path /memories/dir is not a file'],
+      [files.insert(access, '/memories/none.md', 0, 'x'), '/memories/none.md does not exist'],
+      [files.rename(access, '/memories/b.md', '/memories/dir'), 'already exists'],
+      [files.rename(access, '/memories/b.md', '/memories/dir/a.md'), 'already exists'],
+      [files.rename(access, '/memories/dir', '/memories/dir/sub'), 'already exists'],
+      [files.rename(access, '/memories/none.md', '/memories/c.md'), 'does not exist'],
+      [files.rename(access, '/memories', '/memories/c'), 'already exists'],
+    ];
+
+    for (const [change, message] of refused) await expect(change).rejects.toThrow(message);
+    expect((await files.list(access)).map((file) => [file.path, file.content])).toEqual([
+      ['/memories/b.md', 'b'],
+      ['/memories/dir/a.md', 'a'],
+    ]);
+  });
+
+  it('puts a whole file only over the version it was made from', async () => {
+    const path = '/memories/state.md';
+    const first = await files.put(access, path, 'one', null);
+    expect(first).toBe(sha256Of('one'));
+    await expect(files.put(access, path, 'two', null)).rejects.toThrow('changed since it was read');
+    await files.put(access, path, 'two', first);
+    await expect(files.put(access, path, 'three', first)).rejects.toThrow('changed since');
+    await files.put(access, path, 'three');
+
+    expect((await files.history(access, path)).map((version) => version.content)).toEqual([
+      'one',
+      'two',
+      'three',
+    ]);
+  });
+
+  it('refuses an edit that makes a file too large or puts NUL in it', async () => {
+    const path = '/memories/a.md';
+    await files.create(access, path, 'x'.repeat(MAX_FILE_BYTES - 1) + '!');
+
+    await expect(files.strReplace(access, path, '!', '??')).rejects.toThrow('more than 1048576');
+    await expect(files.insert(access, path, 0, '')).rejects.toThrow('more than 1048576');
+    await expect(files.strReplace(access, path, '!', '\u0000')).rejects.toThrow('NUL');
+    await expect(files.insert(access, path, 0, '\u0000')).rejects.toThrow('NUL');
+    await expect(files.put(access, path, '\u0000')).rejects.toThrow('NUL');
+    expect(await files.history(access, path)).toHaveLength(1);
+  });
+
+  it('reads a file only by its own path, and inserts only at a line it has', async () => {
+    await files.create(access, '/memories/dir/a.md', 'one');
+    expect(await files.read(access, '/memories/dir')).toBeUndefined();
+    expect(await files.read(access, '/memories/dir//a.md')).toMatchObject({ content: 'one' });
+    for (const path of ['/memories/dir/..', '/memories/./dir', '/memories/dir\\a.md']) {
+      await expect(files.read(access, path)).rejects.toThrow('would escape');
+    }
+    for (const line of [-1, 0.5, 2, Number.NaN]) {
+      await expect(files.insert(access, '/memories/dir/a.md', line, 'x')).rejects.toThrow(
+        'Invalid `insert_line`'
+      );
+    }
+    await files.insert(access, '/memories/dir/a.md', 1, 'two');
+    expect((await files.read(access, '/memories/dir/a.md'))?.content).toBe('one\ntwo');
+  });
+
+  it('passes on a failure of the store to read', async () => {
+    vi.spyOn(adapter, 'findFileHeads').mockResolvedValue({ success: false, error: 'down' });
+    await expect(files.list(access)).rejects.toThrow('down');
+  });
+
+  it('gives up after three tries when other writers keep taking the place', async () => {
+    const put = vi
+      .spyOn(adapter, 'putFileVersions')
+      .mockResolvedValue({ success: false, error: MEMORY_FILE_CONFLICT });
+
+    await expect(files.create(access, '/memories/a.md', 'x')).rejects.toThrow(
+      'is being changed by another writer'
+    );
+    expect(put).toHaveBeenCalledTimes(3);
+  });
+
+  it('takes a change back on a store that can only delete versions, never under a later one', async () => {
+    await files.create(access, '/memories/source', 'mine');
+    const elsewhere = new MemoryFiles({ adapter });
+    const racing: MemoryFileAdapter = {
+      putFileVersions: (versions) => adapter.putFileVersions(versions),
+      findFileVersions: (filter) => adapter.findFileVersions(filter),
+      redactFileVersions: (ids, redaction) => adapter.redactFileVersions(ids, redaction),
+      deleteFileVersions: (ids) => adapter.deleteFileVersions(ids),
+    };
+    let raced = false;
+    racing.putFileVersions = async (versions) => {
+      if (raced) return adapter.putFileVersions(versions);
+      raced = true;
+      await elsewhere.create(access, '/memories/a', 'a file');
+      const done = await adapter.putFileVersions(versions);
+      await elsewhere.put(access, '/memories/source', 'written since');
+      return done;
+    };
+
+    await expect(
+      new MemoryFiles({ adapter: racing }).rename(access, '/memories/source', '/memories/a/b')
+    ).rejects.toThrow('Another writer changed the memory');
+
+    expect((await files.list(access)).map((file) => [file.path, file.content])).toEqual([
+      ['/memories/a', 'a file'],
+      ['/memories/source', 'written since'],
+    ]);
+    expect(await files.history(access, '/memories/a/b')).toEqual([]);
+    expect(await files.history(access, '/memories/source')).toHaveLength(3);
+  });
+
+  it('redacts a file by its old path on through its renames, once', async () => {
+    await files.create(access, '/memories/a.md', 'SECRET');
+    await files.rename(access, '/memories/a.md', '/memories/b.md');
+    await files.strReplace(access, '/memories/b.md', 'SECRET', 'SECRET too');
+
+    expect(await files.redact(access, ['/memories/a.md'])).toBe(3);
+    expect(await files.redact(access, ['/memories/a.md'])).toBe(0);
+
+    const everything = await adapter.findFileVersions({ agentId: 'a' });
+    expect(JSON.stringify(everything)).not.toContain('SECRET');
+  });
+
+  it('knows a storage of memory files by all it can do', () => {
+    expect(isMemoryFileAdapter(adapter)).toBe(true);
+    expect(isMemoryFileAdapter(null)).toBe(false);
+    expect(isMemoryFileAdapter('files')).toBe(false);
+    for (const operation of [
+      'putFileVersions',
+      'findFileVersions',
+      'redactFileVersions',
+      'deleteFileVersions',
+    ]) {
+      const partial = Object.assign(Object.create(adapter) as object, { [operation]: 1 });
+      expect(isMemoryFileAdapter(partial)).toBe(false);
+    }
   });
 });

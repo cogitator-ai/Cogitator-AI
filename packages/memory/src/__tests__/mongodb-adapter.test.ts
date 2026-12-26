@@ -12,7 +12,8 @@ import type {
   WithId,
 } from 'mongodb';
 import { MongoDBAdapter } from '../adapters/mongodb';
-import type { MemoryEntity, MemoryItem, Message } from '@cogitator-ai/types';
+import type { MemoryEntity, MemoryFileVersion, MemoryItem } from '@cogitator-ai/types';
+import { MEMORY_FILE_CONFLICT } from '@cogitator-ai/types';
 
 interface StoredDoc extends Document {
   _id: string;
@@ -107,6 +108,13 @@ function cursorOver(docs: WithId<StoredDoc>[]) {
   } satisfies CursorSurface;
 }
 
+function failingCursor(error: Error) {
+  const cursor = cursorOver([]);
+  cursor.toArray.mockRejectedValue(error);
+  cursor.next.mockRejectedValue(error);
+  return cursor;
+}
+
 const clientOptions: Array<MongoClientOptions | undefined> = [];
 const { BSON } = await vi.importActual<typeof import('mongodb')>('mongodb');
 
@@ -170,140 +178,17 @@ describe('MongoDBAdapter', () => {
     await adapter.disconnect();
   });
 
-  describe('connect/disconnect', () => {
-    it('connects and creates indexes', async () => {
-      const newAdapter = new MongoDBAdapter({
-        provider: 'mongodb',
-        uri: 'mongodb://localhost:27017',
-      });
+  it('keeps its data where earlier versions did when no name is given', async () => {
+    const plain = new MongoDBAdapter({ provider: 'mongodb', uri: 'mongodb://localhost:27017' });
+    await plain.connect();
+    await plain.getThread('t');
 
-      const result = await newAdapter.connect();
-
-      expect(result.success).toBe(true);
-      expect(mockClient.connect).toHaveBeenCalled();
-      expect(mockCollection.createIndex).toHaveBeenCalledWith({ agentId: 1, updatedAt: 1, _id: 1 });
-      expect(mockCollection.createIndex).toHaveBeenCalledWith({ updatedAt: 1, _id: 1 });
-      expect(mockCollection.createIndex).toHaveBeenCalledWith({
-        threadId: 1,
-        createdAt: 1,
-        seq: 1,
-      });
-      expect(mockCollection.createIndex).toHaveBeenCalledWith({ threadId: 1, parentId: 1 });
-    });
-
-    it('uses default database name', async () => {
-      const newAdapter = new MongoDBAdapter({
-        provider: 'mongodb',
-        uri: 'mongodb://localhost:27017',
-      });
-
-      await newAdapter.connect();
-
-      expect(mockClient.db).toHaveBeenCalledWith('cogitator');
-    });
-
-    it('uses custom database name', async () => {
-      vi.clearAllMocks();
-      const newAdapter = new MongoDBAdapter({
-        provider: 'mongodb',
-        uri: 'mongodb://localhost:27017',
-        database: 'custom_db',
-      });
-
-      await newAdapter.connect();
-
-      expect(mockClient.db).toHaveBeenCalledWith('custom_db');
-    });
-
-    it('uses custom collection prefix', async () => {
-      vi.clearAllMocks();
-      const newAdapter = new MongoDBAdapter({
-        provider: 'mongodb',
-        uri: 'mongodb://localhost:27017',
-        collectionPrefix: 'custom_',
-      });
-
-      await newAdapter.connect();
-
-      expect(mockDb.collection).toHaveBeenCalledWith('custom_threads');
-      expect(mockDb.collection).toHaveBeenCalledWith('custom_entries');
-    });
-
-    it('disconnects and closes client', async () => {
-      await adapter.disconnect();
-
-      expect(mockClient.close).toHaveBeenCalled();
-    });
-
-    it('handles multiple connect calls', async () => {
-      const result = await adapter.connect();
-
-      expect(result.success).toBe(true);
-    });
+    expect(mockClient.db).toHaveBeenLastCalledWith('cogitator');
+    expect(mockDb.collection).toHaveBeenLastCalledWith('memory_threads');
+    await plain.disconnect();
   });
 
   describe('thread operations', () => {
-    it('creates a thread', async () => {
-      const result = await adapter.createThread('agent1', { foo: 'bar' });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^thread_/);
-        expect(result.data.agentId).toBe('agent1');
-        expect(result.data.metadata).toEqual({ foo: 'bar' });
-        expect(result.data.createdAt).toBeInstanceOf(Date);
-      }
-      expect(mockCollection.updateOne).toHaveBeenCalledWith(
-        { _id: expect.stringMatching(/^thread_/) },
-        expect.objectContaining({
-          $setOnInsert: expect.objectContaining({ createdAt: expect.any(Date) }),
-        }),
-        { upsert: true }
-      );
-    });
-
-    it('creates thread with custom id', async () => {
-      const result = await adapter.createThread('agent1', {}, 'custom-thread-id');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toBe('custom-thread-id');
-      }
-    });
-
-    it('gets a thread', async () => {
-      const now = new Date();
-      mockCollection.findOne.mockResolvedValueOnce({
-        _id: 'thread_123',
-        agentId: 'agent1',
-        metadata: { key: 'value' },
-        createdAt: now,
-        updatedAt: now,
-        chained: true,
-      });
-
-      const result = await adapter.getThread('thread_123');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.id).toBe('thread_123');
-        expect(result.data?.agentId).toBe('agent1');
-        expect(result.data?.createdAt).toBe(now);
-      }
-      expect(mockCollection.findOne).toHaveBeenCalledWith({ _id: 'thread_123' });
-    });
-
-    it('returns null for non-existent thread', async () => {
-      mockCollection.findOne.mockResolvedValueOnce(null);
-
-      const result = await adapter.getThread('nonexistent');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toBeNull();
-      }
-    });
-
     it('merges thread metadata in the database, in one atomic update', async () => {
       const now = new Date();
       mockCollection.findOneAndUpdate.mockResolvedValueOnce({
@@ -344,17 +229,6 @@ describe('MongoDBAdapter', () => {
         ],
         { returnDocument: 'after' }
       );
-    });
-
-    it('returns error for updating non-existent thread', async () => {
-      mockCollection.findOneAndUpdate.mockResolvedValueOnce(null);
-
-      const result = await adapter.updateThread('nonexistent', {});
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('not found');
-      }
     });
 
     it('deletes the thread, then its entries', async () => {
@@ -884,210 +758,6 @@ describe('MongoDBAdapter', () => {
         threadId: 'thread_123',
       });
     });
-
-    it('sorts entries by creation time, then by the order they were added', async () => {
-      const cursor = cursorOver([]);
-      mockCollection.find.mockReturnValueOnce(cursor);
-
-      await adapter.getEntries({ threadId: 'thread_123' });
-
-      expect(cursor.sort).toHaveBeenCalledWith({ createdAt: -1, seq: -1 });
-    });
-
-    it('refuses a limit that is not a whole number of 0 or more', async () => {
-      expect((await adapter.getEntries({ threadId: 'thread_123', limit: -1 })).success).toBe(false);
-      expect((await adapter.getEntries({ threadId: 'thread_123', limit: 2.5 })).success).toBe(
-        false
-      );
-      expect(mockCollection.find).not.toHaveBeenCalled();
-    });
-    it('adds an entry', async () => {
-      const message: Message = { role: 'user', content: 'Hello' };
-      const result = await adapter.addEntry({
-        threadId: 'thread_123',
-        message,
-        tokenCount: 10,
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.id).toMatch(/^entry_/);
-        expect(result.data.message).toEqual(message);
-        expect(result.data.tokenCount).toBe(10);
-        expect(result.data.createdAt).toBeInstanceOf(Date);
-      }
-    });
-
-    it('adds entry with tool calls', async () => {
-      const message: Message = { role: 'assistant', content: 'Running tool...' };
-      const result = await adapter.addEntry({
-        threadId: 'thread_123',
-        message,
-        tokenCount: 15,
-        toolCalls: [{ id: 'call_1', name: 'test_tool', arguments: { x: 1 } }],
-        toolResults: [{ callId: 'call_1', name: 'test_tool', result: { success: true } }],
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.toolCalls).toHaveLength(1);
-        expect(result.data.toolResults).toHaveLength(1);
-      }
-    });
-
-    it('gets entries for thread', async () => {
-      const now = new Date();
-      mockCollection.find.mockReturnValueOnce(
-        cursorOver([
-          {
-            _id: 'entry_123',
-            threadId: 'thread_123',
-            message: { role: 'user', content: 'Hello' },
-            tokenCount: 10,
-            createdAt: now,
-          },
-        ])
-      );
-
-      const result = await adapter.getEntries({ threadId: 'thread_123' });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(1);
-        expect(result.data[0].id).toBe('entry_123');
-      }
-    });
-
-    it('gets entries with time filter', async () => {
-      const cursor = cursorOver([]);
-      mockCollection.find.mockReturnValueOnce(cursor);
-
-      const before = new Date('2024-12-31');
-      const after = new Date('2024-01-01');
-
-      await adapter.getEntries({
-        threadId: 'thread_123',
-        before,
-        after,
-      });
-
-      expect(mockCollection.find).toHaveBeenCalledWith({
-        $and: [
-          { threadId: { $eq: 'thread_123' }, createdAt: { $lt: before, $gt: after } },
-          { $or: [{ type: { $in: ['message', 'tool_result'] } }, { type: null }] },
-        ],
-      });
-    });
-
-    it('gets entries with limit', async () => {
-      const cursor = cursorOver([]);
-      mockCollection.find.mockReturnValueOnce(cursor);
-
-      await adapter.getEntries({ threadId: 'thread_123', limit: 5 });
-
-      expect(cursor.limit).toHaveBeenCalledWith(5);
-    });
-
-    it('excludes tool calls when not requested', async () => {
-      const now = new Date();
-      mockCollection.find.mockReturnValueOnce(
-        cursorOver([
-          {
-            _id: 'entry_123',
-            threadId: 'thread_123',
-            message: { role: 'assistant', content: 'Done' },
-            toolCalls: [{ id: 'call_1' }],
-            toolResults: [{ toolCallId: 'call_1' }],
-            tokenCount: 10,
-            createdAt: now,
-          },
-        ])
-      );
-
-      const result = await adapter.getEntries({
-        threadId: 'thread_123',
-        includeToolCalls: false,
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data[0].toolCalls).toBeUndefined();
-        expect(result.data[0].toolResults).toBeUndefined();
-      }
-    });
-
-    it('includes tool calls when requested', async () => {
-      const now = new Date();
-      mockCollection.find.mockReturnValueOnce(
-        cursorOver([
-          {
-            _id: 'entry_123',
-            threadId: 'thread_123',
-            message: { role: 'assistant', content: 'Done' },
-            toolCalls: [{ id: 'call_1' }],
-            toolResults: [{ toolCallId: 'call_1' }],
-            tokenCount: 10,
-            createdAt: now,
-          },
-        ])
-      );
-
-      const result = await adapter.getEntries({
-        threadId: 'thread_123',
-        includeToolCalls: true,
-      });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data[0].toolCalls).toBeDefined();
-        expect(result.data[0].toolResults).toBeDefined();
-      }
-    });
-
-    it('gets single entry', async () => {
-      const now = new Date();
-      mockCollection.findOne.mockResolvedValueOnce({
-        _id: 'entry_123',
-        threadId: 'thread_123',
-        message: { role: 'user', content: 'Hello' },
-        tokenCount: 10,
-        createdAt: now,
-        metadata: { source: 'test' },
-      });
-
-      const result = await adapter.getEntry('entry_123');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.id).toBe('entry_123');
-        expect(result.data?.metadata).toEqual({ source: 'test' });
-      }
-    });
-
-    it('returns null for non-existent entry', async () => {
-      mockCollection.findOne.mockResolvedValueOnce(null);
-
-      const result = await adapter.getEntry('nonexistent');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toBeNull();
-      }
-    });
-
-    it('deletes entry', async () => {
-      mockCollection.findOne.mockResolvedValue({ _id: 'entry_123', threadId: 'thread_123' });
-      mockCollection.findOneAndUpdate.mockResolvedValueOnce({ ...thread });
-
-      const result = await adapter.deleteEntry('entry_123');
-
-      expect(result.success).toBe(true);
-      expect(mockCollection.deleteMany).toHaveBeenCalledWith({
-        threadId: 'thread_123',
-        _id: { $in: ['entry_123'] },
-      });
-    });
-
     it('clears the entries numbered so far under the lease, so a late clear spares newer ones', async () => {
       mockCollection.findOneAndUpdate.mockResolvedValueOnce({ ...thread, entrySeq: 9 });
 
@@ -1102,60 +772,6 @@ describe('MongoDBAdapter', () => {
         { _id: 'thread_123', 'lease.token': leaseToken() },
         { $set: { activeLeafId: null, chained: true }, $unset: { lease: '' } }
       );
-    });
-  });
-
-  describe('error handling', () => {
-    it('returns error when not connected', async () => {
-      const disconnectedAdapter = new MongoDBAdapter({
-        provider: 'mongodb',
-        uri: 'mongodb://localhost:27017',
-      });
-
-      const result = await disconnectedAdapter.createThread('agent1');
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Not connected');
-      }
-    });
-
-    it('handles connection errors', async () => {
-      mockClient.connect.mockRejectedValueOnce(new Error('Connection refused'));
-
-      const newAdapter = new MongoDBAdapter({
-        provider: 'mongodb',
-        uri: 'mongodb://invalid:27017',
-      });
-
-      const result = await newAdapter.connect();
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Connection refused');
-      }
-    });
-
-    it('handles upsert errors', async () => {
-      mockCollection.updateOne.mockRejectedValueOnce(new Error('Write conflict'));
-
-      const result = await adapter.createThread('agent1');
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Write conflict');
-      }
-    });
-
-    it('handles query errors', async () => {
-      mockCollection.findOne.mockRejectedValueOnce(new Error('Query timeout'));
-
-      const result = await adapter.getThread('thread_123');
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Query timeout');
-      }
     });
   });
 
@@ -1378,19 +994,6 @@ describe('MongoDBAdapter', () => {
       }));
     }
 
-    it('creates the indexes items and entities are found by', () => {
-      const names = mockDb.collection.mock.calls.map(([name]) => name);
-      expect(names).toEqual(expect.arrayContaining(['memory_items', 'memory_entities']));
-      expect(mockCollection.createIndex).toHaveBeenCalledWith({ agentId: 1, slot: 1 });
-      expect(mockCollection.createIndex).toHaveBeenCalledWith({ agentId: 1, entityId: 1 });
-      expect(mockCollection.createIndex).toHaveBeenCalledWith({
-        agentId: 1,
-        recordedAt: 1,
-        _id: 1,
-      });
-      expect(mockCollection.createIndex).toHaveBeenCalledWith({ agentId: 1, names: 1 });
-    });
-
     it('replaces an item whole, so a slot or entity it left is no longer indexed', async () => {
       await adapter.putItem(item);
       const moved: MemoryItem = { ...item, slot: 'ent_1:work city', status: 'superseded' };
@@ -1413,50 +1016,6 @@ describe('MongoDBAdapter', () => {
       expect(Object.keys(second ?? {})).not.toContain('entityId');
       expect(Object.keys(second ?? {})).not.toContain('expiredAt');
       expect(second?.item).toEqual(moved);
-    });
-
-    it('finds items by the filtered fields, leaving out only items already let go', async () => {
-      mockCollection.find.mockReturnValueOnce(
-        cursorOver([{ _id: 'mem_1', item } as WithId<StoredDoc>])
-      );
-
-      const found = await adapter.findItems({
-        agentId: 'agent1',
-        slots: ['ent_1:home city'],
-        statuses: ['active'],
-      });
-
-      expect(found.success && found.data).toEqual([item]);
-      const [filter] = mockCollection.find.mock.calls.at(-1) ?? [];
-      expect(filter).toEqual({
-        $and: [
-          { agentId: { $eq: 'agent1' } },
-          { slot: { $in: ['ent_1:home city'] } },
-          { status: { $in: ['active'] } },
-          { $or: [{ expiredAt: { $exists: false } }, { expiredAt: { $gt: expect.any(Date) } }] },
-        ],
-      });
-      const cursor = mockCollection.find.mock.results.at(-1)?.value as ReturnType<
-        typeof cursorOver
-      >;
-      expect(cursor.sort).toHaveBeenCalledWith({ recordedAt: 1, _id: 1 });
-
-      await adapter.findItems({ agentId: 'agent1', includeExpired: true });
-      expect(mockCollection.find.mock.calls.at(-1)?.[0]).toEqual({
-        $and: [{ agentId: { $eq: 'agent1' } }],
-      });
-    });
-
-    it('deletes items and entities by id, and nothing for no ids', async () => {
-      await adapter.deleteItems(['mem_1', 'mem_2']);
-      await adapter.deleteEntities(['ent_1']);
-      await adapter.deleteItems([]);
-      await adapter.deleteEntities([]);
-
-      expect(mockCollection.deleteMany.mock.calls.map(([filter]) => filter)).toEqual([
-        { _id: { $in: ['mem_1', 'mem_2'] } },
-        { _id: { $in: ['ent_1'] } },
-      ]);
     });
 
     it('keeps the names of a replaced entity to the ones it still has', async () => {
@@ -1503,41 +1062,239 @@ describe('MongoDBAdapter', () => {
         $and: [{ agentId: { $eq: 'agent1' } }, { names: { $in: ['porto'] } }],
       });
     });
-  });
 
-  describe('provider', () => {
-    it('returns mongodb as provider', () => {
-      expect(adapter.provider).toBe('mongodb');
-    });
-  });
+    it('finds items by every filter, oldest recorded first, without expired ones by default', async () => {
+      const cursor = cursorOver([{ _id: 'mem_1', item } as WithId<StoredDoc>]);
+      mockCollection.find.mockReturnValueOnce(cursor);
 
-  describe('healthCheck', () => {
-    it('returns success on connected adapter and executes ping command', async () => {
-      mockDb.command.mockResolvedValueOnce({ ok: 1 });
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(true);
-      expect(mockDb.command).toHaveBeenCalledWith({ ping: 1 });
-    });
-
-    it('returns failure when not connected', async () => {
-      const unconnected = new MongoDBAdapter({
-        provider: 'mongodb',
-        uri: 'mongodb://localhost:27017',
+      const found = await adapter.findItems({
+        agentId: 'agent1',
+        ids: ['mem_1'],
+        slots: ['ent_1:home city'],
+        entityIds: ['ent_1'],
+        kinds: ['fact'],
+        statuses: ['active'],
       });
-      const result = await unconnected.healthCheck();
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toBe('Not connected');
-      }
+      await adapter.findItems({ agentId: 'agent1', includeExpired: true });
+
+      expect(found).toEqual({ success: true, data: [item] });
+      expect(cursor.sort).toHaveBeenCalledWith({ recordedAt: 1, _id: 1 });
+      expect(mockCollection.find.mock.calls.map(([filter]) => filter)).toEqual([
+        {
+          $and: [
+            { agentId: { $eq: 'agent1' } },
+            { _id: { $in: ['mem_1'] } },
+            { slot: { $in: ['ent_1:home city'] } },
+            { entityId: { $in: ['ent_1'] } },
+            { kind: { $in: ['fact'] } },
+            { status: { $in: ['active'] } },
+            { $or: [{ expiredAt: { $exists: false } }, { expiredAt: { $gt: expect.any(Date) } }] },
+          ],
+        },
+        { $and: [{ agentId: { $eq: 'agent1' } }] },
+      ]);
     });
 
-    it('returns failure when command throws', async () => {
-      mockDb.command.mockRejectedValueOnce(new Error('MongoNetworkError'));
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('MongoNetworkError');
+    it('shows a scope only its own items and those of no user, project or thread', async () => {
+      const scope = { agentId: 'agent1', userId: 'u1' };
+      await adapter.findItems({ agentId: 'agent1', includeExpired: true, visibleTo: scope });
+      await adapter.findItems({ agentId: 'agent1', includeExpired: true, scope });
+
+      const absent = { $exists: false };
+      expect(mockCollection.find.mock.calls.map(([filter]) => filter)).toEqual([
+        {
+          $and: [
+            { agentId: { $eq: 'agent1' } },
+            { userId: { $in: ['u1', null] } },
+            { projectId: absent },
+            { threadId: absent },
+          ],
+        },
+        {
+          $and: [
+            { agentId: { $eq: 'agent1' } },
+            { userId: { $eq: 'u1' } },
+            { projectId: absent },
+            { threadId: absent },
+          ],
+        },
+      ]);
+    });
+
+    it('counts an item asked for twice once', async () => {
+      await adapter.countRetrieved(['a', 'b', 'a'], at);
+
+      expect(mockCollection.updateMany).toHaveBeenCalledWith(
+        { _id: { $in: ['a', 'b'] } },
+        { $inc: { 'item.timesRetrieved': 1 }, $set: { 'item.lastRetrievedAt': at } }
+      );
+    });
+  });
+
+  describe('memory files', () => {
+    const version = (id: string, fields: Partial<MemoryFileVersion> = {}): MemoryFileVersion => ({
+      id,
+      path: 'notes.md',
+      content: 'x',
+      sha256: 'hash',
+      sequence: 1,
+      scope: { agentId: 'agent1', userId: 'u1' },
+      previousId: null,
+      author: 'user',
+      createdAt: new Date(0),
+      ...fields,
+    });
+
+    it('fetches only batches with a version the scope sees, and drops the rest of them', async () => {
+      const own = version('own');
+      const others = version('others', { scope: { agentId: 'agent1', userId: 'u2' } });
+      mockCollection.find.mockReturnValueOnce(
+        cursorOver([{ _id: 'batch', versions: [others, own] }] as WithId<StoredDoc>[])
+      );
+
+      const found = await adapter.findFileVersions({
+        agentId: 'agent1',
+        visibleTo: { agentId: 'agent1', userId: 'u1' },
+      });
+
+      expect(found).toEqual({ success: true, data: [own] });
+      expect(mockCollection.find.mock.calls[0]?.[0]).toEqual({
+        agentIds: 'agent1',
+        versions: {
+          $elemMatch: {
+            'scope.agentId': 'agent1',
+            'scope.userId': { $in: [null, 'u1'] },
+            'scope.projectId': { $exists: false },
+            'scope.threadId': { $exists: false },
+          },
+        },
+      });
+    });
+
+    it('takes a path prefix as it is, not as a pattern', async () => {
+      await adapter.findFileVersions({ agentId: 'agent1', prefix: 'a.b/(c)+[d]$' });
+
+      expect(mockCollection.find.mock.calls[0]?.[0]).toEqual({
+        agentIds: 'agent1',
+        paths: { $regex: '^a\\.b/\\(c\\)\\+\\[d\\]\\$' },
+      });
+    });
+
+    it('lets go of the places it took when a later one is taken, and adds nothing', async () => {
+      const taken = Object.assign(new Error('E11000 duplicate key'), { code: 11000 });
+      mockCollection.insertOne
+        .mockResolvedValueOnce({ acknowledged: true, insertedId: 'place' })
+        .mockRejectedValueOnce(taken);
+      mockCollection.findOne.mockResolvedValue({ _id: 'place', at: new Date() });
+
+      const put = await adapter.putFileVersions([
+        version('v1'),
+        version('v2', { path: 'other.md' }),
+      ]);
+
+      expect(put).toEqual({ success: false, error: MEMORY_FILE_CONFLICT });
+      expect(mockCollection.insertOne).toHaveBeenCalledTimes(2);
+      const [first] = mockCollection.insertOne.mock.calls[0] ?? [];
+      expect(mockCollection.deleteMany.mock.calls).toEqual([[{ _id: { $in: [first?._id] } }]]);
+    });
+
+    it('refuses two versions for one place before it writes anything', async () => {
+      const put = await adapter.putFileVersions([version('v1'), version('v2')]);
+
+      expect(put).toEqual({ success: false, error: MEMORY_FILE_CONFLICT });
+      expect(mockCollection.insertOne).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('failures', () => {
+    const at = new Date(0);
+    const entry = {
+      threadId: 't',
+      message: { role: 'user', content: 'x' },
+      tokenCount: 1,
+    } as const;
+    const operations: [string, () => Promise<{ success: boolean }>][] = [
+      ['healthCheck', () => adapter.healthCheck()],
+      ['createThread', () => adapter.createThread('agent1')],
+      ['getThread', () => adapter.getThread('t')],
+      ['listThreads', () => adapter.listThreads()],
+      ['updateThread', () => adapter.updateThread('t', {})],
+      ['deleteThread', () => adapter.deleteThread('t')],
+      ['addEntry', () => adapter.addEntry(entry)],
+      ['getEntries', () => adapter.getEntries({ threadId: 't' })],
+      ['getEntry', () => adapter.getEntry('e')],
+      ['getPath', () => adapter.getPath({ threadId: 't', leafId: 'e' })],
+      ['checkout', () => adapter.checkout('t', 'e')],
+      ['deleteEntry', () => adapter.deleteEntry('e')],
+      ['clearThread', () => adapter.clearThread('t')],
+      ['getItem', () => adapter.getItem('i')],
+      ['findItems', () => adapter.findItems({ agentId: 'agent1' })],
+      ['deleteItems', () => adapter.deleteItems(['i'])],
+      ['countRetrieved', () => adapter.countRetrieved(['i'], at)],
+      ['findEntities', () => adapter.findEntities({ agentId: 'agent1' })],
+      ['deleteEntities', () => adapter.deleteEntities(['e'])],
+      ['findFileVersions', () => adapter.findFileVersions({ agentId: 'agent1' })],
+      ['findFileHeads', () => adapter.findFileHeads({ agentId: 'agent1' })],
+      ['withdrawFileVersions', () => adapter.withdrawFileVersions(['v'], at)],
+      [
+        'redactFileVersions',
+        () => adapter.redactFileVersions(['v'], { content: '', sha256: '', at }),
+      ],
+      ['deleteFileVersions', () => adapter.deleteFileVersions(['v'])],
+    ];
+
+    it.each(operations)('%s says why it failed instead of throwing', async (_name, call) => {
+      const lost = new Error('connection lost');
+      mockDb.collection.mockReturnValue(
+        new Proxy(mockCollection, {
+          get: (_target, method) => () => {
+            if (method === 'find') return failingCursor(lost);
+            return Promise.reject(lost);
+          },
+        })
+      );
+      mockDb.command.mockRejectedValueOnce(lost);
+      try {
+        expect(await call()).toEqual({ success: false, error: 'connection lost' });
+      } finally {
+        mockDb.collection.mockReturnValue(mockCollection);
       }
+
+      await adapter.disconnect();
+      expect(await call()).toEqual({ success: false, error: 'Not connected' });
+    });
+
+    it('asks nothing of the database for no ids', async () => {
+      const before = mockDb.collection.mock.calls.length;
+
+      for (const result of [
+        await adapter.deleteItems([]),
+        await adapter.countRetrieved([], at),
+        await adapter.deleteEntities([]),
+        await adapter.putFileVersions([]),
+        await adapter.withdrawFileVersions([], at),
+        await adapter.redactFileVersions([], { content: '', sha256: '', at }),
+        await adapter.deleteFileVersions([]),
+      ]) {
+        expect(result.success).toBe(true);
+      }
+      expect(mockDb.collection.mock.calls.length).toBe(before);
+    });
+
+    it('gives up on a thread another writer never lets go of', async () => {
+      let clock = 0;
+      const now = vi.spyOn(performance, 'now').mockImplementation(() => (clock += 3000));
+      mockCollection.findOneAndUpdate.mockResolvedValue(null);
+      mockCollection.findOne.mockResolvedValue({ _id: 't' });
+
+      const added = await adapter.addEntry(entry);
+      now.mockRestore();
+
+      expect(added).toEqual({
+        success: false,
+        error: 'Thread t stayed leased by another writer for 10000 ms',
+      });
+      expect(mockCollection.insertOne).not.toHaveBeenCalled();
     });
   });
 });

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import type { MemoryItem, Message } from '@cogitator-ai/types';
+import type { MemoryFileVersion, MemoryItem, MemoryResult, Message } from '@cogitator-ai/types';
+import { MEMORY_FILE_CONFLICT } from '@cogitator-ai/types';
 
 const { mockRedisClient, mockCreateRedisClient } = vi.hoisted(() => {
   const mockRedisClient = {
@@ -75,41 +76,6 @@ describe('RedisAdapter', () => {
     await adapter.disconnect();
   });
 
-  describe('connect/disconnect', () => {
-    it('connects successfully', async () => {
-      const newAdapter = new RedisAdapter({ provider: 'redis', host: 'localhost' });
-      const result = await newAdapter.connect();
-
-      expect(result.success).toBe(true);
-      expect(mockRedisClient.ping).toHaveBeenCalled();
-    });
-
-    it('disconnects and calls quit', async () => {
-      await adapter.disconnect();
-
-      expect(mockRedisClient.quit).toHaveBeenCalled();
-    });
-
-    it('supports cluster mode', async () => {
-      vi.clearAllMocks();
-      const clusterAdapter = new RedisAdapter({
-        provider: 'redis',
-        cluster: {
-          nodes: [{ host: 'node1', port: 6379 }],
-        },
-      });
-
-      await clusterAdapter.connect();
-
-      expect(mockCreateRedisClient).toHaveBeenCalledWith(
-        expect.objectContaining({
-          mode: 'cluster',
-          nodes: [{ host: 'node1', port: 6379 }],
-        })
-      );
-    });
-  });
-
   describe('thread operations', () => {
     afterEach(resetEval);
 
@@ -136,48 +102,6 @@ describe('RedisAdapter', () => {
         '0',
       ]);
       expect(write?.at(-1)).toBe('cogitator:');
-    });
-
-    it('sweeps expired threads out of the index and keeps the index alive on every write', async () => {
-      await adapter.createThread('agent1', {}, 't1');
-
-      const [script] = mockRedisClient.eval.mock.calls.find(([s]) =>
-        String(s).includes('put(KEYS[1], ARGV[3], ARGV[4])')
-      ) ?? [''];
-      expect(script).toContain("redis.call('ZSCAN', index");
-      expect(script).toContain("redis.call('EXISTS', prefix .. 'thread:' .. id) == 0");
-      expect(script).toContain('keep(KEYS[2], ARGV[4] * 7)');
-      expect(script).toContain('sweep(KEYS[2], KEYS[3], ARGV[7], ARGV[4])');
-    });
-
-    it('gets a thread', async () => {
-      const thread = {
-        id: 'thread_123',
-        agentId: 'agent1',
-        metadata: {},
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      mockRedisClient.get.mockResolvedValueOnce(JSON.stringify(thread));
-
-      const result = await adapter.getThread('thread_123');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.id).toBe('thread_123');
-        expect(result.data?.createdAt).toBeInstanceOf(Date);
-      }
-    });
-
-    it('returns null for non-existent thread', async () => {
-      mockRedisClient.get.mockResolvedValueOnce(null);
-
-      const result = await adapter.getThread('nonexistent');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toBeNull();
-      }
     });
 
     it('updates thread metadata', async () => {
@@ -451,73 +375,6 @@ describe('RedisAdapter', () => {
       expect(result).toEqual({ success: false, error: 'Thread not found: missing' });
     });
 
-    it('gets entries for thread', async () => {
-      const entry = {
-        id: 'entry_123',
-        threadId: 'thread_123',
-        message: { role: 'user', content: 'Hello' },
-        tokenCount: 10,
-        createdAt: new Date().toISOString(),
-      };
-      mockRedisClient.zrange.mockResolvedValueOnce(['key1']);
-      mockRedisClient.mget.mockResolvedValueOnce([JSON.stringify(entry)]);
-
-      const result = await adapter.getEntries({ threadId: 'thread_123' });
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data).toHaveLength(1);
-        expect(result.data[0].id).toBe('entry_123');
-      }
-    });
-
-    it('gets entries with time range filter', async () => {
-      mockRedisClient.zrangebyscore.mockResolvedValueOnce([]);
-
-      const result = await adapter.getEntries({
-        threadId: 'thread_123',
-        after: new Date('2024-01-01'),
-        before: new Date('2024-12-31'),
-      });
-
-      expect(result.success).toBe(true);
-      expect(mockRedisClient.zrangebyscore).toHaveBeenCalled();
-    });
-
-    it('gets entries with limit', async () => {
-      const entries = Array.from({ length: 10 }, (_, i) => ({
-        id: `entry_${i}`,
-        threadId: 'thread_123',
-        message: { role: 'user', content: `Message ${i}` },
-        tokenCount: 10,
-        createdAt: new Date().toISOString(),
-      }));
-      mockRedisClient.zrange.mockResolvedValueOnce(entries.map((_, i) => `key${i}`));
-      mockRedisClient.mget.mockResolvedValueOnce(entries.slice(-5).map((e) => JSON.stringify(e)));
-
-      const result = await adapter.getEntries({ threadId: 'thread_123', limit: 5 });
-
-      expect(result.success).toBe(true);
-    });
-
-    it('gets single entry', async () => {
-      const entry = {
-        id: 'entry_123',
-        threadId: 'thread_123',
-        message: { role: 'user', content: 'Hello' },
-        tokenCount: 10,
-        createdAt: new Date().toISOString(),
-      };
-      mockRedisClient.get.mockResolvedValueOnce(JSON.stringify(entry));
-
-      const result = await adapter.getEntry('entry_123');
-
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data?.id).toBe('entry_123');
-      }
-    });
-
     it('deletes entry, naming the keys of its thread', async () => {
       mockRedisClient.eval.mockImplementation(async (script: string) =>
         script === READ_THREAD
@@ -612,41 +469,12 @@ describe('RedisAdapter', () => {
       mockRedisClient.mget.mockResolvedValue([]);
     });
   });
-
-  describe('error handling', () => {
-    it('returns error when not connected', async () => {
-      const disconnectedAdapter = new RedisAdapter({ provider: 'redis', host: 'localhost' });
-
-      const result = await disconnectedAdapter.createThread('agent1');
-
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Not connected');
-      }
-    });
-  });
-
-  describe('provider', () => {
-    it('returns redis as provider', () => {
-      expect(adapter.provider).toBe('redis');
-    });
-  });
 });
 
 describe('RedisAdapter hardening', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockCreateRedisClient.mockResolvedValue(mockRedisClient);
-  });
-
-  it('returns a failure result instead of throwing on Redis errors', async () => {
-    const adapter = new RedisAdapter({ provider: 'redis', host: 'localhost' });
-    await adapter.connect();
-    mockRedisClient.get.mockRejectedValueOnce(new Error('READONLY replica'));
-
-    const result = await adapter.getThread('t1');
-
-    expect(result).toEqual({ success: false, error: 'READONLY replica' });
   });
 
   it('adds a hash tag to custom cluster prefixes', async () => {
@@ -699,23 +527,6 @@ describe('RedisAdapter hardening', () => {
     ]);
   });
 
-  it('refreshes the thread TTL when entries are added', async () => {
-    const adapter = new RedisAdapter({ provider: 'redis', host: 'localhost', ttl: 60 });
-    await adapter.connect();
-
-    await adapter.addEntry({
-      threadId: 't1',
-      message: { role: 'user', content: 'x' },
-      tokenCount: 1,
-    });
-
-    const [script, , threadKey, , , , , , , , , ttl] = mockRedisClient.eval.mock.calls[0] ?? [];
-    expect(script).toContain('keep(KEYS[1], ARGV[3])');
-    expect(script).toContain('keep(KEYS[4], ARGV[3] * 7)');
-    expect(script).toContain('sweep(KEYS[4], KEYS[5], ARGV[4], ARGV[3])');
-    expect([threadKey, ttl]).toEqual(['cogitator:thread:t1', 60]);
-  });
-
   it('releases the client when the connection fails', async () => {
     mockRedisClient.ping.mockRejectedValueOnce(
       new Error('Reached the max retries per request limit (which is 3)')
@@ -733,6 +544,18 @@ describe('RedisAdapter hardening', () => {
     });
     expect(mockRedisClient.quit).toHaveBeenCalledTimes(1);
     expect(await failing.getThread('t1')).toEqual({ success: false, error: 'Not connected' });
+  });
+
+  it('lets go of a client that cannot be closed, and says why', async () => {
+    const adapter = new RedisAdapter({ provider: 'redis', host: 'localhost' });
+    await adapter.connect();
+    mockRedisClient.get.mockResolvedValueOnce(null);
+    expect(await adapter.getThread('t1')).toEqual({ success: true, data: null });
+    mockRedisClient.quit.mockRejectedValueOnce(new Error('Connection is closed.'));
+
+    expect(await adapter.disconnect()).toEqual({ success: false, error: 'Connection is closed.' });
+    expect(await adapter.getThread('t1')).toEqual({ success: false, error: 'Not connected' });
+    expect(await adapter.disconnect()).toEqual({ success: true, data: undefined });
   });
 
   it('reads only the newest entries a limit asks for', async () => {
@@ -1055,33 +878,6 @@ describe('RedisAdapter listThreads', () => {
       ],
     ]);
   });
-
-  describe('healthCheck', () => {
-    it('returns success on connected adapter and calls ping', async () => {
-      mockRedisClient.ping.mockResolvedValueOnce('PONG');
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(true);
-      expect(mockRedisClient.ping).toHaveBeenCalled();
-    });
-
-    it('returns failure when not connected', async () => {
-      const unconnected = new RedisAdapter({ provider: 'redis', url: 'redis://localhost:6379' });
-      const result = await unconnected.healthCheck();
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toBe('Not connected');
-      }
-    });
-
-    it('returns failure when ping throws', async () => {
-      mockRedisClient.ping.mockRejectedValueOnce(new Error('Connection reset'));
-      const result = await adapter.healthCheck();
-      expect(result.success).toBe(false);
-      if (!result.success) {
-        expect(result.error).toContain('Connection reset');
-      }
-    });
-  });
 });
 
 describe('RedisAdapter memory items', () => {
@@ -1295,6 +1091,39 @@ describe('RedisAdapter memory items', () => {
     expect(put?.slice(-2)).toEqual([2, 0]);
   });
 
+  it('counts an item once more when another write came between, and leaves a gone one', async () => {
+    const data = [
+      { ...item, timesRetrieved: 1 },
+      { ...item, content: 'New', timesRetrieved: 4 },
+    ].map((read) => JSON.stringify(read));
+    const swaps = [0, 1];
+    mockRedisClient.eval.mockImplementation(async (script: string, _keys, key) => {
+      if (script === READ_FIELD) return key === 'cogitator:item:mem_1' ? data.shift() : null;
+      return swaps.shift();
+    });
+
+    const counted = await adapter.countRetrieved(['mem_1', 'gone', 'mem_1'], at);
+
+    expect(counted.success).toBe(true);
+    const written = scriptCalls("redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])");
+    expect(written).toHaveLength(2);
+    expect(JSON.parse(String(written[1]?.at(-1)))).toMatchObject({
+      content: 'New',
+      timesRetrieved: 5,
+      lastRetrievedAt: at.toISOString(),
+    });
+  });
+
+  it('gives up when every write of an item meets another one', async () => {
+    mockRedisClient.eval.mockImplementation(async (script: string) =>
+      script === READ_FIELD ? indexes(agentItems, []) : 0
+    );
+
+    const error = 'Record cogitator:item:mem_1 changed on every one of 100 attempts';
+    expect(await adapter.putItem(item)).toEqual({ success: false, error });
+    expect(await adapter.deleteItems(['mem_1'])).toEqual({ success: false, error });
+  });
+
   it('deletes an entity out of its name index', async () => {
     const agentEntities = 'cogitator:entities:agent:a';
     stored = indexes(agentEntities, [`${agentEntities}:name:porto`]);
@@ -1304,5 +1133,269 @@ describe('RedisAdapter memory items', () => {
     expect(scriptCalls(DROP_RECORD)).toEqual([
       [3, 'cogitator:entity:ent_1', agentEntities, `${agentEntities}:name:porto`, stored, 'ent_1'],
     ]);
+  });
+});
+
+describe('RedisAdapter reading entries of a time', () => {
+  const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
+  /** Entries a minute apart, `e05` an event of the run, `e08` expired */
+  const members = Array.from({ length: 12 }, (_, i) => `e${String(i).padStart(2, '0')}`);
+  const keyOf = (id: string) => `cogitator:entry:${id}`;
+  let adapter: RedisAdapter;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockCreateRedisClient.mockResolvedValue(mockRedisClient);
+    const bound = (value: string | number) =>
+      String(value).startsWith('(') ? Number(String(value).slice(1)) : Number(value);
+    const between = (min: string | number, max: string | number) =>
+      members.filter((_id, i) => {
+        const score = at(i).getTime();
+        const above =
+          min === '-inf' ||
+          (String(min).startsWith('(') ? score > bound(min) : score >= bound(min));
+        const below =
+          max === '+inf' ||
+          (String(max).startsWith('(') ? score < bound(max) : score <= bound(max));
+        return above && below;
+      });
+    mockRedisClient.zrangebyscore.mockImplementation(
+      async (_key: string, min: string | number, max: string | number) =>
+        between(min, max).map(keyOf)
+    );
+    mockRedisClient.mget.mockImplementation(async (...keys: string[]) =>
+      keys.map((key) => {
+        const id = key.slice(keyOf('').length);
+        return id === 'e08'
+          ? null
+          : JSON.stringify({
+              id,
+              threadId: 't1',
+              message: { role: 'user', content: id },
+              tokenCount: 1,
+              createdAt: at(members.indexOf(id)),
+              ...(id === 'e05' && { type: 'model_change' }),
+            });
+      })
+    );
+    mockRedisClient.eval.mockImplementation(async (_script, _count, _key, max, offset, count) =>
+      between('-inf', String(max))
+        .reverse()
+        .slice(Number(offset), Number(offset) + Number(count))
+        .map(keyOf)
+    );
+    adapter = new RedisAdapter({ provider: 'redis', host: 'localhost' });
+    await adapter.connect();
+  });
+
+  afterEach(() => {
+    resetEval();
+    mockRedisClient.mget.mockReset().mockResolvedValue([]);
+    mockRedisClient.zrangebyscore.mockReset().mockResolvedValue([]);
+  });
+
+  const ids = <T extends { id: string }>(result: MemoryResult<T[]>) => {
+    if (!result.success) throw new Error(result.error);
+    return result.data.map(({ id }) => id);
+  };
+
+  it('leaves out both ends of a time window, and keeps the newest of it for a limit', async () => {
+    const window = { threadId: 't1', after: at(2), before: at(7) };
+
+    expect(ids(await adapter.getEntries(window))).toEqual(['e03', 'e04', 'e06']);
+    expect(ids(await adapter.getEntries({ ...window, limit: 2 }))).toEqual(['e04', 'e06']);
+    expect(ids(await adapter.getEntries({ ...window, types: ['model_change'] }))).toEqual(['e05']);
+    expect(ids(await adapter.getEntries({ threadId: 't1', after: at(9) }))).toEqual(['e10', 'e11']);
+  });
+
+  it('pages back from a time past events and expired entries, which it forgets', async () => {
+    const changes: unknown[] = [];
+    adapter.onChange((change) => changes.push(change));
+
+    const page = await adapter.getEntries({ threadId: 't1', before: at(10), limit: 4 });
+
+    expect(ids(page)).toEqual(['e04', 'e06', 'e07', 'e09']);
+    expect(mockRedisClient.zrem).toHaveBeenCalledWith('cogitator:thread:entries:t1', keyOf('e08'));
+    expect(changes).toEqual([{ type: 'entry-deleted', entryId: 'e08' }]);
+  });
+});
+
+describe('RedisAdapter memory files', () => {
+  const READ_FIELD = "return redis.call('HGET', KEYS[1], ARGV[1])";
+  const at = new Date(0);
+  const version = (id: string, fields: Partial<MemoryFileVersion> = {}): MemoryFileVersion => ({
+    id,
+    path: '/memories/a:b.md',
+    content: 'secret',
+    sha256: 'hash',
+    sequence: 1,
+    previousId: null,
+    scope: { agentId: 'agent:1', userId: 'u1' },
+    author: 'user',
+    createdAt: at,
+    ...fields,
+  });
+  let adapter: RedisAdapter;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockCreateRedisClient.mockResolvedValue(mockRedisClient);
+    adapter = new RedisAdapter({ provider: 'redis', host: 'localhost' });
+    await adapter.connect();
+  });
+
+  afterEach(resetEval);
+
+  it('gives every version its own place by scope, path and sequence', async () => {
+    const versions = [
+      version('v1'),
+      version('v2', { sequence: 2 }),
+      version('v3', { path: '/memories/b.md' }),
+      version('v4', { scope: { agentId: 'agent:1', userId: 'u2' } }),
+    ];
+
+    expect(await adapter.putFileVersions(versions)).toEqual({ success: true, data: versions });
+
+    const [count, ...rest] = scriptCalls('local places = {}')[0] ?? [];
+    expect(count).toBe(12);
+    const places = [1, 3, 5, 7].map((i) => String(rest[i]));
+    expect(new Set(places).size).toBe(4);
+    for (const place of places) expect(place).toMatch(/^cogitator:file:place:[^:]+:\d$/);
+    expect(rest.slice(8, 12)).toEqual(Array(4).fill('cogitator:files:agent:agent%3A1'));
+  });
+
+  it('refuses versions whose place is taken', async () => {
+    mockRedisClient.eval.mockResolvedValueOnce(0);
+
+    expect(await adapter.putFileVersions([version('v1')])).toEqual({
+      success: false,
+      error: MEMORY_FILE_CONFLICT,
+    });
+  });
+
+  it('finds only the versions a scope sees', async () => {
+    const others = version('v2', { scope: { agentId: 'agent:1', userId: 'u2' } });
+    mockRedisClient.eval.mockResolvedValue([others, version('v1')].map((v) => JSON.stringify(v)));
+
+    const visibleTo = { agentId: 'agent:1', userId: 'u1' };
+    const all = await adapter.findFileVersions({ agentId: 'agent:1', visibleTo });
+    const named = await adapter.findFileVersions({ agentId: 'agent:1', visibleTo, ids: ['v2'] });
+
+    expect(all).toEqual({ success: true, data: [version('v1')] });
+    expect(named.success && named.data.map(({ id }) => id)).toEqual([]);
+    expect(scriptCalls("if ARGV[1] == 'records' then").map((call) => call.slice(0, 3))).toEqual([
+      [1, 'cogitator:files:agent:agent%3A1', 'sorted'],
+      [1, 'cogitator:file:v2', 'records'],
+    ]);
+  });
+
+  it('writes a redaction over the content, and nothing for a version that is gone', async () => {
+    mockRedisClient.eval.mockImplementation(async (script: string, _count, key) =>
+      script === READ_FIELD && key === 'cogitator:file:v1' ? JSON.stringify(version('v1')) : null
+    );
+
+    const redaction = { content: '[gone]', sha256: 'new', at, reason: 'asked' };
+    expect((await adapter.redactFileVersions(['v1', 'missing'], redaction)).success).toBe(true);
+
+    const written = scriptCalls("redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])");
+    expect(written.map((call) => call[1])).toEqual(['cogitator:file:v1']);
+    expect(JSON.parse(String(written[0]?.at(-1)))).toEqual(
+      JSON.parse(
+        JSON.stringify({
+          ...version('v1'),
+          content: '[gone]',
+          sha256: 'new',
+          redacted: { at, reason: 'asked' },
+        })
+      )
+    );
+  });
+});
+
+describe('RedisAdapter connection', () => {
+  const at = new Date(0);
+  let adapter: RedisAdapter;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockCreateRedisClient.mockResolvedValue(mockRedisClient);
+    adapter = new RedisAdapter({ provider: 'redis', host: 'localhost', ttl: 60 });
+    await adapter.connect();
+  });
+
+  afterEach(async () => {
+    mockRedisClient.get.mockReset().mockResolvedValue(null);
+    mockRedisClient.incr.mockReset().mockResolvedValue(1);
+    mockRedisClient.zrange.mockReset().mockResolvedValue([]);
+    mockRedisClient.ping.mockReset().mockResolvedValue('PONG');
+    resetEval();
+  });
+
+  it.each([
+    [
+      { url: 'redis://cache:6380', password: 'p' },
+      { mode: 'standalone', url: 'redis://cache:6380', password: 'p' },
+    ],
+    [
+      {
+        cluster: { nodes: [{ host: 'n1', port: 7000 }], scaleReads: 'slave' as const },
+        password: 'p',
+      },
+      { mode: 'cluster', nodes: [{ host: 'n1', port: 7000 }], scaleReads: 'slave', password: 'p' },
+    ],
+  ])('connects with %o', async (config, options) => {
+    mockCreateRedisClient.mockClear();
+
+    await new RedisAdapter({ provider: 'redis', ...config }).connect();
+
+    expect(mockCreateRedisClient.mock.calls).toEqual([[options]]);
+  });
+
+  it('passes its TTL to every script that writes entries', async () => {
+    mockRedisClient.eval.mockResolvedValue([1, '']);
+
+    await adapter.addEntry({
+      threadId: 't1',
+      message: { role: 'user', content: 'x' },
+      tokenCount: 1,
+    });
+
+    expect(scriptCalls('local function sweep')[0]?.[10]).toBe(60);
+  });
+
+  const operations: [string, () => Promise<MemoryResult<unknown>>][] = [
+    ['healthCheck', () => adapter.healthCheck()],
+    ['createThread', () => adapter.createThread('agent1')],
+    ['getThread', () => adapter.getThread('t')],
+    ['listThreads', () => adapter.listThreads()],
+    ['deleteThread', () => adapter.deleteThread('t')],
+    [
+      'addEntry',
+      () =>
+        adapter.addEntry({
+          threadId: 't',
+          message: { role: 'user', content: 'x' },
+          tokenCount: 1,
+        }),
+    ],
+    ['getEntries', () => adapter.getEntries({ threadId: 't' })],
+    ['getEntry', () => adapter.getEntry('e')],
+    ['getPath', () => adapter.getPath({ threadId: 't', leafId: 'e' })],
+    ['clearThread', () => adapter.clearThread('t')],
+    ['findItems', () => adapter.findItems({ agentId: 'a' })],
+    ['countRetrieved', () => adapter.countRetrieved(['i'], at)],
+    ['findFileHeads', () => adapter.findFileHeads({ agentId: 'a' })],
+  ];
+
+  it.each(operations)('%s says why it failed instead of throwing', async (_name, call) => {
+    const lost = new Error('READONLY replica');
+    for (const method of ['get', 'eval', 'incr', 'zrange', 'ping'] as const) {
+      mockRedisClient[method].mockRejectedValue(lost);
+    }
+
+    expect(await call()).toEqual({ success: false, error: 'READONLY replica' });
+
+    await adapter.disconnect();
+    expect(await call()).toEqual({ success: false, error: 'Not connected' });
   });
 });

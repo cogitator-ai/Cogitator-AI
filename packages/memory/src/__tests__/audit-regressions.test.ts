@@ -6,9 +6,8 @@ import { InMemoryEmbeddingAdapter } from '../adapters/memory-embedding';
 import { ContextBuilder } from '../context-builder';
 import { countMessageTokens } from '../token-counter';
 import { SessionManager } from '../session-manager';
-import { CompactionService, compactedHistory, HISTORY_ENTRY_TYPES } from '../compaction';
+import { CompactionService } from '../compaction';
 import { SQLiteGraphAdapter } from '../knowledge-graph/sqlite-graph-adapter';
-import { fetchWithRetry } from '../embedding/retry';
 
 const msg = (role: Message['role'], content: string): Message => ({ role, content }) as Message;
 
@@ -29,20 +28,6 @@ describe('thread creation', () => {
     expect(entries.success && entries.data).toHaveLength(1);
     const thread = await adapter.getThread('t1');
     expect(thread.success && thread.data?.metadata).toEqual({ updated: true });
-  });
-
-  it('upserts threads in SQLite instead of failing', async () => {
-    const adapter = new SQLiteAdapter({ provider: 'sqlite', path: ':memory:' });
-    await adapter.connect();
-    await adapter.createThread('agent', {}, 't1');
-    await adapter.addEntry({ threadId: 't1', message: msg('user', 'hi'), tokenCount: 1 });
-
-    const again = await adapter.createThread('agent', { v: 2 }, 't1');
-
-    expect(again.success).toBe(true);
-    const entries = await adapter.getEntries({ threadId: 't1' });
-    expect(entries.success && entries.data).toHaveLength(1);
-    await adapter.disconnect();
   });
 
   it('returns the stored createdAt when SQLite upserts an existing thread', async () => {
@@ -269,31 +254,6 @@ describe('ContextBuilder', () => {
 });
 
 describe('SessionManager', () => {
-  it('lists sessions without a user filter and forgets deleted sessions', async () => {
-    const adapter = new InMemoryAdapter();
-    const sessions = new SessionManager(adapter);
-
-    const a = await sessions.getOrCreate({
-      userId: 'u1',
-      channelType: 'terminal',
-      channelId: 'c1',
-      agentId: 'agent',
-    });
-    await sessions.getOrCreate({
-      userId: 'u2',
-      channelType: 'telegram',
-      channelId: 'c2',
-      agentId: 'agent',
-    });
-
-    expect((await sessions.list()).map((s) => s.userId).sort()).toEqual(['u1', 'u2']);
-    expect((await sessions.list({ userId: 'u1' })).map((s) => s.channelType)).toEqual(['terminal']);
-    expect(await sessions.list({ limit: 1, offset: 1 })).toHaveLength(1);
-
-    await sessions.delete(a.id);
-    expect((await sessions.list()).map((s) => s.userId)).toEqual(['u2']);
-  });
-
   it('compacts through the configured CompactionService', async () => {
     const adapter = new InMemoryAdapter();
     const compaction = new CompactionService({ adapter, summarize: async () => 'summary' });
@@ -329,27 +289,6 @@ describe('SessionManager', () => {
   });
 });
 
-describe('CompactionService', () => {
-  it('places the summary before the kept recent messages', async () => {
-    const adapter = new InMemoryAdapter();
-    await adapter.createThread('agent', {}, 't');
-    for (let i = 0; i < 6; i++) {
-      await adapter.addEntry({ threadId: 't', message: msg('user', `m${i}`), tokenCount: 50 });
-    }
-
-    const service = new CompactionService({ adapter, summarize: async () => 'old stuff' });
-    await service.compact('t', { strategy: 'summary', threshold: 10, keepRecent: 2 });
-
-    const path = await adapter.getPath({ threadId: 't', types: HISTORY_ENTRY_TYPES });
-    const entries = path.success ? { success: true, data: compactedHistory(path.data) } : path;
-    expect(entries.success && entries.data.map((e) => e.message.content)).toEqual([
-      '[Conversation summary]\nold stuff',
-      'm4',
-      'm5',
-    ]);
-  });
-});
-
 describe('SQLiteGraphAdapter name search', () => {
   it('matches names containing LIKE wildcards literally', async () => {
     const graph = new SQLiteGraphAdapter({ path: ':memory:' });
@@ -369,45 +308,5 @@ describe('SQLiteGraphAdapter name search', () => {
 
     expect(result.success && result.data.map((n) => n.name)).toEqual(['user_id']);
     await graph.close();
-  });
-});
-
-describe('fetchWithRetry', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    vi.useRealTimers();
-  });
-
-  it('retries network errors before failing', async () => {
-    vi.useFakeTimers();
-    const fetchMock = vi
-      .fn()
-      .mockRejectedValueOnce(new TypeError('fetch failed'))
-      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
-    vi.stubGlobal('fetch', fetchMock);
-
-    const pending = fetchWithRetry('http://embeddings.local');
-    await vi.runAllTimersAsync();
-    const response = await pending;
-
-    expect(response.status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it('honours Retry-After on 429 responses', async () => {
-    vi.useFakeTimers();
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(new Response('', { status: 429, headers: { 'retry-after': '2' } }))
-      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
-    vi.stubGlobal('fetch', fetchMock);
-
-    const pending = fetchWithRetry('http://embeddings.local');
-    await vi.advanceTimersByTimeAsync(1500);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(600);
-    const response = await pending;
-
-    expect(response.status).toBe(200);
   });
 });

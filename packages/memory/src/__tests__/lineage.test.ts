@@ -48,6 +48,13 @@ describe('verifyEvidence', () => {
     expect(verifyEvidence({ toolCallId: 'c1', quote: '"eta":"Friday"' }, tool)).toBe('verified');
     expect(verifyEvidence({ toolCallId: 'c1', quote: 'sunny in Paris' }, tool)).toBe('suggested');
     expect(verifyEvidence({ toolCallId: 'c2', quote: 'sunny in Paris' }, tool)).toBe('verified');
+    expect(verifyEvidence({ toolCallId: 'c1', quote: '{"status":"shipped"}' }, tool)).toBe(
+      'verified'
+    );
+    expect(verifyEvidence({ toolCallId: 'c2', quote: '{"status":"shipped"}' }, tool)).toBe(
+      'suggested'
+    );
+    expect(verifyEvidence({ entryId: 'e1', quote: 'sunny in Paris' }, tool)).toBe('verified');
   });
 
   it('suggests a quote of a tool call that returned nothing', () => {
@@ -71,7 +78,15 @@ describe('evidenceOnPath', () => {
         path
       )
     ).toBe(true);
-    expect(evidenceOnPath([{ entryId: 'c', quote: 'x' }], path)).toBe(false);
+    expect(
+      evidenceOnPath(
+        [
+          { entryId: 'a', quote: 'x' },
+          { entryId: 'c', quote: 'x' },
+        ],
+        path
+      )
+    ).toBe(false);
   });
 });
 
@@ -101,7 +116,20 @@ describe('verifyEvidenceInMemory', () => {
       'verified',
       'suggested',
     ]);
+    const file = await verifyEvidenceInMemory(memory, [
+      { fileRange: { path: 'notes.md', start: 0, end: 4 }, quote: 'note' },
+    ]);
+    expect(file.success && file.data.status).toBe('suggested');
     const none = await verifyEvidenceInMemory(memory, []);
     expect(none.success && none.data.status).toBe('suggested');
+  });
+
+  it('fails when the entry cannot be read, instead of calling its evidence unproven', async () => {
+    const down = { getEntry: async () => ({ success: false as const, error: 'store is down' }) };
+
+    expect(await verifyEvidenceInMemory(down, [{ entryId: 'e1', quote: 'x' }])).toEqual({
+      success: false,
+      error: 'store is down',
+    });
   });
 });

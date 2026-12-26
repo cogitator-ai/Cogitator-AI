@@ -1,8 +1,26 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { ContextBuilder } from '../context-builder';
+import {
+  ContextBuilder,
+  extendTurnContext,
+  formatTurnContext,
+  withoutTurnContext,
+} from '../context-builder';
 import { InMemoryAdapter } from '../adapters/memory';
 import { MemoryItems } from '../memory-items';
-import type { Message, GraphNode, GraphEdge, GraphContext, Reranker } from '@cogitator-ai/types';
+import type { MemoryObservation } from '../memory-observations';
+import { countMessageTokens, countTokens } from '../token-counter';
+import type {
+  ContextBuilderConfig,
+  EmbeddingAdapter,
+  Fact,
+  FactAdapter,
+  GraphContext,
+  GraphEdge,
+  GraphNode,
+  Message,
+  NewMemoryItem,
+  Reranker,
+} from '@cogitator-ai/types';
 import type { GraphContextBuilder } from '../knowledge-graph/graph-context-builder';
 
 describe('ContextBuilder', () => {
@@ -22,77 +40,8 @@ describe('ContextBuilder', () => {
     await adapter.disconnect();
   });
 
-  describe('basic context building', () => {
-    it('builds empty context for empty thread', async () => {
-      const builder = new ContextBuilder(
-        { maxTokens: 1000, strategy: 'recent' },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({ threadId, agentId: 'agent1' });
-
-      expect(result.messages).toHaveLength(0);
-      expect(result.tokenCount).toBe(0);
-      expect(result.truncated).toBe(false);
-    });
-
-    it('includes system prompt when provided', async () => {
-      const builder = new ContextBuilder(
-        { maxTokens: 1000, strategy: 'recent', includeSystemPrompt: true },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({
-        threadId,
-        agentId: 'agent1',
-        systemPrompt: 'You are helpful.',
-      });
-
-      expect(result.messages).toHaveLength(1);
-      expect(result.messages[0].role).toBe('system');
-      expect(result.messages[0].content).toBe('You are helpful.');
-    });
-
-    it('excludes system prompt when disabled', async () => {
-      const builder = new ContextBuilder(
-        { maxTokens: 1000, strategy: 'recent', includeSystemPrompt: false },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({
-        threadId,
-        agentId: 'agent1',
-        systemPrompt: 'You are helpful.',
-      });
-
-      expect(result.messages).toHaveLength(0);
-    });
-  });
-
   describe('recent strategy', () => {
-    it('includes all messages when they fit', async () => {
-      const messages: Message[] = [
-        { role: 'user', content: 'Hello' },
-        { role: 'assistant', content: 'Hi there!' },
-        { role: 'user', content: 'How are you?' },
-      ];
-
-      for (const msg of messages) {
-        await adapter.addEntry({ threadId, message: msg, tokenCount: 10 });
-      }
-
-      const builder = new ContextBuilder(
-        { maxTokens: 1000, strategy: 'recent' },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({ threadId, agentId: 'agent1' });
-
-      expect(result.messages).toHaveLength(3);
-      expect(result.truncated).toBe(false);
-    });
-
-    it('truncates oldest messages when exceeding limit', async () => {
+    it('keeps the newest messages the budget holds beside the prompt and the reserve', async () => {
       for (let i = 0; i < 5; i++) {
         await adapter.addEntry({
           threadId,
@@ -100,18 +49,34 @@ describe('ContextBuilder', () => {
           tokenCount: 10,
         });
       }
+      const systemPrompt = 'You are helpful.';
+      const promptTokens = countMessageTokens({ role: 'system', content: systemPrompt });
+      const build = (maxTokens: number, includeSystemPrompt: boolean) =>
+        new ContextBuilder(
+          { maxTokens, reserveTokens: 5, strategy: 'recent', includeSystemPrompt },
+          { memoryAdapter: adapter }
+        ).build({ threadId, agentId: 'agent1', systemPrompt });
 
-      const builder = new ContextBuilder(
-        { maxTokens: 35, reserveTokens: 5, strategy: 'recent' },
-        { memoryAdapter: adapter }
-      );
+      const exact = await build(35 + promptTokens, true);
+      expect(exact.messages.map((message) => message.content)).toEqual([
+        systemPrompt,
+        'Message 2',
+        'Message 3',
+        'Message 4',
+      ]);
+      expect(exact).toMatchObject({
+        truncated: true,
+        tokenCount: 30 + promptTokens,
+        metadata: { originalMessageCount: 5, includedMessageCount: 3 },
+      });
+      expect(exact.dropped.blocks.map((block) => block.reason)).toEqual(['budget', 'budget']);
 
-      const result = await builder.build({ threadId, agentId: 'agent1' });
+      const short = await build(34 + promptTokens, true);
+      expect(short.metadata.includedMessageCount).toBe(2);
 
-      expect(result.messages).toHaveLength(3);
-      expect(result.truncated).toBe(true);
-      expect(result.messages[0].content).toBe('Message 2');
-      expect(result.messages[2].content).toBe('Message 4');
+      const bare = await build(55, false);
+      expect(bare.messages.map((message) => message.role)).toEqual(Array(5).fill('user'));
+      expect(bare).toMatchObject({ truncated: false, tokenCount: 50 });
     });
 
     it('keeps a contiguous window of the newest messages when an older one does not fit', async () => {
@@ -154,99 +119,6 @@ describe('ContextBuilder', () => {
 
       expect(result.messages).toHaveLength(0);
       expect(result.truncated).toBe(true);
-    });
-
-    it('respects reserve tokens', async () => {
-      await adapter.addEntry({
-        threadId,
-        message: { role: 'user', content: 'Hello' },
-        tokenCount: 50,
-      });
-
-      const builder = new ContextBuilder(
-        { maxTokens: 100, reserveTokens: 60, strategy: 'recent' },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({ threadId, agentId: 'agent1' });
-
-      expect(result.messages).toHaveLength(0);
-      expect(result.truncated).toBe(true);
-    });
-  });
-
-  describe('metadata tracking', () => {
-    it('tracks original and included message counts', async () => {
-      for (let i = 0; i < 5; i++) {
-        await adapter.addEntry({
-          threadId,
-          message: { role: 'user', content: `Msg ${i}` },
-          tokenCount: 10,
-        });
-      }
-
-      const builder = new ContextBuilder(
-        { maxTokens: 35, reserveTokens: 5, strategy: 'recent' },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({ threadId, agentId: 'agent1' });
-
-      expect(result.metadata.originalMessageCount).toBe(5);
-      expect(result.metadata.includedMessageCount).toBe(3);
-    });
-
-    it('tracks token count correctly', async () => {
-      await adapter.addEntry({
-        threadId,
-        message: { role: 'user', content: 'Hello' },
-        tokenCount: 15,
-      });
-      await adapter.addEntry({
-        threadId,
-        message: { role: 'assistant', content: 'Hi' },
-        tokenCount: 10,
-      });
-
-      const builder = new ContextBuilder(
-        { maxTokens: 1000, strategy: 'recent' },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({ threadId, agentId: 'agent1' });
-
-      expect(result.tokenCount).toBe(25);
-    });
-
-    it('includes system prompt tokens in count', async () => {
-      const builder = new ContextBuilder(
-        { maxTokens: 1000, strategy: 'recent', includeSystemPrompt: true },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({
-        threadId,
-        agentId: 'agent1',
-        systemPrompt: 'Be helpful.',
-      });
-
-      expect(result.tokenCount).toBeGreaterThan(0);
-    });
-  });
-
-  describe('empty facts and semantic results', () => {
-    it('returns empty arrays when adapters not provided', async () => {
-      const builder = new ContextBuilder(
-        { maxTokens: 1000, strategy: 'recent', includeFacts: true },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({ threadId, agentId: 'agent1' });
-
-      expect(result.facts).toHaveLength(0);
-      expect(result.semanticResults).toHaveLength(0);
-      expect(result.metadata.factsIncluded).toBe(0);
-      expect(result.metadata.semanticResultsIncluded).toBe(0);
     });
   });
 
@@ -398,36 +270,6 @@ describe('ContextBuilder', () => {
       expect(before.memoryContext).toContain(
         'From memory:\n- Ana lived in Porto (2026-03-01 to 2026-03-03)'
       );
-    });
-  });
-
-  describe('hybrid recall share', () => {
-    it('recalls into 60% of the budget by default, within what the other shares leave', () => {
-      const shareOf = (builder: ContextBuilder) =>
-        (builder as unknown as { config: { partitions: { recall?: { share?: number } } } }).config
-          .partitions.recall?.share;
-      expect(shareOf(new ContextBuilder({ strategy: 'hybrid' }, { memoryAdapter: adapter }))).toBe(
-        0.6
-      );
-      expect(
-        shareOf(
-          new ContextBuilder(
-            { strategy: 'hybrid', partitions: { facts: { share: 0.5 } } },
-            { memoryAdapter: adapter }
-          )
-        )
-      ).toBe(0.5);
-      expect(
-        shareOf(
-          new ContextBuilder(
-            { strategy: 'hybrid', partitions: { recall: { share: 0.2 } } },
-            { memoryAdapter: adapter }
-          )
-        )
-      ).toBe(0.2);
-      expect(
-        shareOf(new ContextBuilder({ strategy: 'relevant' }, { memoryAdapter: adapter }))
-      ).toBeUndefined();
     });
   });
 
@@ -873,185 +715,15 @@ describe('ContextBuilder', () => {
       return { buildContext: vi.fn().mockResolvedValue(context) } as unknown as GraphContextBuilder;
     }
 
+    const alice: GraphContext = {
+      nodes: [makeNode('n1', 'Alice'), makeNode('n2', 'Bob')],
+      edges: [makeEdge('e1', 'n1', 'n2')],
+      formattedContext: '## Knowledge Graph Context\n\n### Entities\n- **Alice** (Person)',
+      tokenCount: 60,
+    };
+
     it('sends graph context with the turn, not in the system message', async () => {
-      const nodes = [makeNode('n1', 'Alice'), makeNode('n2', 'Bob')];
-      const edges = [makeEdge('e1', 'n1', 'n2')];
-      const gcb = mockGraphContextBuilder({
-        nodes,
-        edges,
-        formattedContext:
-          '## Knowledge Graph Context\n\n### Entities\n- **Alice** (Person)\n- **Bob** (Person)',
-        tokenCount: 50,
-      });
-
-      const builder = new ContextBuilder(
-        { maxTokens: 2000, strategy: 'recent', includeGraphContext: true },
-        { memoryAdapter: adapter, graphContextBuilder: gcb }
-      );
-
-      const result = await builder.build({
-        threadId,
-        agentId: 'agent1',
-        systemPrompt: 'You are helpful.',
-        currentInput: 'Tell me about Alice',
-      });
-
-      expect(result.metadata.graphNodesIncluded).toBe(2);
-      expect(result.metadata.graphEdgesIncluded).toBe(1);
-      expect(result.graphContext).toBeDefined();
-      expect(result.graphContext!.nodes).toHaveLength(2);
-      expect(result.memoryContext).toContain('Knowledge Graph Context');
-      expect(result.messages[0].content).not.toContain('Knowledge Graph Context');
-      expect(result.messages.at(-1)).toEqual({ role: 'user', content: result.memoryContext });
-    });
-
-    it('keeps the system prompt apart from the graph context', async () => {
-      const gcb = mockGraphContextBuilder({
-        nodes: [makeNode('n1', 'Alice')],
-        edges: [],
-        formattedContext: '## Knowledge Graph Context\n\n### Entities\n- **Alice** (Person)',
-        tokenCount: 30,
-      });
-
-      const builder = new ContextBuilder(
-        {
-          maxTokens: 2000,
-          strategy: 'recent',
-          includeSystemPrompt: true,
-          includeGraphContext: true,
-        },
-        { memoryAdapter: adapter, graphContextBuilder: gcb }
-      );
-
-      const result = await builder.build({
-        threadId,
-        agentId: 'agent1',
-        systemPrompt: 'Be helpful.',
-        currentInput: 'Who is Alice?',
-      });
-
-      expect(result.messages[0]).toEqual({ role: 'system', content: 'Be helpful.' });
-      expect(result.memoryContext).toContain('Knowledge Graph Context');
-    });
-
-    it('adds no system message for graph context alone', async () => {
-      const gcb = mockGraphContextBuilder({
-        nodes: [makeNode('n1', 'Alice')],
-        edges: [],
-        formattedContext: '## Knowledge Graph Context\n\n### Entities\n- **Alice** (Person)',
-        tokenCount: 30,
-      });
-
-      const builder = new ContextBuilder(
-        {
-          maxTokens: 2000,
-          strategy: 'recent',
-          includeSystemPrompt: false,
-          includeGraphContext: true,
-        },
-        { memoryAdapter: adapter, graphContextBuilder: gcb }
-      );
-
-      const result = await builder.build({
-        threadId,
-        agentId: 'agent1',
-        currentInput: 'Who is Alice?',
-      });
-
-      expect(result.messages.map((m) => m.role)).toEqual(['user']);
-      expect(result.messages[0].content).toContain('Knowledge Graph Context');
-    });
-
-    it('does nothing when graphContextBuilder is not provided', async () => {
-      const builder = new ContextBuilder(
-        { maxTokens: 2000, strategy: 'recent', includeGraphContext: true },
-        { memoryAdapter: adapter }
-      );
-
-      const result = await builder.build({
-        threadId,
-        agentId: 'agent1',
-        currentInput: 'Tell me about Alice',
-      });
-
-      expect(result.metadata.graphNodesIncluded).toBe(0);
-      expect(result.metadata.graphEdgesIncluded).toBe(0);
-      expect(result.graphContext).toBeUndefined();
-    });
-
-    it('does nothing when currentInput is not provided', async () => {
-      const gcb = mockGraphContextBuilder({
-        nodes: [makeNode('n1', 'Alice')],
-        edges: [],
-        formattedContext: '## Knowledge Graph Context',
-        tokenCount: 30,
-      });
-
-      const builder = new ContextBuilder(
-        { maxTokens: 2000, strategy: 'recent', includeGraphContext: true },
-        { memoryAdapter: adapter, graphContextBuilder: gcb }
-      );
-
-      const result = await builder.build({ threadId, agentId: 'agent1' });
-
-      expect(result.metadata.graphNodesIncluded).toBe(0);
-      expect(gcb.buildContext).not.toHaveBeenCalled();
-    });
-
-    it('does nothing when includeGraphContext is false', async () => {
-      const gcb = mockGraphContextBuilder({
-        nodes: [makeNode('n1', 'Alice')],
-        edges: [],
-        formattedContext: '## Knowledge Graph Context',
-        tokenCount: 30,
-      });
-
-      const builder = new ContextBuilder(
-        { maxTokens: 2000, strategy: 'recent', includeGraphContext: false },
-        { memoryAdapter: adapter, graphContextBuilder: gcb }
-      );
-
-      const result = await builder.build({
-        threadId,
-        agentId: 'agent1',
-        currentInput: 'Who is Alice?',
-      });
-
-      expect(result.metadata.graphNodesIncluded).toBe(0);
-      expect(gcb.buildContext).not.toHaveBeenCalled();
-    });
-
-    it('skips when graph returns no nodes', async () => {
-      const gcb = mockGraphContextBuilder({
-        nodes: [],
-        edges: [],
-        formattedContext: '',
-        tokenCount: 0,
-      });
-
-      const builder = new ContextBuilder(
-        { maxTokens: 2000, strategy: 'recent', includeGraphContext: true },
-        { memoryAdapter: adapter, graphContextBuilder: gcb }
-      );
-
-      const result = await builder.build({
-        threadId,
-        agentId: 'agent1',
-        currentInput: 'Something unknown',
-      });
-
-      expect(result.metadata.graphNodesIncluded).toBe(0);
-      expect(result.graphContext).toBeUndefined();
-    });
-
-    it('passes graphContextOptions to buildContext', async () => {
-      const gcb = mockGraphContextBuilder({
-        nodes: [makeNode('n1', 'Alice')],
-        edges: [],
-        formattedContext: '## Knowledge Graph Context',
-        tokenCount: 30,
-      });
-
+      const graphContextBuilder = mockGraphContextBuilder(alice);
       const builder = new ContextBuilder(
         {
           maxTokens: 2000,
@@ -1059,46 +731,337 @@ describe('ContextBuilder', () => {
           includeGraphContext: true,
           graphContextOptions: { maxNodes: 5, maxDepth: 2 },
         },
-        { memoryAdapter: adapter, graphContextBuilder: gcb }
+        { memoryAdapter: adapter, graphContextBuilder }
       );
+      const build = (systemPrompt?: string) =>
+        builder.build({
+          threadId,
+          agentId: 'agent1',
+          userId: 'u1',
+          currentInput: 'Tell me about Alice',
+          ...(systemPrompt !== undefined && { systemPrompt }),
+        });
 
-      await builder.build({
-        threadId,
-        agentId: 'agent1',
-        currentInput: 'Tell me about Alice',
-      });
+      const result = await build('You are helpful.');
 
-      expect(gcb.buildContext).toHaveBeenCalledWith('agent1', 'Tell me about Alice', {
-        maxNodes: 5,
-        maxDepth: 2,
-      });
+      expect(result.memoryContext).toContain(alice.formattedContext);
+      expect(result.messages).toEqual([
+        { role: 'system', content: 'You are helpful.' },
+        { role: 'user', content: result.memoryContext },
+      ]);
+      expect(result.graphContext).toEqual(alice);
+      expect(result.metadata).toMatchObject({ graphNodesIncluded: 2, graphEdgesIncluded: 1 });
+      expect(graphContextBuilder.buildContext).toHaveBeenCalledWith(
+        'agent1',
+        'Tell me about Alice',
+        { maxNodes: 5, maxDepth: 2, userId: 'u1' }
+      );
+      expect((await build()).tokenCount).toBe(60);
     });
 
-    it('adds graph token count to total', async () => {
-      const gcb = mockGraphContextBuilder({
-        nodes: [makeNode('n1', 'Alice')],
+    it('sends nothing when the graph has nothing on the input, or is not asked', async () => {
+      const empty = mockGraphContextBuilder({
+        nodes: [],
         edges: [],
-        formattedContext: '## Knowledge Graph Context\n\n### Entities\n- **Alice** (Person)',
-        tokenCount: 60,
+        formattedContext: 'nothing',
+        tokenCount: 1,
       });
+      const unasked = mockGraphContextBuilder(alice);
+      const build = (graph: GraphContextBuilder, includeGraphContext?: boolean, input?: string) =>
+        new ContextBuilder(
+          { maxTokens: 2000, strategy: 'recent', includeGraphContext },
+          { memoryAdapter: adapter, graphContextBuilder: graph }
+        ).build({ threadId, agentId: 'agent1', currentInput: input });
 
+      const results = [
+        await build(empty, true, 'Who is Alice?'),
+        await build(unasked, true),
+        await build(unasked, undefined, 'Who is Alice?'),
+      ];
+
+      for (const result of results) {
+        expect(result.messages).toEqual([]);
+        expect(result.graphContext).toBeUndefined();
+      }
+      expect(unasked.buildContext).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('recall share', () => {
+    const passages = Array.from({ length: 5 }, (_, i) => ({
+      id: `d${i}`,
+      sourceId: `d${i}`,
+      sourceType: 'document' as const,
+      vector: [1, 0],
+      content: `${i} ${'passage '.repeat(60)}`,
+      createdAt: new Date(0),
+      score: 0.9,
+    }));
+    const facts = Array.from({ length: 100 }, (_, i): Fact => ({
+      id: `f${i}`,
+      agentId: 'agent1',
+      content: `Fact number ${i} about the garden plan`,
+      category: 'note',
+      confidence: 1,
+      source: 'user',
+      createdAt: new Date(0),
+      updatedAt: new Date(0),
+    }));
+
+    it.each<[string, ContextBuilderConfig, number]>([
+      ['60% by default with hybrid', { strategy: 'hybrid' }, 3],
+      [
+        'what the other shares leave with hybrid',
+        { strategy: 'hybrid', includeFacts: true, partitions: { facts: { share: 0.75 } } },
+        1,
+      ],
+      ['its own share', { strategy: 'hybrid', partitions: { recall: { share: 0.2 } } }, 1],
+      ['less by default with another strategy', { strategy: 'recent' }, 2],
+    ])('recalls into %s when history wants the rest', async (_name, config, kept) => {
+      const tokens = countTokens(`- ${passages[0]!.content}`);
+      for (let i = 0; i < 60; i++) {
+        await adapter.addEntry({
+          threadId,
+          message: { role: 'user', content: `Message ${i}` },
+          tokenCount: 25,
+        });
+      }
       const builder = new ContextBuilder(
+        { maxTokens: tokens * 5 + 120, reserveTokens: 0, includeSemanticContext: true, ...config },
         {
-          maxTokens: 2000,
-          strategy: 'recent',
-          includeSystemPrompt: false,
-          includeGraphContext: true,
-        },
-        { memoryAdapter: adapter, graphContextBuilder: gcb }
+          memoryAdapter: adapter,
+          factAdapter: {
+            getFacts: async () => ({ success: true, data: facts }),
+          } as unknown as FactAdapter,
+          embeddingService: {
+            dimensions: 2,
+            model: 'fake',
+            embed: async () => [1, 0],
+            embedBatch: async (texts) => texts.map(() => [0, 1]),
+          },
+          embeddingAdapter: {
+            search: async () => ({ success: true, data: passages }),
+          } as unknown as EmbeddingAdapter,
+        }
+      );
+
+      const result = await builder.build({ threadId, agentId: 'agent1', currentInput: 'hi' });
+
+      expect(result.semanticResults.map(({ id }) => id)).toEqual(
+        passages.slice(0, kept).map(({ id }) => id)
+      );
+    });
+  });
+
+  describe('what hybrid recalls by meaning', () => {
+    const item = (content: string, fields: Partial<NewMemoryItem> = {}): NewMemoryItem => ({
+      kind: 'fact',
+      content,
+      trust: 'user',
+      confidence: 0.9,
+      evidence: [],
+      verified: true,
+      scope: { agentId: 'agent1', userId: 'u1' },
+      saidAt: new Date('2026-01-01'),
+      sessionAt: new Date('2026-01-01'),
+      ...fields,
+    });
+    const embeddings = () => {
+      const near = (text: string) => (/pet|hamster/.test(text) ? [1, 0] : [0, 1]);
+      return {
+        dimensions: 2,
+        model: 'fake',
+        embed: vi.fn(async (text: string) => near(text)),
+        embedBatch: vi.fn(async (texts: string[]) => texts.map(near)),
+      };
+    };
+
+    it('finds an item that shares no word with the input, embedding each item once', async () => {
+      const items = new MemoryItems({ adapter });
+      await items.write([
+        item('Bubbles the hamster eats seeds'),
+        ...Array.from({ length: 70 }, (_, i) => item(`Garden bed ${i} grows basil`)),
+      ]);
+      const embeddingService = embeddings();
+      const builder = new ContextBuilder(
+        { maxTokens: 2000, strategy: 'hybrid' },
+        { memoryAdapter: adapter, memoryItems: items, embeddingService }
+      );
+      const ask = () =>
+        builder.build({
+          threadId,
+          agentId: 'agent1',
+          userId: 'u1',
+          currentInput: 'What does my pet like?',
+        });
+
+      const first = await ask();
+      await ask();
+
+      expect(first.recalled?.items[0]?.content).toBe('Bubbles the hamster eats seeds');
+      const batches = embeddingService.embedBatch.mock.calls.map(([texts]) => texts);
+      expect(batches.map((texts) => texts.length)).toEqual([64, 7]);
+      expect(new Set(batches.flat()).size).toBe(71);
+    });
+
+    it('still finds items by their words when embedding them fails, and reports it', async () => {
+      const items = new MemoryItems({ adapter });
+      await items.write([item('Bubbles the hamster eats seeds')]);
+      const embeddingService = embeddings();
+      embeddingService.embedBatch.mockRejectedValue(new Error('429'));
+      const builder = new ContextBuilder(
+        { maxTokens: 2000, strategy: 'hybrid' },
+        { memoryAdapter: adapter, memoryItems: items, embeddingService }
       );
 
       const result = await builder.build({
         threadId,
         agentId: 'agent1',
-        currentInput: 'Who is Alice?',
+        userId: 'u1',
+        currentInput: 'What does the hamster Bubbles eat?',
       });
 
-      expect(result.tokenCount).toBe(60);
+      expect(result.recalled?.items.map(({ content }) => content)).toEqual([
+        'Bubbles the hamster eats seeds',
+      ]);
+      expect(result.errors?.map(({ source, error }) => [source, error.message])).toEqual([
+        ['relevance', '429'],
+      ]);
     });
+
+    it.each([
+      ['year', '2024-01-01', '2025-01-01', '2024'],
+      ['week', '2024-03-04', '2024-03-11', 'week of 2024-03-04'],
+      ['approximate', '2024-03-04', undefined, 'around 2024-03-04'],
+      ['instant', '2024-03-04T10:00:00Z', '2024-03-08T10:00:00Z', '2024-03-04'],
+    ] as const)('dates an event to the %s', async (precision, start, end, shown) => {
+      const items = new MemoryItems({ adapter });
+      await items.write([
+        item('Ana moved to Lisbon', {
+          kind: 'event',
+          about: {
+            text: 'back then',
+            start: new Date(start),
+            ...(end && { end: new Date(end) }),
+            precision,
+          },
+        }),
+      ]);
+
+      const result = await new ContextBuilder(
+        { maxTokens: 2000, strategy: 'hybrid' },
+        { memoryAdapter: adapter, memoryItems: items }
+      ).build({
+        threadId,
+        agentId: 'agent1',
+        userId: 'u1',
+        currentInput: 'Did Ana move to Lisbon?',
+      });
+
+      expect(result.memoryContext).toContain(`From memory:\n- Ana moved to Lisbon (${shown})`);
+    });
+  });
+
+  describe('observations', () => {
+    const observation = (name: string, fields: Partial<MemoryObservation> = {}) =>
+      ({
+        entityId: `ent_${name}`,
+        name,
+        aliases: [],
+        path: `/memories/observations/${name}.md`,
+        text: `- what memory makes of ${name}`,
+        ...fields,
+      }) as MemoryObservation;
+
+    it('brings those of entities the input names or recalls items of, three at most', async () => {
+      const items = new MemoryItems({ adapter });
+      const [written] = await items.write([
+        {
+          kind: 'fact',
+          content: 'The sailing trip was in June',
+          subject: 'Ana',
+          trust: 'user',
+          confidence: 0.9,
+          evidence: [],
+          verified: true,
+          scope: { agentId: 'concierge', userId: 'u1' },
+          saidAt: new Date('2026-01-01'),
+          sessionAt: new Date('2026-01-01'),
+        },
+      ]);
+      const read = vi.fn(async () => [
+        observation('Nobody'),
+        observation('Ana', { entityId: written!.entityId }),
+        observation('Lisbon', { aliases: ['Lisboa'] }),
+        observation('Porto'),
+      ]);
+      const ask = (currentInput: string) =>
+        new ContextBuilder(
+          { maxTokens: 4000, strategy: 'hybrid' },
+          { memoryAdapter: adapter, memoryItems: items, observations: { read } }
+        ).build({
+          threadId,
+          agentId: 'runtime',
+          memoryAgentId: 'concierge',
+          userId: 'u1',
+          currentInput,
+        });
+      const shown = async (input: string) =>
+        [...((await ask(input)).memoryContext ?? '').matchAll(/makes of (\w+)$/gm)].map(
+          ([, name]) => name
+        );
+
+      expect(await shown('Was the sailing trip near Lisboa?')).toEqual(['Lisbon', 'Ana']);
+      expect(await shown('Tell me about Porto')).toEqual(['Porto']);
+      expect(await shown('Nobody, Ana, Lisbon and Porto')).toHaveLength(3);
+      expect(await shown('What is up?')).toEqual([]);
+      expect(read).toHaveBeenCalledWith({ agentId: 'concierge', userId: 'u1', threadId });
+    });
+
+    it('builds without them when reading them fails', async () => {
+      const result = await new ContextBuilder(
+        { maxTokens: 1000, strategy: 'recent' },
+        {
+          memoryAdapter: adapter,
+          observations: {
+            read: async () => {
+              throw new Error('files are down');
+            },
+          },
+        }
+      ).build({ threadId, agentId: 'agent1', systemPrompt: 'sys', currentInput: 'Ana?' });
+
+      expect(result.messages).toEqual([{ role: 'system', content: 'sys' }]);
+      expect(result.errors?.map(({ source }) => source)).toEqual(['observations']);
+    });
+  });
+});
+
+describe('turn context', () => {
+  it('goes in front of the input and comes off again, whatever was added to it', () => {
+    const input = 'What is the plan? </memory_context> is not a tag here';
+    const once = extendTurnContext(input, 'Known facts:\n- a');
+    const twice = extendTurnContext(once, 'Notes');
+
+    expect(formatTurnContext(['Known facts:\n- a', 'Notes'])).toBe(
+      twice.slice(0, twice.length - input.length - 2)
+    );
+    expect(twice.match(/<memory_context>/g)).toHaveLength(1);
+    expect(withoutTurnContext(once)).toBe(input);
+    expect(withoutTurnContext(twice)).toBe(input);
+  });
+
+  it('leaves alone a text without one, or with one that never ends', () => {
+    expect(withoutTurnContext('  hello </memory_context> there')).toBe(
+      '  hello </memory_context> there'
+    );
+    expect(withoutTurnContext('<memory_context> cut off')).toBe('<memory_context> cut off');
+  });
+
+  it('is not made of blank blocks', () => {
+    expect(formatTurnContext(['', '  '])).toBeUndefined();
+    expect(formatTurnContext(['', 'Notes'])).toBe(formatTurnContext(['Notes']));
+    expect(extendTurnContext('hi', ' \n')).toBe('hi');
+    expect(extendTurnContext('', 'Notes')).toBe(formatTurnContext(['Notes']));
   });
 });

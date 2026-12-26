@@ -12,10 +12,11 @@ const target = { schema: 'app', table: 'embeddings', column: 'vector', index: 'i
 function database(existingIndex?: string) {
   const queries: string[] = [];
   const db: SqlQueryable = {
-    query: vi.fn(async (sql: string) => {
+    query: vi.fn(async (sql: string, values: unknown[] = []) => {
       queries.push(sql.replace(/\s+/g, ' ').trim());
       if (sql.includes('pg_indexes')) {
-        return { rows: existingIndex ? [{ indexdef: existingIndex }] : [] };
+        const asked = values.join('.') === `${target.schema}.${target.index}`;
+        return { rows: existingIndex && asked ? [{ indexdef: existingIndex }] : [] };
       }
       return { rows: [] };
     }),
@@ -25,7 +26,7 @@ function database(existingIndex?: string) {
 
 describe('vectorColumnPlan', () => {
   it('indexes vectors of up to 2000 dimensions as they are', () => {
-    const plan = vectorColumnPlan('vector', 1536, { halfvec: true });
+    const plan = vectorColumnPlan('vector', 2000, { halfvec: true });
     expect(plan.opclass).toBe('vector_cosine_ops');
     expect(plan.indexed).toBe('vector');
     expect(plan.distance('$1')).toBe('vector <=> $1');
@@ -36,6 +37,7 @@ describe('vectorColumnPlan', () => {
     expect(plan.opclass).toBe('halfvec_cosine_ops');
     expect(plan.indexed).toBe('(vector::halfvec(3072))');
     expect(plan.distance('$1')).toBe('(vector::halfvec(3072)) <=> $1::halfvec(3072)');
+    expect(vectorColumnPlan('vector', 4000, { halfvec: true }).opclass).toBe('halfvec_cosine_ops');
   });
 
   it('leaves larger vectors, or halfvec without pgvector 0.7, without an index', () => {
@@ -93,8 +95,12 @@ describe('detectVectorSearchTuning', () => {
     ['0.6.2', { iterativeScan: false, halfvec: false }],
     ['0.7.4', { iterativeScan: false, halfvec: true }],
     ['0.8.0', { iterativeScan: true, halfvec: true }],
+    ['1.0.0', { iterativeScan: true, halfvec: true }],
+    [undefined, { iterativeScan: false, halfvec: false }],
   ])('reads pgvector %s', async (version, expected) => {
-    const db: SqlQueryable = { query: async () => ({ rows: [{ extversion: version }] }) };
+    const db: SqlQueryable = {
+      query: async () => ({ rows: version ? [{ extversion: version }] : [] }),
+    };
     expect(await detectVectorSearchTuning(db)).toEqual(expected);
   });
 });
@@ -103,10 +109,11 @@ describe('ensureSchemaVersion', () => {
   function connection(recorded?: number) {
     const queries: string[] = [];
     const db: SqlQueryable = {
-      query: vi.fn(async (sql: string) => {
+      query: vi.fn(async (sql: string, values: unknown[] = []) => {
         queries.push(sql.replace(/\s+/g, ' ').trim());
         if (sql.includes('SELECT version FROM')) {
-          return { rows: recorded === undefined ? [] : [{ version: recorded }] };
+          const known = recorded !== undefined && values[0] === 'memory';
+          return { rows: known ? [{ version: recorded }] : [] };
         }
         return { rows: [] };
       }),
@@ -124,6 +131,7 @@ describe('ensureSchemaVersion', () => {
 
     expect(queries).toContain('CREATE TABLE app.things (id TEXT)');
     expect(queries.at(-1)).toMatch(/^INSERT INTO app\.cogitator_schema_migrations/);
+    expect(db.query).toHaveBeenLastCalledWith(expect.any(String), ['memory', 2]);
   });
 
   it('skips a version the schema has, or a later one, while its tables are there', async () => {
@@ -156,11 +164,11 @@ describe('withSetupTransaction and attempt', () => {
       }),
       release,
     };
-    return { pool: { connect: async () => client }, queries, release };
+    return { pool: { connect: async () => client }, client, queries, release };
   }
 
   it('runs the setup in one transaction holding a lock', async () => {
-    const { pool: db, queries, release } = pool();
+    const { pool: db, client, queries, release } = pool();
 
     await withSetupTransaction(db, 'app.setup', async (q) => {
       await q.query('CREATE TABLE app.things (id TEXT)');
@@ -172,6 +180,7 @@ describe('withSetupTransaction and attempt', () => {
       'CREATE TABLE app.things (id TEXT)',
       'COMMIT',
     ]);
+    expect(client.query).toHaveBeenCalledWith(expect.stringContaining('advisory'), ['app.setup']);
     expect(release).toHaveBeenCalledWith(false);
   });
 
@@ -192,5 +201,15 @@ describe('withSetupTransaction and attempt', () => {
       'ROLLBACK',
     ]);
     expect(queries.at(-1)).toBe('ROLLBACK');
+  });
+
+  it('drops a connection that could not roll back instead of returning it to the pool', async () => {
+    const { pool: db, release } = pool(/CREATE TABLE|ROLLBACK/);
+
+    await expect(
+      withSetupTransaction(db, 'app.setup', (q) => q.query('CREATE TABLE app.broken (id TEXT)'))
+    ).rejects.toThrow('boom');
+
+    expect(release).toHaveBeenCalledWith(true);
   });
 });

@@ -185,6 +185,52 @@ describe('ContextAssembler', () => {
     expect(assembly.used).toBeLessThanOrEqual(1000);
   });
 
+  it('accounts for every block once and never passes the budget, whatever it is given', async () => {
+    let seed = 7;
+    const random = (below: number) => {
+      seed = (seed * 48271) % 2147483647;
+      return seed % below;
+    };
+    const partitions = ['pinned', 'facts', 'recall', 'recent'] as const;
+    for (let round = 0; round < 200; round++) {
+      const given = partitions.map((partition) => ({
+        partition,
+        blocks: Array.from({ length: random(6) }, (_, i) => ({
+          value: `${partition} ${i}`,
+          tokens: 1 + random(120),
+          text: `${partition} says number ${i} of round ${round}`,
+          sourceId: `${partition}-${i}`,
+        })),
+      }));
+      const budget = random(500);
+
+      const assembly = await new ContextAssembler().assemble(budget, given);
+
+      expect(assembly.used).toBeLessThanOrEqual(budget);
+      let used = 0;
+      for (const { partition, blocks } of given) {
+        const kept = (assembly.kept[partition] ?? []).map(({ sourceId }) => sourceId);
+        const dropped = assembly.dropped
+          .filter((left) => left.partition === partition)
+          .map(({ sourceId }) => sourceId);
+        const tokens = blocks
+          .filter(({ sourceId }) => kept.includes(sourceId))
+          .reduce((sum, { tokens }) => sum + tokens, 0);
+        used += tokens;
+        expect(assembly.tokens[partition] ?? 0).toBe(tokens);
+        expect(kept).toEqual(
+          blocks.map(({ sourceId }) => sourceId).filter((id) => kept.includes(id))
+        );
+        expect([...kept, ...dropped].sort()).toEqual(blocks.map(({ sourceId }) => sourceId).sort());
+        const smallest = Math.min(
+          ...blocks.filter(({ sourceId }) => dropped.includes(sourceId)).map(({ tokens }) => tokens)
+        );
+        expect(smallest).toBeGreaterThan(budget - assembly.used);
+      }
+      expect(assembly.used).toBe(used);
+    }
+  });
+
   it('refuses shares that add up to more than 1', () => {
     expect(() => new ContextAssembler({ facts: { share: 0.7 }, recall: { share: 0.7 } })).toThrow(
       /add up to/

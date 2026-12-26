@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import type { SummarizeFn } from '../compaction';
 import { MemoryBriefer, briefBlock, parseBrief, type BriefSource } from '../memory-brief';
 
 const sources: BriefSource[] = [
@@ -144,9 +145,20 @@ describe('MemoryBriefer', () => {
     expect(summarize).not.toHaveBeenCalled();
   });
 
-  it('is refused more cards than a brief holds', () => {
-    expect(() => new MemoryBriefer({ summarize: async () => '', maxCards: 5 })).toThrow(
+  it.each([0, 1.5, 5])('is refused %d cards', (maxCards) => {
+    expect(() => new MemoryBriefer({ summarize: async () => '', maxCards })).toThrow(
       'from 1 to 4 cards'
     );
+  });
+
+  it('asks nothing for a blank input and sends only the start of a long source', async () => {
+    const summarize = vi.fn<SummarizeFn>(async () => '[]');
+    const briefer = new MemoryBriefer({ summarize });
+    expect(await briefer.brief('  ', sources)).toEqual([]);
+    expect(summarize).not.toHaveBeenCalled();
+
+    await briefer.brief('hi', [{ ref: 'item:long', text: 'x'.repeat(100_000) }]);
+    const sent = JSON.stringify(summarize.mock.calls[0]?.[0]);
+    expect(sent.length).toBeLessThan(5_000);
   });
 });

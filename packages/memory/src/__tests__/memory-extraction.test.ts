@@ -132,6 +132,51 @@ describe('parseExtraction', () => {
     expect(items[1]).toMatchObject({ value: '7', verified: false, evidence: [] });
   });
 
+  it('does not verify a quote of a message it was not shown', () => {
+    const quote = { message: 0, quote: 'I moved to Lisbon' };
+    const items =
+      parseExtraction(
+        JSON.stringify([
+          { kind: 'fact', content: 'both', evidence: [{ message: 9, quote: 'Lisbon' }, quote] },
+          { kind: 'fact', content: 'neither', evidence: [{ message: 9, quote: 'Lisbon' }] },
+        ]),
+        window,
+        { scope }
+      ) ?? [];
+
+    expect(items.map((item) => [item.verified, item.trust, item.evidence.length])).toEqual([
+      [false, 'user', 1],
+      [false, 'model', 0],
+    ]);
+  });
+
+  it('resolves time from the message quoted first, else from the session', () => {
+    const days = [
+      entry('d0', { role: 'user', content: 'I flew yesterday' }, new Date('2026-01-03T12:00:00Z')),
+      entry('d1', { role: 'user', content: 'Yes, yesterday' }, new Date('2026-01-05T12:00:00Z')),
+    ];
+    const time = { text: 'yesterday', relative: { unit: 'day', amount: -1 } };
+    const answer = JSON.stringify([
+      {
+        kind: 'event',
+        content: 'quoted',
+        time,
+        evidence: [
+          { message: 0, quote: 'I flew yesterday' },
+          { message: 1, quote: 'Yes, yesterday' },
+        ],
+      },
+      { kind: 'event', content: 'unquoted', time },
+    ]);
+    const starts = (sessionAt?: Date) =>
+      parseExtraction(answer, days, { scope, ...(sessionAt && { sessionAt }) })?.map((item) =>
+        item.about?.start?.toISOString().slice(0, 10)
+      );
+
+    expect(starts()).toEqual(['2026-01-02', '2026-01-04']);
+    expect(starts(new Date('2026-01-09T12:00:00Z'))).toEqual(['2026-01-02', '2026-01-08']);
+  });
+
   it('passes over brackets in the text around the array', () => {
     const answer =
       'Message [0] says where Ana lives:\n```json\n' +
@@ -383,5 +428,86 @@ describe('MemoryExtractor', () => {
 
     await expect(extractor.extract(window, { scope })).rejects.toThrow(/after 3 tries/);
     expect(summarize).toHaveBeenCalledTimes(3);
+  });
+
+  describe('window by window', () => {
+    const pad = 'pad '.repeat(30);
+    const said = ['one', 'two', 'three'].map((word, i) =>
+      entry(`w${i}`, { role: 'user', content: `${word} ${pad}` })
+    );
+    const setup = (fails?: string) => {
+      const items = new MemoryItems({ adapter: new InMemoryAdapter({ provider: 'memory' }) });
+      const read: string[] = [];
+      const summarize = vi.fn(async (messages: Message[]) => {
+        const transcript = String(messages[0]?.content);
+        read.push(transcript);
+        const word = [...transcript.matchAll(/(one|two|three) pad/g)].at(-1)?.[1] ?? '';
+        if (word === fails) throw new Error('model is down');
+        return JSON.stringify([{ kind: 'fact', content: `Said ${word}` }]);
+      });
+      const extractor = new MemoryExtractor({ items, summarize, windowTokens: 20 });
+      return { extractor, read };
+    };
+
+    it('reads neither system prompts nor summaries', async () => {
+      const { extractor, read } = setup();
+      await extractor.extract(
+        [
+          entry('s', { role: 'system', content: 'SYSTEM one pad' }),
+          { ...entry('c', { role: 'user', content: 'SUMMARY one pad' }), type: 'compaction' },
+          { ...said[0]!, type: 'message' },
+        ],
+        { scope }
+      );
+      expect(read).toHaveLength(1);
+      expect(read[0]).not.toMatch(/SYSTEM|SUMMARY/);
+    });
+
+    it('goes past a window that failed only when told to, naming its entries', async () => {
+      const failing = setup('two');
+      const heard: [string[], string[]][] = [];
+      const skipped: string[][] = [];
+
+      const written = await failing.extractor.extract(
+        said,
+        { scope },
+        {
+          skip: (error, own) => {
+            skipped.push([error.message, ...own.map((one) => one.id)]);
+            return true;
+          },
+          onWindow: async (own, items) => {
+            heard.push([own.map((one) => one.id), items.map((item) => item.content)]);
+          },
+        }
+      );
+
+      expect(written.map((item) => item.content)).toEqual(['Said one', 'Said three']);
+      expect(skipped).toEqual([['model is down', 'w1']]);
+      expect(heard).toEqual([
+        [['w0'], ['Said one']],
+        [['w1'], []],
+        [['w2'], ['Said three']],
+      ]);
+      await expect(
+        setup('two').extractor.extract(said, { scope }, { skip: () => false })
+      ).rejects.toThrow('model is down');
+    });
+
+    it('stops before a window it is told not to read, and writes only what it may', async () => {
+      const { extractor, read } = setup();
+
+      const written = await extractor.extract(
+        said,
+        { scope },
+        {
+          beforeWindow: async (own) => own[0]?.id !== 'w2',
+          beforeWrite: async (items) => items.filter((item) => item.content !== 'Said one'),
+        }
+      );
+
+      expect(written.map((item) => item.content)).toEqual(['Said two']);
+      expect(read).toHaveLength(2);
+    });
   });
 });

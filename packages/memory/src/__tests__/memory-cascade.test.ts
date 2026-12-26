@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type {
   Fact,
   FactAdapter,
+  MemoryAdapter,
   MemoryEntry,
   MemoryItemScope,
   MemoryResult,
@@ -121,10 +122,11 @@ describe('MemoryCascade', () => {
         event: { firstKeptEntryId: porto!.id, compacted: 2, summarized: true },
       })
     );
-    const [onlyCard, both, onlyPorto] = await items.write([
+    const [onlyCard, both, onlyPorto, visa] = await items.write([
       item('Ana has card 4111.', [card!.id]),
       item('Ana told about her card and city.', [card!.id, porto!.id]),
       item('Ana lives in Porto.', [porto!.id]),
+      { ...item('The card is a Visa.', [card!.id]), subject: 'Visa' },
     ]);
     await facts.addFact({
       agentId: 'helper',
@@ -151,7 +153,11 @@ describe('MemoryCascade', () => {
 
     expect(report.entries.deleted.sort()).toEqual([card!.id, entries[1]!.id].sort());
     expect(report.summaries).toHaveLength(1);
-    expect(report.items.purged).toEqual([onlyCard!.id]);
+    expect(report.items.purged).toEqual([onlyCard!.id, visa!.id]);
+    expect(report.entities).toEqual([visa!.entityId]);
+    expect(unwrap(await memory.findEntities({ agentId: 'helper' })).map((e) => e.name)).toEqual([
+      'Ana',
+    ]);
     expect(report.items.trimmed).toEqual([both!.id]);
     expect(await items.get(onlyCard!.id)).toBeNull();
     expect((await items.get(both!.id))?.evidence.map((piece) => piece.entryId)).toEqual([
@@ -548,4 +554,284 @@ describe('MemoryCascade', () => {
     expect(history.filter((version) => version.content?.includes('4111'))).toEqual([]);
     expect(facts.facts.size).toBe(0);
   });
+
+  describe('with what two users keep', () => {
+    const bob: MemoryItemScope = { agentId: 'helper', userId: 'bob' };
+    const embeddings = () => new InMemoryEmbeddingAdapter();
+
+    /** A fact, a node and an edge that name their owner and stand on `entryIds` */
+    async function keep(owner: string, entryIds: string[]) {
+      const evidence = entryIds.map((entryId) => ({ entryId, quote: owner }));
+      const base = { agentId: 'helper', confidence: 1, properties: {}, evidence };
+      const metadata = { userId: owner };
+      const fact = unwrap(
+        await facts.addFact({
+          agentId: 'helper',
+          content: `about ${owner}`,
+          category: 'fact',
+          confidence: 1,
+          source: 'inferred',
+          evidence,
+          metadata,
+        })
+      );
+      const node = async (name: string) =>
+        unwrap(
+          await graph.addNode({
+            ...base,
+            type: 'concept',
+            name,
+            aliases: [],
+            source: 'extracted',
+            metadata,
+          })
+        );
+      const [from, to] = [await node(`${owner} card`), await node(`${owner} bank`)];
+      const edge = unwrap(
+        await graph.addEdge({
+          ...base,
+          sourceNodeId: from.id,
+          targetNodeId: to.id,
+          type: 'related_to',
+          weight: 1,
+          bidirectional: false,
+          source: 'extracted',
+          metadata,
+        })
+      );
+      return { fact, nodes: [from.id, to.id], edge };
+    }
+
+    it('forgets everything of one user and nothing of the other', async () => {
+      unwrap(await memory.createThread('helper', { userId: 'bob' }, 'bobs'));
+      for (let i = 0; i < 501; i++) {
+        unwrap(await memory.createThread('helper', { userId: 'ana' }, `ana ${i}`));
+      }
+      const ana = await keep('ana', []);
+      const bobs = await keep('bob', []);
+      const vectors = embeddings();
+      for (const userId of ['ana', 'bob']) {
+        unwrap(
+          await vectors.addEmbedding({
+            sourceId: userId,
+            sourceType: 'document',
+            vector: [1, 0],
+            content: userId,
+            metadata: { userId },
+          })
+        );
+      }
+      await files.create({ scope: bob }, '/memories/notes.md', 'Bob likes tea');
+      const [tea] = await items.write([
+        { ...item('Bob likes tea.', []), subject: 'Bob', scope: bob },
+      ]);
+      unwrap(
+        await memory.putEntity({
+          id: 'ent_unused',
+          scope,
+          name: 'Known, nothing said',
+          type: 'person',
+          aliases: [],
+          firstSeenAt: new Date('2026-10-01'),
+          lastSeenAt: new Date('2026-10-01'),
+        })
+      );
+
+      const report = await new MemoryCascade({
+        memory,
+        items: memory,
+        files: memory,
+        graph,
+        facts,
+        embeddings: vectors,
+      }).deleteUser('ana', who);
+
+      expect(report.threads).toHaveLength(502);
+      expect(report.entities).toEqual(['ent_unused']);
+      expect(unwrap(await memory.listThreads()).threads.map((thread) => thread.id)).toEqual([
+        'bobs',
+      ]);
+      expect(report.facts.deleted).toEqual([ana.fact.id]);
+      expect(report.graph.edges).toEqual([ana.edge.id]);
+      expect(report.graph.nodes.sort()).toEqual([...ana.nodes].sort());
+      expect([...facts.facts.keys()]).toEqual([bobs.fact.id]);
+      const nodes = unwrap(await graph.queryNodes({ agentId: 'helper' }));
+      expect(nodes.map((node) => node.id).sort()).toEqual([...bobs.nodes].sort());
+      expect(unwrap(await graph.queryEdges({ agentId: 'helper' }))).toHaveLength(1);
+      const left = unwrap(await vectors.search({ vector: [1, 0], limit: 5, threshold: 0 }));
+      expect(left.map((vector) => vector.content)).toEqual(['bob']);
+      expect((await files.read({ scope: bob }, '/memories/notes.md'))?.content).toBe(
+        'Bob likes tea'
+      );
+      expect(await items.get(tea!.id)).toEqual(tea);
+      expect(unwrap(await memory.findEntities({ agentId: 'helper' })).map((e) => e.name)).toEqual([
+        'Bob',
+      ]);
+    });
+
+    it('keeps of facts, nodes and edges what other entries still vouch for', async () => {
+      const [card, , porto] = entries;
+      const both = await keep('both', [card!.id, porto!.id]);
+      const only = await keep('only', [card!.id]);
+      const other = await keep('other', [porto!.id]);
+      const vectors = embeddings();
+      unwrap(
+        await vectors.addEmbedding({
+          sourceId: only.fact.id,
+          sourceType: 'fact',
+          vector: [1, 0],
+          content: 'card',
+        })
+      );
+
+      const report = await new MemoryCascade({
+        memory,
+        graph,
+        facts,
+        embeddings: vectors,
+      }).deleteEntries([card!.id], who);
+
+      expect(report.facts).toEqual({ deleted: [only.fact.id], trimmed: [both.fact.id] });
+      expect(report.graph.edges).toEqual([only.edge.id]);
+      expect(report.graph.nodes.sort()).toEqual([...only.nodes].sort());
+      expect(report.graph.trimmed.sort()).toEqual([...both.nodes, both.edge.id].sort());
+      const standing = [
+        ...facts.facts.values(),
+        ...unwrap(await graph.queryNodes({ agentId: 'helper' })),
+        ...unwrap(await graph.queryEdges({ agentId: 'helper' })),
+      ];
+      expect(standing).toHaveLength(8);
+      for (const { evidence } of standing) {
+        expect(evidence?.map((piece) => piece.entryId)).toEqual([porto!.id]);
+      }
+      expect(facts.facts.get(other.fact.id)).toEqual(other.fact);
+      expect(unwrap(await vectors.search({ vector: [1, 0], threshold: 0 }))).toEqual([]);
+    });
+  });
+
+  it('deletes a thread with its copies in forks and what was kept for it alone', async () => {
+    const [card] = entries;
+    unwrap(await memory.forkThread('t', card!.id, 'f'));
+    const own = unwrap(
+      await memory.addEntry({
+        threadId: 'f',
+        message: { role: 'user', content: 'Said in the fork.' },
+        tokenCount: 3,
+      })
+    );
+    const inThread: MemoryItemScope = { ...scope, threadId: 't' };
+    const [threads, users] = await items.write([
+      { ...item('This thread is about cards.', []), subject: 'Thread', scope: inThread },
+      item('Ana likes jazz.', []),
+    ]);
+    await files.create({ scope: inThread }, '/memories/draft.md', 'card 4111');
+    await files.create({ scope }, '/memories/notes.md', 'jazz');
+
+    const report = await cascade.deleteThread('t', who);
+
+    expect(report.threads).toEqual(['t']);
+    expect(report.entries.deleted).toEqual(
+      expect.arrayContaining(entries.map((entry) => entry.id))
+    );
+    expect(unwrap(await memory.getThread('t'))).toBeNull();
+    const left = unwrap(await memory.getEntries({ threadId: 'f' }));
+    expect(left.map((entry) => entry.id)).toEqual([own.id]);
+    expect(report.items.purged).toEqual([threads!.id]);
+    expect(report.entities).toEqual([threads!.entityId]);
+    expect(await items.get(users!.id)).toEqual(users);
+    expect((await files.list({ scope: inThread })).map((file) => file.path)).toEqual([
+      '/memories/notes.md',
+    ]);
+    const again = await cascade.deleteThread('t', who);
+    expect([again.threads, again.entries.deleted]).toEqual([[], []]);
+  });
+
+  it('names what a rewind would mark without changing it when asked to', async () => {
+    const [, , porto, after] = entries;
+    const [cut] = await items.write([
+      item('Ana said got it.', [after!.id]),
+      item('Ana lives in Porto.', [porto!.id]),
+    ]);
+
+    const report = await cascade.rewind('t', porto!.id, who, { dryRun: true });
+
+    expect(report.items.stale).toEqual([cut!.id]);
+    expect((await items.get(cut!.id))?.status).toBe('active');
+    expect(unwrap(await memory.getThread('t'))?.activeLeafId).toBe(after!.id);
+
+    unwrap(await memory.rewind('t', porto!.id));
+    await expect(cascade.rewind('t', after!.id, who, { dryRun: true })).rejects.toThrow(
+      'is not on the active branch'
+    );
+  });
+
+  it.each<[string, (ids: string[]) => Record<string, unknown>, boolean]>([
+    ['quotes it in a chapter', ([card]) => quoting('chapters', card!, card!), true],
+    ['quotes it in an arc', ([card]) => quoting('arcs', card!, card!), true],
+    ['quotes it in the saga', ([card]) => quoting('saga', card!, card!), true],
+    ['quotes others only', ([card, , porto]) => quoting('chapters', porto!, card!), false],
+  ])('knows whether a summary stands on an entry when it %s', async (_name, eventFor, dropped) => {
+    const summary = unwrap(
+      await memory.addEntry({
+        threadId: 't',
+        type: 'compaction',
+        message: { role: 'user', content: 'Summary: card 4111.' },
+        tokenCount: 4,
+        event: { compacted: 1, summarized: true, ...eventFor(entries.map((entry) => entry.id)) },
+      })
+    );
+
+    const report = await cascade.deleteEntries([entries[0]!.id], { ...who, keepReplies: true });
+
+    expect(report.summaries).toEqual(dropped ? [summary.id] : []);
+    expect(unwrap(await memory.getEntry(summary.id)) === null).toBe(dropped);
+  });
+
+  it('deletes an event among the replies it redacts, which cannot be redacted', async () => {
+    const asked = await say('My pin is 0000.');
+    const event = unwrap(
+      await memory.addEntry({
+        threadId: 't',
+        type: 'model_change',
+        message: { role: 'system', content: 'model changed' },
+        tokenCount: 1,
+        event: { from: 'a', to: 'b' },
+      })
+    );
+    const answer = await say('Your pin is 0000.', 'assistant');
+
+    const report = await cascade.redactEntries([asked.id], { at: new Date() }, who);
+
+    expect(report.entries).toEqual({ redacted: [asked.id, answer.id], deleted: [event.id] });
+    expect(report.threadsChanged).toEqual(['t']);
+    expect(JSON.stringify(unwrap(await memory.getEntries({ threadId: 't' })))).not.toContain(
+      '0000'
+    );
+  });
+
+  it('says so when the store can neither redact nor rewind', async () => {
+    const plain = Object.assign(Object.create(memory) as InMemoryAdapter, {
+      redactEntry: undefined,
+      rewind: undefined,
+    }) as MemoryAdapter;
+    const limited = new MemoryCascade({ memory: plain, items: memory });
+
+    await expect(limited.redactEntries([entries[0]!.id], { at: new Date() }, who)).rejects.toThrow(
+      'cannot redact entries'
+    );
+    await expect(limited.rewind('t', entries[0]!.id, who)).rejects.toThrow('has no branches');
+  });
 });
+
+/** The event of a compaction that covers nothing from `firstKept` on, quoting `quoted` in `level` */
+function quoting(level: 'saga' | 'arcs' | 'chapters', quoted: string, firstKept: string) {
+  const node = {
+    from: 'earlier',
+    to: 'earlier',
+    atoms: [{ text: 'card 4111', evidence: [{ entryId: quoted, quote: 'card' }] }],
+  };
+  return {
+    firstKeptEntryId: firstKept,
+    levels: { arcs: [], chapters: [], [level]: level === 'saga' ? node : [node] },
+  };
+}

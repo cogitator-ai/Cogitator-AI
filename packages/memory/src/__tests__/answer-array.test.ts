@@ -48,6 +48,8 @@ describe('findAnswerArray', () => {
       cut: false,
     });
     expect(findAnswerArray('Nothing here: [] and [1, 2]')).toEqual({ values: [], cut: false });
+    expect(findAnswerArray('[{b: 1}]')).toBeUndefined();
+    expect(findAnswerArray('[[1], null]')).toBeUndefined();
   });
 
   it('stays linear on an answer full of brackets that never close', () => {
