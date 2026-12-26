@@ -1,405 +1,217 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const mockCreate = vi.fn();
+const { mockCreate, clientConfigs } = vi.hoisted(() => ({
+  mockCreate: vi.fn(),
+  clientConfigs: [] as unknown[],
+}));
 
-vi.mock('openai', () => {
-  return {
-    default: class MockOpenAI {
-      audio = {
-        transcriptions: {
-          create: mockCreate,
-        },
-      };
-      constructor(public config: Record<string, unknown>) {
-        MockOpenAI.lastConfig = config;
-      }
-      static lastConfig: Record<string, unknown> = {};
-    },
-  };
-});
+vi.mock('openai', () => ({
+  default: class {
+    audio = { transcriptions: { create: mockCreate } };
+    constructor(config: unknown) {
+      clientConfigs.push(config);
+    }
+  },
+}));
 
 import { OpenAISTT } from '../../stt/openai-stt';
 import { pcmToWav } from '../../audio';
+import { mulawToPcm16 } from '../../codec';
+
+interface Upload {
+  file: File;
+  [param: string]: unknown;
+}
+
+function upload(call = 0): Upload {
+  return mockCreate.mock.calls[call]![0] as Upload;
+}
 
 async function fileBytes(file: File): Promise<Buffer> {
   return Buffer.from(await file.arrayBuffer());
 }
 
+const MP3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(32)]);
+const PCM = Buffer.alloc(320, 1);
+
 describe('OpenAISTT', () => {
-  let stt: OpenAISTT;
+  const stt = new OpenAISTT({ apiKey: 'test-key' });
 
   beforeEach(() => {
-    vi.clearAllMocks();
-    mockCreate.mockResolvedValue({
-      text: 'hello world',
+    mockCreate.mockReset().mockResolvedValue({ text: 'hello world' });
+  });
+
+  it('asks gpt-transcribe for plain json, with the language in a list', async () => {
+    const result = await stt.transcribe(PCM, { language: 'de', prompt: 'technical terms' });
+    const { file: _file, ...params } = upload();
+    expect(params).toEqual({
+      model: 'gpt-transcribe',
+      prompt: 'technical terms',
+      response_format: 'json',
+      languages: ['de'],
     });
-    stt = new OpenAISTT({ apiKey: 'test-key' });
+    expect(result).toEqual({ text: 'hello world', language: 'de' });
   });
 
-  it('has correct name', () => {
-    expect(stt.name).toBe('openai');
+  it('sends the single language field to gpt-4o transcribe models', async () => {
+    const model = 'gpt-4o-mini-transcribe';
+    await new OpenAISTT({ apiKey: 'k', model }).transcribe(PCM, { language: 'en' });
+    const { file: _file, ...params } = upload();
+    expect(params).toEqual({ model, response_format: 'json', language: 'en' });
   });
 
-  it('transcribe() calls API with correct params', async () => {
-    const audio = Buffer.from('fake-audio');
-    await stt.transcribe(audio);
-
-    expect(mockCreate).toHaveBeenCalledOnce();
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.model).toBe('gpt-transcribe');
-    expect(args.file).toBeInstanceOf(File);
-  });
-
-  it('uses gpt-transcribe by default', async () => {
-    const audio = Buffer.from('fake-audio');
-    await stt.transcribe(audio);
-
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.model).toBe('gpt-transcribe');
-  });
-
-  it('passes the language as languages[] for gpt-transcribe', async () => {
-    const audio = Buffer.from('fake-audio');
-    await stt.transcribe(audio, { language: 'en' });
-
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.languages).toEqual(['en']);
-    expect(args.language).toBeUndefined();
-  });
-
-  it('passes the singular language field for gpt-4o transcribe models', async () => {
-    const customStt = new OpenAISTT({ apiKey: 'test-key', model: 'gpt-4o-mini-transcribe' });
-    await customStt.transcribe(Buffer.from('fake-audio'), { language: 'en' });
-
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.language).toBe('en');
-    expect(args.languages).toBeUndefined();
-  });
-
-  it('reports the detected language from gpt-transcribe responses', async () => {
+  it('reports the detected language over the requested one', async () => {
     mockCreate.mockResolvedValue({ text: 'Bonjour', languages: [{ code: 'fr' }] });
-    const result = await stt.transcribe(Buffer.from('fake-audio'));
-    expect(result).toEqual({ text: 'Bonjour', language: 'fr' });
-  });
-
-  it('passes prompt option', async () => {
-    const audio = Buffer.from('fake-audio');
-    await stt.transcribe(audio, { prompt: 'technical terms' });
-
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.prompt).toBe('technical terms');
-  });
-
-  it('allows custom model whisper-1', async () => {
-    const customStt = new OpenAISTT({ apiKey: 'test-key', model: 'whisper-1' });
-    const audio = Buffer.from('fake-audio');
-    await customStt.transcribe(audio);
-
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.model).toBe('whisper-1');
-  });
-
-  it('allows custom model gpt-4o-transcribe', async () => {
-    const customStt = new OpenAISTT({ apiKey: 'test-key', model: 'gpt-4o-transcribe' });
-    const audio = Buffer.from('fake-audio');
-    await customStt.transcribe(audio);
-
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.model).toBe('gpt-4o-transcribe');
-  });
-
-  it('returns TranscribeResult from API response', async () => {
-    stt = new OpenAISTT({ apiKey: 'test-key', model: 'whisper-1' });
-    mockCreate.mockResolvedValue({
-      text: 'the quick brown fox',
-      language: 'en',
-      duration: 3.5,
-      words: [
-        { word: 'the', start: 0, end: 0.3 },
-        { word: 'quick', start: 0.3, end: 0.7 },
-        { word: 'brown', start: 0.7, end: 1.0 },
-        { word: 'fox', start: 1.0, end: 1.3 },
-      ],
+    expect(await stt.transcribe(PCM, { language: 'de' })).toEqual({
+      text: 'Bonjour',
+      language: 'fr',
     });
-
-    const result = await stt.transcribe(Buffer.from('audio'));
-    expect(result.text).toBe('the quick brown fox');
-    expect(result.language).toBe('en');
-    expect(result.duration).toBe(3.5);
-    expect(result.words).toHaveLength(4);
-    expect(result.words![0]).toEqual({ word: 'the', start: 0, end: 0.3, confidence: 1 });
   });
 
-  it('handles plain text response without metadata', async () => {
-    mockCreate.mockResolvedValue({
-      text: 'just text',
-    });
-
-    const result = await stt.transcribe(Buffer.from('audio'));
-    expect(result.text).toBe('just text');
-    expect(result.language).toBeUndefined();
-    expect(result.duration).toBeUndefined();
-    expect(result.words).toBeUndefined();
+  it('leaves out what a json response does not say', async () => {
+    expect(await stt.transcribe(PCM)).toEqual({ text: 'hello world' });
   });
 
-  it('omits words when response.words is empty array', async () => {
-    mockCreate.mockResolvedValue({
-      text: 'no words',
-      words: [],
-    });
+  it.each(['whisper-1', 'whisper-large-v3'])(
+    'asks %s for word timestamps and returns them',
+    async (model) => {
+      mockCreate.mockResolvedValue({
+        text: 'the fox',
+        language: 'english',
+        duration: 1.3,
+        words: [
+          { word: 'the', start: 0, end: 0.3 },
+          { word: 'fox', start: 1, end: 1.3 },
+        ],
+      });
+      const result = await new OpenAISTT({ apiKey: 'k', model }).transcribe(PCM, {
+        language: 'en',
+      });
+      const { file: _file, ...params } = upload();
+      expect(params).toEqual({
+        model,
+        language: 'en',
+        response_format: 'verbose_json',
+        timestamp_granularities: ['word'],
+      });
+      expect(result).toEqual({
+        text: 'the fox',
+        language: 'english',
+        duration: 1.3,
+        words: [
+          { word: 'the', start: 0, end: 0.3, confidence: 1 },
+          { word: 'fox', start: 1, end: 1.3, confidence: 1 },
+        ],
+      });
+    }
+  );
 
-    const result = await stt.transcribe(Buffer.from('audio'));
-    expect(result.text).toBe('no words');
-    expect(result.words).toBeUndefined();
-  });
-
-  it('includes duration when it is 0', async () => {
-    stt = new OpenAISTT({ apiKey: 'test-key', model: 'whisper-1' });
-    mockCreate.mockResolvedValue({
-      text: 'zero duration',
-      duration: 0,
-    });
-
-    const result = await stt.transcribe(Buffer.from('audio'));
-    expect(result.duration).toBe(0);
-  });
-
-  it('requests verbose_json format with word timestamps for whisper models', async () => {
-    stt = new OpenAISTT({ apiKey: 'test-key', model: 'whisper-1' });
-    await stt.transcribe(Buffer.from('fake-audio'));
-
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.response_format).toBe('verbose_json');
-    expect(args.timestamp_granularities).toContain('word');
-  });
-
-  it('returns the words of a Whisper model on another server', async () => {
-    mockCreate.mockResolvedValue({
-      text: 'hello',
-      language: 'English',
-      duration: 0.5,
-      words: [{ word: 'hello', start: 0, end: 0.4 }],
-    });
-    stt = new OpenAISTT({
-      apiKey: 'groq-key',
-      baseURL: 'https://api.groq.com/openai/v1',
-      model: 'whisper-large-v3',
-    });
-
-    const result = await stt.transcribe(Buffer.from('fake-audio'));
-
-    expect(mockCreate.mock.calls[0][0]).toMatchObject({
-      model: 'whisper-large-v3',
-      response_format: 'verbose_json',
-      timestamp_granularities: ['word'],
-    });
-    expect(result.words).toEqual([{ word: 'hello', start: 0, end: 0.4, confidence: 1 }]);
-  });
-
-  it('requests plain json for gpt-transcribe (verbose_json is unsupported)', async () => {
-    await stt.transcribe(Buffer.from('fake-audio'), { language: 'de' });
-
-    const args = mockCreate.mock.calls[0][0];
-    expect(args.response_format).toBe('json');
-    expect(args.timestamp_granularities).toBeUndefined();
-  });
-
-  it('reports the requested language for json responses', async () => {
-    mockCreate.mockResolvedValue({ text: 'hallo' });
-    const result = await stt.transcribe(Buffer.from('fake-audio'), { language: 'de' });
-    expect(result).toEqual({ text: 'hallo', language: 'de' });
+  it('keeps a duration of 0 and leaves out an empty list of words', async () => {
+    mockCreate.mockResolvedValue({ text: '', duration: 0, words: [] });
+    const result = await new OpenAISTT({ apiKey: 'k', model: 'whisper-1' }).transcribe(PCM);
+    expect(result).toEqual({ text: '', duration: 0 });
   });
 
   it('wraps headerless raw PCM16 into a 16kHz WAV upload', async () => {
-    const pcm = Buffer.alloc(320, 1);
-    await stt.transcribe(pcm);
-
-    const file: File = mockCreate.mock.calls[0][0].file;
+    await stt.transcribe(PCM);
+    const { file } = upload();
     expect(file.name).toBe('audio.wav');
-    expect(await fileBytes(file)).toEqual(pcmToWav(pcm, 16000));
+    expect(file.type).toBe('audio/wav');
+    expect(await fileBytes(file)).toEqual(pcmToWav(PCM, 16000));
   });
 
-  it('uploads containerized audio as-is with a matching file name', async () => {
-    const mp3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(32)]);
-    await stt.transcribe(mp3);
-
-    const file: File = mockCreate.mock.calls[0][0].file;
-    expect(file.name).toBe('audio.mp3');
-    expect(file.type).toBe('audio/mpeg');
-    expect(await fileBytes(file)).toEqual(mp3);
-
-    const wav = pcmToWav(Buffer.alloc(64), 16000);
-    await stt.transcribe(wav);
-    const wavFile: File = mockCreate.mock.calls[1][0].file;
-    expect(wavFile.name).toBe('audio.wav');
-    expect(await fileBytes(wavFile)).toEqual(wav);
+  it.each([
+    ['audio.mp3', 'audio/mpeg', MP3],
+    ['audio.wav', 'audio/wav', pcmToWav(PCM, 8000)],
+  ])('uploads %s as it is', async (name, type, audio) => {
+    await stt.transcribe(audio);
+    const { file } = upload();
+    expect([file.name, file.type]).toEqual([name, type]);
+    expect(await fileBytes(file)).toEqual(audio);
   });
 
-  it('passes baseURL to OpenAI client', async () => {
-    const { default: MockOpenAI } = await import('openai');
-    const stt = new OpenAISTT({ apiKey: 'key', baseURL: 'https://custom.api.com/v1' });
-    await stt.transcribe(Buffer.alloc(64));
-
-    expect((MockOpenAI as unknown as { lastConfig: Record<string, unknown> }).lastConfig).toEqual(
-      expect.objectContaining({ baseURL: 'https://custom.api.com/v1' })
-    );
+  it('talks to the server of baseURL with the key', async () => {
+    clientConfigs.length = 0;
+    const custom = new OpenAISTT({ apiKey: 'key', baseURL: 'https://custom.api.com/v1' });
+    await custom.transcribe(PCM);
+    await custom.transcribe(PCM);
+    expect(clientConfigs).toEqual([{ apiKey: 'key', baseURL: 'https://custom.api.com/v1' }]);
   });
 
   describe('createStream()', () => {
-    it('returns an STTStream', () => {
-      const stream = stt.createStream();
-      expect(stream).toBeDefined();
-      expect(typeof stream.write).toBe('function');
-      expect(typeof stream.close).toBe('function');
-      expect(typeof stream.on).toBe('function');
-      expect(typeof stream.off).toBe('function');
-      expect(typeof stream.removeAllListeners).toBe('function');
-    });
-
-    it('accumulates chunks and transcribes on close', async () => {
-      const stream = stt.createStream();
-      stream.write(Buffer.from('chunk1'));
-      stream.write(Buffer.from('chunk2'));
-
-      mockCreate.mockResolvedValue({ text: 'streamed result' });
-      const result = await stream.close();
+    it('uploads all chunks as one WAV on close, with the options of the stream', async () => {
+      const stream = stt.createStream({ sampleRate: 24000, language: 'fr' });
+      stream.write(Buffer.from([1, 0, 2, 0]));
+      stream.write(Buffer.from([3, 0]));
+      expect(mockCreate).not.toHaveBeenCalled();
+      await stream.close();
 
       expect(mockCreate).toHaveBeenCalledOnce();
-      expect(result.text).toBe('streamed result');
-
-      const args = mockCreate.mock.calls[0][0];
-      const combined = await fileBytes(args.file);
-      expect(combined).toEqual(
-        pcmToWav(Buffer.concat([Buffer.from('chunk1'), Buffer.from('chunk2')]), 16000)
+      expect(upload().languages).toEqual(['fr']);
+      expect(await fileBytes(upload().file)).toEqual(
+        pcmToWav(Buffer.from([1, 0, 2, 0, 3, 0]), 24000)
       );
     });
 
-    it('uses the stream sampleRate for the WAV header', async () => {
-      const stream = stt.createStream({ sampleRate: 24000 });
-      stream.write(Buffer.alloc(48));
+    it.each([
+      [undefined, 8000],
+      [16000, 16000],
+    ])('decodes μ-law at the rate %s as %d Hz', async (sampleRate, expected) => {
+      const mulaw = Buffer.from([0x00, 0x80, 0xce]);
+      const stream = stt.createStream({ encoding: 'mulaw', sampleRate });
+      stream.write(mulaw);
       await stream.close();
-
-      const combined = await fileBytes(mockCreate.mock.calls[0][0].file);
-      expect(combined).toEqual(pcmToWav(Buffer.alloc(48), 24000));
+      expect(await fileBytes(upload().file)).toEqual(pcmToWav(mulawToPcm16(mulaw), expected));
     });
 
-    it('returns the same result when close() is called twice', async () => {
+    it('takes a container for what it is, but not raw audio that looks like an mp3 frame', async () => {
+      const quiet = Buffer.from([0xff, 0xff, 0xfe, 0xff]);
+      for (const audio of [MP3, quiet]) {
+        const stream = stt.createStream();
+        stream.write(audio);
+        await stream.close();
+      }
+      expect(upload(0).file.name).toBe('audio.mp3');
+      expect(await fileBytes(upload(1).file)).toEqual(pcmToWav(quiet, 16000));
+    });
+
+    it('transcribes once, however often it is closed', async () => {
       const stream = stt.createStream();
-      stream.write(Buffer.alloc(32));
-      mockCreate.mockResolvedValue({ text: 'once' });
+      const onFinal = vi.fn();
+      stream.on('final', onFinal);
+      stream.write(PCM);
 
       const [a, b] = await Promise.all([stream.close(), stream.close()]);
-      expect(a).toEqual({ text: 'once' });
+      expect(a).toEqual({ text: 'hello world' });
       expect(b).toBe(a);
       expect(mockCreate).toHaveBeenCalledOnce();
+      expect(onFinal.mock.calls).toEqual([[a]]);
+      expect(() => stream.write(PCM)).toThrow('cannot write after close');
     });
 
     it('does not call the API for an empty stream', async () => {
-      const stream = stt.createStream();
-      const result = await stream.close();
-      expect(result).toEqual({ text: '' });
+      expect(await stt.createStream().close()).toEqual({ text: '' });
       expect(mockCreate).not.toHaveBeenCalled();
     });
 
-    it('clears chunks after close', async () => {
+    it.each([
+      ['an error', new Error('API error'), 'API error'],
+      ['something else', 'string rejection', 'string rejection'],
+    ])('gives %s of the API to the caller and to the listener', async (_name, thrown, message) => {
+      mockCreate.mockRejectedValue(thrown);
       const stream = stt.createStream();
-      stream.write(Buffer.from('first-batch'));
-      mockCreate.mockResolvedValue({ text: 'first' });
-      await stream.close();
-
-      const stream2 = stt.createStream();
-      stream2.write(Buffer.from('second-batch'));
-      mockCreate.mockResolvedValue({ text: 'second' });
-      const result = await stream2.close();
-
-      expect(result.text).toBe('second');
-      const secondArgs = mockCreate.mock.calls[1][0];
-      expect(await fileBytes(secondArgs.file)).toEqual(
-        pcmToWav(Buffer.from('second-batch'), 16000)
-      );
+      const onError = vi.fn();
+      stream.on('error', onError);
+      stream.write(PCM);
+      await expect(stream.close()).rejects.toThrow(message);
+      expect(onError.mock.calls).toEqual([[expect.objectContaining({ message })]]);
     });
 
-    it('emits final event on close', async () => {
-      const stream = stt.createStream();
-      const finalCb = vi.fn();
-      stream.on('final', finalCb);
-
-      stream.write(Buffer.from('audio'));
-      mockCreate.mockResolvedValue({ text: 'done' });
-      await stream.close();
-
-      expect(finalCb).toHaveBeenCalledOnce();
-      expect(finalCb).toHaveBeenCalledWith(expect.objectContaining({ text: 'done' }));
-    });
-
-    it('emits error event on failure', async () => {
-      const stream = stt.createStream();
-      const errorCb = vi.fn();
-      stream.on('error', errorCb);
-
-      stream.write(Buffer.from('audio'));
+    it('rejects close without an error listener too', async () => {
       mockCreate.mockRejectedValue(new Error('API error'));
-
+      const stream = stt.createStream();
+      stream.write(PCM);
       await expect(stream.close()).rejects.toThrow('API error');
-      expect(errorCb).toHaveBeenCalledOnce();
-      expect(errorCb.mock.calls[0][0]).toBeInstanceOf(Error);
-    });
-
-    it('wraps non-Error rejection into Error', async () => {
-      const stream = stt.createStream();
-      const errorCb = vi.fn();
-      stream.on('error', errorCb);
-
-      stream.write(Buffer.from('audio'));
-      mockCreate.mockRejectedValue('string rejection');
-
-      await expect(stream.close()).rejects.toThrow('string rejection');
-      expect(errorCb).toHaveBeenCalledOnce();
-      expect(errorCb.mock.calls[0][0]).toBeInstanceOf(Error);
-      expect(errorCb.mock.calls[0][0].message).toBe('string rejection');
-    });
-
-    it('passes stream options to transcribe', async () => {
-      const stream = stt.createStream({ language: 'fr' });
-      stream.write(Buffer.from('audio'));
-
-      mockCreate.mockResolvedValue({ text: 'bonjour' });
-      await stream.close();
-
-      const args = mockCreate.mock.calls[0][0];
-      expect(args.languages).toEqual(['fr']);
-    });
-
-    it('off() removes listener', async () => {
-      const stream = stt.createStream();
-      const cb = vi.fn();
-      stream.on('final', cb);
-      stream.off('final', cb);
-
-      stream.write(Buffer.from('audio'));
-      mockCreate.mockResolvedValue({ text: 'test' });
-      await stream.close();
-
-      expect(cb).not.toHaveBeenCalled();
-    });
-
-    it('removeAllListeners() removes all listeners', async () => {
-      const stream = stt.createStream();
-      const cb = vi.fn();
-      stream.on('final', cb);
-      stream.removeAllListeners();
-
-      stream.write(Buffer.from('audio'));
-      mockCreate.mockResolvedValue({ text: 'test' });
-      await stream.close();
-
-      expect(cb).not.toHaveBeenCalled();
-    });
-
-    it('on() returns this for chaining', () => {
-      const stream = stt.createStream();
-      const result = stream.on('final', () => {});
-      expect(result).toBe(stream);
     });
   });
 });

@@ -1,97 +1,90 @@
 import { describe, it, expect, vi } from 'vitest';
 import { transcribeTool, speakTool, voiceTools } from '../tools';
-import type { STTProvider, TTSProvider } from '../types';
+import type { STTProvider, TTSProvider, VoiceAudioFormat } from '../types';
+
+const speech = Buffer.from('audio-data');
+
+function fakeSTT() {
+  const transcribe = vi.fn<STTProvider['transcribe']>(async () => ({
+    text: 'Hello world',
+    language: 'en',
+    duration: 1.5,
+    words: [{ word: 'Hello', start: 0, end: 1, confidence: 1 }],
+  }));
+  return { name: 'fake', transcribe, createStream: vi.fn() } satisfies STTProvider;
+}
+
+function fakeTTS(formats?: readonly VoiceAudioFormat[]) {
+  const synthesize = vi.fn<TTSProvider['synthesize']>(async () => speech);
+  return {
+    name: 'fake',
+    synthesize,
+    streamSynthesize: vi.fn(),
+    ...(formats && { formats }),
+  } satisfies TTSProvider;
+}
 
 describe('voice tools', () => {
-  const mockSTT: STTProvider = {
-    name: 'mock',
-    transcribe: vi.fn().mockResolvedValue({ text: 'Hello world', language: 'en', duration: 1.5 }),
-    createStream: vi.fn(),
-  };
+  it('have the names the model calls them by', () => {
+    const tools = voiceTools({ stt: fakeSTT(), tts: fakeTTS() });
+    expect(tools.map((tool) => tool.name)).toEqual(['transcribe_audio', 'speak_text']);
+  });
 
-  const mockTTS: TTSProvider = {
-    name: 'mock',
-    synthesize: vi.fn().mockResolvedValue(Buffer.from('audio-data')),
-    streamSynthesize: vi.fn(),
-  };
-
-  describe('transcribeTool', () => {
-    it('creates a tool with correct name and description', () => {
-      const tool = transcribeTool(mockSTT);
-      expect(tool.name).toBe('transcribe_audio');
-      expect(tool.description).toBeTruthy();
+  it('transcribe_audio decodes the base64 audio and returns text, language and duration', async () => {
+    const stt = fakeSTT();
+    const audio = Buffer.from([0, 1, 254, 255]);
+    const result = await transcribeTool(stt).execute({
+      audioBase64: audio.toString('base64'),
+      language: 'es',
     });
+    expect(stt.transcribe).toHaveBeenCalledWith(audio, { language: 'es' });
+    expect(result).toEqual({ text: 'Hello world', language: 'en', duration: 1.5 });
+  });
 
-    it('has zod parameters schema', () => {
-      const tool = transcribeTool(mockSTT);
-      expect(tool.parameters).toBeDefined();
-    });
+  it('transcribe_audio refuses audio of more than 50 MB', () => {
+    const { parameters } = transcribeTool(fakeSTT());
+    const limit = Math.ceil(50 * 1024 * 1024 * 1.37);
+    expect(parameters.safeParse({ audioBase64: 'A'.repeat(limit) }).success).toBe(true);
+    expect(parameters.safeParse({ audioBase64: 'A'.repeat(limit + 1) }).success).toBe(false);
+  });
 
-    it('transcribes base64 audio', async () => {
-      const tool = transcribeTool(mockSTT);
-      const audioBase64 = Buffer.from('test-audio').toString('base64');
-      const result = await tool.execute({ audioBase64 });
-      expect(result).toEqual({ text: 'Hello world', language: 'en', duration: 1.5 });
-      expect(mockSTT.transcribe).toHaveBeenCalledWith(expect.any(Buffer), { language: undefined });
-    });
+  it('speak_text returns the audio as a file part the model only sees described', async () => {
+    const tts = fakeTTS();
+    const result = await speakTool(tts).execute({ text: 'Hello', voice: 'coral', format: 'wav' });
 
-    it('passes language option', async () => {
-      const tool = transcribeTool(mockSTT);
-      await tool.execute({ audioBase64: btoa('audio'), language: 'es' });
-      expect(mockSTT.transcribe).toHaveBeenCalledWith(expect.any(Buffer), { language: 'es' });
+    expect(tts.synthesize).toHaveBeenCalledWith('Hello', { voice: 'coral', format: 'wav' });
+    expect(result).toEqual({
+      type: 'tool-content',
+      content: [
+        {
+          type: 'text',
+          text: 'Synthesized speech: 10 bytes of wav audio, delivered to the application.',
+        },
+        {
+          type: 'file',
+          data: speech.toString('base64'),
+          mediaType: 'audio/wav',
+          filename: 'speech.wav',
+        },
+      ],
     });
   });
 
-  describe('speakTool', () => {
-    it('creates a tool with correct name', () => {
-      const tool = speakTool(mockTTS);
-      expect(tool.name).toBe('speak_text');
-    });
-
-    it('returns the audio as a file part the model only sees described', async () => {
-      const tool = speakTool(mockTTS);
-      const result = await tool.execute({ text: 'Hello', format: 'wav' });
-
-      expect(result).toEqual({
-        type: 'tool-content',
-        content: [
-          {
-            type: 'text',
-            text: 'Synthesized speech: 10 bytes of wav audio, delivered to the application.',
-          },
-          {
-            type: 'file',
-            data: Buffer.from('audio-data').toString('base64'),
-            mediaType: 'audio/wav',
-            filename: 'speech.wav',
-          },
-        ],
-      });
-    });
-
-    it('defaults to mp3', async () => {
-      const result = await speakTool(mockTTS).execute({ text: 'Hello' });
-      expect(result).toMatchObject({
-        content: [
-          { type: 'text' },
-          { type: 'file', mediaType: 'audio/mpeg', filename: 'speech.mp3' },
-        ],
-      });
-    });
-
-    it('passes voice option', async () => {
-      const tool = speakTool(mockTTS);
-      await tool.execute({ text: 'Hello', voice: 'coral' });
-      expect(mockTTS.synthesize).toHaveBeenCalledWith('Hello', { voice: 'coral' });
+  it.each([
+    ['mp3 when the provider lists no formats', undefined, undefined, 'audio/mpeg', 'speech.mp3'],
+    ['mp3 when it lists only μ-law', ['mulaw'], undefined, 'audio/mpeg', 'speech.mp3'],
+    ['its first format but μ-law', ['mulaw', 'wav', 'mp3'], undefined, 'audio/wav', 'speech.wav'],
+    ['PCM16 with the pcm extension', undefined, 'pcm16', 'audio/L16', 'speech.pcm'],
+  ] as const)('speak_text names %s', async (_name, formats, format, mediaType, filename) => {
+    const result = await speakTool(fakeTTS(formats)).execute({ text: 'Hello', format });
+    expect(result).toMatchObject({
+      content: [{ type: 'text' }, { type: 'file', mediaType, filename }],
     });
   });
 
-  describe('voiceTools', () => {
-    it('returns array of both tools', () => {
-      const tools = voiceTools({ stt: mockSTT, tts: mockTTS });
-      expect(tools).toHaveLength(2);
-      expect(tools[0].name).toBe('transcribe_audio');
-      expect(tools[1].name).toBe('speak_text');
-    });
+  it('speak_text offers the model only the formats of the provider, never μ-law', () => {
+    const { parameters } = speakTool(fakeTTS(['mulaw', 'wav']));
+    const accepts = (format: string) => parameters.safeParse({ text: 'Hi', format }).success;
+    expect([accepts('wav'), accepts('mp3'), accepts('mulaw')]).toEqual([true, false, false]);
   });
 });

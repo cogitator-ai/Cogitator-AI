@@ -11,6 +11,7 @@ vi.mock('../stealth/human-like', () => ({
 import { humanLikeClick, humanLikeHover, humanLikeScroll } from '../stealth/human-like';
 import {
   createClickTool,
+  createFillFormTool,
   createHoverTool,
   createScrollTool,
   createTypeTool,
@@ -136,15 +137,18 @@ describe('browser_type with stealth.humanLikeTyping', () => {
     );
   });
 
-  it('appends with an explicit delay unless clearFirst is set', async () => {
-    const { session, page } = createSession(null);
-    await createTypeTool(session).execute({ selector: '#q', text: 'a', delay: 20 }, ctx);
-    expect(page.fill).not.toHaveBeenCalled();
+  it('types into the fields of a form key by key too', async () => {
+    const { session, page } = createSession(HUMAN);
+    const field = {
+      count: vi.fn().mockResolvedValue(1),
+      first: () => field,
+      fill: vi.fn().mockResolvedValue(undefined),
+      pressSequentially: vi.fn().mockResolvedValue(undefined),
+    };
+    page.locator.mockReturnValue(field as never);
+    await createFillFormTool(session).execute({ fields: { name: 'Ann' } }, ctx);
 
-    await createTypeTool(session).execute(
-      { selector: '#q', text: 'b', delay: 20, clearFirst: true },
-      ctx
-    );
-    expect(page.fill).toHaveBeenCalledWith('#q', '');
+    expect(field.fill.mock.calls).toEqual([['']]);
+    expect(field.pressSequentially).toHaveBeenCalledWith('Ann', { delay: expect.any(Number) });
   });
 });

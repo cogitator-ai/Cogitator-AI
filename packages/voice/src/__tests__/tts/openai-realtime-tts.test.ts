@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -166,6 +166,31 @@ describe('OpenAITTS over the Realtime API', () => {
   it('fails when the connection closes early', async () => {
     answer = (socket) => socket.close(1011, 'going away');
     await expect(provider().synthesize('Hello')).rejects.toThrow('closed early (1011 going away)');
+  });
+
+  it('gives up 30 s after the last event of the server, not 30 s after the start', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const delta = Buffer.alloc(8).toString('base64');
+      let speaker: WebSocket | undefined;
+      answer = (socket) => {
+        speaker = socket;
+        say(socket, { type: 'response.output_audio.delta', delta });
+      };
+      const speech = provider().streamSynthesize('Hello', { format: 'pcm16' });
+      const chunks = speech[Symbol.asyncIterator]();
+      expect((await chunks.next()).done).toBe(false);
+      vi.advanceTimersByTime(29_999);
+      say(speaker!, { type: 'response.output_audio.delta', delta });
+      expect((await chunks.next()).done).toBe(false);
+      vi.advanceTimersByTime(29_999);
+      const next = expect(chunks.next()).rejects.toThrow('OpenAI TTS: no answer for 30000 ms');
+      vi.advanceTimersByTime(1);
+      await next;
+      await closed;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('closes the connection when the reader stops early', async () => {

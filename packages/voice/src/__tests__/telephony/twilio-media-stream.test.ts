@@ -6,6 +6,7 @@ import {
   type TwilioMediaStreamOptions,
 } from '../../telephony/twilio-media-stream';
 import { float32ToPcm16, pcm16ToFloat32 } from '../../audio';
+import { until } from '../helpers';
 
 type Sent = Record<string, unknown> & { event: string };
 
@@ -25,7 +26,11 @@ class FakeSocket extends EventEmitter {
     this.emit('close', code ?? 1005, Buffer.from(reason ?? ''));
   }
 
-  ping(): void {}
+  pings = 0;
+
+  ping(): void {
+    this.pings++;
+  }
 
   terminate(): void {
     this.close(1006);
@@ -75,7 +80,7 @@ async function started(options: TwilioMediaStreamOptions = {}) {
   const context = setup(options);
   context.socket.receive({ event: 'connected', protocol: 'Call', version: '1.0.0' });
   context.socket.receive(startEvent());
-  await vi.waitFor(() => expect(context.stream.start).not.toBeNull());
+  await until(() => expect(context.stream.start).not.toBeNull());
   return context;
 }
 
@@ -92,7 +97,7 @@ describe('TwilioMediaStream', () => {
       const starts: unknown[] = [];
       stream.on('start', (start) => starts.push(start));
       socket.receive(startEvent({ caller: '+15550001' }, '8000'));
-      await vi.waitFor(() => expect(starts).toHaveLength(1));
+      await until(() => expect(starts).toHaveLength(1));
       expect(starts[0]).toEqual({
         accountSid: 'AC0001',
         streamSid: STREAM_SID,
@@ -111,7 +116,7 @@ describe('TwilioMediaStream', () => {
       stream.on('audio', (chunk) => audio.push(chunk));
       socket.receive(media(Buffer.from([1, 2])));
       socket.receive(startEvent());
-      await vi.waitFor(() => expect(stream.start).not.toBeNull());
+      await until(() => expect(stream.start).not.toBeNull());
       socket.receive(media(Buffer.from([3, 4])));
       socket.receive(media(Buffer.from([5]), 'outbound'));
       socket.receive(media(Buffer.from([6]), 'inbound', 'MZ-other'));
@@ -173,14 +178,42 @@ describe('TwilioMediaStream', () => {
       expect(socket.closed?.code).toBe(1003);
     });
 
-    it('refuses a media format other than μ-law at 8 kHz', () => {
-      const { socket, stream, errors } = setup();
-      const event = startEvent();
-      event.start.mediaFormat.encoding = 'audio/x-l16';
-      socket.receive(event);
-      expect(socket.closed?.code).toBe(1003);
-      expect(stream.start).toBeNull();
-      expect(errors[0]?.message).toContain('Unsupported Twilio media format');
+    it.each([{ encoding: 'audio/x-l16' }, { sampleRate: 16000 }, { channels: 2 }])(
+      'refuses a stream that is not mono μ-law at 8 kHz: %j',
+      (format) => {
+        const { socket, stream, errors } = setup();
+        const event = startEvent();
+        Object.assign(event.start.mediaFormat, format);
+        socket.receive(event);
+        expect(socket.closed?.code).toBe(1003);
+        expect(stream.start).toBeNull();
+        expect(errors[0]?.message).toContain('Unsupported Twilio media format');
+      }
+    );
+
+    it('ignores what comes after the stop', async () => {
+      const { socket, stream, errors } = await started();
+      const heard = vi.fn();
+      stream.on('audio', heard);
+      stream.on('dtmf', heard);
+      socket.receive({ event: 'stop', streamSid: STREAM_SID });
+      const stopped = vi.fn();
+      stream.on('stop', stopped);
+      socket.receive({ event: 'stop', streamSid: STREAM_SID });
+      socket.receive(media(Buffer.from([1])));
+      socket.receive({ event: 'dtmf', streamSid: STREAM_SID, dtmf: { digit: '1' } });
+      socket.emit('message', Buffer.from([1]), true);
+      expect(heard).not.toHaveBeenCalled();
+      expect(stopped).not.toHaveBeenCalled();
+      expect(errors).toEqual([]);
+    });
+
+    it('reports socket errors, and survives them when nobody listens', async () => {
+      const { socket, errors, stream } = await started();
+      socket.emit('error', new Error('reset'));
+      expect(errors.map((error) => error.message)).toEqual(['reset']);
+      stream.removeAllListeners('error');
+      expect(() => socket.emit('error', new Error('again'))).not.toThrow();
     });
   });
 
@@ -191,7 +224,7 @@ describe('TwilioMediaStream', () => {
       const starts = vi.fn();
       stream.on('start', starts);
       socket.receive(startEvent({ token: 'bad' }));
-      await vi.waitFor(() => expect(socket.closed?.code).toBe(1008));
+      await until(() => expect(socket.closed?.code).toBe(1008));
       expect(authorize).toHaveBeenCalledWith(
         expect.objectContaining({ customParameters: { token: 'bad' } })
       );
@@ -205,21 +238,42 @@ describe('TwilioMediaStream', () => {
         },
       });
       socket.receive(startEvent());
-      await vi.waitFor(() => expect(socket.closed?.code).toBe(1008));
+      await until(() => expect(socket.closed?.code).toBe(1008));
       expect(errors.map((e) => e.message)).toContain('store down');
     });
 
-    it('drops audio that arrives before the answer', async () => {
+    it('does not start a stream that ended while it was being checked', async () => {
+      let allow!: (value: boolean) => void;
+      const { socket, stream } = setup({
+        authorize: () => new Promise<boolean>((resolve) => (allow = resolve)),
+      });
+      const starts = vi.fn();
+      stream.on('start', starts);
+      socket.receive(startEvent());
+      socket.close(1006);
+      allow(true);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(starts).not.toHaveBeenCalled();
+      stream.sendAudio(Buffer.alloc(160));
+      expect(socket.sent).toEqual([]);
+    });
+
+    it('drops audio and keys that arrive before the answer', async () => {
       let allow!: (value: boolean) => void;
       const { socket, stream } = setup({
         authorize: () => new Promise<boolean>((resolve) => (allow = resolve)),
       });
       const audio: Buffer[] = [];
       stream.on('audio', (chunk) => audio.push(chunk));
+      const keys = vi.fn();
+      stream.on('dtmf', keys);
       socket.receive(startEvent());
       socket.receive(media(Buffer.from([1])));
+      socket.receive({ event: 'dtmf', streamSid: STREAM_SID, dtmf: { digit: '1' } });
+      expect(stream.start).toBeNull();
+      expect(keys).not.toHaveBeenCalled();
       allow(true);
-      await vi.waitFor(() => expect(stream.start).not.toBeNull());
+      await until(() => expect(stream.start).not.toBeNull());
       socket.receive(media(Buffer.from([2])));
       expect(audio).toEqual([Buffer.from([2])]);
     });
@@ -260,7 +314,7 @@ describe('TwilioMediaStream', () => {
       try {
         const { socket, stream } = setup({ startTimeout: 1_000 });
         socket.receive(startEvent());
-        await vi.waitFor(() => expect(stream.start).not.toBeNull());
+        await until(() => expect(stream.start).not.toBeNull());
         vi.advanceTimersByTime(5_000);
         expect(socket.closed).toBeNull();
       } finally {
@@ -304,10 +358,36 @@ describe('TwilioMediaStream', () => {
       ).toBe(true);
     });
 
-    it('sends nothing before the stream started', () => {
+    it('sends nothing before the stream started, and settles a mark at once', async () => {
       const { socket, stream } = setup();
       stream.sendAudio(Buffer.alloc(320));
+      const settled = vi.fn();
+      await expect(stream.mark(settled)).resolves.toBe(false);
+      expect(settled).toHaveBeenCalledExactlyOnceWith(false);
       expect(socket.sent).toEqual([]);
+    });
+
+    it('sends frames of frameMs, which must be positive', async () => {
+      const { socket, stream } = await started({ frameMs: 40 });
+      stream.sendAudio(Buffer.alloc(700));
+      expect(payloads(socket.sent).map((p) => p.length)).toEqual([320, 320]);
+      expect(() => setup({ frameMs: 0 })).toThrow(RangeError);
+    });
+
+    it('sends nothing of the cleared audio with the audio after it', async () => {
+      const outbound = { encoding: 'pcm16', sampleRate: 24000 } as const;
+      const answer = float32ToPcm16(new Float32Array(2400).fill(0.25));
+      const cleared = await started({ outbound });
+      cleared.stream.sendAudio(float32ToPcm16(new Float32Array(2000).fill(-0.9)));
+      cleared.stream.clear();
+      const before = cleared.socket.sent.length;
+      cleared.stream.sendAudio(answer);
+      void cleared.stream.mark();
+
+      const fresh = await started({ outbound });
+      fresh.stream.sendAudio(answer);
+      void fresh.stream.mark();
+      expect(payloads(cleared.socket.sent.slice(before))).toEqual(payloads(fresh.socket.sent));
     });
   });
 
@@ -316,6 +396,7 @@ describe('TwilioMediaStream', () => {
       const { socket, stream } = await started();
       const marks: Array<[string, boolean]> = [];
       stream.on('mark', (name, played) => marks.push([name, played]));
+      socket.receive({ event: 'mark', streamSid: STREAM_SID, mark: { name: 'never sent' } });
       stream.sendAudio(Buffer.alloc(160));
       const first = stream.mark();
       stream.sendAudio(Buffer.alloc(160));
@@ -418,11 +499,18 @@ describe('TwilioMediaStream', () => {
     });
   });
 
-  it('counts any message as a sign of life', async () => {
+  it('counts any message and any pong as a sign of life', async () => {
     const { socket, stream } = await started();
-    stream.markDead();
-    expect(stream.isAlive).toBe(false);
-    socket.receive(media(Buffer.from([1])));
     expect(stream.isAlive).toBe(true);
+    for (const sign of [() => socket.receive(media(Buffer.from([1]))), () => socket.emit('pong')]) {
+      stream.markDead();
+      expect(stream.isAlive).toBe(false);
+      sign();
+      expect(stream.isAlive).toBe(true);
+    }
+    stream.ping();
+    socket.close();
+    stream.ping();
+    expect(socket.pings).toBe(1);
   });
 });

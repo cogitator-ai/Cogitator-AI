@@ -1,168 +1,277 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { Script } from 'node:vm';
-import { getEvasionScripts } from '../stealth/evasions';
-import { getRandomUserAgent, getAllUserAgents } from '../stealth/user-agents';
-import { applyStealthToContext, getStealthLaunchOptions } from '../stealth';
-import type { BrowserContext } from 'playwright';
+import { createContext, runInContext } from 'node:vm';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Page } from 'playwright';
 import type { StealthConfig } from '@cogitator-ai/types';
+import { applyStealthToContext, getStealthLaunchOptions } from '../stealth';
+import { clientHintsFor } from '../stealth/client-hints';
+import { getEvasionScripts, type EvasionScriptsOptions } from '../stealth/evasions';
+import {
+  humanLikeClick,
+  humanLikeHover,
+  humanLikeScroll,
+  humanLikeType,
+} from '../stealth/human-like';
+import { getAllUserAgents, getRandomUserAgent } from '../stealth/user-agents';
 
-function createMockContext() {
-  return {
-    addInitScript: vi.fn().mockResolvedValue(undefined),
-  } as unknown as BrowserContext;
+/** The parts of a page the evasions change, as an automated Chromium has them */
+function browserWindow() {
+  const automated = true;
+  const platform = 'HeadlessOS';
+  class Navigator {
+    get webdriver() {
+      return automated;
+    }
+  }
+  class NavigatorUAData {
+    get platform() {
+      return platform;
+    }
+    async getHighEntropyValues(hints: string[]) {
+      return { hints, platform, architecture: 'x86' };
+    }
+  }
+  class WebGLRenderingContext {
+    getParameter(param: number) {
+      return `native ${param}`;
+    }
+  }
+  class WebGL2RenderingContext extends WebGLRenderingContext {
+    override getParameter(param: number) {
+      return `native2 ${param}`;
+    }
+  }
+  class Permissions {
+    async query({ name }: { name: string }) {
+      return { state: `native ${name}` };
+    }
+  }
+  class HTMLCanvasElement {
+    data: number[] = [];
+    constructor(
+      public width = 0,
+      public height = 0
+    ) {}
+    getContext() {
+      return {
+        drawImage: (from: HTMLCanvasElement) => (this.data = [...from.data]),
+        getImageData: () => ({ data: [...this.data] }),
+        putImageData: (image: { data: number[] }) => (this.data = image.data),
+      };
+    }
+    toDataURL(type?: string) {
+      return `${type}:${this.data.join()}`;
+    }
+  }
+  const window = {
+    Navigator,
+    NavigatorUAData,
+    WebGLRenderingContext,
+    WebGL2RenderingContext,
+    Permissions,
+    PermissionStatus: class {},
+    PluginArray: class {},
+    Plugin: class {},
+    HTMLCanvasElement,
+    document: { createElement: () => new HTMLCanvasElement() },
+    window: {} as { chrome?: { runtime?: object; own?: boolean } },
+  };
+  return { ...window, navigator: new Navigator() as unknown as globalThis.Navigator };
 }
 
-vi.mock('playwright', () => ({
-  default: {},
-  chromium: { launch: vi.fn() },
-  firefox: { launch: vi.fn() },
-  webkit: { launch: vi.fn() },
-}));
+function evade(options?: EvasionScriptsOptions, window = browserWindow()) {
+  createContext(window);
+  for (const script of getEvasionScripts(options)) runInContext(script, window);
+  return window;
+}
+
+const WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/138.0.0.0';
 
 describe('evasions', () => {
-  it('returns an array of strings', () => {
-    const scripts = getEvasionScripts();
-    expect(Array.isArray(scripts)).toBe(true);
-    expect(scripts.length).toBeGreaterThan(0);
-    for (const script of scripts) {
-      expect(typeof script).toBe('string');
+  it('hide the automation flag, on the prototype where a browser has it', () => {
+    const { navigator } = evade();
+    expect(navigator.webdriver).toBe(false);
+    expect(Object.keys(navigator)).toEqual([]);
+  });
+
+  it('list the plugins of Chrome', () => {
+    const { navigator, PluginArray, Plugin } = evade();
+    expect(navigator.plugins).toHaveLength(3);
+    expect(navigator.plugins).toBeInstanceOf(PluginArray);
+    expect(navigator.plugins[0]).toBeInstanceOf(Plugin);
+    expect(navigator.plugins[0]).toMatchObject({
+      name: 'Chrome PDF Plugin',
+      filename: 'internal-pdf-viewer',
+    });
+  });
+
+  it('answer the notification permission a person would have, and leave the others', async () => {
+    const { Permissions, PermissionStatus } = evade();
+    const status = await new Permissions().query({ name: 'notifications' });
+    expect(status.state).toBe('denied');
+    expect(status).toBeInstanceOf(PermissionStatus);
+    expect(await new Permissions().query({ name: 'camera' })).toEqual({ state: 'native camera' });
+  });
+
+  it('name a graphics card, and leave the other parameters', () => {
+    const { WebGLRenderingContext, WebGL2RenderingContext } = evade();
+    for (const [context, native] of [
+      [new WebGLRenderingContext(), 'native 1'],
+      [new WebGL2RenderingContext(), 'native2 1'],
+    ] as const) {
+      expect(context.getParameter(37445)).toBe('Intel Inc.');
+      expect(context.getParameter(37446)).toBe('Intel Iris OpenGL Engine');
+      expect(context.getParameter(1)).toBe(native);
     }
   });
 
-  it('each script is a non-empty string that could be injected', () => {
-    const scripts = getEvasionScripts();
-    for (const script of scripts) {
-      expect(script.length).toBeGreaterThan(10);
-      expect(script).not.toMatch(/^\s*$/);
-    }
+  it('add window.chrome only where it is missing', () => {
+    expect(evade().window.chrome).toHaveProperty('runtime');
+    const window = browserWindow();
+    window.window.chrome = { own: true };
+    expect(evade({}, window).window.chrome).toEqual({ own: true });
   });
 
-  it('includes webdriver evasion', () => {
-    const scripts = getEvasionScripts();
-    const hasWebdriver = scripts.some((s) => s.includes('webdriver'));
-    expect(hasWebdriver).toBe(true);
-  });
+  it('change the canvas by at most 1 per colour, the same way each time, never the alpha', () => {
+    const { HTMLCanvasElement } = evade();
+    const canvas = new HTMLCanvasElement(10, 10);
+    canvas.data = Array.from({ length: 400 }, (_, i) => (i % 4 === 3 ? 200 : (i * 7) % 256));
+    const original = [...canvas.data];
 
-  it('includes plugins evasion', () => {
-    const scripts = getEvasionScripts();
-    const hasPlugins = scripts.some((s) => s.includes('plugins'));
-    expect(hasPlugins).toBe(true);
-  });
+    const url = canvas.toDataURL('image/png');
+    expect(canvas.toDataURL('image/png')).toBe(url);
+    expect(canvas.data).toEqual(original);
+    const [type, pixels] = url.split(':');
+    expect(type).toBe('image/png');
+    const change = pixels!.split(',').map((value, i) => Number(value) - original[i]!);
+    expect(new Set(change)).toEqual(new Set([-1, 0, 1]));
+    expect(change.filter((_, i) => i % 4 === 3).every((value) => value === 0)).toBe(true);
+    expect(pixels!.split(',').every((value) => Number(value) >= 0 && Number(value) <= 255)).toBe(
+      true
+    );
 
-  it('includes canvas fingerprint evasion', () => {
-    const scripts = getEvasionScripts();
-    const hasCanvas = scripts.some((s) => s.includes('toDataURL'));
-    expect(hasCanvas).toBe(true);
-  });
-
-  it('includes webgl evasion', () => {
-    const scripts = getEvasionScripts();
-    const hasWebgl = scripts.some((s) => s.includes('WebGLRenderingContext'));
-    expect(hasWebgl).toBe(true);
-  });
-});
-
-describe('evasion consistency', () => {
-  it('patches webdriver on Navigator.prototype instead of an own navigator property', () => {
-    const webdriver = getEvasionScripts().find((script) => script.includes("'webdriver'"));
-    expect(webdriver).toContain('Navigator.prototype');
+    const elsewhere = new (evade().HTMLCanvasElement)(10, 10);
+    elsewhere.data = [...original];
+    expect(elsewhere.toDataURL('image/png')).not.toBe(url);
+    expect(new HTMLCanvasElement().toDataURL('image/png')).toBe('image/png:');
   });
 
   it.each([
-    ['Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/138.0.0.0', 'Win32', 'Windows'],
-    [
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.5 Safari/605.1.15',
-      'MacIntel',
-      'macOS',
-    ],
-    [
-      'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0',
-      'Linux x86_64',
-      'Linux',
-    ],
-    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) Mobile/15E148', 'iPhone', 'iOS'],
-  ])('derives navigator.platform from %s', (userAgent, platform, uaPlatform) => {
-    const scripts = getEvasionScripts({ userAgent });
-    const platformScript = scripts.find((script) => script.includes("'platform'"));
-    expect(platformScript).toContain(JSON.stringify(platform));
-    expect(platformScript).toContain(JSON.stringify(uaPlatform));
+    [undefined, ['en-US', 'en']],
+    ['fr-CA', ['fr-CA', 'fr']],
+    ['ja', ['ja']],
+  ])('for the locale %s list the languages %j', (locale, languages) => {
+    const { navigator } = evade({ locale });
+    expect(navigator.languages).toEqual(languages);
+    expect(navigator.languages).toBe(navigator.languages);
   });
 
-  it('adds no platform evasion without a user agent or with fingerprinting disabled', () => {
-    const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/138.0.0.0';
-    expect(getEvasionScripts().some((s) => s.includes("'platform'"))).toBe(false);
-    expect(
-      getEvasionScripts({ userAgent: ua, fingerprintRandomization: false }).some((s) =>
-        s.includes("'platform'")
-      )
-    ).toBe(false);
-    expect(getEvasionScripts({ userAgent: ua }).length).toBe(getEvasionScripts().length + 1);
+  it.each([
+    [WINDOWS, 'Win32', 'Windows'],
+    ['Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15', 'MacIntel', 'macOS'],
+    ['Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Firefox/140.0', 'Linux x86_64', 'Linux'],
+    ['Mozilla/5.0 (Linux; Android 14; K) Chrome/138.0.0.0 Mobile', 'Linux armv8l', 'Android'],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X)', 'iPhone', 'iOS'],
+    ['Mozilla/5.0 (iPad; CPU OS 18_5 like Mac OS X)', 'iPad', 'iOS'],
+  ])('make navigator.platform agree with %s', async (userAgent, platform, uaPlatform) => {
+    const { navigator, NavigatorUAData } = evade({ userAgent });
+    expect(navigator.platform).toBe(platform);
+    const data = new NavigatorUAData();
+    expect(data.platform).toBe(uaPlatform);
+    expect(await data.getHighEntropyValues(['architecture'])).toEqual({
+      hints: ['architecture'],
+      architecture: 'x86',
+      platform: uaPlatform,
+    });
   });
 
-  it('derives navigator.languages from the locale', () => {
-    expect(getEvasionScripts({ locale: 'fr-CA' }).some((s) => s.includes('["fr-CA","fr"]'))).toBe(
-      true
-    );
-    expect(getEvasionScripts({ locale: 'ja' }).some((s) => s.includes('["ja"]'))).toBe(true);
-    expect(getEvasionScripts().some((s) => s.includes('["en-US","en"]'))).toBe(true);
-  });
-
-  it('every evasion script is syntactically valid JavaScript', () => {
-    const scripts = getEvasionScripts({ userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/138' });
-    for (const script of scripts) {
-      expect(() => new Script(script)).not.toThrow();
+  it('name the same platform as the client hints of every random user agent', () => {
+    for (const userAgent of getAllUserAgents().chromium) {
+      const { NavigatorUAData } = evade({ userAgent });
+      expect(new NavigatorUAData().platform).toBe(clientHintsFor(userAgent)!.platform);
     }
+  });
+
+  it('leave the platform alone for a user agent that names none', () => {
+    for (const userAgent of [undefined, 'MyCustomAgent/1.0']) {
+      expect(evade({ userAgent }).navigator.platform).toBeUndefined();
+    }
+  });
+
+  it('run where a browser lacks the optional interfaces', () => {
+    const window: Record<string, unknown> = browserWindow();
+    for (const name of [
+      'NavigatorUAData',
+      'WebGL2RenderingContext',
+      'Permissions',
+      'PermissionStatus',
+      'PluginArray',
+      'Plugin',
+    ]) {
+      window[name] = undefined;
+    }
+    const { navigator } = evade({ userAgent: WINDOWS }, window as never);
+    expect(navigator.plugins).toHaveLength(3);
+    expect(navigator.platform).toBe('Win32');
   });
 });
 
-describe('user-agents', () => {
-  it('only contains desktop user agents to match the desktop viewport', () => {
-    const all = getAllUserAgents();
-    for (const ua of [...all.chromium, ...all.firefox, ...all.webkit]) {
-      expect(ua).not.toMatch(/Mobile|iPhone|iPad|Android/);
+describe('applyStealthToContext', () => {
+  async function applied(config: StealthConfig) {
+    const scripts: string[] = [];
+    const context = { addInitScript: async (script: string) => void scripts.push(script) };
+    await applyStealthToContext(context as never, config, { userAgent: WINDOWS, locale: 'ja' });
+    const window = createContext(browserWindow());
+    for (const script of scripts) runInContext(script, window);
+    return window as ReturnType<typeof browserWindow> & { order?: string };
+  }
+
+  it('hides the automation and disguises the fingerprint by default', async () => {
+    const { navigator } = await applied({});
+    expect(navigator.webdriver).toBe(false);
+    expect(navigator.platform).toBe('Win32');
+    expect(navigator.languages).toEqual(['ja']);
+  });
+
+  it('leaves out what the config turns off', async () => {
+    const fingerprintOnly = await applied({ blockWebDriver: false });
+    expect(fingerprintOnly.navigator.webdriver).toBe(true);
+    expect(fingerprintOnly.navigator.platform).toBe('Win32');
+    const webdriverOnly = await applied({ fingerprintRandomization: false });
+    expect(webdriverOnly.navigator.webdriver).toBe(false);
+    expect(webdriverOnly.navigator.platform).toBeUndefined();
+    expect(webdriverOnly.navigator.plugins).toBeUndefined();
+  });
+
+  it('runs scripts of the config last and in order', async () => {
+    const { order } = await applied({
+      evasionScripts: ['var order = navigator.platform;', 'order += " then this";'],
+    });
+    expect(order).toBe('Win32 then this');
+  });
+});
+
+describe('user agents', () => {
+  it('are of desktop browsers, to match the desktop viewport', () => {
+    const { chromium, firefox, webkit } = getAllUserAgents();
+    expect([chromium.length, firefox.length, webkit.length]).toEqual([5, 3, 1]);
+    for (const userAgent of [...chromium, ...firefox, ...webkit]) {
+      expect(userAgent).toMatch(/^Mozilla\/5\.0 \((Windows|Macintosh|X11)/);
+      expect(userAgent).not.toMatch(/Mobile|iPhone|iPad|Android/);
     }
   });
 
-  it('getRandomUserAgent returns a string containing Mozilla', () => {
-    const ua = getRandomUserAgent();
-    expect(typeof ua).toBe('string');
-    expect(ua).toContain('Mozilla');
-  });
-
-  it('getRandomUserAgent handles chromium', () => {
-    const ua = getRandomUserAgent('chromium');
-    expect(ua).toContain('Mozilla');
-    expect(ua).toMatch(/Chrome|Edg/);
-  });
-
-  it('getRandomUserAgent handles firefox', () => {
-    const ua = getRandomUserAgent('firefox');
-    expect(ua).toContain('Firefox');
-  });
-
-  it('getRandomUserAgent handles webkit', () => {
-    const ua = getRandomUserAgent('webkit');
-    expect(ua).toContain('Safari');
-  });
-
-  it('getRandomUserAgent defaults to chromium', () => {
-    const all = getAllUserAgents();
-    const ua = getRandomUserAgent();
-    expect(all.chromium).toContain(ua);
-  });
-
-  it('getAllUserAgents has entries for all browser types', () => {
-    const all = getAllUserAgents();
-    expect(Object.keys(all)).toContain('chromium');
-    expect(Object.keys(all)).toContain('firefox');
-    expect(Object.keys(all)).toContain('webkit');
-    for (const agents of Object.values(all)) {
-      expect(agents.length).toBeGreaterThan(0);
-      expect(new Set(agents).size).toBe(agents.length);
-    }
+  it('come from the whole list of the browser, Chromium by default', () => {
+    const random = vi.spyOn(Math, 'random');
+    const { chromium } = getAllUserAgents();
+    const picked = chromium.map((_, i) => {
+      random.mockReturnValueOnce(i / chromium.length);
+      return getRandomUserAgent();
+    });
+    random.mockRestore();
+    expect(picked).toEqual(chromium);
   });
 
   it.each([
@@ -204,560 +313,154 @@ describe('user-agents', () => {
     }
   });
 
-  it('getAllUserAgents returns copies that do not affect internal data', () => {
-    const first = getAllUserAgents();
-    const originalLength = first.chromium.length;
-
-    first.chromium.push('MutatedAgent/1.0');
-    first.chromium.length = 0;
-
-    const second = getAllUserAgents();
-    expect(second.chromium.length).toBe(originalLength);
-    expect(second.chromium).not.toContain('MutatedAgent/1.0');
+  it('are left as they are without fingerprint randomization', () => {
+    expect(getStealthLaunchOptions({ fingerprintRandomization: false })).toEqual({});
+    expect(getStealthLaunchOptions({}, 'firefox', '162.0.1').userAgent).toContain('Firefox/162.0');
   });
 });
 
-describe('humanLikeType', () => {
-  it('calls keyboard.type per character with delays', async () => {
-    vi.useFakeTimers();
-    const { humanLikeType } = await import('../stealth/human-like');
+describe('human-like input', () => {
+  type Move = [x: number, y: number];
 
-    const mockPage = {
-      click: vi.fn().mockResolvedValue(undefined),
-      keyboard: { type: vi.fn().mockResolvedValue(undefined) },
-    };
-
-    const promise = humanLikeType(mockPage as never, '#input', 'hi');
-
-    for (let i = 0; i < 100; i++) {
-      await vi.advanceTimersByTimeAsync(200);
+  function createPage(
+    box: { x: number; y: number; width: number; height: number } | null = {
+      x: 100,
+      y: 200,
+      width: 60,
+      height: 8,
     }
-    await promise;
-
-    expect(mockPage.click).toHaveBeenCalledWith('#input');
-    expect(mockPage.keyboard.type).toHaveBeenCalledTimes(2);
-    expect(mockPage.keyboard.type).toHaveBeenCalledWith('h');
-    expect(mockPage.keyboard.type).toHaveBeenCalledWith('i');
-
-    vi.useRealTimers();
-  });
-});
-
-describe('humanLikeClick', () => {
-  it('moves mouse along bezier curve then clicks', async () => {
-    vi.useFakeTimers();
-    const { humanLikeClick } = await import('../stealth/human-like');
-
-    const mockLocator = {
-      first: vi.fn(),
-      scrollIntoViewIfNeeded: vi.fn().mockResolvedValue(undefined),
-      boundingBox: vi.fn().mockResolvedValue({ x: 100, y: 100, width: 50, height: 30 }),
-      click: vi.fn().mockResolvedValue(undefined),
-    };
-    mockLocator.first.mockReturnValue(mockLocator);
-    const mockPage = {
-      locator: vi.fn().mockReturnValue(mockLocator),
-      mouse: {
-        move: vi.fn().mockResolvedValue(undefined),
-        click: vi.fn().mockResolvedValue(undefined),
-      },
-    };
-
-    const promise = humanLikeClick(mockPage as never, '#btn');
-
-    for (let i = 0; i < 200; i++) {
-      await vi.advanceTimersByTimeAsync(50);
-    }
-    await promise;
-
-    expect(mockPage.mouse.move).toHaveBeenCalled();
-    expect(mockPage.mouse.click).toHaveBeenCalledTimes(1);
-    const [clickX, clickY] = mockPage.mouse.click.mock.calls[0];
-    expect(clickX).toBeGreaterThan(90);
-    expect(clickX).toBeLessThan(160);
-    expect(clickY).toBeGreaterThan(100);
-    expect(clickY).toBeLessThan(140);
-
-    vi.useRealTimers();
-  });
-
-  it('falls back to element.click when no bounding box', async () => {
-    vi.useFakeTimers();
-    const { humanLikeClick } = await import('../stealth/human-like');
-
-    const mockElement = {
-      first: vi.fn(),
-      scrollIntoViewIfNeeded: vi.fn().mockResolvedValue(undefined),
-      boundingBox: vi.fn().mockResolvedValue(null),
-      click: vi.fn().mockResolvedValue(undefined),
-    };
-    mockElement.first.mockReturnValue(mockElement);
-    const mockPage = {
-      locator: vi.fn().mockReturnValue(mockElement),
-      mouse: { move: vi.fn(), click: vi.fn() },
-    };
-
-    const promise = humanLikeClick(mockPage as never, '#hidden');
-    await vi.advanceTimersByTimeAsync(100);
-    await promise;
-
-    expect(mockElement.click).toHaveBeenCalled();
-    expect(mockPage.mouse.move).not.toHaveBeenCalled();
-
-    vi.useRealTimers();
-  });
-});
-
-describe('humanLikeClick options', () => {
-  function createLocatorPage(box: { x: number; y: number; width: number; height: number }) {
+  ) {
+    const log: Array<[action: string, ...details: unknown[]]> = [];
+    const record =
+      (action: string) =>
+      async (...details: unknown[]) =>
+        void log.push([action, ...details]);
     const locator = {
-      first: vi.fn(),
-      scrollIntoViewIfNeeded: vi.fn().mockResolvedValue(undefined),
-      boundingBox: vi.fn().mockResolvedValue(box),
-      click: vi.fn().mockResolvedValue(undefined),
-      hover: vi.fn().mockResolvedValue(undefined),
+      first: () => locator,
+      scrollIntoViewIfNeeded: record('scrollIntoView'),
+      boundingBox: async () => box,
+      click: record('locator.click'),
+      hover: record('locator.hover'),
     };
-    locator.first.mockReturnValue(locator);
+    const page = {
+      locator: () => locator,
+      viewportSize: () => ({ width: 1000, height: 800 }),
+      click: record('page.click'),
+      keyboard: { type: record('key') },
+      mouse: { move: record('move'), click: record('click'), wheel: record('wheel') },
+    };
     return {
-      locator,
-      page: {
-        locator: vi.fn().mockReturnValue(locator),
-        viewportSize: vi.fn().mockReturnValue({ width: 1280, height: 720 }),
-        mouse: {
-          move: vi.fn().mockResolvedValue(undefined),
-          click: vi.fn().mockResolvedValue(undefined),
-        },
-      },
+      page: page as unknown as Page,
+      locator: locator as never,
+      of: (action: string) => log.filter(([name]) => name === action).map(([, ...rest]) => rest),
+      log,
     };
   }
 
-  async function settle<T>(promise: Promise<T>): Promise<T> {
-    for (let i = 0; i < 200; i++) {
-      await vi.advanceTimersByTimeAsync(50);
-    }
-    return promise;
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** Runs the action through, and tells how long a person would have waited for it */
+  async function timed(action: Promise<void>): Promise<number> {
+    const start = Date.now();
+    await vi.runAllTimersAsync();
+    await action;
+    return Date.now() - start;
   }
 
-  it('scrolls into view, honours button/clickCount/position', async () => {
-    vi.useFakeTimers();
-    const { humanLikeClick } = await import('../stealth/human-like');
-    const { page, locator } = createLocatorPage({ x: 10, y: 20, width: 100, height: 40 });
-
-    await settle(
-      humanLikeClick(page as never, '#btn', {
-        button: 'right',
-        clickCount: 2,
-        position: { x: 5, y: 6 },
-      })
-    );
-
-    expect(page.locator).toHaveBeenCalledWith('#btn');
-    expect(locator.first).toHaveBeenCalled();
-    expect(locator.scrollIntoViewIfNeeded).toHaveBeenCalled();
-    const [x, y, opts] = page.mouse.click.mock.calls[0];
-    expect(x).toBe(15);
-    expect(y).toBe(26);
-    expect(opts).toMatchObject({ button: 'right', clickCount: 2 });
-    vi.useRealTimers();
+  it('types key by key, 50 to 150 ms apart', async () => {
+    const { page, log } = createPage();
+    const elapsed = await timed(humanLikeType(page, '#name', 'Añ!'));
+    expect(log).toEqual([
+      ['page.click', '#name'],
+      ['key', 'A'],
+      ['key', 'ñ'],
+      ['key', '!'],
+    ]);
+    expect(elapsed).toBeGreaterThanOrEqual(150);
+    expect(elapsed).toBeLessThanOrEqual(450);
   });
 
-  it('accepts a Locator target and continues from the last mouse position', async () => {
-    vi.useFakeTimers();
-    const { humanLikeClick } = await import('../stealth/human-like');
-    const { page, locator } = createLocatorPage({ x: 100, y: 100, width: 20, height: 20 });
+  it.each([0, 0.5, 0.999999])(
+    'clicks inside the element after moving there (random %d)',
+    async (random) => {
+      vi.spyOn(Math, 'random').mockReturnValue(random);
+      const { page, log, of } = createPage();
+      const elapsed = await timed(humanLikeClick(page, '#buy', { button: 'right', clickCount: 2 }));
 
-    await settle(humanLikeClick(page as never, locator as never, { position: { x: 10, y: 10 } }));
-    page.mouse.move.mockClear();
-    await settle(humanLikeClick(page as never, locator as never, { position: { x: 10, y: 10 } }));
-
-    expect(page.locator).not.toHaveBeenCalled();
-    const lastMove = page.mouse.move.mock.calls.at(-1)!;
-    expect(lastMove).toEqual([110, 110]);
-    vi.useRealTimers();
-  });
-
-  it('humanLikeHover moves the mouse onto the element without clicking', async () => {
-    vi.useFakeTimers();
-    const { humanLikeHover } = await import('../stealth/human-like');
-    const { page } = createLocatorPage({ x: 0, y: 0, width: 50, height: 50 });
-
-    await settle(humanLikeHover(page as never, '#menu'));
-
-    expect(page.mouse.move).toHaveBeenCalled();
-    expect(page.mouse.click).not.toHaveBeenCalled();
-    vi.useRealTimers();
-  });
-
-  it('humanLikeHover falls back to locator.hover when the element has no box', async () => {
-    const { humanLikeHover } = await import('../stealth/human-like');
-    const { page, locator } = createLocatorPage({ x: 0, y: 0, width: 0, height: 0 });
-    locator.boundingBox.mockResolvedValueOnce(null);
-
-    await humanLikeHover(page as never, '#hidden', { position: { x: 1, y: 2 } });
-
-    expect(locator.hover).toHaveBeenCalledWith({ position: { x: 1, y: 2 } });
-  });
-});
-
-describe('humanLikeScroll', () => {
-  it('scrolls horizontally for left/right', async () => {
-    vi.useFakeTimers();
-    const { humanLikeScroll } = await import('../stealth/human-like');
-    const mockPage = { mouse: { wheel: vi.fn().mockResolvedValue(undefined) } };
-
-    const promise = humanLikeScroll(mockPage as never, 'right', 400);
-    for (let i = 0; i < 50; i++) {
-      await vi.advanceTimersByTimeAsync(100);
+      expect(log[0]).toEqual(['scrollIntoView']);
+      const moves = of('move') as Move[];
+      expect(moves.length).toBeGreaterThanOrEqual(15);
+      expect(moves.length).toBeLessThanOrEqual(25);
+      const [[x, y, options]] = of('click') as [[number, number, Record<string, number>]];
+      expect([x, y]).toEqual([
+        expect.closeTo(130 + (random * 2 - 1) * 3, 5),
+        expect.closeTo(204 + (random * 2 - 1) * 2, 5),
+      ]);
+      expect(moves.at(-1)).toEqual([expect.closeTo(x, 5), expect.closeTo(y, 5)]);
+      expect(options).toMatchObject({ button: 'right', clickCount: 2 });
+      expect(options.delay).toBeGreaterThanOrEqual(40);
+      expect(options.delay).toBeLessThanOrEqual(110);
+      expect(elapsed).toBeGreaterThanOrEqual(15 * 5 + 30);
     }
-    await promise;
+  );
 
-    const calls = mockPage.mouse.wheel.mock.calls as Array<[number, number]>;
-    expect(calls.every(([, dy]) => dy === 0)).toBe(true);
-    expect(calls.reduce((sum, [dx]) => sum + dx, 0)).toBeGreaterThan(0);
-    vi.useRealTimers();
-  });
+  it('starts inside the viewport, then where the mouse was left, or where it is told', async () => {
+    const { page, of, locator } = createPage();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    await timed(humanLikeClick(page, locator, { position: { x: 5, y: 6 } }));
+    const first = of('move') as Move[];
+    expect(first.at(-1)).toEqual([105, 206]);
+    expect(first[0]![0]).toBeGreaterThan(450);
+    expect(first[0]![1]).toBeGreaterThan(350);
 
-  it('scrolls down in multiple steps', async () => {
-    vi.useFakeTimers();
-    const { humanLikeScroll } = await import('../stealth/human-like');
-
-    const mockPage = {
-      mouse: { wheel: vi.fn().mockResolvedValue(undefined) },
-    };
-
-    const promise = humanLikeScroll(mockPage as never, 'down', 500);
-
-    for (let i = 0; i < 50; i++) {
-      await vi.advanceTimersByTimeAsync(100);
-    }
-    await promise;
-
-    expect(mockPage.mouse.wheel).toHaveBeenCalled();
-    const calls = mockPage.mouse.wheel.mock.calls;
-    expect(calls.length).toBeGreaterThanOrEqual(3);
-    expect(calls.length).toBeLessThanOrEqual(8);
-    for (const [dx] of calls) {
-      expect(dx).toBe(0);
+    await timed(humanLikeHover(page, locator, { position: { x: 5, y: 6 } }));
+    const second = (of('move') as Move[]).slice(first.length);
+    for (const [x, y] of second) {
+      expect([x, y]).toEqual([expect.closeTo(105, 5), expect.closeTo(206, 5)]);
     }
 
-    vi.useRealTimers();
+    await timed(humanLikeHover(page, locator, { from: { x: 900, y: 206 } }));
+    const third = (of('move') as Move[]).slice(first.length + second.length);
+    expect(third[0]![0]).toBeGreaterThan(800);
+    expect(of('click')).toHaveLength(1);
   });
 
-  it('scrolls up with negative delta', async () => {
-    vi.useFakeTimers();
-    const { humanLikeScroll } = await import('../stealth/human-like');
-
-    const mockPage = {
-      mouse: {
-        wheel: vi
-          .fn<(deltaX: number, deltaY: number) => Promise<void>>()
-          .mockResolvedValue(undefined),
-      },
-    };
-
-    const promise = humanLikeScroll(mockPage as never, 'up', 300);
-
-    for (let i = 0; i < 50; i++) {
-      await vi.advanceTimersByTimeAsync(100);
-    }
-    await promise;
-
-    const calls = mockPage.mouse.wheel.mock.calls;
-    const totalDy = calls.reduce((sum, [, dy]) => sum + dy, 0);
-    expect(totalDy).toBeLessThan(0);
-
-    vi.useRealTimers();
-  });
-});
-
-describe('applyStealthToContext', () => {
-  it('calls addInitScript for each evasion script', async () => {
-    const ctx = createMockContext();
-    const config: StealthConfig = {
-      fingerprintRandomization: true,
-      blockWebDriver: true,
-    };
-
-    await applyStealthToContext(ctx, config);
-
-    const evasionCount = getEvasionScripts().length;
-    expect(ctx.addInitScript).toHaveBeenCalledTimes(evasionCount);
-  });
-
-  it('adds custom evasion scripts after built-in ones', async () => {
-    const ctx = createMockContext();
-    const config: StealthConfig = {
-      fingerprintRandomization: true,
-      blockWebDriver: true,
-      evasionScripts: ['console.log("custom1")', 'console.log("custom2")'],
-    };
-
-    await applyStealthToContext(ctx, config);
-
-    const evasionCount = getEvasionScripts().length;
-    expect(ctx.addInitScript).toHaveBeenCalledTimes(evasionCount + 2);
-    const calls = (ctx.addInitScript as ReturnType<typeof vi.fn>).mock.calls;
-    expect(calls[evasionCount][0]).toBe('console.log("custom1")');
-    expect(calls[evasionCount + 1][0]).toBe('console.log("custom2")');
-  });
-
-  it('skips evasions when both fingerprint and webdriver are disabled', async () => {
-    const ctx = createMockContext();
-    const config: StealthConfig = {
-      fingerprintRandomization: false,
-      blockWebDriver: false,
-    };
-
-    await applyStealthToContext(ctx, config);
-
-    expect(ctx.addInitScript).not.toHaveBeenCalled();
-  });
-
-  it('applies only fingerprint evasions when blockWebDriver is false', async () => {
-    const ctx = createMockContext();
-    const config: StealthConfig = {
-      fingerprintRandomization: true,
-      blockWebDriver: false,
-    };
-
-    await applyStealthToContext(ctx, config);
-
-    const expectedCount = getEvasionScripts({
-      fingerprintRandomization: true,
-      blockWebDriver: false,
-    }).length;
-    expect(expectedCount).toBeLessThan(getEvasionScripts().length);
-    expect(ctx.addInitScript).toHaveBeenCalledTimes(expectedCount);
-
-    const injected = (ctx.addInitScript as ReturnType<typeof vi.fn>).mock.calls.map(
-      (call) => call[0] as string
-    );
-    expect(injected.some((script) => script.includes('webdriver'))).toBe(false);
-    expect(injected.some((script) => script.includes('toDataURL'))).toBe(true);
-  });
-
-  it('applies only webdriver evasions when fingerprintRandomization is false', async () => {
-    const ctx = createMockContext();
-    const config: StealthConfig = {
-      fingerprintRandomization: false,
-      blockWebDriver: true,
-    };
-
-    await applyStealthToContext(ctx, config);
-
-    const expectedCount = getEvasionScripts({
-      fingerprintRandomization: false,
-      blockWebDriver: true,
-    }).length;
-    expect(expectedCount).toBeLessThan(getEvasionScripts().length);
-    expect(ctx.addInitScript).toHaveBeenCalledTimes(expectedCount);
-
-    const injected = (ctx.addInitScript as ReturnType<typeof vi.fn>).mock.calls.map(
-      (call) => call[0] as string
-    );
-    expect(injected.some((script) => script.includes('webdriver'))).toBe(true);
-    expect(injected.some((script) => script.includes('toDataURL'))).toBe(false);
-  });
-});
-
-describe('getStealthLaunchOptions', () => {
-  it('returns object with userAgent string', () => {
-    const opts = getStealthLaunchOptions({});
-    expect(opts).toHaveProperty('userAgent');
-    expect(typeof opts.userAgent).toBe('string');
-    expect(opts.userAgent as string).toContain('Mozilla');
-  });
-
-  it('returns chromium UA by default', () => {
-    const opts = getStealthLaunchOptions({});
-    const all = getAllUserAgents();
-    expect(all.chromium).toContain(opts.userAgent);
-  });
-
-  it('returns firefox UA when specified', () => {
-    const opts = getStealthLaunchOptions({}, 'firefox');
-    expect(opts.userAgent as string).toContain('Firefox');
-  });
-
-  it('returns webkit UA when specified', () => {
-    const opts = getStealthLaunchOptions({}, 'webkit');
-    expect(opts.userAgent as string).toContain('Safari');
-  });
-
-  it('names the given browser version', () => {
-    const opts = getStealthLaunchOptions({}, 'chromium', '161.0.9001.7');
-    expect(opts.userAgent).toContain('Chrome/161.0.0.0');
-  });
-
-  it('returns empty object when fingerprintRandomization is false', () => {
-    const opts = getStealthLaunchOptions({ fingerprintRandomization: false });
-    expect(opts).toEqual({});
-    expect(opts).not.toHaveProperty('userAgent');
-  });
-});
-
-describe('BrowserSession stealth integration', () => {
-  let pw: ReturnType<typeof createPlaywrightMock>;
-
-  function createPlaywrightMock() {
-    const mockPage = {
-      goto: vi.fn().mockResolvedValue({ status: () => 200 }),
-      close: vi.fn().mockResolvedValue(undefined),
-      url: vi.fn().mockReturnValue('about:blank'),
-      title: vi.fn().mockResolvedValue(''),
-    };
-
-    const mockContext = {
-      pages: vi.fn().mockReturnValue([]),
-      on: vi.fn(),
-      newPage: vi.fn().mockResolvedValue(mockPage),
-      addCookies: vi.fn().mockResolvedValue(undefined),
-      cookies: vi.fn().mockResolvedValue([]),
-      addInitScript: vi.fn().mockResolvedValue(undefined),
-      setDefaultNavigationTimeout: vi.fn(),
-      setDefaultTimeout: vi.fn(),
-      browser: vi.fn().mockReturnValue(null),
-    };
-
-    const mockBrowser = {
-      newContext: vi.fn().mockResolvedValue(mockContext),
-      close: vi.fn().mockResolvedValue(undefined),
-      version: vi.fn().mockReturnValue('161.0.9001.7'),
-    };
-
-    const launcher = {
-      launch: vi.fn().mockResolvedValue(mockBrowser),
-      launchPersistentContext: vi.fn().mockResolvedValue(mockContext),
-    };
-
-    return {
-      module: { chromium: launcher, firefox: launcher, webkit: launcher },
-      launcher,
-      mockBrowser,
-      mockContext,
-      mockPage,
-    };
-  }
-
-  beforeEach(async () => {
-    vi.resetModules();
-    pw = createPlaywrightMock();
-
-    const playwright = await import('playwright');
-    Object.assign(playwright, pw.module);
-  });
-
-  it('applies evasion scripts when stealth is enabled', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({ stealth: true });
-    await session.start();
-
-    const { userAgent } = pw.mockBrowser.newContext.mock.calls[0][0];
-    const evasionCount = getEvasionScripts({ userAgent }).length;
-    expect(pw.mockContext.addInitScript).toHaveBeenCalledTimes(evasionCount);
-  });
-
-  it('aligns navigator.platform with the chosen user agent and languages with locale', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({
-      stealth: true,
-      userAgent:
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
-      locale: 'de-DE',
-    });
-    await session.start();
-
-    const injected = pw.mockContext.addInitScript.mock.calls.map((call) => String(call[0]));
-    expect(injected.some((script) => script.includes('"Win32"'))).toBe(true);
-    expect(injected.some((script) => script.includes('["de-DE","de"]'))).toBe(true);
-  });
-
-  it('sets random userAgent when stealth is enabled and no custom UA', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({ stealth: true });
-    await session.start();
-
-    const ctxCall = pw.mockBrowser.newContext.mock.calls[0][0];
-    expect(ctxCall.userAgent).toContain('Chrome/161.0.0.0');
-  });
-
-  it('asks a separate browser for the version before a persistent context starts', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({
-      stealth: true,
-      persistentContext: '/tmp/profile',
-      proxy: 'http://proxy:8080',
-    });
-    await session.start();
-
-    expect(pw.launcher.launch).toHaveBeenCalledTimes(1);
-    expect(pw.mockBrowser.close).toHaveBeenCalledTimes(1);
-    expect(pw.mockBrowser.close.mock.invocationCallOrder[0]).toBeLessThan(
-      pw.launcher.launchPersistentContext.mock.invocationCallOrder[0]
-    );
-    const [profile, options] = pw.launcher.launchPersistentContext.mock.calls[0];
-    expect(profile).toBe('/tmp/profile');
-    expect(options.userAgent).toContain('Chrome/161.0.0.0');
-    expect(session.browser).toBeNull();
+  it('leaves an element without a box to Playwright, whose error tells what is wrong', async () => {
+    const { page, of } = createPage(null);
+    const position = { x: 1, y: 2 };
+    await timed(humanLikeClick(page, '#hidden', { button: 'left', clickCount: 1, position }));
+    await timed(humanLikeHover(page, '#hidden', { position }));
+    expect(of('locator.click')).toEqual([[{ button: 'left', clickCount: 1, position }]]);
+    expect(of('locator.hover')).toEqual([[{ position }]]);
+    expect(of('move')).toEqual([]);
   });
 
   it.each([
-    ['a custom user agent', { stealth: true, userAgent: 'MyCustomAgent/1.0' }],
-    ['no fingerprint randomization', { stealth: { fingerprintRandomization: false } }],
-  ])('starts a persistent context without the extra browser with %s', async (_name, config) => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({ ...config, persistentContext: '/tmp/profile' });
-    await session.start();
-
-    expect(pw.launcher.launch).not.toHaveBeenCalled();
-    const [, options] = pw.launcher.launchPersistentContext.mock.calls[0];
-    expect(options.userAgent).toBe('userAgent' in config ? config.userAgent : undefined);
-  });
-
-  it('preserves custom userAgent even with stealth enabled', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({
-      stealth: true,
-      userAgent: 'MyCustomAgent/1.0',
-    });
-    await session.start();
-
-    const ctxCall = pw.mockBrowser.newContext.mock.calls[0][0];
-    expect(ctxCall.userAgent).toBe('MyCustomAgent/1.0');
-  });
-
-  it('does not apply evasions when stealth is disabled', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession();
-    await session.start();
-
-    expect(pw.mockContext.addInitScript).not.toHaveBeenCalled();
-  });
-
-  it('does not set random UA when stealth is disabled', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession();
-    await session.start();
-
-    const ctxCall = pw.mockBrowser.newContext.mock.calls[0][0];
-    expect(ctxCall.userAgent).toBeUndefined();
-  });
-
-  it('applies custom evasion scripts from stealth config', async () => {
-    const { BrowserSession } = await import('../session');
-    const session = new BrowserSession({
-      stealth: {
-        fingerprintRandomization: true,
-        blockWebDriver: true,
-        evasionScripts: ['window.__custom = true'],
-      },
-    });
-    await session.start();
-
-    const { userAgent } = pw.mockBrowser.newContext.mock.calls[0][0];
-    const evasionCount = getEvasionScripts({ userAgent }).length;
-    expect(pw.mockContext.addInitScript).toHaveBeenCalledTimes(evasionCount + 1);
-    const lastCall = pw.mockContext.addInitScript.mock.calls[evasionCount][0];
-    expect(lastCall).toBe('window.__custom = true');
+    ['down', 0, 1],
+    ['up', 0, -1],
+    ['right', 1, 0],
+    ['left', -1, 0],
+  ] as const)('scrolls %s in 3 to 8 steps', async (direction, signX, signY) => {
+    const { page, of } = createPage();
+    await timed(humanLikeScroll(page, direction, 600));
+    const wheels = of('wheel') as Move[];
+    expect(wheels.length).toBeGreaterThanOrEqual(3);
+    expect(wheels.length).toBeLessThanOrEqual(8);
+    const total = (axis: 0 | 1) => wheels.reduce((sum, wheel) => sum + wheel[axis], 0);
+    for (const [axis, sign] of [
+      [0, signX],
+      [1, signY],
+    ] as const) {
+      if (sign === 0) expect(total(axis)).toBe(0);
+      else expect(Math.abs(total(axis) - sign * 600)).toBeLessThanOrEqual(80);
+      expect(wheels.every((wheel) => wheel[axis] * sign >= 0)).toBe(true);
+    }
   });
 });

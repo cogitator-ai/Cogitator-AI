@@ -16,6 +16,7 @@ import type {
 import { AsyncQueue } from '../../async-queue';
 import { PipelineSession } from '../../pipeline/pipeline-session';
 import { float32ToMulaw, mulawToPcm16 } from '../../codec';
+import { until } from '../helpers';
 
 /** A playback whose marks the test plays or drops */
 class FakePlayback implements VoicePlayback {
@@ -118,10 +119,10 @@ describe('PipelineSession with a playback', () => {
     session.on('turn_end', turnEnd);
 
     const turn = session.sendText('hi');
-    await vi.waitFor(() => expect(deltas).toHaveLength(1));
+    await until(() => expect(deltas).toHaveLength(1));
     deltas[0]!.push('One. Two. ');
     deltas[0]!.end('One. Two. ');
-    await vi.waitFor(() => expect(playback.marks).toHaveLength(2));
+    await until(() => expect(playback.marks).toHaveLength(2));
 
     expect(session.currentState).toBe('speaking');
     playback.play(0);
@@ -143,10 +144,10 @@ describe('PipelineSession with a playback', () => {
     session.on('turn_end', turnEnd);
 
     const turn = session.sendText('hi');
-    await vi.waitFor(() => expect(deltas).toHaveLength(1));
+    await until(() => expect(deltas).toHaveLength(1));
     deltas[0]!.push('One. Two. Three. ');
     deltas[0]!.end('One. Two. Three. ');
-    await vi.waitFor(() => expect(playback.marks).toHaveLength(3));
+    await until(() => expect(playback.marks).toHaveLength(3));
     playback.play(0);
     const clears = playback.clears;
     session.interrupt();
@@ -165,10 +166,10 @@ describe('PipelineSession with a playback', () => {
       { playback }
     );
     const turn = session.sendText('hi');
-    await vi.waitFor(() => expect(deltas).toHaveLength(1));
+    await until(() => expect(deltas).toHaveLength(1));
     deltas[0]!.push('One. Two. ');
     deltas[0]!.end('One. Two. ');
-    await vi.waitFor(() => expect(playback.marks).toHaveLength(2));
+    await until(() => expect(playback.marks).toHaveLength(2));
     playback.play(0);
     playback.marks[1]!.resolve(false);
     await turn;
@@ -185,7 +186,7 @@ describe('PipelineSession with a playback', () => {
     const turnEnd = vi.fn();
     session.on('turn_end', turnEnd);
     const turn = session.sendText('hi');
-    await vi.waitFor(() => expect(playback.marks).toHaveLength(1));
+    await until(() => expect(playback.marks).toHaveLength(1));
     expect(turnEnd).not.toHaveBeenCalled();
     playback.play(0);
     await turn;

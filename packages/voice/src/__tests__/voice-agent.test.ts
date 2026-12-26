@@ -1,412 +1,198 @@
+import { EventEmitter, once } from 'node:events';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { WebSocket } from 'ws';
-import type { STTProvider, TTSProvider } from '../types';
-
-function createMockSTT(): STTProvider {
-  return {
-    name: 'mock-stt',
-    transcribe: vi.fn().mockResolvedValue({ text: 'hello' }),
-    createStream: vi.fn().mockReturnValue({
-      write: vi.fn(),
-      close: vi.fn().mockResolvedValue({ text: 'hello' }),
-      on: vi.fn().mockReturnThis(),
-      off: vi.fn().mockReturnThis(),
-      removeAllListeners: vi.fn().mockReturnThis(),
-    }),
-  };
-}
-
-function createMockTTS(): TTSProvider {
-  return {
-    name: 'mock-tts',
-    synthesize: vi.fn().mockResolvedValue(Buffer.from('audio')),
-    streamSynthesize: vi.fn().mockImplementation(async function* () {
-      yield Buffer.from('chunk');
-    }),
-  };
-}
-
-function createMockAgent() {
-  return { run: vi.fn().mockResolvedValue({ content: 'response' }) };
-}
-
-function connectWs(port: number, path = '/voice'): Promise<WebSocket> {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://localhost:${port}${path}`);
-    ws.on('open', () => resolve(ws));
-    ws.on('error', reject);
-  });
-}
-
-function closeWs(ws: WebSocket): Promise<void> {
-  return new Promise((resolve) => {
-    if (ws.readyState === WebSocket.CLOSED) {
-      resolve();
-      return;
-    }
-    ws.on('close', () => resolve());
-    ws.close();
-  });
-}
-
-function waitFor(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
+import type { STTProvider, STTStream, TTSProvider, VADEvent, VoiceAgentConfig } from '../types';
 import { VoiceAgent } from '../voice-agent';
+import { until } from './helpers';
+
+function fakeSTT() {
+  const streams: Array<EventEmitter & STTStream> = [];
+  const stt: STTProvider = {
+    name: 'fake',
+    transcribe: vi.fn(),
+    createStream: () => {
+      const stream = Object.assign(new EventEmitter(), {
+        write: () => undefined,
+        close: async () => ({ text: 'hello' }),
+      });
+      streams.push(stream);
+      return stream;
+    },
+  };
+  return { stt, streams };
+}
+
+function fakeTTS() {
+  return {
+    name: 'fake',
+    synthesize: vi.fn(),
+    streamSynthesize: vi.fn<TTSProvider['streamSynthesize']>(async function* () {
+      yield Buffer.from('audio');
+    }),
+  } satisfies TTSProvider;
+}
+
+const runner = { run: async () => ({ content: 'response' }) };
 
 describe('VoiceAgent', () => {
-  let agent: VoiceAgent;
-  const openSockets: WebSocket[] = [];
+  const agents: VoiceAgent[] = [];
+  const sockets: WebSocket[] = [];
 
   afterEach(async () => {
-    for (const ws of openSockets) {
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close();
-      }
-    }
-    openSockets.length = 0;
-    if (agent) await agent.close();
+    for (const ws of sockets.splice(0)) ws.terminate();
+    await Promise.all(agents.splice(0).map((agent) => agent.close()));
   });
 
-  async function connect(port: number, path = '/voice'): Promise<WebSocket> {
-    const ws = await connectWs(port, path);
-    openSockets.push(ws);
-    return ws;
+  async function serve(config: Partial<VoiceAgentConfig> = {}) {
+    const agent = new VoiceAgent({
+      agent: runner,
+      mode: 'pipeline',
+      stt: fakeSTT().stt,
+      tts: fakeTTS(),
+      ...config,
+    });
+    agents.push(agent);
+    await agent.listen(0);
+    return agent;
   }
 
-  describe('constructor validation', () => {
-    it('throws if pipeline mode is missing stt', () => {
-      expect(
-        () =>
-          new VoiceAgent({
-            agent: createMockAgent(),
-            mode: 'pipeline',
-            tts: createMockTTS(),
-          })
-      ).toThrow(/stt.*required/i);
-    });
+  async function connect(agent: VoiceAgent, path = '/voice') {
+    const ws = new WebSocket(`ws://localhost:${agent.port}${path}`);
+    sockets.push(ws);
+    const messages: unknown[] = [];
+    ws.on('message', (data: Buffer, isBinary: boolean) =>
+      messages.push(isBinary ? data.toString() : JSON.parse(data.toString()))
+    );
+    await once(ws, 'open');
+    return { ws, messages };
+  }
 
-    it('throws if pipeline mode is missing tts', () => {
-      expect(
-        () =>
-          new VoiceAgent({
-            agent: createMockAgent(),
-            mode: 'pipeline',
-            stt: createMockSTT(),
-          })
-      ).toThrow(/tts.*required/i);
-    });
-
-    it('throws if realtime mode is missing realtimeProvider', () => {
-      expect(
-        () =>
-          new VoiceAgent({
-            agent: createMockAgent(),
-            mode: 'realtime',
-            realtimeApiKey: 'key',
-          })
-      ).toThrow(/realtimeProvider.*required/i);
-    });
-
-    it('throws if realtime mode is missing realtimeApiKey', () => {
-      expect(
-        () =>
-          new VoiceAgent({
-            agent: createMockAgent(),
-            mode: 'realtime',
-            realtimeProvider: 'openai',
-          })
-      ).toThrow(/realtimeApiKey.*required/i);
-    });
-
-    it('accepts valid pipeline config', () => {
-      const a = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-      expect(a).toBeInstanceOf(VoiceAgent);
-    });
-
-    it('accepts valid realtime config', () => {
-      const a = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'realtime',
-        realtimeProvider: 'openai',
-        realtimeApiKey: 'test-key',
-      });
-      expect(a).toBeInstanceOf(VoiceAgent);
-    });
+  it.each([
+    ['stt', { mode: 'pipeline', tts: fakeTTS() }],
+    ['tts', { mode: 'pipeline', stt: fakeSTT().stt }],
+    ['realtimeProvider', { mode: 'realtime', realtimeApiKey: 'key' }],
+    ['realtimeApiKey', { mode: 'realtime', realtimeProvider: 'openai' }],
+  ] as const)('refuses a config without %s', (field, config) => {
+    expect(() => new VoiceAgent({ agent: runner, ...config })).toThrow(`${field} is required`);
   });
 
-  describe('listen() and port', () => {
-    it('starts transport and exposes port', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-
-      await agent.listen(0);
-      expect(agent.port).toBeTypeOf('number');
-      expect(agent.port).toBeGreaterThan(0);
+  it('sends the client every event of a spoken turn in order', async () => {
+    const { stt, streams } = fakeSTT();
+    const tts = fakeTTS();
+    const events: VADEvent[] = [{ type: 'speech_start' }, { type: 'speech_end', duration: 10 }];
+    const agent = await serve({
+      stt,
+      tts,
+      vad: () => ({
+        name: 'scripted',
+        process: () => events.shift() ?? { type: 'silence' },
+        reset: () => undefined,
+      }),
+      ttsOptions: { format: 'pcm16' },
     });
+    const { ws, messages } = await connect(agent);
 
-    it('port is undefined before listen', () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
+    ws.send(Buffer.alloc(320));
+    await until(() => expect(streams).toHaveLength(1));
+    streams[0]!.emit('partial', 'hel');
+    streams[0]!.emit('final', { text: 'hello' });
+    ws.send(Buffer.alloc(320));
 
-      expect(agent.port).toBeUndefined();
-    });
-
-    it('accepts ws connections after listen', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
-
-      const ws = await connect(agent.port!);
-      expect(ws.readyState).toBe(WebSocket.OPEN);
-    });
+    await until(() => expect(messages.at(-1)).toEqual({ type: 'turn_end' }));
+    expect(messages).toEqual([
+      { type: 'speech_start' },
+      { type: 'transcript', text: 'hel', isFinal: false },
+      { type: 'transcript', text: 'hello', isFinal: true },
+      { type: 'speech_end' },
+      { type: 'agent_response', text: 'response' },
+      'audio',
+      { type: 'turn_end' },
+    ]);
+    expect(tts.streamSynthesize).toHaveBeenCalledWith('response', { format: 'pcm16' });
   });
 
-  describe('pipeline ttsOptions', () => {
-    it('forwards ttsOptions to the TTS provider', async () => {
-      const tts = createMockTTS();
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts,
-        ttsOptions: { format: 'pcm16' },
-      });
-      await agent.listen(0);
-
-      const ws = await connect(agent.port!);
-      ws.send(JSON.stringify({ type: 'text', text: 'hi' }));
-
-      await vi.waitFor(() =>
-        expect(tts.streamSynthesize).toHaveBeenCalledWith('response', { format: 'pcm16' })
-      );
-    });
+  it('reports a failing turn, and keeps the client for the next one', async () => {
+    const run = vi
+      .fn(async () => ({ content: 'response' }))
+      .mockRejectedValueOnce(new Error('model down'));
+    const agent = await serve({ agent: { run } });
+    const errors: string[] = [];
+    agent.on('error', (error) => errors.push(error.message));
+    const { ws, messages } = await connect(agent);
+    ws.send(JSON.stringify({ type: 'text', text: 'first' }));
+    await until(() => expect(errors).toEqual(['model down']));
+    ws.send(JSON.stringify({ type: 'text', text: 'second' }));
+    await until(() => expect(messages.at(-1)).toEqual({ type: 'turn_end' }));
+    expect(messages).toContain('audio');
   });
 
-  describe('session lifecycle', () => {
-    it('emits session_start on client connection', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
-
-      const sessionPromise = new Promise<string>((resolve) => {
-        agent.on('session_start', (id: string) => resolve(id));
-      });
-
-      await connect(agent.port!);
-      const sessionId = await sessionPromise;
-      expect(sessionId).toBeTypeOf('string');
-      expect(sessionId.length).toBeGreaterThan(0);
+  it('stops the turn in progress when its client leaves', async () => {
+    const signals: AbortSignal[] = [];
+    const agent = await serve({
+      agent: {
+        run: (_input, context) => {
+          signals.push(context!.signal!);
+          return new Promise(() => undefined);
+        },
+      },
     });
-
-    it('emits session_end on client disconnect', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
-
-      const startPromise = new Promise<string>((resolve) => {
-        agent.on('session_start', (id: string) => resolve(id));
-      });
-      const endPromise = new Promise<string>((resolve) => {
-        agent.on('session_end', (id: string) => resolve(id));
-      });
-
-      const ws = await connect(agent.port!);
-      const startId = await startPromise;
-
-      await closeWs(ws);
-      openSockets.length = 0;
-      const endId = await endPromise;
-
-      expect(endId).toBe(startId);
-    });
-
-    it('tracks activeSessions count', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
-      expect(agent.activeSessions).toBe(0);
-
-      const ws1 = await connect(agent.port!);
-      await waitFor(50);
-      expect(agent.activeSessions).toBe(1);
-
-      const ws2 = await connect(agent.port!);
-      await waitFor(50);
-      expect(agent.activeSessions).toBe(2);
-
-      await closeWs(ws1);
-      openSockets.splice(openSockets.indexOf(ws1), 1);
-      await waitFor(50);
-      expect(agent.activeSessions).toBe(1);
-
-      await closeWs(ws2);
-      openSockets.splice(openSockets.indexOf(ws2), 1);
-      await waitFor(50);
-      expect(agent.activeSessions).toBe(0);
-    });
+    const { ws } = await connect(agent);
+    ws.send(JSON.stringify({ type: 'text', text: 'a long story' }));
+    await until(() => expect(signals).toHaveLength(1));
+    expect(signals[0]!.aborted).toBe(false);
+    ws.close();
+    await until(() => expect(signals[0]!.aborted).toBe(true));
   });
 
-  describe('pipeline mode wiring', () => {
-    it('forwards client audio to pipeline session', async () => {
-      const stt = createMockSTT();
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt,
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
+  it('counts the sessions, and starts and ends each once under its own id', async () => {
+    const agent = await serve();
+    const log: string[] = [];
+    agent.on('session_start', (id) => log.push(`start ${id}`));
+    agent.on('session_end', (id) => log.push(`end ${id}`));
 
-      const sessionPromise = new Promise<void>((resolve) => {
-        agent.on('session_start', () => resolve());
-      });
-      const ws = await connect(agent.port!);
-      await sessionPromise;
+    const first = await connect(agent);
+    await until(() => expect(agent.activeSessions).toBe(1));
+    await connect(agent);
+    await until(() => expect(agent.activeSessions).toBe(2));
+    first.ws.close();
+    await until(() => expect(agent.activeSessions).toBe(1));
+    await agent.close();
 
-      ws.send(Buffer.alloc(320));
-      await waitFor(100);
-
-      expect(stt.createStream).toHaveBeenCalled();
-    });
-
-    it('creates separate pipeline session per client', async () => {
-      const stt = createMockSTT();
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt,
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
-
-      await connect(agent.port!);
-      await connect(agent.port!);
-      await waitFor(50);
-
-      expect(agent.activeSessions).toBe(2);
-    });
+    const [a, b] = log.map((entry) => entry.split(' ')[1]);
+    expect(a).not.toBe(b);
+    expect(log).toEqual([`start ${a}`, `start ${b}`, `end ${a}`, `end ${b}`]);
+    expect(agent.activeSessions).toBe(0);
   });
 
-  describe('close()', () => {
-    it('shuts down transport', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
-      const port = agent.port!;
+  it('close() disconnects the clients and frees the port, for another listen', async () => {
+    const agent = await serve();
+    const { ws } = await connect(agent);
+    const closed = once(ws, 'close');
+    await agent.close();
+    expect((await closed)[0]).toBe(1001);
+    expect(agent.port).toBeUndefined();
 
-      await agent.close();
-
-      await expect(connectWs(port)).rejects.toThrow();
-    });
-
-    it('disconnects active clients', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
-
-      const ws = await connect(agent.port!);
-      await waitFor(50);
-
-      const closePromise = new Promise<void>((resolve) => {
-        ws.on('close', () => resolve());
-      });
-
-      await agent.close();
-      await closePromise;
-
-      expect(ws.readyState).toBe(WebSocket.CLOSED);
-      openSockets.length = 0;
-    });
-
-    it('resets activeSessions to 0', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
-
-      await connect(agent.port!);
-      await waitFor(50);
-      expect(agent.activeSessions).toBe(1);
-
-      await agent.close();
-      expect(agent.activeSessions).toBe(0);
-    });
+    await agent.listen(0);
+    await connect(agent);
   });
 
-  describe('error handling', () => {
-    it('emits error when session encounters an error', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-      });
-      await agent.listen(0);
-
-      agent.on('error', () => {});
-
-      await connect(agent.port!);
-      await waitFor(50);
+  it('can listen again after the port was taken', async () => {
+    const other = await serve();
+    const agent = new VoiceAgent({
+      agent: runner,
+      mode: 'pipeline',
+      stt: fakeSTT().stt,
+      tts: fakeTTS(),
     });
+    agents.push(agent);
+    await expect(agent.listen(other.port!)).rejects.toThrow('EADDRINUSE');
+    await agent.listen(0);
+    await connect(agent);
   });
 
-  describe('transport config passthrough', () => {
-    it('passes transport config to WebSocketTransport', async () => {
-      agent = new VoiceAgent({
-        agent: createMockAgent(),
-        mode: 'pipeline',
-        stt: createMockSTT(),
-        tts: createMockTTS(),
-        transport: { path: '/custom', maxConnections: 5 },
-      });
-      await agent.listen(0);
-
-      await expect(connectWs(agent.port!, '/voice')).rejects.toThrow();
-
-      const ws = await connect(agent.port!, '/custom');
-      expect(ws.readyState).toBe(WebSocket.OPEN);
-    });
+  it('serves the path of the transport config', async () => {
+    const agent = await serve({ transport: { path: '/custom' } });
+    await expect(connect(agent, '/voice')).rejects.toThrow('404');
+    await connect(agent, '/custom');
   });
 });

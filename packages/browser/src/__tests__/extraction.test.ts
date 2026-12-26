@@ -1,378 +1,213 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { BrowserSession } from '../session';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  createGetTextTool,
-  createGetHtmlTool,
-  createGetAttributeTool,
-  createGetLinksTool,
-  createQuerySelectorAllTool,
-  createExtractTableTool,
   createExtractStructuredTool,
-  createExtractionTools,
+  createExtractTableTool,
+  createGetHtmlTool,
+  createGetLinksTool,
+  createGetTextTool,
+  createQuerySelectorAllTool,
 } from '../tools/extraction';
+import { FakePage, toolContext } from './fake-page';
 
-function createMockSession() {
-  const mockPage = {
-    textContent: vi.fn().mockResolvedValue('Hello World'),
-    innerHTML: vi.fn().mockResolvedValue('<p>Hello</p>'),
-    content: vi.fn().mockResolvedValue('<html><body><p>Hello</p></body></html>'),
-    getAttribute: vi.fn().mockResolvedValue('test-value'),
-    evaluate: vi.fn().mockResolvedValue(undefined),
-    url: vi.fn().mockReturnValue('https://example.com'),
-    title: vi.fn().mockResolvedValue('Example'),
-    locator: vi.fn().mockReturnValue({
-      evaluate: vi.fn().mockResolvedValue('<div>outer</div>'),
-    }),
-  };
-  const firstMatch = { evaluate: vi.fn().mockResolvedValue('Hello World') };
-  mockPage.locator.mockImplementation(() => ({
-    evaluate: vi.fn().mockResolvedValue('<div>outer</div>'),
-    first: vi.fn().mockReturnValue(firstMatch),
-  }));
-  const session = { page: mockPage } as unknown as BrowserSession;
-  return { session, mockPage, firstMatch };
+/** As much of a DOM element as the extraction functions read */
+class FakeElement {
+  innerText: string;
+
+  constructor(
+    readonly tagName: string,
+    readonly textContent: string | null,
+    readonly attributes: Record<string, string> = {},
+    private readonly box = { width: 10, height: 10 },
+    readonly checkVisibility?: () => boolean
+  ) {
+    this.innerText = `rendered ${textContent}`;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes[name] ?? null;
+  }
+
+  getBoundingClientRect() {
+    return this.box;
+  }
 }
 
-const dummyContext = {
-  agentId: 'test',
-  runId: 'test-run',
-  signal: new AbortController().signal,
-};
+class FakeTable {
+  readonly rows: Array<{ cells: FakeElement[] }>;
+  readonly tHead: { rows: Array<{ cells: FakeElement[] }> } | null;
+
+  constructor(rows: string[][], headRows = 0) {
+    this.rows = rows.map((cells) => ({ cells: cells.map((text) => new FakeElement('TD', text)) }));
+    this.tHead = headRows > 0 ? { rows: this.rows.slice(0, headRows) } : null;
+  }
+}
+
+/** Puts a document in place where each selector finds the elements given for it */
+function stubDocument(found: Record<string, unknown[]>, body: unknown = null) {
+  vi.stubGlobal('HTMLElement', FakeElement);
+  vi.stubGlobal('HTMLTableElement', FakeTable);
+  vi.stubGlobal('document', {
+    body,
+    querySelector: (selector: string) => found[selector]?.[0] ?? null,
+    querySelectorAll: (selector: string) => found[selector] ?? [],
+  });
+}
 
 describe('extraction tools', () => {
-  let session: BrowserSession;
-  let mockPage: ReturnType<typeof createMockSession>['mockPage'];
+  const page = new FakePage();
+  const session = page.session();
 
-  beforeEach(() => {
-    const mock = createMockSession();
-    session = mock.session;
-    mockPage = mock.mockPage;
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
-  describe('createGetTextTool', () => {
-    it('has correct shape', () => {
-      const t = createGetTextTool(session);
-
-      expect(t.name).toBe('browser_get_text');
-      expect(t.description).toBeTruthy();
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('browser');
-      expect(t.tags).toContain('extraction');
-      expect(typeof t.execute).toBe('function');
-      expect(typeof t.toJSON).toBe('function');
+  it('browser_get_text reads what is rendered on the page, or the first element', async () => {
+    stubDocument({}, new FakeElement('BODY', 'page'));
+    const tool = createGetTextTool(session);
+    expect(await tool.execute({}, toolContext)).toEqual({ text: 'rendered page' });
+    expect(await tool.execute({ selector: 'svg' }, toolContext)).toEqual({
+      text: 'text of svg[0]',
     });
-
-    it('serializes to JSON schema', () => {
-      const t = createGetTextTool(session);
-      const json = t.toJSON();
-
-      expect(json.name).toBe('browser_get_text');
-      expect(json.parameters.type).toBe('object');
-    });
-
-    it('extracts rendered text of the first match for a selector', async () => {
-      const t = createGetTextTool(session);
-      const result = await t.execute({ selector: '.content' }, dummyContext);
-
-      expect(mockPage.locator).toHaveBeenCalledWith('.content');
-      expect(result).toEqual({ text: 'Hello World' });
-    });
-
-    it('selector evaluation prefers innerText and falls back to textContent', async () => {
-      const { session: s, firstMatch } = createMockSession();
-      await createGetTextTool(s).execute({ selector: '.content' }, dummyContext);
-      const evalFn = firstMatch.evaluate.mock.calls[0][0] as (el: unknown) => string;
-
-      const g = globalThis as Record<string, unknown>;
-      const original = g.HTMLElement;
-      class FakeHTMLElement {
-        innerText = 'rendered';
-        textContent = 'raw';
-      }
-      g.HTMLElement = FakeHTMLElement;
-      try {
-        expect(evalFn(new FakeHTMLElement())).toBe('rendered');
-        expect(evalFn({ textContent: 'svg text' })).toBe('svg text');
-        expect(evalFn({ textContent: null })).toBe('');
-      } finally {
-        g.HTMLElement = original;
-      }
-    });
-
-    it('extracts body innerText when no selector', async () => {
-      mockPage.evaluate.mockResolvedValueOnce('Full page text');
-      const t = createGetTextTool(session);
-      const result = await t.execute({}, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalled();
-      expect(result).toEqual({ text: 'Full page text' });
-    });
-
-    it('returns empty string when the page has no body', async () => {
-      mockPage.evaluate.mockResolvedValueOnce('');
-      const t = createGetTextTool(session);
-      const result = await t.execute({}, dummyContext);
-
-      expect(result).toEqual({ text: '' });
-    });
+    stubDocument({});
+    expect(await tool.execute({}, toolContext)).toEqual({ text: '' });
   });
 
-  describe('createGetHtmlTool', () => {
-    it('has correct shape', () => {
-      const t = createGetHtmlTool(session);
-
-      expect(t.name).toBe('browser_get_html');
-      expect(t.category).toBe('web');
-      expect(t.tags).toContain('extraction');
-    });
-
-    it('returns innerHTML for selector', async () => {
-      const t = createGetHtmlTool(session);
-      const result = await t.execute({ selector: '.content' }, dummyContext);
-
-      expect(mockPage.innerHTML).toHaveBeenCalledWith('.content');
-      expect(result).toEqual({ html: '<p>Hello</p>' });
-    });
-
-    it('returns outerHTML when outer=true', async () => {
-      const t = createGetHtmlTool(session);
-      const result = await t.execute({ selector: '.content', outer: true }, dummyContext);
-
-      expect(mockPage.locator).toHaveBeenCalledWith('.content');
-      expect(result).toEqual({ html: '<div>outer</div>' });
-    });
-
-    it('returns full page content when no selector', async () => {
-      const t = createGetHtmlTool(session);
-      const result = await t.execute({}, dummyContext);
-
-      expect(mockPage.content).toHaveBeenCalled();
-      expect(result).toEqual({ html: '<html><body><p>Hello</p></body></html>' });
-    });
+  it('browser_get_html reads the page, or an element with or without its own tag', async () => {
+    const tool = createGetHtmlTool(session);
+    expect([
+      await tool.execute({}, toolContext),
+      await tool.execute({ selector: 'p' }, toolContext),
+      await tool.execute({ selector: 'p', outer: true }, toolContext),
+    ]).toEqual([{ html: '<html>page</html>' }, { html: 'inner of p' }, { html: 'outer of p' }]);
   });
 
-  describe('createGetAttributeTool', () => {
-    it('has correct shape', () => {
-      const t = createGetAttributeTool(session);
+  describe('browser_get_links', () => {
+    const anchors = [
+      new FakeElement('A', ' Docs ', { href: '/docs', title: 'Read' }),
+      new FakeElement('A', null, { href: 'https://[broken' }),
+      new FakeElement('A', 'No link'),
+    ];
 
-      expect(t.name).toBe('browser_get_attribute');
-      expect(t.category).toBe('web');
-    });
-
-    it('gets attribute value', async () => {
-      const t = createGetAttributeTool(session);
-      const result = await t.execute({ selector: 'a.link', attribute: 'href' }, dummyContext);
-
-      expect(mockPage.getAttribute).toHaveBeenCalledWith('a.link', 'href');
-      expect(result).toEqual({ value: 'test-value' });
-    });
-
-    it('returns null for missing attribute', async () => {
-      mockPage.getAttribute.mockResolvedValueOnce(null);
-      const t = createGetAttributeTool(session);
-      const result = await t.execute({ selector: 'div', attribute: 'data-missing' }, dummyContext);
-
-      expect(result).toEqual({ value: null });
-    });
-  });
-
-  describe('createGetLinksTool', () => {
-    it('has correct shape', () => {
-      const t = createGetLinksTool(session);
-
-      expect(t.name).toBe('browser_get_links');
-      expect(t.category).toBe('web');
-    });
-
-    it('extracts links from page', async () => {
-      const mockLinks = [
-        { text: 'Home', href: '/', title: undefined },
-        { text: 'About', href: '/about', title: 'About us' },
-      ];
-      mockPage.evaluate.mockResolvedValueOnce(mockLinks);
-
-      const t = createGetLinksTool(session);
-      const result = await t.execute({}, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalled();
-      expect(result).toEqual({ links: mockLinks });
-    });
-
-    it('passes selector and baseUrl to evaluate', async () => {
-      mockPage.evaluate.mockResolvedValueOnce([]);
-
-      const t = createGetLinksTool(session);
-      await t.execute({ selector: 'nav', baseUrl: 'https://example.com' }, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.any(Function), {
-        selector: 'nav',
-        baseUrl: 'https://example.com',
-      });
-    });
-
-    it('returns empty array when no links found', async () => {
-      mockPage.evaluate.mockResolvedValueOnce([]);
-
-      const t = createGetLinksTool(session);
-      const result = await t.execute({}, dummyContext);
-
-      expect(result).toEqual({ links: [] });
-    });
-  });
-
-  describe('createQuerySelectorAllTool', () => {
-    it('has correct shape', () => {
-      const t = createQuerySelectorAllTool(session);
-
-      expect(t.name).toBe('browser_query_selector_all');
-      expect(t.category).toBe('web');
-    });
-
-    it('queries elements', async () => {
-      const mockElements = [
-        { tag: 'div', text: 'Hello', attributes: { id: 'main' }, visible: true },
-      ];
-      mockPage.evaluate.mockResolvedValueOnce(mockElements);
-
-      const t = createQuerySelectorAllTool(session);
-      const result = await t.execute({ selector: 'div' }, dummyContext);
-
-      expect(result).toEqual({ elements: mockElements });
-    });
-
-    it('passes attributes and limit', async () => {
-      mockPage.evaluate.mockResolvedValueOnce([]);
-
-      const t = createQuerySelectorAllTool(session);
-      await t.execute({ selector: 'img', attributes: ['src', 'alt'], limit: 5 }, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.any(Function), {
-        selector: 'img',
-        attributes: ['src', 'alt'],
-        limit: 5,
-      });
-    });
-
-    it('returns empty array when nothing matches', async () => {
-      mockPage.evaluate.mockResolvedValueOnce([]);
-
-      const t = createQuerySelectorAllTool(session);
-      const result = await t.execute({ selector: '.nonexistent' }, dummyContext);
-
-      expect(result).toEqual({ elements: [] });
-    });
-  });
-
-  describe('createExtractTableTool', () => {
-    it('has correct shape', () => {
-      const t = createExtractTableTool(session);
-
-      expect(t.name).toBe('browser_extract_table');
-      expect(t.category).toBe('web');
-    });
-
-    it('extracts table data', async () => {
-      const mockData = {
-        headers: ['Name', 'Age'],
-        rows: [
-          ['Alice', '30'],
-          ['Bob', '25'],
+    it('gives the links as written, or resolved against a base', async () => {
+      stubDocument({ a: anchors });
+      const tool = createGetLinksTool(session);
+      expect(await tool.execute({}, toolContext)).toEqual({
+        links: [
+          { text: 'Docs', href: '/docs', title: 'Read' },
+          { text: '', href: 'https://[broken', title: undefined },
+          { text: 'No link', href: '', title: undefined },
         ],
-      };
-      mockPage.evaluate.mockResolvedValueOnce(mockData);
-
-      const t = createExtractTableTool(session);
-      const result = await t.execute({}, dummyContext);
-
-      expect(result).toEqual(mockData);
-    });
-
-    it('passes selector to evaluate', async () => {
-      mockPage.evaluate.mockResolvedValueOnce({ headers: [], rows: [] });
-
-      const t = createExtractTableTool(session);
-      await t.execute({ selector: '#data-table' }, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.any(Function), '#data-table');
-    });
-
-    it('returns empty headers and rows when no table found', async () => {
-      mockPage.evaluate.mockResolvedValueOnce({ headers: [], rows: [] });
-
-      const t = createExtractTableTool(session);
-      const result = await t.execute({}, dummyContext);
-
-      expect(result).toEqual({ headers: [], rows: [] });
-    });
-  });
-
-  describe('createExtractStructuredTool', () => {
-    it('has correct shape', () => {
-      const t = createExtractStructuredTool(session);
-
-      expect(t.name).toBe('browser_extract_structured');
-      expect(t.category).toBe('web');
-    });
-
-    it('extracts structured text from page', async () => {
-      mockPage.evaluate.mockResolvedValueOnce('Clean page text without scripts');
-
-      const t = createExtractStructuredTool(session);
-      const result = await t.execute({ instruction: 'Extract product prices' }, dummyContext);
-
-      expect(result).toEqual({
-        instruction: 'Extract product prices',
-        text: 'Clean page text without scripts',
-        url: 'https://example.com',
-        title: 'Example',
       });
+      const resolved = await tool.execute({ baseUrl: 'https://site.test/a/' }, toolContext);
+      expect(resolved.links.map((link) => link.href)).toEqual([
+        'https://site.test/docs',
+        'https://[broken',
+        '',
+      ]);
     });
 
-    it('passes selector to evaluate', async () => {
-      mockPage.evaluate.mockResolvedValueOnce('Scoped text');
-
-      const t = createExtractStructuredTool(session);
-      await t.execute({ instruction: 'Get content', selector: '#article' }, dummyContext);
-
-      expect(mockPage.evaluate).toHaveBeenCalledWith(expect.any(Function), '#article');
-    });
-
-    it('returns empty text when scope not found', async () => {
-      mockPage.evaluate.mockResolvedValueOnce('');
-
-      const t = createExtractStructuredTool(session);
-      const result = await t.execute({ instruction: 'Extract data' }, dummyContext);
-
-      expect(result.text).toBe('');
+    it('looks only inside the element of the selector', async () => {
+      stubDocument({ a: anchors, nav: [{ querySelectorAll: () => anchors.slice(2) }] });
+      const tool = createGetLinksTool(session);
+      expect((await tool.execute({ selector: 'nav' }, toolContext)).links).toHaveLength(1);
+      expect((await tool.execute({ selector: 'aside' }, toolContext)).links).toEqual([]);
     });
   });
 
-  describe('createExtractionTools', () => {
-    it('returns all 7 tools', () => {
-      const tools = createExtractionTools(session);
-      expect(tools).toHaveLength(7);
-    });
+  describe('browser_query_selector_all', () => {
+    const tool = createQuerySelectorAllTool(session);
 
-    it('all tools have unique names', () => {
-      const tools = createExtractionTools(session);
-      const names = tools.map((t) => t.name);
-      expect(new Set(names).size).toBe(7);
-    });
-
-    it('all tools have web category', () => {
-      const tools = createExtractionTools(session);
-      for (const t of tools) {
-        expect(t.category).toBe('web');
+    it('gives at most `limit` elements, and 200 characters of text of each', async () => {
+      stubDocument({ p: Array.from({ length: 3 }, () => new FakeElement('P', 'x'.repeat(300))) });
+      const all = await tool.execute({ selector: 'p' }, toolContext);
+      expect(all.elements.map((element) => element.text.length)).toEqual([200, 200, 200]);
+      for (const [limit, count] of [
+        [2, 2],
+        [0, 0],
+        [9, 3],
+      ]) {
+        const { elements } = await tool.execute({ selector: 'p', limit }, toolContext);
+        expect(elements).toHaveLength(count!);
       }
     });
 
-    it('all tools serialize to JSON', () => {
-      const tools = createExtractionTools(session);
-      for (const t of tools) {
-        const json = t.toJSON();
-        expect(json.name).toBe(t.name);
-        expect(json.parameters.type).toBe('object');
+    it('gives the usual attributes, or the ones asked for', async () => {
+      const attributes = { id: 'i', class: '', href: '/h', 'data-x': '1' };
+      stubDocument({ a: [new FakeElement('A', ' Go ', attributes)] });
+      const { elements } = await tool.execute({ selector: 'a' }, toolContext);
+      expect(elements).toEqual([
+        { tag: 'a', text: 'Go', attributes: { id: 'i', class: '', href: '/h' }, visible: true },
+      ]);
+      const asked = await tool.execute(
+        { selector: 'a', attributes: ['data-x', 'missing'] },
+        toolContext
+      );
+      expect(asked.elements[0]!.attributes).toEqual({ 'data-x': '1' });
+    });
+
+    it.each([
+      [true, { width: 1, height: 1 }, undefined],
+      [true, { width: 1, height: 1 }, () => true],
+      [false, { width: 1, height: 1 }, () => false],
+      [false, { width: 0, height: 1 }, () => true],
+      [false, { width: 1, height: 0 }, () => true],
+    ])('says visible: %s for a box of %j', async (visible, box, checkVisibility) => {
+      stubDocument({ p: [new FakeElement('P', '', {}, box, checkVisibility)] });
+      const { elements } = await tool.execute({ selector: 'p' }, toolContext);
+      expect(elements[0]!.visible).toBe(visible);
+    });
+  });
+
+  describe('browser_extract_table', () => {
+    const rows = [
+      ['Group', ''],
+      [' Name ', 'Age'],
+      ['Ann', '30'],
+    ];
+
+    it.each([
+      ['the last row of the head', 2, { headers: ['Name', 'Age'], rows: [['Ann', '30']] }],
+      [
+        'the first row without a head',
+        0,
+        {
+          headers: ['Group', ''],
+          rows: [
+            ['Name', 'Age'],
+            ['Ann', '30'],
+          ],
+        },
+      ],
+    ])('takes the headers from %s', async (_title, headRows, expected) => {
+      stubDocument({ table: [new FakeTable(rows, headRows)] });
+      expect(await createExtractTableTool(session).execute({}, toolContext)).toEqual(expected);
+    });
+
+    it('finds the table in the element of the selector, or nothing', async () => {
+      const table = new FakeTable([['A'], ['1']]);
+      stubDocument({
+        table: [new FakeTable([['Other']])],
+        '#wrap': [{ querySelector: () => table }],
+        '#empty': [{ querySelector: () => null }],
+        '#rows': [new FakeTable([])],
+      });
+      const tool = createExtractTableTool(session);
+      const read = (selector: string) => tool.execute({ selector }, toolContext);
+      expect(await read('#wrap')).toEqual({ headers: ['A'], rows: [['1']] });
+      for (const selector of ['#empty', '#rows', '#missing']) {
+        expect(await read(selector)).toEqual({ headers: [], rows: [] });
       }
+    });
+  });
+
+  it('browser_extract_structured gives the readable text with where it is from', async () => {
+    stubDocument({ main: [new FakeElement('MAIN', 'x')] });
+    const input = { instruction: 'the prices', selector: 'main' };
+    expect(await createExtractStructuredTool(session).execute(input, toolContext)).toEqual({
+      instruction: 'the prices',
+      text: 'rendered x',
+      url: 'https://site.test/now',
+      title: 'Now',
     });
   });
 });

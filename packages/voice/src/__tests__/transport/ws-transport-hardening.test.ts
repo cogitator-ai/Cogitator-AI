@@ -3,10 +3,11 @@ import net from 'node:net';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { WebSocketTransport, type VoiceClient } from '../../transport/ws-transport';
+import { until } from '../helpers';
 
 function rawUpgrade(port: number, path: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const socket = net.connect(port, '127.0.0.1', () => {
+    const socket = net.connect(port, 'localhost', () => {
       socket.write(
         `GET ${path} HTTP/1.1\r\n` +
           `Host: localhost:${port}\r\n` +
@@ -27,7 +28,7 @@ function rawUpgrade(port: number, path: string): Promise<string> {
 
 function open(port: number, path = '/voice'): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+    const ws = new WebSocket(`ws://localhost:${port}${path}`);
     ws.on('open', () => resolve(ws));
     ws.on('error', reject);
   });
@@ -50,7 +51,7 @@ describe('WebSocketTransport hardening', () => {
   it('supports async verifyClient', async () => {
     transport = new WebSocketTransport({
       verifyClient: async (req) => {
-        await new Promise((r) => setTimeout(r, 5));
+        await Promise.resolve();
         return req.headers['x-token'] === 'ok' ? true : { code: 401, message: 'Unauthorized' };
       },
     });
@@ -60,7 +61,7 @@ describe('WebSocketTransport hardening', () => {
     expect(response).toMatch(/^HTTP\/1\.1 401 Unauthorized\r\n/);
 
     const ws = await new Promise<WebSocket>((resolve, reject) => {
-      const client = new WebSocket(`ws://127.0.0.1:${transport!.port}/voice`, {
+      const client = new WebSocket(`ws://localhost:${transport!.port}/voice`, {
         headers: { 'x-token': 'ok' },
       });
       client.on('open', () => resolve(client));
@@ -139,45 +140,74 @@ describe('WebSocketTransport hardening', () => {
     expect(response).toMatch(/^HTTP\/1\.1 404 Not Found\r\n/);
   });
 
-  it('counts in-flight upgrades against maxConnections', async () => {
+  it('counts open connections and upgrades being checked against maxConnections', async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => {
       release = r;
     });
-    transport = new WebSocketTransport({
-      maxConnections: 1,
-      verifyClient: async () => {
-        await gate;
-        return true;
-      },
+    const verifyClient = vi.fn(async () => {
+      await gate;
+      return true;
     });
+    transport = new WebSocketTransport({ maxConnections: 1, verifyClient });
     await transport.listen(0);
 
     const first = open(transport.port!);
-    await new Promise((r) => setTimeout(r, 20));
-    const second = await rawUpgrade(transport.port!, '/voice');
-    expect(second).toMatch(/^HTTP\/1\.1 503 /);
+    await until(() => expect(verifyClient).toHaveBeenCalled());
+    expect(await rawUpgrade(transport.port!, '/voice')).toMatch(/^HTTP\/1\.1 503 /);
 
     release();
     const ws = await first;
-    expect(ws.readyState).toBe(WebSocket.OPEN);
+    expect(await rawUpgrade(transport.port!, '/voice')).toMatch(/^HTTP\/1\.1 503 /);
+    expect(verifyClient).toHaveBeenCalledTimes(1);
     ws.close();
   });
 
-  it('terminates clients that miss a pong instead of waiting for a close handshake', async () => {
+  it('refuses an upgrade that was still being checked when the transport closed', async () => {
+    let release!: () => void;
+    const verifyClient = vi.fn(() => new Promise<boolean>((r) => (release = () => r(true))));
+    server = http.createServer();
+    await new Promise<void>((r) => server!.listen(0, () => r()));
+    transport = new WebSocketTransport({ verifyClient });
+    const connected = vi.fn();
+    transport.on('connection', connected);
+    transport.attachToServer(server);
+
+    const response = rawUpgrade((server.address() as net.AddressInfo).port, '/voice');
+    await until(() => expect(verifyClient).toHaveBeenCalled());
+    await transport.close();
+    release();
+    expect(await response).toMatch(/^HTTP\/1\.1 503 /);
+    expect(connected).not.toHaveBeenCalled();
+  });
+
+  it('pings clients every 30 s and terminates those that did not answer the last one', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       transport = new WebSocketTransport();
       await transport.listen(0);
-      const connected = new Promise<VoiceClient>((r) => transport!.on('connection', r));
-      const ws = await open(transport.port!);
-      const client = await connected;
-      const terminate = vi.spyOn(client, 'terminate');
-      client.markDead();
-      vi.advanceTimersByTime(30_000);
+      const connect = async (autoPong: boolean) => {
+        const connected = new Promise<VoiceClient>((r) => transport!.once('connection', r));
+        const ws = new WebSocket(`ws://localhost:${transport!.port}/voice`, { autoPong });
+        return { ws, client: await connected };
+      };
+      const healthy = await connect(true);
+      const stuck = await connect(false);
+      const left = vi.fn();
+      stuck.client.on('close', left);
 
-      expect(terminate).toHaveBeenCalledOnce();
-      ws.terminate();
+      vi.advanceTimersByTime(30_000);
+      expect(healthy.client.isAlive).toBe(false);
+      await until(() => expect(healthy.client.isAlive).toBe(true));
+      expect(left).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(30_000);
+      await until(() => expect(left).toHaveBeenCalledOnce());
+      expect(healthy.ws.readyState).toBe(WebSocket.OPEN);
+      healthy.ws.terminate();
+      stuck.ws.terminate();
+      await transport.close();
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
