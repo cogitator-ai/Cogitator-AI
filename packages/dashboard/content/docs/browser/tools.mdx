@@ -199,7 +199,7 @@ String values are typed into inputs, booleans check or uncheck checkboxes, and s
 
 ### `browser_upload_file`
 
-Upload files to a file input element. Paths are resolved against the working directory and must exist, otherwise the tool throws `Upload file not found`. Returns `{ uploaded: true }`.
+Upload files to a file input element. Paths are resolved against the working directory and must exist, otherwise the tool throws `Upload file not found`. Files outside the working directory are refused unless their folder is in [`uploadDirs`](/docs/browser/session#upload-folders) of the session. Returns `{ uploaded: true }`.
 
 | Parameter   | Type       | Description                       |
 | ----------- | ---------- | --------------------------------- |

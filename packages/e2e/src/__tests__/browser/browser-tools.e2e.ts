@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import http from 'node:http';
 import path from 'node:path';
-import { writeFileSync, unlinkSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { AddressInfo } from 'node:net';
 import { BrowserSession, browserTools, humanLikeType } from '@cogitator-ai/browser';
@@ -115,6 +115,7 @@ const ctx: ToolContext = {
 
 describeIfBrowser('Browser Tools E2E', () => {
   let server: http.Server;
+  let folder: string;
   let baseUrl: string;
   let session: BrowserSession;
   let tools: Tool[];
@@ -124,13 +125,19 @@ describeIfBrowser('Browser Tools E2E', () => {
     const port = (server.address() as AddressInfo).port;
     baseUrl = `http://127.0.0.1:${port}`;
 
-    session = new BrowserSession({ headless: true });
+    folder = mkdtempSync(path.join(tmpdir(), 'browser-e2e-'));
+    mkdirSync(path.join(folder, 'uploads'));
+    writeFileSync(path.join(folder, 'uploads', 'report.txt'), 'hello upload');
+    writeFileSync(path.join(folder, 'private-key'), 'secret');
+
+    session = new BrowserSession({ headless: true, uploadDirs: [path.join(folder, 'uploads')] });
     await session.start();
     tools = browserTools(session);
   }, 30_000);
 
   afterAll(async () => {
     await session?.close();
+    rmSync(folder, { recursive: true, force: true });
     await new Promise<void>((resolve) => {
       server?.close(() => resolve());
     });
@@ -370,29 +377,21 @@ describeIfBrowser('Browser Tools E2E', () => {
       expect((result as { text: string }).text).toBe('dropped');
     });
 
-    it('uploads a file', async () => {
-      const tmpDir = mkdtempSync(path.join(tmpdir(), 'browser-e2e-'));
-      const tmpFile = path.join(tmpDir, 'test-upload.txt');
-      writeFileSync(tmpFile, 'hello upload');
-
-      try {
-        const navigate = findTool(tools, 'browser_navigate');
-        await navigate.execute({ url: baseUrl }, ctx);
-
-        const uploadFile = findTool(tools, 'browser_upload_file');
-        const result = await uploadFile.execute(
-          { selector: '#file-upload', filePaths: [tmpFile] },
-          ctx
-        );
-        expect((result as { uploaded: boolean }).uploaded).toBe(true);
-
-        const files = await session.page
+    it('uploads a file of an allowed folder and no other', async () => {
+      const uploadFile = findTool(tools, 'browser_upload_file');
+      const upload = (filePath: string) =>
+        uploadFile.execute({ selector: '#file-upload', filePaths: [filePath] }, ctx);
+      const chosen = () =>
+        session.page
           .locator('#file-upload')
-          .evaluate((el: HTMLInputElement) => el.files?.length ?? 0);
-        expect(files).toBe(1);
-      } finally {
-        unlinkSync(tmpFile);
-      }
+          .evaluate((el: HTMLInputElement) => Array.from(el.files ?? [], (file) => file.name));
+
+      await findTool(tools, 'browser_navigate').execute({ url: baseUrl }, ctx);
+      await expect(upload(path.join(folder, 'private-key'))).rejects.toThrow('uploadDirs');
+      expect(await chosen()).toEqual([]);
+
+      expect(await upload(path.join(folder, 'uploads', 'report.txt'))).toEqual({ uploaded: true });
+      expect(await chosen()).toEqual(['report.txt']);
     });
   });
 

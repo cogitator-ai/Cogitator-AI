@@ -3,6 +3,7 @@ import { tool, toolset } from '@cogitator-ai/core';
 import type { HarEntry } from '@cogitator-ai/types';
 import type { BrowserContext, Request, Response, Route } from 'playwright';
 import type { BrowserSession } from '../session';
+import { isWithin } from '../utils/paths';
 import {
   interceptRequestSchema,
   removeInterceptorSchema,
@@ -530,10 +531,10 @@ async function harTarget(requested: string): Promise<string> {
   const basePath = process.cwd();
   const target = path.resolve(basePath, path.normalize(requested));
   const refused = new Error(`HAR output path must be within the working directory: ${requested}`);
-  if (!target.startsWith(basePath + path.sep)) throw refused;
+  if (target === basePath || !isWithin(basePath, target)) throw refused;
 
   const real = path.join(await realpath(path.dirname(target)), path.basename(target));
-  if (!real.startsWith((await realpath(basePath)) + path.sep)) throw refused;
+  if (!isWithin(await realpath(basePath), real)) throw refused;
   const existing = await lstat(target).catch(() => null);
   if (existing?.isSymbolicLink()) throw refused;
   return target;

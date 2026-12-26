@@ -1,7 +1,7 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createClickTool,
   createDragAndDropTool,
@@ -206,26 +206,68 @@ describe('interaction tools', () => {
     });
   });
 
-  it('browser_upload_file takes files that are there, by absolute path', async () => {
-    const folder = await mkdtemp(join(tmpdir(), 'cogitator-upload-'));
-    try {
-      const file = join(folder, 'report.txt');
-      await writeFile(file, 'x');
-      const page = new FakePage();
-      const tool = createUploadFileTool(page.session());
-      await tool.execute(
-        { selector: '#f', filePaths: [relative(process.cwd(), file)] },
-        toolContext
-      );
-      expect(page.calls).toEqual([['setInputFiles', '#f', [file]]]);
+  describe('browser_upload_file', () => {
+    let root: string;
+    let work: string;
 
-      const missing = join(folder, 'missing.txt');
-      await expect(
-        tool.execute({ selector: '#f', filePaths: [file, missing] }, toolContext)
-      ).rejects.toThrow(`Upload file not found: ${missing}`);
-      expect(page.calls).toHaveLength(1);
-    } finally {
-      await rm(folder, { recursive: true });
-    }
+    beforeEach(async () => {
+      root = await realpath(await mkdtemp(join(tmpdir(), 'cogitator-upload-')));
+      work = join(root, 'work');
+      await mkdir(join(work, 'reports'), { recursive: true });
+      await mkdir(join(root, 'work-old'));
+      await mkdir(join(root, 'shared'));
+      await writeFile(join(work, 'reports', '..june.txt'), 'x');
+      await writeFile(join(root, 'work-old', 'key'), 'x');
+      await writeFile(join(root, 'shared', 'photo.png'), 'x');
+      await symlink(join(root, 'work-old', 'key'), join(work, 'innocent.txt'));
+      await symlink(join(root, 'work-old'), join(work, 'folder'));
+      vi.spyOn(process, 'cwd').mockReturnValue(work);
+    });
+
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      await rm(root, { recursive: true });
+    });
+
+    const upload = async (filePaths: string[], uploadDirs?: string[]) => {
+      const page = new FakePage();
+      const tool = createUploadFileTool(page.session(null, { uploadDirs }));
+      const result = await tool
+        .execute({ selector: '#f', filePaths }, toolContext)
+        .catch((error: Error) => error.message);
+      return { result, calls: page.calls };
+    };
+
+    it('takes files of the working directory and of uploadDirs, by absolute path', async () => {
+      const report = join(work, 'reports', '..june.txt');
+      const photo = join(root, 'shared', 'photo.png');
+      const paths = ['reports/..june.txt', report, '../shared/photo.png'];
+      for (const uploadDirs of [
+        ['../shared', 'missing'],
+        ['missing', join(root, 'shared')],
+      ]) {
+        expect(await upload(paths, uploadDirs)).toEqual({
+          result: { uploaded: true },
+          calls: [['setInputFiles', '#f', [report, report, photo]]],
+        });
+      }
+    });
+
+    it.each(['../shared/photo.png', '../work-old/key', 'innocent.txt', 'folder/key'])(
+      'gives a page nothing when one of the files is outside: %s',
+      async (path) => {
+        expect(await upload(['reports/..june.txt', path])).toEqual({
+          result: `Upload file must be within the working directory or uploadDirs of the session: ${path}`,
+          calls: [],
+        });
+      }
+    );
+
+    it('tells which file is missing', async () => {
+      expect(await upload(['reports/..june.txt', 'gone.txt'])).toEqual({
+        result: `Upload file not found: ${join(work, 'gone.txt')}`,
+        calls: [],
+      });
+    });
   });
 });

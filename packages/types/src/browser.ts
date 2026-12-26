@@ -50,6 +50,11 @@ export interface BrowserSessionConfig {
    * from `@cogitator-ai/core`
    */
   robots?: RobotsChecker;
+  /**
+   * Folders `browser_upload_file` may take files from besides the working directory. Relative ones
+   * are resolved against it.
+   */
+  uploadDirs?: string[];
 }
 
 export interface BrowserCookie {
