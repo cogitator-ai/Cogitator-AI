@@ -567,12 +567,10 @@ describe('TaskManager and the paused run a task waits on', () => {
     const manager = new TaskManager();
     const host: CogitatorLike = {
       run: async () => pausedOn('run_t1'),
-      resume: (_agent, _from, { signal }) =>
-        new Promise((_resolve, reject) => {
-          signal!.addEventListener('abort', () =>
-            reject(new CogitatorError({ message: 'no', code: ErrorCode.INTERRUPT_ANSWER_INVALID }))
-          );
-        }),
+      resume: async (_agent, _from, { signal }) => {
+        await new Promise((resolve) => signal!.addEventListener('abort', resolve));
+        throw new CogitatorError({ message: 'no', code: ErrorCode.INTERRUPT_ANSWER_INVALID });
+      },
     };
     const task = await pausedTask(manager, host);
 
