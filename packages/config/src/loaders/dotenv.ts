@@ -49,7 +49,8 @@ export function parseDotenv(content: string): Record<string, string> {
   for (const line of content.split(/\r?\n/)) {
     const match = ENV_KEY.exec(line);
     if (!match) continue;
-    const value = line.slice(match[0].length).trim();
+    const rest = line.slice(match[0].length);
+    const value = /^\s+#/.test(rest) ? '' : rest.trim();
     if (!LINE_BREAK.test(value)) result[match[1]] = parseValue(value);
   }
   return result;
