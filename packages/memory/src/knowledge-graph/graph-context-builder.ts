@@ -6,6 +6,7 @@ import type {
   GraphContextOptions,
   EmbeddingService,
   EntityType,
+  MemoryResult,
 } from '@cogitator-ai/types';
 
 export interface GraphContextBuilderConfig {
@@ -25,6 +26,23 @@ const DEFAULT_CONFIG: Required<GraphContextBuilderConfig> = {
   tokensPerNode: 30,
   tokensPerEdge: 15,
 };
+
+/**
+ * The first `count` nodes of a search that are `visible`, asking for more of them while those of
+ * other users take the places
+ */
+async function firstVisible(
+  count: number,
+  visible: (node: GraphNode) => boolean,
+  search: (limit: number) => Promise<MemoryResult<GraphNode[]>>
+): Promise<GraphNode[]> {
+  for (let limit = count; ; limit *= 4) {
+    const found = await search(limit);
+    if (!found.success) return [];
+    const mine = found.data.filter(visible);
+    if (mine.length >= count || found.data.length < limit) return mine.slice(0, count);
+  }
+}
 
 export class GraphContextBuilder {
   private graphAdapter: GraphAdapter;
@@ -62,20 +80,20 @@ export class GraphContextBuilder {
 
     if (this.embeddingService) {
       const vector = await this.embeddingService.embed(input);
-      const semanticResults = await this.graphAdapter.searchNodesSemantic({
-        agentId,
-        vector,
-        limit: Math.min(5, maxNodes),
-        threshold: 0.6,
-        entityTypes: options?.entityTypes,
-      });
+      const semanticResults = await firstVisible(Math.min(5, maxNodes), visible, (limit) =>
+        this.graphAdapter.searchNodesSemantic({
+          agentId,
+          vector,
+          limit,
+          threshold: 0.6,
+          entityTypes: options?.entityTypes,
+        })
+      );
 
-      if (semanticResults.success) {
-        for (const node of semanticResults.data.filter(visible)) {
-          if (!seenNodeIds.has(node.id)) {
-            relevantNodes.push(node);
-            seenNodeIds.add(node.id);
-          }
+      for (const node of semanticResults) {
+        if (!seenNodeIds.has(node.id)) {
+          relevantNodes.push(node);
+          seenNodeIds.add(node.id);
         }
       }
     }
@@ -84,18 +102,14 @@ export class GraphContextBuilder {
     for (const keyword of keywords) {
       if (relevantNodes.length >= maxNodes) break;
 
-      const nodesResult = await this.graphAdapter.queryNodes({
-        agentId,
-        namePattern: keyword,
-        limit: 3,
-      });
+      const nodes = await firstVisible(3, visible, (limit) =>
+        this.graphAdapter.queryNodes({ agentId, namePattern: keyword, limit })
+      );
 
-      if (nodesResult.success) {
-        for (const node of nodesResult.data.filter(visible)) {
-          if (!seenNodeIds.has(node.id) && relevantNodes.length < maxNodes) {
-            relevantNodes.push(node);
-            seenNodeIds.add(node.id);
-          }
+      for (const node of nodes) {
+        if (!seenNodeIds.has(node.id) && relevantNodes.length < maxNodes) {
+          relevantNodes.push(node);
+          seenNodeIds.add(node.id);
         }
       }
     }
@@ -284,7 +298,7 @@ export class GraphContextBuilder {
 
     const words = input
       .toLowerCase()
-      .replace(/[^\w\s]/g, ' ')
+      .replace(/[^\p{L}\p{M}\p{N}_\s]/gu, ' ')
       .split(/\s+/)
       .filter((word) => word.length > 2 && !stopWords.has(word));
 

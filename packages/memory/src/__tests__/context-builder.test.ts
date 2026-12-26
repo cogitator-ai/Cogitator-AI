@@ -41,6 +41,26 @@ describe('ContextBuilder', () => {
   });
 
   describe('recent strategy', () => {
+    it('does not open the history with a tool result whose call had no room', async () => {
+      const add = (message: Message, fields = {}) =>
+        adapter.addEntry({ threadId, message, tokenCount: 10, ...fields });
+      await add({ role: 'user', content: 'Question' });
+      await add(
+        { role: 'assistant', content: '' },
+        { toolCalls: [{ id: 'c1', name: 'search', arguments: {} }] }
+      );
+      await add({ role: 'tool', content: 'Result', toolCallId: 'c1', name: 'search' });
+      await add({ role: 'assistant', content: 'Answer' });
+
+      const built = await new ContextBuilder(
+        { maxTokens: 25, reserveTokens: 0, strategy: 'recent' },
+        { memoryAdapter: adapter }
+      ).build({ threadId, agentId: 'agent1' });
+
+      expect(built.messages.map(({ role }) => role)).toEqual(['assistant']);
+      expect(built.metadata.includedMessageCount).toBe(1);
+    });
+
     it('keeps the newest messages the budget holds beside the prompt and the reserve', async () => {
       for (let i = 0; i < 5; i++) {
         await adapter.addEntry({

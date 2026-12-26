@@ -27,6 +27,7 @@ type CollectionSurface = Pick<
   Collection<StoredDoc>,
   'insertOne' | 'updateOne' | 'updateMany' | 'deleteOne' | 'deleteMany' | 'bulkWrite' | 'replaceOne'
 > & {
+  countDocuments(filter: Filter<StoredDoc>): Promise<number>;
   createIndex(indexSpec: IndexSpecification, options?: CreateIndexesOptions): Promise<string>;
   findOne(filter: Filter<StoredDoc>): Promise<WithId<StoredDoc> | null>;
   find(filter: Filter<StoredDoc>, options?: Document): CursorSurface;
@@ -46,6 +47,7 @@ type ClientSurface = Pick<DriverClient, 'connect' | 'close'> & {
 const deleted = { acknowledged: true, deletedCount: 1 };
 
 const mockCollection = {
+  countDocuments: vi.fn<CollectionSurface['countDocuments']>().mockResolvedValue(1),
   createIndex: vi.fn<CollectionSurface['createIndex']>().mockResolvedValue('index_name'),
   insertOne: vi
     .fn<CollectionSurface['insertOne']>()
@@ -1195,7 +1197,34 @@ describe('MongoDBAdapter', () => {
       expect(put).toEqual({ success: false, error: MEMORY_FILE_CONFLICT });
       expect(mockCollection.insertOne).toHaveBeenCalledTimes(2);
       const [first] = mockCollection.insertOne.mock.calls[0] ?? [];
-      expect(mockCollection.deleteMany.mock.calls).toEqual([[{ _id: { $in: [first?._id] } }]]);
+      expect(mockCollection.deleteMany.mock.calls).toEqual([
+        [{ _id: { $in: [first?._id] }, batchId: 'batch_v1' }],
+      ]);
+    });
+
+    describe('when the connection is lost right after the versions were added', () => {
+      const lost = new Error('connection reset');
+
+      beforeEach(() => {
+        mockCollection.countDocuments.mockResolvedValueOnce(1).mockRejectedValueOnce(lost);
+      });
+
+      it('takes them back, then lets go of their places', async () => {
+        const put = await adapter.putFileVersions([version('v1')]);
+
+        expect(put).toEqual({ success: false, error: 'connection reset' });
+        expect(mockCollection.deleteOne.mock.calls).toEqual([[{ _id: 'batch_v1' }]]);
+        expect(mockCollection.deleteMany).toHaveBeenCalledTimes(1);
+      });
+
+      it('keeps the places when it cannot take the versions back', async () => {
+        mockCollection.deleteOne.mockRejectedValueOnce(lost);
+
+        const put = await adapter.putFileVersions([version('v1')]);
+
+        expect(put).toEqual({ success: false, error: 'connection reset' });
+        expect(mockCollection.deleteMany).not.toHaveBeenCalled();
+      });
     });
 
     it('refuses two versions for one place before it writes anything', async () => {

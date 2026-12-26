@@ -16,6 +16,7 @@ import type {
   Evidence,
 } from '@cogitator-ai/types';
 import { nanoid } from 'nanoid';
+import { traverseGraph } from './traverse';
 import { unwrap } from '../result';
 import { mergeEvidence } from './evidence';
 import type { SqliteDatabase } from '../adapters/sqlite-driver';
@@ -120,6 +121,9 @@ export class SQLiteGraphAdapter implements GraphAdapter {
       this.db = new Database(this.path);
 
       this.db.pragma('foreign_keys = ON');
+      this.db.function('holds_text', { deterministic: true }, (text: unknown, part: unknown) =>
+        String(text).toLowerCase().includes(String(part).toLowerCase()) ? 1 : 0
+      );
       if (this.walMode && this.path !== ':memory:') {
         this.db.pragma('journal_mode = WAL');
       }
@@ -476,8 +480,8 @@ export class SQLiteGraphAdapter implements GraphAdapter {
         params.push(...query.types);
       }
       if (query.namePattern) {
-        sql += ` AND name LIKE ? ESCAPE '\\'`;
-        params.push(`%${query.namePattern.replace(/[%_\\]/g, '\\$&')}%`);
+        sql += ` AND holds_text(name, ?)`;
+        params.push(query.namePattern);
       }
       if (query.minConfidence !== undefined) {
         sql += ` AND confidence >= ?`;
@@ -732,120 +736,11 @@ export class SQLiteGraphAdapter implements GraphAdapter {
   }
 
   async traverse(options: TraversalOptions): Promise<MemoryResult<TraversalResult>> {
-    return this.run(async () => {
-      const visited = new Set<string>();
-      const visitedEdges = new Set<string>();
-      const paths: GraphPath[] = [];
-      const allNodes: GraphNode[] = [];
-      const allEdges: GraphEdge[] = [];
-
-      const startNode = unwrap(await this.getNode(options.startNodeId));
-      if (!startNode) {
-        return this.failure(`Start node not found: ${options.startNodeId}`);
-      }
-
-      visited.add(startNode.id);
-      allNodes.push(startNode);
-
-      await this.traverseRecursive(
-        startNode,
-        [],
-        [],
-        0,
-        options,
-        visited,
-        visitedEdges,
-        paths,
-        allNodes,
-        allEdges
-      );
-
-      let actualMaxDepth = 0;
-      for (const p of paths) {
-        if (p.length > actualMaxDepth) actualMaxDepth = p.length;
-      }
-
-      return this.success({
-        paths,
-        visitedNodes: allNodes,
-        visitedEdges: allEdges,
-        depth: actualMaxDepth,
-      });
-    });
-  }
-
-  private async traverseRecursive(
-    currentNode: GraphNode,
-    pathNodes: GraphNode[],
-    pathEdges: GraphEdge[],
-    currentDepth: number,
-    options: TraversalOptions,
-    visited: Set<string>,
-    visitedEdges: Set<string>,
-    paths: GraphPath[],
-    allNodes: GraphNode[],
-    allEdges: GraphEdge[]
-  ): Promise<void> {
-    if (currentDepth >= options.maxDepth) {
-      if (pathNodes.length > 0) {
-        paths.push({
-          nodes: [...pathNodes, currentNode],
-          edges: [...pathEdges],
-          totalWeight: pathEdges.reduce((sum, e) => sum + e.weight, 0),
-          length: pathEdges.length,
-        });
-      }
-      return;
-    }
-
-    if (options.limit && paths.length >= options.limit) return;
-
-    const neighbors = unwrap(await this.getNeighbors(currentNode.id, options.direction));
-
-    let hasUnvisitedNeighbors = false;
-
-    for (const { node, edge } of neighbors) {
-      if (options.edgeTypes && !options.edgeTypes.includes(edge.type)) continue;
-      if (options.minEdgeWeight !== undefined && edge.weight < options.minEdgeWeight) continue;
-      if (options.minConfidence !== undefined && edge.confidence < options.minConfidence) continue;
-
-      if (!visitedEdges.has(edge.id)) {
-        visitedEdges.add(edge.id);
-        allEdges.push(edge);
-      }
-
-      if (!visited.has(node.id)) {
-        hasUnvisitedNeighbors = true;
-        visited.add(node.id);
-        allNodes.push(node);
-
-        await this.traverseRecursive(
-          node,
-          [...pathNodes, currentNode],
-          [...pathEdges, edge],
-          currentDepth + 1,
-          options,
-          visited,
-          visitedEdges,
-          paths,
-          allNodes,
-          allEdges
-        );
-      }
-    }
-
-    if (!hasUnvisitedNeighbors && pathNodes.length > 0) {
-      paths.push({
-        nodes: [...pathNodes, currentNode],
-        edges: [...pathEdges],
-        totalWeight: pathEdges.reduce((sum, e) => sum + e.weight, 0),
-        length: pathEdges.length,
-      });
-    }
+    return this.run(() => traverseGraph(this, options));
   }
 
   async findShortestPath(
-    _agentId: string,
+    agentId: string,
     startNodeId: string,
     endNodeId: string,
     maxDepth = 5
@@ -877,7 +772,7 @@ export class SQLiteGraphAdapter implements GraphAdapter {
         const neighbors = unwrap(await this.getNeighbors(current.nodeId, 'both'));
 
         for (const { node, edge } of neighbors) {
-          if (visited.has(node.id)) continue;
+          if (visited.has(node.id) || edge.agentId !== agentId) continue;
 
           const newPath = {
             nodeId: node.id,
@@ -991,9 +886,13 @@ export class SQLiteGraphAdapter implements GraphAdapter {
   ): Promise<MemoryResult<GraphNode>> {
     return this.run(async () => {
       const db = this.ensureDb();
+      if (!unwrap(await this.getNode(targetNodeId))) {
+        return this.failure(`Target node not found: ${targetNodeId}`);
+      }
       const sourceEvidence: (Evidence[] | undefined)[] = [];
 
       for (const sourceId of sourceNodeIds) {
+        if (sourceId === targetNodeId) continue;
         const sourceNode = unwrap(await this.getNode(sourceId));
         sourceEvidence.push(sourceNode?.evidence);
 

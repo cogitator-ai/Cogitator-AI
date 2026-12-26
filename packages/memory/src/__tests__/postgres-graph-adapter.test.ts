@@ -454,6 +454,17 @@ describe('PostgresGraphAdapter', () => {
     expect(res).toEqual({ success: false, error: 'connection terminated' });
   });
 
+  it('merges nothing into a node that is missing', async () => {
+    await adapter.initialize();
+    query.mockClear();
+
+    expect(await adapter.mergeNodes('missing', ['node_2'])).toEqual({
+      success: false,
+      error: 'Target node not found: missing',
+    });
+    expect(query.mock.calls.filter(([text]) => /^\s*DELETE/.test(text))).toEqual([]);
+  });
+
   it('mergeNodes reports a failed source delete', async () => {
     await adapter.initialize();
     query.mockImplementation(async (text) => {

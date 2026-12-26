@@ -1297,45 +1297,40 @@ export class PostgresAdapter
   }
 
   async putFileVersions(versions: MemoryFileVersion[]): Promise<MemoryResult<MemoryFileVersion[]>> {
-    const pool = this.pool;
-    if (!pool) return this.failure('Not connected');
+    if (!this.pool) return this.failure('Not connected');
     if (versions.length === 0) return this.success([]);
-    const client = await pool.connect();
     try {
-      await client.query('BEGIN');
-      for (const version of versions) {
-        await client.query(
-          `INSERT INTO ${this.schema}.memory_file_versions
-           (id, agent_id, user_id, project_id, thread_id, file_key, path, sequence, created_at,
-            version)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)`,
-          [
-            version.id,
-            version.scope.agentId,
-            version.scope.userId ?? null,
-            version.scope.projectId ?? null,
-            version.scope.threadId ?? null,
-            fileKeyOf(version.scope, version.path),
-            version.path,
-            version.sequence,
-            version.createdAt,
-            JSON.stringify(version),
-          ]
-        );
-      }
-      await client.query('COMMIT');
+      await this.inTransaction(async (client) => {
+        for (const version of versions) {
+          await client.query(
+            `INSERT INTO ${this.schema}.memory_file_versions
+             (id, agent_id, user_id, project_id, thread_id, file_key, path, sequence, created_at,
+              version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)`,
+            [
+              version.id,
+              version.scope.agentId,
+              version.scope.userId ?? null,
+              version.scope.projectId ?? null,
+              version.scope.threadId ?? null,
+              fileKeyOf(version.scope, version.path),
+              version.path,
+              version.sequence,
+              version.createdAt,
+              JSON.stringify(version),
+            ]
+          );
+        }
+      });
       return this.success(
         versions.map((version) =>
           memoryFileVersionFromJson(JSON.parse(JSON.stringify(version)) as StoredMemoryFileVersion)
         )
       );
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => undefined);
       return (err as { code?: string }).code === '23505'
         ? this.failure(MEMORY_FILE_CONFLICT)
         : this.failure((err as Error).message);
-    } finally {
-      client.release();
     }
   }
 

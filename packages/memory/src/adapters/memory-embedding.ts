@@ -96,7 +96,7 @@ export class InMemoryEmbeddingAdapter implements EmbeddingAdapter, KeywordSearch
 
   async keywordSearch(options: KeywordSearchOptions): Promise<MemoryResult<SearchResult[]>> {
     const limit = options.limit ?? 10;
-    const bm25Results = this.bm25Index.search(options.query, limit * 2);
+    const bm25Results = this.bm25Index.search(options.query, this.bm25Index.size);
 
     const results: SearchResult[] = [];
     for (const r of bm25Results) {

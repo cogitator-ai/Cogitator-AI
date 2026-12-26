@@ -80,6 +80,9 @@ function isSessionThread(thread: Thread): boolean {
 }
 
 export class SessionManager implements ISessionManager {
+  /** The last write of each session, so one that reads and writes back never undoes another */
+  private readonly writes = new Map<string, Promise<unknown>>();
+
   constructor(
     private readonly adapter: MemoryAdapter,
     private readonly options: SessionManagerOptions = {}
@@ -92,9 +95,16 @@ export class SessionManager implements ISessionManager {
     agentId: string;
   }): Promise<Session> {
     const threadId = `session_${params.channelType}_${params.userId}`;
+    return this.oneAtATime(threadId, () => this.openThread(threadId, params));
+  }
 
+  private async openThread(
+    threadId: string,
+    params: { userId: string; channelType: string; channelId: string; agentId: string }
+  ): Promise<Session> {
     const existing = await this.adapter.getThread(threadId);
-    if (existing.success && existing.data) {
+    if (!existing.success) throw new Error(`Failed to read session: ${existing.error}`);
+    if (existing.data) {
       const session = threadToSession(existing.data);
       if (session.status === 'archived') {
         await this.adapter.updateThread(threadId, {
@@ -132,6 +142,25 @@ export class SessionManager implements ISessionManager {
   }
 
   async update(
+    sessionId: string,
+    data: Partial<Pick<Session, 'status' | 'metadata' | 'config'>>
+  ): Promise<Session> {
+    return this.oneAtATime(sessionId, () => this.writeUpdate(sessionId, data));
+  }
+
+  /** Runs `write` once the writes of the session asked for before it are done */
+  private async oneAtATime<T>(sessionId: string, write: () => Promise<T>): Promise<T> {
+    const previous = this.writes.get(sessionId) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(write);
+    this.writes.set(sessionId, current);
+    try {
+      return await current;
+    } finally {
+      if (this.writes.get(sessionId) === current) this.writes.delete(sessionId);
+    }
+  }
+
+  private async writeUpdate(
     sessionId: string,
     data: Partial<Pick<Session, 'status' | 'metadata' | 'config'>>
   ): Promise<Session> {
@@ -210,21 +239,23 @@ export class SessionManager implements ISessionManager {
   }
 
   async delete(sessionId: string): Promise<void> {
-    const result = await this.adapter.deleteThread(sessionId);
+    const result = await this.oneAtATime(sessionId, () => this.adapter.deleteThread(sessionId));
     if (!result.success) {
       throw new Error(`Failed to delete session: ${result.error}`);
     }
   }
 
   async incrementMessageCount(sessionId: string): Promise<void> {
-    const existing = await this.adapter.getThread(sessionId);
-    if (!existing.success || !existing.data) return;
+    await this.oneAtATime(sessionId, async () => {
+      const existing = await this.adapter.getThread(sessionId);
+      if (!existing.success || !existing.data) return;
 
-    const meta = existing.data.metadata as SessionMetadata;
-    await this.adapter.updateThread(sessionId, {
-      ...meta,
-      messageCount: (meta.messageCount ?? 0) + 1,
-      lastActiveAt: new Date().toISOString(),
+      const meta = existing.data.metadata as SessionMetadata;
+      await this.adapter.updateThread(sessionId, {
+        ...meta,
+        messageCount: (meta.messageCount ?? 0) + 1,
+        lastActiveAt: new Date().toISOString(),
+      });
     });
   }
 
