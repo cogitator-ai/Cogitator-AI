@@ -292,6 +292,8 @@ interface Client {
   send: (message: unknown) => void;
   sendText: (text: string) => void;
   leave: () => void;
+  /** The code the socket closed with */
+  closed: Promise<number>;
 }
 
 function connect(url: string, headers: Record<string, string> = {}): Promise<Client> {
@@ -299,6 +301,7 @@ function connect(url: string, headers: Record<string, string> = {}): Promise<Cli
     const socket = new WebSocket(url, { headers });
     sockets.push(socket);
     const messages: WebSocketResponse[] = [];
+    const closed = new Promise<number>((done) => socket.on('close', done));
     socket.on('message', (data) => messages.push(JSON.parse(data.toString()) as WebSocketResponse));
     socket.on('open', () =>
       resolve({
@@ -306,6 +309,7 @@ function connect(url: string, headers: Record<string, string> = {}): Promise<Cli
         send: (message) => socket.send(JSON.stringify(message)),
         sendText: (text) => socket.send(text),
         leave: () => socket.close(),
+        closed,
       })
     );
     socket.on('unexpected-response', (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
@@ -663,6 +667,25 @@ describe('plugin WebSocket', () => {
     observer.send({ type: 'ping', id: 'after' });
     await vi.waitFor(() => expect(observer.messages.at(-1)).toEqual({ type: 'pong', id: 'after' }));
     expect(observer.messages).toHaveLength(3);
+  });
+
+  it.each([
+    ['1 MiB by default', {}, 1024 * 1024],
+    ['maxPayloadSize', { websocket: { maxPayloadSize: 100 } }, 100],
+  ])('closes the socket of a client that sends more than %s', async (_name, options, limit) => {
+    const { ws } = await start(async () => ({ output: 'ok' }), {
+      enableWebSocket: true,
+      ...options,
+    });
+    const client = await connect(ws);
+    const ping = (bytes: number) => {
+      const empty = JSON.stringify({ type: 'ping', id: '' }).length;
+      client.send({ type: 'ping', id: 'x'.repeat(bytes - empty) });
+    };
+    ping(limit);
+    await vi.waitFor(() => expect(client.messages).toMatchObject([{ type: 'pong' }]));
+    ping(limit + 1);
+    expect(await client.closed).toBe(1009);
   });
 
   it('streams tool calls with their results, and hides why a run fails', async () => {

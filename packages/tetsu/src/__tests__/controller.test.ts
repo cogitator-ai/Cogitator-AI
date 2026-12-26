@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, mock, test } from 'bun:test';
+import { afterAll, describe, expect, mock, spyOn, test } from 'bun:test';
 import { createApp, group, HttpError } from '@tetsujs/core';
 import type { FailureReport } from '@tetsujs/core';
 import { serve } from '@tetsujs/core/testing';
@@ -42,7 +42,32 @@ describe('health', () => {
     const body = (await res.json()) as { status: string; uptime: number };
     expect(body.status).toBe('ok');
     expect(body.uptime).toBeGreaterThanOrEqual(0);
-    expect((await request('/cogitator/ready')).status).toBe(200);
+    const ready = await request('/cogitator/ready');
+    expect(ready.status).toBe(200);
+    expect(await ready.json()).toEqual({ status: 'ok', checks: {} });
+  });
+
+  test('is ready only while the memory is, and never says why it is not', async () => {
+    const logged = spyOn(console, 'error').mockImplementation(() => undefined);
+    let healthy = true;
+    const memory = Object.assign(fakeMemory(), {
+      healthCheck: async () =>
+        healthy
+          ? { success: true as const, data: undefined }
+          : { success: false as const, error: 'redis://user:secret@10.0.0.5' },
+    });
+    const probed = serveCogitator({ cogitator: fakeCogitator(undefined, memory).cogitator });
+
+    const ready = await probed('/cogitator/ready');
+    expect(ready.status).toBe(200);
+    expect(await ready.json()).toEqual({ status: 'ok', checks: { memory: 'ok' } });
+
+    healthy = false;
+    const down = await probed('/cogitator/ready');
+    logged.mockRestore();
+    expect(down.status).toBe(503);
+    expect(await down.json()).toEqual({ status: 'error', checks: { memory: 'error' } });
+    expect((await probed('/cogitator/health')).status).toBe(200);
   });
 });
 

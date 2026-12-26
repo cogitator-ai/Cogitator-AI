@@ -109,6 +109,8 @@ export interface SwaggerConfig {
 
 export interface WebSocketConfig {
   path?: string;
+  /** The largest message a client may send, in bytes. A larger one closes the socket with `1009`. Default: 1 MiB */
+  maxPayloadSize?: number;
 }
 
 export interface CogitatorPluginOptions {

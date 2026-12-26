@@ -146,6 +146,8 @@ export interface CogitatorServerConfig {
     cors?: CorsConfig;
     swagger?: SwaggerConfig;
     websocket?: WebSocketConfig;
+    /** The largest JSON body read, in bytes. A larger one is refused with 413. Default: 1 MiB */
+    bodyLimit?: number;
     /**
      * How often the SSE routes write a comment while a stream is open, in milliseconds,
      * so proxies and load balancers do not close a stream that waits on a slow tool or
@@ -353,7 +355,7 @@ type ServerOptions = NonNullable<CogitatorServerConfig['config']>;
 
 /** The options that stay unset when the server is not given them */
 type UnsetServerOptions =
-  'limits' | 'authorizeThread' | 'deps' | 'workflowCheckpoints' | 'resumableStreams';
+  'limits' | 'authorizeThread' | 'deps' | 'workflowCheckpoints' | 'resumableStreams' | 'bodyLimit';
 
 /** The server's options with their defaults applied */
 export type ResolvedServerConfig = Required<Omit<ServerOptions, UnsetServerOptions>> &

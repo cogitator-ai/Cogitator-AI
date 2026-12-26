@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { createServer, type Server } from 'http';
 import WebSocket from 'ws';
 import { setupWebSocket } from '../websocket/handler.js';
@@ -1021,5 +1021,21 @@ describe('setupWebSocket hardening', () => {
 
     await new Promise<void>((resolve) => ws.once('close', () => resolve()));
     expect(ws.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it('sends its clients away when it closes, and cuts off one that does not leave', async () => {
+    const { port, wss } = await createTestServer(mockRouteContext());
+    const polite = createClient(port);
+    const stuck = createClient(port);
+    await Promise.all([waitForOpen(polite), waitForOpen(stuck)]);
+    const left = new Promise((resolve) => polite.once('close', resolve));
+    stuck.pause();
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => void vi.useRealTimers());
+    const closed = new Promise<void>((resolve) => wss!.close(() => resolve()));
+    expect(await left).toBe(1001);
+    await vi.advanceTimersByTimeAsync(1000);
+    await closed;
   });
 });

@@ -24,7 +24,12 @@ export function createCorsMiddleware(config: CorsConfig) {
     credentials = origin !== '*',
     methods = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders = [...CORS_ALLOWED_HEADERS],
-    exposedHeaders = ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset'],
+    exposedHeaders = [
+      'Retry-After',
+      'X-RateLimit-Limit',
+      'X-RateLimit-Remaining',
+      'X-RateLimit-Reset',
+    ],
     maxAge = 86400,
   } = config;
 

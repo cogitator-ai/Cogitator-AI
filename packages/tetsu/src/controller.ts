@@ -7,6 +7,7 @@ import {
   AgentStreamSession,
   ResumableStreams,
   STREAM_NOT_FOUND,
+  checkReadiness,
   checkRunLimits,
   createErrorEvent,
   createFinishEvent,
@@ -79,6 +80,7 @@ import {
   failureEnvelope,
   HealthResponse,
   NameParams,
+  NotReadyResponse,
   ReadyResponse,
   StreamParams,
   AGUIRunBody,
@@ -288,10 +290,16 @@ export const cogitatorController = controller('Cogitator', (deps: CogitatorDeps)
     ready: route({
       method: 'GET',
       path: '/ready',
-      schema: { response: ReadyResponse },
+      schema: { response: { 200: ReadyResponse, 503: NotReadyResponse } },
       hooks: { onError: [errors] },
       docs: { summary: 'Readiness check', tags: ['health'] },
-      handler: () => ({ status: 'ok' as const }),
+      handler: async (ctx) => {
+        const { body } = await checkReadiness(deps.cogitator);
+        const { status, checks } = body;
+        if (status === 'ok') return { status, checks };
+        ctx.out.status = 503;
+        return { status, checks };
+      },
     }),
 
     listAgents: route({

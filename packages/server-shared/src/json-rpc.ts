@@ -212,10 +212,19 @@ function parseOne(value: unknown, options: ParseJsonRpcMessageOptions): JsonRpcM
   const parsed = JsonRpcMessageSchema.safeParse(
     options.requireVersion === false ? withVersion(value) : value
   );
-  if (!parsed.success) {
+  if (!parsed.success || hasInvalidId(value)) {
     throw new JsonRpcParseError('Invalid JSON-RPC message', INVALID_REQUEST_CODE);
   }
   return parsed.data;
+}
+
+/**
+ * Whether `value` names an `id` that is not a valid one. Such a request is no notification: its
+ * sender waits for an answer
+ */
+function hasInvalidId(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || !('id' in value)) return false;
+  return value.id !== undefined && !JsonRpcIdSchema.safeParse(value.id).success;
 }
 
 function withVersion(value: unknown): unknown {

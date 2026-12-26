@@ -52,6 +52,8 @@ const WS_OPEN = 1;
 const DEFAULT_PATH = '/ws';
 const DEFAULT_PING_INTERVAL = 30_000;
 const DEFAULT_MAX_PAYLOAD = 1024 * 1024;
+/** How long a client may take to leave a server that closes, before it is cut off */
+const CLIENT_GOODBYE_MS = 1000;
 const RUN_TYPES: readonly WebSocketRunPayload['type'][] = ['agent', 'workflow', 'swarm'];
 
 type EmitEvent = (event: Record<string, unknown>) => void;
@@ -87,7 +89,19 @@ export async function setupWebSocket(
   const pingInterval = config.pingInterval ?? DEFAULT_PING_INTERVAL;
   const pingTimeout = config.pingTimeout ?? pingInterval;
   const anonymous = config.anonymous ?? ctx.anonymous;
-  const wss = new wsModule.WebSocketServer({
+  /** `close()` of `ws` waits for its clients without telling them, so this one sends them away */
+  class CogitatorWebSocketServer extends wsModule.WebSocketServer {
+    override close(callback?: (error?: Error) => void): void {
+      super.close(callback);
+      for (const client of this.clients) client.close(1001, 'Server is shutting down');
+      const cutOff = setTimeout(() => {
+        for (const client of this.clients) client.terminate();
+      }, CLIENT_GOODBYE_MS);
+      this.once('close', () => clearTimeout(cutOff));
+    }
+  }
+
+  const wss = new CogitatorWebSocketServer({
     noServer: true,
     maxPayload: config.maxPayloadSize ?? DEFAULT_MAX_PAYLOAD,
   });

@@ -430,6 +430,27 @@ describe('JsonRpcPeer', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it.each([[{ a: 1 }], [true], [[1]]])(
+    'refuses a request with the id %j, whose sender waits for an answer',
+    async (id) => {
+      const sent: unknown[] = [];
+      const handled: string[] = [];
+      const peer = new JsonRpcPeer({ send: (message) => void sent.push(message) });
+      peer.onRequest('turn/start', () => void handled.push('request'));
+      peer.onNotification('turn/start', () => void handled.push('notification'));
+
+      await peer.receive({ method: 'turn/start', id });
+      expect(handled).toEqual([]);
+      expect(sent).toEqual([
+        {
+          jsonrpc: '2.0',
+          error: { code: JSON_RPC_ERROR_CODES.invalidRequest, message: expect.any(String) },
+          id: null,
+        },
+      ]);
+    }
+  );
+
   it('reports an answer that is not valid instead of answering it, so two peers never loop', async () => {
     const send = vi.fn();
     const onError = vi.fn();

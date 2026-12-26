@@ -24,6 +24,8 @@ import {
 } from './routes/index.js';
 import { isModuleNotFound, sendError, sendFailure } from './routes/utils.js';
 
+const DEFAULT_MAX_PAYLOAD = 1024 * 1024;
+
 const cogitatorPluginImpl: FastifyPluginAsync<CogitatorPluginOptions> = async (fastify, opts) => {
   const context: CogitatorContext = {
     runtime: opts.cogitator,
@@ -57,7 +59,14 @@ const cogitatorPluginImpl: FastifyPluginAsync<CogitatorPluginOptions> = async (f
       if (opts.enableWebSocket) {
         try {
           const websocketModule = await import('@fastify/websocket');
-          await instance.register(websocketModule.default);
+          await instance.register(websocketModule.default, {
+            options: { maxPayload: opts.websocket?.maxPayloadSize ?? DEFAULT_MAX_PAYLOAD },
+            /** `ws` closes a socket with the code of the error itself, cutting it off here would lose it */
+            errorHandler: (err, socket, request) => {
+              request.log.error({ err }, 'websocket error');
+              if (socket.readyState === socket.OPEN) socket.terminate();
+            },
+          });
           websocketEnabled = true;
         } catch (err) {
           if (isModuleNotFound(err)) {

@@ -178,6 +178,7 @@ await fastify.register(cogitatorPlugin, {
   // WebSocket options (path is relative to the prefix)
   websocket: {
     path: '/ws',
+    maxPayloadSize: 1024 * 1024, // bytes per message, the default. A larger one closes the socket with 1009
   },
 
   // Caps on what a request may ask a run for. A larger value is held to the cap,
@@ -477,7 +478,7 @@ interface CogitatorPluginOptions {
   enableSwagger?: boolean; // Default: false
   enableWebSocket?: boolean; // Default: false
   swagger?: SwaggerConfig;
-  websocket?: WebSocketConfig;
+  websocket?: WebSocketConfig; // { path?, maxPayloadSize? }
   sseHeartbeatMs?: number; // Default: 5000, 0 turns SSE heartbeats off
   acceptContext?: boolean | string[]; // context keys clients may send: none by default, a list, or true for any
   threadMessageRoles?: ('user' | 'assistant' | 'system')[]; // roles of POST /threads/:id/messages, default user and assistant

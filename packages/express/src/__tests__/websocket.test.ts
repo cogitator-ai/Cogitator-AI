@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, onTestFinished } from 'vitest';
 import express from 'express';
 import { createServer, type Server } from 'http';
 import type { AddressInfo } from 'net';
@@ -492,6 +492,22 @@ describe('WebSocket', () => {
     sockets.push(socket);
     const code = await new Promise((resolve) => socket.on('close', resolve));
     expect(code).toBe(1006);
+  });
+
+  it('sends its clients away when it closes, and cuts off one that does not leave', async () => {
+    const { url } = await start(async () => ({ output: 'ok' }));
+    const polite = await connect(url);
+    const stuck = await connect(url);
+    const left = new Promise((resolve) => polite.socket.on('close', resolve));
+    stuck.socket.pause();
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => void vi.useRealTimers());
+    const closed = new Promise<void>((resolve) => wss!.close(() => resolve()));
+    wss = undefined;
+    expect(await left).toBe(1001);
+    await vi.advanceTimersByTimeAsync(1000);
+    await closed;
   });
 
   it('completes a run with the client-facing answer, never the prompt, history or trace', async () => {

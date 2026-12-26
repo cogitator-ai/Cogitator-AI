@@ -70,6 +70,12 @@ describe('CORS', () => {
     }
     expect(auth).not.toHaveBeenCalled();
   });
+
+  it('lets a page read when to come back', async () => {
+    const request = await start({ cors: { origin: APP } });
+    const res = await request({ headers: { origin: APP } });
+    expect(res.headers.get('access-control-expose-headers')).toContain('Retry-After');
+  });
 });
 
 describe('rate limit', () => {
