@@ -16,7 +16,12 @@ describe('parseDotenv', () => {
         "SINGLE='keep \\n literal'",
         'INLINE=value # trailing comment',
         'HASH_IN_QUOTES="a # b"',
+        'BACKTICKS=`a # b`',
+        "BACKSLASH='C:\\' # path",
+        'UNTERMINATED="open',
         'EMPTY=',
+        'ONLY_COMMENT= # put your key here',
+        'COLOR=#fff',
         'not a line',
       ].join('\n')
     );
@@ -28,12 +33,21 @@ describe('parseDotenv', () => {
       SINGLE: 'keep \\n literal',
       INLINE: 'value',
       HASH_IN_QUOTES: 'a # b',
+      BACKTICKS: 'a # b',
+      BACKSLASH: 'C:\\',
+      UNTERMINATED: '"open',
       EMPTY: '',
+      ONLY_COMMENT: '',
+      COLOR: '#fff',
     });
   });
 
   it('handles CRLF line endings and later duplicates win', () => {
     expect(parseDotenv('A=1\r\nB=2\r\nA=3')).toEqual({ A: '3', B: '2' });
+  });
+
+  it('drops a value with a line break hidden in it', () => {
+    expect(parseDotenv('A=1\rB=2\nC=3')).toEqual({ C: '3' });
   });
 
   it('keeps values containing "=" intact', () => {

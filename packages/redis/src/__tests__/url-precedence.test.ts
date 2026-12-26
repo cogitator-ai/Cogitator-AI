@@ -64,6 +64,53 @@ describe('standalone url with explicit fields', () => {
   });
 });
 
+describe('standalone connection options', () => {
+  it('connects to localhost:6379 without TLS by default', async () => {
+    const options = await optionsFor({});
+
+    expect(options).toMatchObject({ host: 'localhost', port: 6379, maxRetriesPerRequest: 3 });
+    expect(options.tls).toBeUndefined();
+  });
+
+  it('passes host, port, TLS, key prefix and the retry limit through', async () => {
+    const options = await optionsFor({
+      host: 'myhost',
+      port: 7777,
+      tls: true,
+      keyPrefix: 'test:',
+      maxRetriesPerRequest: 7,
+    });
+
+    expect(options).toMatchObject({
+      host: 'myhost',
+      port: 7777,
+      tls: {},
+      keyPrefix: 'test:',
+      maxRetriesPerRequest: 7,
+    });
+  });
+
+  it('takes a unix socket path as the url', async () => {
+    const options = await optionsFor({ url: '/var/run/redis.sock', db: 2 });
+
+    expect(options).toMatchObject({ path: '/var/run/redis.sock', db: 2 });
+  });
+
+  it('does not connect before the first command with lazyConnect', async () => {
+    await optionsFor({});
+
+    expect(created.at(-1)!.status).toBe('wait');
+  });
+
+  it('waits longer before each reconnect, up to two seconds', async () => {
+    const { retryStrategy } = await optionsFor({});
+
+    expect([1, 2, 40, 1000].map((attempt) => retryStrategy?.(attempt))).toEqual([
+      50, 100, 2000, 2000,
+    ]);
+  });
+});
+
 describe('config from the environment', () => {
   it('connects to REDIS_URL instead of overriding its host with a default', async () => {
     const { createConfigFromEnv } = await import('../factory');

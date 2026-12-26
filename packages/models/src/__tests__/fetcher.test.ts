@@ -1,97 +1,81 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fetchLiteLLMData, transformLiteLLMData } from '../fetcher';
+import { LITELLM_URL, fetchLiteLLMData, transformLiteLLMData } from '../fetcher';
+import { OPENROUTER_MODELS_URL, fetchOpenRouterData } from '../openrouter-catalogue';
 import type { LiteLLMModelData } from '../types';
+import { serve } from './serve';
 
-const mockFetch = vi.fn();
-vi.stubGlobal('fetch', mockFetch);
-
-describe('fetchLiteLLMData', () => {
+describe.each([
+  ['fetchLiteLLMData', fetchLiteLLMData, LITELLM_URL, {}],
+  ['fetchOpenRouterData', fetchOpenRouterData, OPENROUTER_MODELS_URL, { data: [] }],
+])('%s', (_name, load, url, body) => {
   beforeEach(() => {
-    vi.clearAllMocks();
     vi.useFakeTimers();
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
-  it('fetches and returns model data', async () => {
-    const mockData = { 'gpt-4': { max_tokens: 8192 } };
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: () => Promise.resolve(mockData),
-    });
+  it('fails on an error status', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('', { status: 503 })));
 
-    const result = await fetchLiteLLMData();
+    await expect(load()).rejects.toThrow('503');
+  });
 
-    expect(result).toEqual(mockData);
-    expect(mockFetch).toHaveBeenCalledWith(
-      expect.stringContaining('litellm'),
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          Accept: 'application/json',
-        }),
-      })
+  it('gives up on a server that does not answer within 10 seconds', async () => {
+    vi.stubGlobal(
+      'fetch',
+      (_url: string, { signal }: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')));
+        })
     );
+
+    const failure = expect(load()).rejects.toThrow('aborted');
+    await vi.advanceTimersByTimeAsync(10_000);
+    await failure;
   });
 
-  it('throws on non-ok response', async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: false,
-      status: 500,
-      statusText: 'Internal Server Error',
-    });
+  it('leaves no timer to keep the process alive after an answer', async () => {
+    serve({ [url]: body });
+    await load();
 
-    await expect(fetchLiteLLMData()).rejects.toThrow('Failed to fetch LiteLLM data');
-  });
-
-  it('uses abort controller for timeout', async () => {
-    mockFetch.mockImplementation((_url, options) => {
-      expect(options?.signal).toBeInstanceOf(AbortSignal);
-      return Promise.resolve({
-        ok: true,
-        json: () => Promise.resolve({}),
-      });
-    });
-
-    await fetchLiteLLMData();
-
-    expect(mockFetch).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({
-        signal: expect.any(AbortSignal),
-      })
-    );
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
 describe('transformLiteLLMData', () => {
-  it('transforms model data correctly', () => {
-    const data: LiteLLMModelData = {
-      'gpt-4': {
+  it('reads the name, prices, limits and capabilities of an entry', () => {
+    const [model] = transformLiteLLMData({
+      'gpt-4.1': {
         max_tokens: 8192,
         max_input_tokens: 128000,
-        max_output_tokens: 8192,
+        max_output_tokens: 16384,
         input_cost_per_token: 0.00003,
         output_cost_per_token: 0.00006,
         litellm_provider: 'openai',
         supports_function_calling: true,
         supports_vision: true,
+        supports_response_schema: false,
       },
-    };
+    });
 
-    const result = transformLiteLLMData(data);
-
-    expect(result).toHaveLength(1);
-    expect(result[0]).toMatchObject({
-      id: 'gpt-4',
+    expect(model).toEqual({
+      id: 'gpt-4.1',
       provider: 'openai',
+      catalogId: 'gpt-4.1',
+      displayName: 'GPT 4.1',
+      pricing: { input: 30, output: 60 },
       contextWindow: 128000,
-      maxOutputTokens: 8192,
+      maxOutputTokens: 16384,
       capabilities: {
         supportsTools: true,
         supportsVision: true,
+        supportsFunctions: true,
+        supportsJson: false,
       },
+      deprecated: false,
     });
   });
 
@@ -110,8 +94,8 @@ describe('transformLiteLLMData', () => {
 
   it('keeps a model listed by several providers once per provider', () => {
     const data: LiteLLMModelData = {
-      'azure/gpt-4': { max_tokens: 8192, litellm_provider: 'azure', input_cost_per_token: 6e-5 },
       'openai/gpt-4': { max_tokens: 8192, litellm_provider: 'openai', input_cost_per_token: 3e-5 },
+      'azure/gpt-4': { max_tokens: 8192, litellm_provider: 'azure', input_cost_per_token: 6e-5 },
     };
 
     const result = transformLiteLLMData(data);
@@ -144,6 +128,7 @@ describe('transformLiteLLMData', () => {
     const entries: LiteLLMModelData = {
       'deepseek/deepseek-v4-pro': { litellm_provider: 'deepseek' },
       'deepseek-v4-pro': { litellm_provider: 'deepseek' },
+      'deepseek/DeepSeek-V4-Pro': { litellm_provider: 'deepseek' },
     };
 
     for (const data of [entries, Object.fromEntries(Object.entries(entries).reverse())]) {
@@ -153,97 +138,55 @@ describe('transformLiteLLMData', () => {
         id: 'deepseek-v4-pro',
         provider: 'deepseek',
         catalogId: 'deepseek-v4-pro',
-        aliases: ['deepseek/deepseek-v4-pro'],
+        aliases: ['deepseek/DeepSeek-V4-Pro', 'deepseek/deepseek-v4-pro'],
       });
     }
   });
 
-  it('keeps prices exact to the millionth of a dollar', () => {
-    const data: LiteLLMModelData = {
+  it('keeps prices exact to the millionth of a dollar, those of the cache included', () => {
+    const [model] = transformLiteLLMData({
       'openrouter/deepseek/deepseek-v4-pro': {
         litellm_provider: 'openrouter',
         input_cost_per_token: 2.088e-7,
         output_cost_per_token: 4.176e-7,
-      },
-    };
-
-    expect(transformLiteLLMData(data)[0].pricing).toEqual({ input: 0.2088, output: 0.4176 });
-  });
-
-  it('calculates pricing correctly', () => {
-    const data: LiteLLMModelData = {
-      'gpt-4': {
-        max_tokens: 8192,
-        input_cost_per_token: 0.00003,
-        output_cost_per_token: 0.00006,
-      },
-    };
-
-    const result = transformLiteLLMData(data);
-
-    expect(result[0].pricing.input).toBe(30);
-    expect(result[0].pricing.output).toBe(60);
-  });
-
-  it('reads the price of cache writes with the 1-hour TTL', () => {
-    const [model] = transformLiteLLMData({
-      'claude-x': {
-        litellm_provider: 'anthropic',
-        input_cost_per_token: 0.000003,
-        output_cost_per_token: 0.000015,
+        cache_read_input_token_cost: 2.088e-8,
         cache_creation_input_token_cost: 0.00000375,
         cache_creation_input_token_cost_above_1hr: 0.000006,
       },
     });
 
-    expect(model.pricing).toMatchObject({ inputCacheWrite: 3.75, inputCacheWrite1h: 6 });
+    expect(model.pricing).toEqual({
+      input: 0.2088,
+      output: 0.4176,
+      inputCached: 0.02088,
+      inputCacheWrite: 3.75,
+      inputCacheWrite1h: 6,
+    });
   });
 
-  it('calculates pricing from character cost', () => {
-    const data: LiteLLMModelData = {
+  it('counts four characters to a token of a model priced per character', () => {
+    const [model] = transformLiteLLMData({
       'test-model': {
-        max_tokens: 8192,
         input_cost_per_character: 0.0000001,
         output_cost_per_character: 0.0000002,
       },
-    };
+    });
 
-    const result = transformLiteLLMData(data);
-
-    expect(result[0].pricing.input).toBeGreaterThan(0);
-    expect(result[0].pricing.output).toBeGreaterThan(0);
+    expect(model.pricing).toEqual({ input: 0.4, output: 0.8 });
+    expect(model.priceUnknown).toBeUndefined();
   });
 
-  it('marks deprecated models', () => {
-    const pastDate = new Date();
-    pastDate.setDate(pastDate.getDate() - 1);
+  it('knows no price for an entry without a usable one, but knows a price of zero', () => {
+    const models = transformLiteLLMData({
+      free: { input_cost_per_token: 0, output_cost_per_token: 0 },
+      missing: {},
+      negative: { input_cost_per_token: -1, output_cost_per_token: -1 },
+      text: JSON.parse('{"input_cost_per_token":"0.1"}') as LiteLLMModelData[string],
+    });
 
-    const data: LiteLLMModelData = {
-      'old-model': {
-        max_tokens: 4096,
-        deprecation_date: pastDate.toISOString(),
-      },
-    };
-
-    const result = transformLiteLLMData(data);
-
-    expect(result[0].deprecated).toBe(true);
-  });
-
-  it('does not mark future deprecated models', () => {
-    const futureDate = new Date();
-    futureDate.setDate(futureDate.getDate() + 30);
-
-    const data: LiteLLMModelData = {
-      'new-model': {
-        max_tokens: 4096,
-        deprecation_date: futureDate.toISOString(),
-      },
-    };
-
-    const result = transformLiteLLMData(data);
-
-    expect(result[0].deprecated).toBe(false);
+    expect(models.filter((model) => !model.priceUnknown).map((model) => model.id)).toEqual([
+      'free',
+    ]);
   });
 
   it('sets deprecationDate for future and past YYYY-MM-DD dates', () => {
@@ -279,53 +222,49 @@ describe('transformLiteLLMData', () => {
 
     const result = transformLiteLLMData(data);
 
+    expect(result.find((model) => model.id === 'no-date')?.deprecated).toBe(false);
     for (const model of result) {
       expect(model.deprecationDate, model.id).toBeUndefined();
       expect('deprecationDate' in model, model.id).toBe(false);
     }
   });
 
-  it('normalizes provider names', () => {
-    const data: LiteLLMModelData = {
-      'claude-3': { max_tokens: 200000, litellm_provider: 'anthropic' },
-      'gemini-pro': { max_tokens: 32000, litellm_provider: 'vertex_ai' },
-      'gemini-3.5-flash': { max_tokens: 1048576, litellm_provider: 'vertex_ai-language-models' },
-      'llama-3': { max_tokens: 8192, litellm_provider: 'together_ai' },
+  it('maps LiteLLM provider names to the ones of the registry', () => {
+    const providers = {
+      anthropic: 'anthropic',
+      vertex_ai: 'google',
+      'vertex_ai-language-models': 'google',
+      gemini: 'google',
+      together_ai: 'together',
+      bedrock_converse: 'aws',
+      deepseek: 'deepseek',
     };
 
-    const result = transformLiteLLMData(data);
-    const providers = result.map((m) => m.provider);
-
-    expect(providers).toContain('anthropic');
-    expect(providers).toContain('google');
-    expect(result.find((m) => m.id === 'gemini-3.5-flash')?.provider).toBe('google');
-    expect(providers).toContain('together');
+    for (const [litellm_provider, provider] of Object.entries(providers)) {
+      expect(transformLiteLLMData({ m: { litellm_provider } })[0].provider, litellm_provider).toBe(
+        provider
+      );
+    }
   });
 
-  it('infers provider from model id prefix', () => {
-    const data: LiteLLMModelData = {
-      'gpt-4.1': { max_tokens: 128000 },
-      'o4-mini': { max_tokens: 200000 },
-      'claude-opus-4-5': { max_tokens: 200000 },
+  it('infers the provider of an entry that names none from its key', () => {
+    const keys = {
+      'gpt-4.1': 'openai',
+      'o3-pro': 'openai',
+      'o4-mini': 'openai',
+      'Claude-Fable-5': 'anthropic',
+      'gemini-3-pro': 'google',
+      'llama-4': 'meta',
+      'mistral-large': 'mistral',
+      'mixtral-8x22b': 'mistral',
+      'OpenAI/GPT-5.5': 'openai',
+      'acme/m': 'acme',
+      mystery: 'unknown',
     };
 
-    const result = transformLiteLLMData(data);
-
-    expect(result.find((m) => m.id === 'gpt-4.1')?.provider).toBe('openai');
-    expect(result.find((m) => m.id === 'o4-mini')?.provider).toBe('openai');
-    expect(result.find((m) => m.id === 'claude-opus-4-5')?.provider).toBe('anthropic');
-  });
-
-  it('infers provider from mixed-case model ids', () => {
-    const data: LiteLLMModelData = {
-      'OpenAI/GPT-5.5': { max_tokens: 128000 },
-      'Claude-Fable-5': { max_tokens: 1000000 },
-    };
-
-    const result = transformLiteLLMData(data);
-
-    expect(result.find((m) => m.id === 'GPT-5.5')?.provider).toBe('openai');
-    expect(result.find((m) => m.id === 'Claude-Fable-5')?.provider).toBe('anthropic');
+    for (const [key, provider] of Object.entries(keys)) {
+      expect(transformLiteLLMData({ [key]: {} })[0].provider, key).toBe(provider);
+    }
   });
 
   it('detects tool support from tool choice when function calling is false', () => {
@@ -343,37 +282,10 @@ describe('transformLiteLLMData', () => {
     expect(result[0].capabilities?.supportsFunctions).toBe(false);
   });
 
-  it('creates display name from id', () => {
-    const data: LiteLLMModelData = {
-      'gpt-4.1': { max_tokens: 128000 },
-    };
+  it('takes max_tokens for limits the entry does not split, and 4096 without any', () => {
+    const [bare, single] = transformLiteLLMData({ a: {}, b: { max_tokens: 8192 } });
 
-    const result = transformLiteLLMData(data);
-
-    expect(result[0].displayName).toBe('GPT 4.1');
-  });
-
-  it('defaults context window to 4096', () => {
-    const data: LiteLLMModelData = {
-      'unknown-model': {},
-    };
-
-    const result = transformLiteLLMData(data);
-
-    expect(result[0].contextWindow).toBe(4096);
-  });
-
-  it('sorts models by id', () => {
-    const data: LiteLLMModelData = {
-      'z-model': { max_tokens: 100 },
-      'a-model': { max_tokens: 100 },
-      'm-model': { max_tokens: 100 },
-    };
-
-    const result = transformLiteLLMData(data);
-
-    expect(result[0].id).toBe('a-model');
-    expect(result[1].id).toBe('m-model');
-    expect(result[2].id).toBe('z-model');
+    expect(bare).toMatchObject({ contextWindow: 4096, maxOutputTokens: undefined });
+    expect(single).toMatchObject({ contextWindow: 8192, maxOutputTokens: 8192 });
   });
 });
