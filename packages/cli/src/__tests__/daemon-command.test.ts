@@ -51,8 +51,8 @@ const pidFile = () => join(dir, '.cogitator', 'daemon.pid');
 const starts = (): Start[] =>
   existsSync(join(dir, 'starts.log'))
     ? readFileSync(join(dir, 'starts.log'), 'utf-8')
-        .trim()
         .split('\n')
+        .slice(0, -1)
         .map((line) => JSON.parse(line) as Start)
     : [];
 
