@@ -317,7 +317,7 @@ export class CronTriggerExecutor {
    * that fails, or one `condition` or `maxConcurrent` skips, is not tried again. When it fires so
    * late that later occurrences have passed too (sleep, a blocked event loop) and the trigger
    * has `catchUp`, every missed occurrence is fired with its own timestamp (at most 100) instead
-   * of being skipped.
+   * of being skipped, until the trigger is disabled or removed.
    */
   private async fireDue(state: CronTriggerState, maxCatchUp = 100): Promise<void> {
     const due = state.nextRun;
@@ -338,6 +338,7 @@ export class CronTriggerExecutor {
       { now: Date.now(), graceMs: 0, maxCatchUp }
     );
     for (const occurrence of plan.fire) {
+      if (!state.enabled || this.triggers.get(state.triggerId) !== state) return;
       await this.run(state, occurrence, occurrence);
     }
   }

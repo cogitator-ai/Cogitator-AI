@@ -306,6 +306,23 @@ describe('Cron trigger', () => {
     expect(onFire.mock.calls.map(([, c]) => new Date(c.timestamp).toISOString())).toEqual(expected);
   });
 
+  it.each<[string, (id: string) => void]>([
+    ['disabled', (id) => executor.disable(id)],
+    ['unregistered', (id) => executor.unregister(id)],
+    ['disposed of', () => executor.dispose()],
+  ])('stops catching up once the trigger is %s', async (_what, stop) => {
+    const id = executor.register('wf', { ...everyMinute, catchUp: true });
+    onFire.mockImplementationOnce(async () => {
+      stop(id);
+      return 'run-1';
+    });
+
+    vi.setSystemTime(Date.now() + 5 * 60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(onFire).toHaveBeenCalledTimes(1);
+  });
+
   it('replays the occurrences since a moment, up to a limit and only with catchUp', async () => {
     const since = Date.parse('2025-12-31T23:57:30Z');
     const plain = executor.register('wf', everyMinute);
