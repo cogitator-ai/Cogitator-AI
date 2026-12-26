@@ -19,10 +19,15 @@ export const FETCH_URL_TS = code`
     ['127.0.0.0', 8],
     ['169.254.0.0', 16],
     ['172.16.0.0', 12],
+    ['192.0.0.0', 24],
+    ['192.0.2.0', 24],
     ['192.88.99.0', 24],
     ['192.168.0.0', 16],
     ['198.18.0.0', 15],
+    ['198.51.100.0', 24],
+    ['203.0.113.0', 24],
     ['224.0.0.0', 4],
+    ['240.0.0.0', 4],
   ] as const) {
     privateNetworks.addSubnet(network, prefix, 'ipv4');
     privateNetworks.addSubnet(\`64:ff9b::\${network}\`, 96 + prefix, 'ipv6');
@@ -33,6 +38,10 @@ export const FETCH_URL_TS = code`
     ['fc00::', 7],
     ['fe80::', 10],
     ['ff00::', 8],
+    ['100::', 64],
+    ['2001:db8::', 32],
+    ['3fff::', 20],
+    ['5f00::', 16],
     ['::ffff:0:0:0', 96],
     ['64:ff9b:1::', 48],
     ['2001::', 23],
@@ -296,8 +305,8 @@ export const CALCULATOR_TS = code`
       const name = /^[a-z]+/i.exec(this.rest())?.[0].toLowerCase();
       if (name) {
         this.position += name.length;
-        if (name in CONSTANTS) return CONSTANTS[name];
-        const fn = FUNCTIONS[name];
+        if (Object.hasOwn(CONSTANTS, name)) return CONSTANTS[name];
+        const fn = Object.hasOwn(FUNCTIONS, name) ? FUNCTIONS[name] : undefined;
         if (!fn) throw new Error(\`Unknown name "\${name}"\`);
         this.expect('(');
         const args = [this.sum()];

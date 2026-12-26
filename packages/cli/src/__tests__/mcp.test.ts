@@ -169,6 +169,25 @@ describe('MCP tools', () => {
     );
     expect(String(results)).toMatch(/read_doc "tools\/approvals.md/);
   });
+
+  it('check the project with the keys of its .env, which stay out of the server', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cogitator-checked-'));
+    try {
+      writeFileSync(join(dir, 'package.json'), '{}');
+      writeFileSync(join(dir, '.env.example'), 'CHECKED_PROJECT_KEY=\n');
+      const env = async () =>
+        JSON.parse(
+          String(await named(projectTools(dir), 'check_project').execute({}, {} as never))
+        ).checks.find((check: { id: string }) => check.id === 'env');
+      expect(await env()).not.toMatchObject({ status: 'pass' });
+
+      writeFileSync(join(dir, '.env'), 'CHECKED_PROJECT_KEY=set\n');
+      expect(await env()).toMatchObject({ status: 'pass' });
+      expect(process.env.CHECKED_PROJECT_KEY).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('findProjectRoot', () => {

@@ -135,13 +135,27 @@ describe('the supervisor of cogitator up', () => {
   it('passes a signal to the assistant, waits for it and restarts nothing after', async () => {
     await up();
     receive('SIGTERM');
-    expect(children[0].kill.mock.calls).toEqual([['SIGTERM']]);
+    expect(children[0].kill).toHaveBeenCalledTimes(1);
     expect(exits).toEqual([]);
 
     children[0].exit(78);
     expect(children).toHaveLength(1);
     expect(exits).toEqual([78]);
   });
+
+  it.each([
+    ['SIGINT', 130],
+    ['SIGTERM', 143],
+  ] as const)(
+    'ends by the %s it got when the assistant has no time to answer it',
+    async (signal, expected) => {
+      await up();
+      receive(signal);
+      const [passedOn] = children[0].kill.mock.calls[0];
+      children[0].exit(null, passedOn);
+      expect(exits).toEqual([expected]);
+    }
+  );
 
   it('refuses a config it cannot run before it starts a child', async () => {
     writeFileSync(configPath, 'name: jarvis\n');
@@ -189,13 +203,27 @@ describe('the assistant of cogitator up', () => {
     expect(exits).toEqual([0]);
   });
 
-  it('quits at once on the second signal', async () => {
-    runtime({ cleanup: () => new Promise<void>(() => undefined) });
-    await run();
-    receive('SIGINT');
-    receive('SIGINT');
-    expect(exits).toEqual([1]);
-  });
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'takes a %s to the process group, passed on by the supervisor too, as one request',
+    async (signal) => {
+      await upCommand.parseAsync(['--restart-loop', '--config', configPath], { from: 'user' });
+      receive(signal);
+      const [passedOn] = children[0].kill.mock.calls[0];
+      for (const listener of process.listeners(signal)) {
+        if (!listeners.get(signal)?.includes(listener)) process.off(signal, listener);
+      }
+      exits.length = 0;
+
+      runtime({ cleanup: () => new Promise<void>(() => undefined) });
+      await run();
+      receive(signal);
+      receive(passedOn);
+      expect(exits).toEqual([]);
+
+      receive(signal);
+      expect(exits).toEqual([1]);
+    }
+  );
 
   it('exits with 1 when it cannot stop cleanly', async () => {
     runtime({

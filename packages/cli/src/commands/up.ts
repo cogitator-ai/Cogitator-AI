@@ -19,6 +19,7 @@ import { CommandError, exitWithFailure, examplesHelp } from '../utils/cli.js';
 import { findDockerCompose, checkDocker, composePs, type ComposeService } from '../utils/docker.js';
 import { loadDotenvInto } from '../utils/env.js';
 import {
+  describeConfigIssues,
   detectConfigKind,
   findProjectConfig,
   readConfigKind,
@@ -43,10 +44,9 @@ export function loadAssistantConfig(configPath: string): AssistantConfigOutput {
   }
   const result = AssistantConfigSchema.safeParse(raw);
   if (!result.success) {
-    const issues = result.error.issues
-      .map((issue) => `  - ${issue.path.join('.') || '(root)'}: ${issue.message}`)
-      .join('\n');
-    throw new Error(`Invalid assistant config in ${configPath}:\n${issues}`);
+    throw new Error(
+      `Invalid assistant config in ${configPath}:\n${describeConfigIssues(result.error)}`
+    );
   }
   return result.data;
 }
@@ -117,8 +117,14 @@ async function startFromConfig(configPath: string): Promise<void> {
     process.exit(exitCode);
   };
 
-  process.on('SIGINT', () => void shutdown(0));
-  process.on('SIGTERM', () => void shutdown(0));
+  const received = new Set<StopSignal>();
+  const onSignal = (signal: StopSignal) => {
+    const passedOn = received.size > 0 && !received.has(signal);
+    received.add(signal);
+    if (!passedOn) void shutdown(0);
+  };
+  process.on('SIGINT', () => onSignal('SIGINT'));
+  process.on('SIGTERM', () => onSignal('SIGTERM'));
 
   try {
     await runtime.gateway.start();
@@ -146,13 +152,22 @@ async function startFromConfig(configPath: string): Promise<void> {
   log.dim('Press Ctrl+C to stop');
 }
 
+type StopSignal = 'SIGINT' | 'SIGTERM';
+
+/**
+ * A terminal and systemd signal the whole process group, so the assistant often has the signal
+ * already when the supervisor passes it on. It is passed on as the other one: the assistant takes
+ * one of each as a single request to stop, and quits at once only when the same one comes again.
+ */
+const PASSED_ON_AS: Record<StopSignal, StopSignal> = { SIGINT: 'SIGTERM', SIGTERM: 'SIGINT' };
+
 function startWithAutoRestart(configPath: string): void {
   let child: ChildProcess | null = null;
-  let stopping = false;
+  let asked: StopSignal | undefined;
 
-  const forward = (signal: NodeJS.Signals) => {
-    stopping = true;
-    if (child?.exitCode === null) child.kill(signal);
+  const forward = (signal: StopSignal) => {
+    asked = signal;
+    if (child?.exitCode === null) child.kill(PASSED_ON_AS[signal]);
     else process.exit(0);
   };
   process.on('SIGINT', () => forward('SIGINT'));
@@ -170,13 +185,13 @@ function startWithAutoRestart(configPath: string): void {
     });
 
     child.on('exit', (code, signal) => {
-      if (!stopping && code === RESTART_EXIT_CODE) {
+      if (!asked && code === RESTART_EXIT_CODE) {
         log.info('Restarting assistant...');
         console.log();
         launch();
         return;
       }
-      process.exit(exitCodeFor(code, signal));
+      process.exit(exitCodeFor(code, asked && signal === PASSED_ON_AS[asked] ? asked : signal));
     });
   };
 

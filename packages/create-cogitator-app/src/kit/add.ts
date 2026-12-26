@@ -586,6 +586,9 @@ export async function addToProject(
   );
   if (format.status === 'failed') log.warn(format.error.message);
 
-  await updateLock(plan.directory, [...written, ...deleted]);
+  const merged = new Set(
+    plan.changes.filter((change) => change.source === 'merged').map((change) => change.path)
+  );
+  await updateLock(plan.directory, [...written.filter((path) => !merged.has(path)), ...deleted]);
   return { plan, written, deleted, install, format };
 }

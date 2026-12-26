@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -122,6 +122,34 @@ describe('cogitator wizard', () => {
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe('http://wizard.example/api/tags');
     expect(headersOf(fetchMock)).toEqual({ Authorization: 'Bearer wizard-key' });
+  });
+
+  it.each([
+    [
+      'has a value that is not valid',
+      'security: { dmPolicy: allowlist, allowlist: ["42"] }\nrateLimit: { maxPerMinute: "30" }\n',
+      /rateLimit\.maxPerMinute/,
+    ],
+    ['is not YAML', 'security: { dmPolicy: allowlist\nname: jarvis\n', /Cannot edit/],
+    ['belongs to a code-first project', 'llm: { defaultModel: ollama/m }\n', /runtime config/],
+  ])(
+    'refuses to edit a config that %s instead of writing it without its security settings',
+    async (_case, config, reason) => {
+      await expect(runWizard(config, '--edit')).rejects.toThrow(reason);
+      expect(readFileSync(join(dir, 'cogitator.yml'), 'utf-8')).toBe(config);
+      expect(existsSync(join(dir, '.env'))).toBe(false);
+    }
+  );
+
+  it('asks for what is missing in a config it edits', async () => {
+    clack.answers.shift();
+    await runWizard(
+      'name: jarvis\nsecurity: { dmPolicy: allowlist, allowlist: ["42"] }\n',
+      '--edit'
+    );
+    const written = readFileSync(join(dir, 'cogitator.yml'), 'utf-8');
+    expect(written).toContain('name: jarvis');
+    expect(written).toContain('dmPolicy: allowlist');
   });
 
   it('leaves an existing config alone when told not to overwrite it', async () => {

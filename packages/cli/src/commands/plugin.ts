@@ -97,7 +97,10 @@ export function parseOptionPairs(pairs: readonly string[]): Record<string, Plugi
   return values;
 }
 
-/** Answers what an install asks: `yes` agrees to all, otherwise the person is asked */
+/**
+ * Answers what an install asks, after showing it: `yes` agrees to all, otherwise the person is
+ * asked. `yes` stays here, an installer that gets it grants permissions without showing them.
+ */
 function confirmer(
   io: PluginIo,
   yes: boolean
@@ -163,7 +166,10 @@ function installerOf(
     projectRoot: context.cwd,
     settings: { root: context.cwd, ...(context.userDirs && { userDirs: context.userDirs }) },
     ...(context.userDirs && { userDirs: context.userDirs }),
-    confirm: confirmer(context.io, flags.yes === true),
+    confirm: confirmer(
+      flags.json ? { ...context.io, print: (line) => console.error(line) } : context.io,
+      flags.yes === true
+    ),
     ...(!flags.json && { onProgress: (message: string) => context.io.print(chalk.dim(message)) }),
   });
 }
@@ -220,7 +226,6 @@ export async function runInstall(
     const secrets = await readSecrets(context.io, flags.secret ?? []);
     const result = await installer.install(target, {
       scope: flags.scope ?? 'user',
-      yes: flags.yes === true,
       options: parseOptionPairs(flags.config ?? []),
       secrets,
     });
@@ -305,7 +310,7 @@ export async function runUpdate(
   context: PluginCommandContext = defaultContext()
 ): Promise<number> {
   return respond('update', flags, context, async () => {
-    const results = await installerOf(context, flags).update(spec, { yes: flags.yes === true });
+    const results = await installerOf(context, flags).update(spec);
     const updated = results.filter((result) => result.updated);
     return {
       message:
