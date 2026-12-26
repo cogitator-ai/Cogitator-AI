@@ -1,5 +1,11 @@
 # @cogitator-ai/config
 
+## 0.36.11
+
+### Patch Changes
+
+- [#442](https://github.com/cogitator-ai/Cogitator-AI/pull/442) [`dbcd8ca`](https://github.com/cogitator-ai/Cogitator-AI/commit/dbcd8ca11be72e7214bc858182a3574922691511) - Three small fixes. A `.env` line with nothing but a comment after `=` is empty now: `OPENAI_API_KEY= # put your key here` used to give the comment as the key. `lazyConnect` works for a Redis cluster, which used to connect at once whatever the option said. A `mistral` or `mixtral` model that names no provider belongs to `mistral`, not `meta`.
+
 ## 0.36.10
 
 ### Patch Changes

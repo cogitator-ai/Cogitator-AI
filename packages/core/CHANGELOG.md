@@ -1,5 +1,13 @@
 # @cogitator-ai/core
 
+## 0.86.1
+
+### Patch Changes
+
+- Updated dependencies [[`dbcd8ca`](https://github.com/cogitator-ai/Cogitator-AI/commit/dbcd8ca11be72e7214bc858182a3574922691511), [`91c10e7`](https://github.com/cogitator-ai/Cogitator-AI/commit/91c10e7b7455f14467ce22798e446c59c30bd508)]:
+  - @cogitator-ai/models@18.8.2
+  - @cogitator-ai/memory@0.29.14
+
 ## 0.86.0
 
 ### Minor Changes

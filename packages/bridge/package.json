@@ -88,9 +88,9 @@
     "vitest": "^5.1.1"
   },
   "peerDependencies": {
-    "@cogitator-ai/core": "workspace:>=0.86.0",
-    "@cogitator-ai/memory": "workspace:>=0.29.13",
-    "@cogitator-ai/workflows": "workspace:>=0.15.20",
+    "@cogitator-ai/core": "workspace:>=0.86.1",
+    "@cogitator-ai/memory": "workspace:>=0.29.14",
+    "@cogitator-ai/workflows": "workspace:>=0.15.21",
     "better-sqlite3": "^11.0.0 || ^12.0.0 || ^13.0.0"
   },
   "peerDependenciesMeta": {

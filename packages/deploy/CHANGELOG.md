@@ -1,5 +1,12 @@
 # @cogitator-ai/deploy
 
+## 0.7.24
+
+### Patch Changes
+
+- Updated dependencies [[`dbcd8ca`](https://github.com/cogitator-ai/Cogitator-AI/commit/dbcd8ca11be72e7214bc858182a3574922691511)]:
+  - @cogitator-ai/config@0.36.11
+
 ## 0.7.23
 
 ### Patch Changes

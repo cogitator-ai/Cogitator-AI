@@ -1,5 +1,14 @@
 # @cogitator-ai/acp
 
+## 0.2.18
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.86.1
+  - @cogitator-ai/app-server@0.3.8
+  - @cogitator-ai/mcp@19.12.12
+
 ## 0.2.17
 
 ### Patch Changes

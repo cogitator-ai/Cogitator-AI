@@ -1,5 +1,12 @@
 # @cogitator-ai/self-modifying
 
+## 19.4.70
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.86.1
+
 ## 19.4.69
 
 ### Patch Changes

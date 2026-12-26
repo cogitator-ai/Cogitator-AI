@@ -1,5 +1,13 @@
 # @cogitator-ai/hono
 
+## 0.15.17
+
+### Patch Changes
+
+- Updated dependencies [[`91c10e7`](https://github.com/cogitator-ai/Cogitator-AI/commit/91c10e7b7455f14467ce22798e446c59c30bd508)]:
+  - @cogitator-ai/memory@0.29.14
+  - @cogitator-ai/core@0.86.1
+
 ## 0.15.16
 
 ### Patch Changes

@@ -1,5 +1,14 @@
 # @cogitator-ai/swarms
 
+## 0.16.8
+
+### Patch Changes
+
+- Updated dependencies [[`dbcd8ca`](https://github.com/cogitator-ai/Cogitator-AI/commit/dbcd8ca11be72e7214bc858182a3574922691511)]:
+  - @cogitator-ai/models@18.8.2
+  - @cogitator-ai/core@0.86.1
+  - @cogitator-ai/workflows@0.15.21
+
 ## 0.16.7
 
 ### Patch Changes
