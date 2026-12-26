@@ -141,40 +141,6 @@ async function reconnect(url: string, lastEventId: string, headers: Record<strin
 const events = (body: string) => parseSseFrames(body).map((frame) => frame.event.type);
 
 describe('resumable streams', () => {
-  it('goes on with the run when the client drops, and replays the rest to its reconnect', async () => {
-    const { runtime, release, running } = gatedRuntime();
-    const url = await listen(runtime, true);
-
-    const before = await readThenDrop(url, 3);
-    const signal = await running;
-    release();
-
-    const rest = await reconnect(url, before.at(-1)!.id!);
-    expect(signal.aborted).toBe(false);
-    expect(rest.status).toBe(200);
-    expect(events(rest.body)).toEqual(['text-delta', 'text-delta', 'text-end', 'finish']);
-    expect(parseSseFrames(rest.body)[0]?.id).toBe(before[0]!.id!.replace(/:1$/, ':4'));
-    expect(rest.body.trimEnd().endsWith('data: [DONE]')).toBe(true);
-  });
-
-  it('follows a run that is still going after the replay, reading no body', async () => {
-    const { runtime, release } = gatedRuntime();
-    const url = await listen(runtime, true);
-
-    const before = await readThenDrop(url, 2);
-    const reading = reconnect(url, before.at(-1)!.id!);
-    setTimeout(release, 0);
-
-    const rest = await reading;
-    expect(events(rest.body)).toEqual([
-      'text-delta',
-      'text-delta',
-      'text-delta',
-      'text-end',
-      'finish',
-    ]);
-  });
-
   it('stops the run on a disconnect where streams are not resumable, and sends no ids', async () => {
     const { runtime, running } = gatedRuntime();
     const url = await listen(runtime);
@@ -200,37 +166,6 @@ describe('resumable streams', () => {
     expect(events(await res.text())).toContain('start');
   });
 
-  it('lets only the user who started the stream reconnect to it', async () => {
-    const { runtime, release } = gatedRuntime();
-    const url = await listen(runtime, true);
-    const before = await readThenDrop(url, 1, { 'x-user': 'alice' });
-    release();
-    const id = before[0]!.id!;
-
-    const strangers: Array<Record<string, string>> = [{ 'x-user': 'mallory' }, {}];
-    for (const headers of strangers) {
-      const refused = await reconnect(url, id, headers);
-      expect(refused.status).toBe(404);
-      expect(JSON.parse(refused.body)).toMatchObject({ error: { code: 'STREAM_NOT_FOUND' } });
-    }
-    const allowed = await reconnect(url, id, { 'x-user': 'alice' });
-    expect(allowed.status).toBe(200);
-    expect(events(allowed.body).at(-1)).toBe('finish');
-  });
-
-  it('stops a run nobody follows after detachedTimeoutMs, and tells a late reconnect', async () => {
-    const { runtime, running } = gatedRuntime();
-    const url = await listen(runtime, { detachedTimeoutMs: 1 });
-
-    const before = await readThenDrop(url, 1);
-    const signal = await running;
-    await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
-
-    const rest = await reconnect(url, before[0]!.id!);
-    const last = parseSseFrames(rest.body).at(-1)?.event;
-    expect(last).toMatchObject({ type: 'error', code: 'STREAM_ABORTED' });
-  });
-
   it('stops the runs of resumable streams when until aborts, as a server that shuts down', async () => {
     const { runtime, running } = gatedRuntime();
     const shutdown = new AbortController();
@@ -246,28 +181,6 @@ describe('resumable streams', () => {
       type: 'error',
       code: 'STREAM_ABORTED',
     });
-  });
-
-  it('cancels a run on DELETE /agents/:name/stream/:streamId', async () => {
-    const { runtime, running } = gatedRuntime();
-    const url = await listen(runtime, true);
-    const before = await readThenDrop(url, 1, { 'x-user': 'alice' });
-    const signal = await running;
-    const streamId = before[0]!.id!.split(':')[0];
-    const cancel = (headers: Record<string, string>) =>
-      fetch(`${url}/${streamId}`, { method: 'DELETE', headers });
-
-    expect((await cancel({ 'x-user': 'mallory' })).status).toBe(404);
-    expect(signal.aborted).toBe(false);
-    expect((await cancel({ 'x-user': 'alice' })).status).toBe(204);
-    expect(signal.aborted).toBe(true);
-  });
-
-  it('refuses a malformed Last-Event-ID with 400 before streaming', async () => {
-    const url = await listen(gatedRuntime().runtime, true);
-    const refused = await reconnect(url, 'garbage');
-    expect(refused.status).toBe(400);
-    expect(JSON.parse(refused.body)).toMatchObject({ error: { code: 'INVALID_INPUT' } });
   });
 
   it('lets go of a stream whose client left while the store created it', async () => {

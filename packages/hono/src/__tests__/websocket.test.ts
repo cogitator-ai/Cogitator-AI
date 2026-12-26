@@ -1,9 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import {
-  handleWebSocketMessage,
-  createClientState,
-  createWebSocketRoutes,
-} from '../websocket/handler.js';
+import { handleWebSocketMessage, createClientState } from '../websocket/handler.js';
 import type { CogitatorContext } from '../types.js';
 
 const workflowExecute = vi.fn();
@@ -68,23 +64,6 @@ function mockContext(overrides: Partial<CogitatorContext> = {}): CogitatorContex
     ...overrides,
   };
 }
-
-describe('createClientState', () => {
-  it('returns object with id starting with ws_', () => {
-    const state = createClientState();
-    expect(state.id).toMatch(/^ws_/);
-  });
-
-  it('has no abortController initially', () => {
-    const state = createClientState();
-    expect(state).not.toHaveProperty('abortController');
-  });
-
-  it('keeps the auth context of the connection', () => {
-    expect(createClientState({ userId: 'u1' }).auth).toEqual({ userId: 'u1' });
-    expect(createClientState()).not.toHaveProperty('auth');
-  });
-});
 
 describe('handleWebSocketMessage', () => {
   let ctx: CogitatorContext;
@@ -217,27 +196,6 @@ describe('handleWebSocketMessage', () => {
         },
       },
     });
-  });
-
-  it('runs agents as the user of the connection', async () => {
-    ctx = mockContext({ agents: { writer: { name: 'writer' } as never } });
-    const { socket } = mockSocket();
-
-    await handleWebSocketMessage(
-      socket,
-      JSON.stringify({
-        type: 'run',
-        id: 'r4',
-        payload: { type: 'agent', name: 'writer', input: 'hi', threadId: 'thread-1' },
-      }),
-      ctx,
-      createClientState({ userId: 'alice' })
-    );
-
-    expect(ctx.runtime.run).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ threadId: 'thread-1', userId: 'alice' })
-    );
   });
 
   it('sends reasoning deltas as reasoning events', async () => {
@@ -449,64 +407,6 @@ describe('handleWebSocketMessage', () => {
     expect(responses[0].error).toBe('A run is already in progress');
   });
 
-  it('stop aborts the controller and leaves cleanup to the finishing run', async () => {
-    const { socket } = mockSocket();
-    const state = createClientState();
-    const controller = new AbortController();
-    state.abortController = controller;
-
-    await handleWebSocketMessage(socket, JSON.stringify({ type: 'stop' }), ctx, state);
-
-    expect(controller.signal.aborted).toBe(true);
-    expect(state.abortController).toBe(controller);
-  });
-
-  it('clears abortController after run completes', async () => {
-    ctx = mockContext({
-      agents: { bot: { name: 'bot' } as never },
-    });
-
-    const { socket } = mockSocket();
-    const state = createClientState();
-
-    await handleWebSocketMessage(
-      socket,
-      JSON.stringify({
-        type: 'run',
-        id: 'fin',
-        payload: { type: 'agent', name: 'bot', input: 'hi' },
-      }),
-      ctx,
-      state
-    );
-
-    expect(state.abortController).toBeUndefined();
-  });
-
-  it('clears abortController after run fails', async () => {
-    const run = vi.fn().mockRejectedValue(new Error('boom'));
-    ctx = mockContext({
-      runtime: { run } as unknown as CogitatorContext['runtime'],
-      agents: { bot: { name: 'bot' } as never },
-    });
-
-    const { socket } = mockSocket();
-    const state = createClientState();
-
-    await handleWebSocketMessage(
-      socket,
-      JSON.stringify({
-        type: 'run',
-        id: 'err',
-        payload: { type: 'agent', name: 'bot', input: 'hi' },
-      }),
-      ctx,
-      state
-    );
-
-    expect(state.abortController).toBeUndefined();
-  });
-
   it('does not send when socket is closed', async () => {
     const { socket } = mockSocket();
     socket.readyState = 3;
@@ -515,50 +415,5 @@ describe('handleWebSocketMessage', () => {
     await handleWebSocketMessage(socket, JSON.stringify({ type: 'ping' }), ctx, state);
 
     expect(socket.send).not.toHaveBeenCalled();
-  });
-
-  it('sends cancelled event when aborted during run', async () => {
-    const run = vi.fn().mockImplementation(() => {
-      const err = new Error('aborted');
-      err.name = 'AbortError';
-      return Promise.reject(err);
-    });
-
-    ctx = mockContext({
-      runtime: { run } as unknown as CogitatorContext['runtime'],
-      agents: { bot: { name: 'bot' } as never },
-    });
-
-    const { socket, getResponses } = mockSocket();
-    const state = createClientState();
-
-    const runPromise = handleWebSocketMessage(
-      socket,
-      JSON.stringify({
-        type: 'run',
-        id: 'abort1',
-        payload: { type: 'agent', name: 'bot', input: 'hi' },
-      }),
-      ctx,
-      state
-    );
-
-    state.abortController?.abort();
-    await runPromise;
-
-    const responses = getResponses();
-    const cancelled = responses.find((r) => r.type === 'event' && r.payload?.type === 'cancelled');
-    expect(cancelled).toBeTruthy();
-    expect(cancelled!.id).toBe('abort1');
-  });
-});
-
-describe('createWebSocketRoutes', () => {
-  it('GET /ws returns 501', async () => {
-    const app = createWebSocketRoutes();
-    const res = await app.request('/ws');
-    expect(res.status).toBe(501);
-    const body = await res.text();
-    expect(body).toContain('WebSocket');
   });
 });

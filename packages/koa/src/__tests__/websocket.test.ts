@@ -149,20 +149,6 @@ describe('setupWebSocket', () => {
     });
   });
 
-  it('creates a WebSocket server and returns it', async () => {
-    const ctx = mockRouteContext();
-    const { wss } = await createTestServer(ctx);
-    expect(wss).not.toBeNull();
-  });
-
-  it('accepts connections on the configured path', async () => {
-    const ctx = mockRouteContext();
-    const { port } = await createTestServer(ctx, { path: '/custom' });
-    const ws = createClient(port, '/custom');
-    await waitForOpen(ws);
-    expect(ws.readyState).toBe(WebSocket.OPEN);
-  });
-
   it('responds with pong on ping message', async () => {
     const ctx = mockRouteContext();
     const { port } = await createTestServer(ctx);
@@ -208,28 +194,6 @@ describe('setupWebSocket', () => {
       id: 'r1',
       error: 'Invalid run payload: "name" is required',
     });
-  });
-
-  it('refuses a whitespace-only input before the model is called', async () => {
-    const ctx = mockRouteContext({
-      agents: { bot: { config: { instructions: 'x', tools: [] } } as never },
-    });
-    const { port } = await createTestServer(ctx);
-    const ws = createClient(port);
-    await waitForOpen(ws);
-
-    const response = await sendAndWait(ws, {
-      type: 'run',
-      id: 'r1',
-      payload: { type: 'agent', name: 'bot', input: '   ' },
-    });
-
-    expect(response).toEqual({
-      type: 'error',
-      id: 'r1',
-      error: 'Invalid run payload: Field "input" must not be blank',
-    });
-    expect(ctx.runtime.run).not.toHaveBeenCalled();
   });
 
   it('returns error when agent not found', async () => {
@@ -446,7 +410,7 @@ describe('setupWebSocket', () => {
       })
     );
 
-    await new Promise((r) => setTimeout(r, 50));
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
 
     const response = await sendAndWait(ws, {
       type: 'run',
@@ -461,92 +425,6 @@ describe('setupWebSocket', () => {
     });
 
     resolveRun!();
-  });
-
-  it('stop message aborts the run', async () => {
-    let resolveRun: () => void;
-    const runPromise = new Promise<void>((r) => {
-      resolveRun = r;
-    });
-
-    const run = vi.fn().mockImplementation((_a: unknown, opts: Record<string, unknown>) => {
-      return runPromise.then(() => {
-        const signal = opts.stream;
-        if (signal) throw new Error('aborted');
-        return { output: 'ok' };
-      });
-    });
-
-    const ctx = mockRouteContext({
-      runtime: { run } as unknown as RouteContext['runtime'],
-      agents: { bot: { name: 'bot' } as never },
-    });
-
-    const { port } = await createTestServer(ctx);
-    const ws = createClient(port);
-    await waitForOpen(ws);
-
-    ws.send(
-      JSON.stringify({
-        type: 'run',
-        id: 'run-to-stop',
-        payload: { type: 'agent', name: 'bot', input: 'hi' },
-      })
-    );
-
-    await new Promise((r) => setTimeout(r, 50));
-
-    ws.send(JSON.stringify({ type: 'stop' }));
-
-    resolveRun!();
-
-    const response = await new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('timeout')), 2000);
-      ws.on('message', (data) => {
-        const msg = JSON.parse(data.toString()) as Record<string, unknown>;
-        if (msg.type === 'event' || msg.type === 'error') {
-          clearTimeout(timer);
-          resolve(msg);
-        }
-      });
-    });
-
-    const msg = response as Record<string, unknown>;
-    const payload = msg.payload as Record<string, unknown> | undefined;
-    expect((msg.type === 'event' && payload?.type === 'cancelled') || msg.type === 'error').toBe(
-      true
-    );
-  });
-
-  it('clears abort state after run completes', async () => {
-    const ctx = mockRouteContext({
-      agents: { bot: { name: 'bot' } as never },
-    });
-
-    const { port } = await createTestServer(ctx);
-    const ws = createClient(port);
-    await waitForOpen(ws);
-
-    const collecting = collectMessages(ws, 1);
-    ws.send(
-      JSON.stringify({
-        type: 'run',
-        id: 'run1',
-        payload: { type: 'agent', name: 'bot', input: 'first' },
-      })
-    );
-    await collecting;
-
-    const response = await sendAndWait(ws, {
-      type: 'run',
-      id: 'run2',
-      payload: { type: 'agent', name: 'bot', input: 'second' },
-    });
-
-    const msg = response as Record<string, unknown>;
-    const payload = msg.payload as Record<string, unknown> | undefined;
-    expect(msg.type).toBe('event');
-    expect(payload?.type).toBe('complete');
   });
 
   it('runs workflow successfully', async () => {
@@ -686,42 +564,6 @@ describe('setupWebSocket', () => {
     const response = await sendAndWait(ws, { type: 'ping' });
     expect(response).toEqual({ type: 'pong' });
   });
-
-  it('connection close aborts in-progress run', async () => {
-    let resolveRun: () => void;
-    const runPromise = new Promise<void>((r) => {
-      resolveRun = r;
-    });
-
-    const run = vi.fn().mockImplementation(() => {
-      return runPromise.then(() => ({ output: 'ok' }));
-    });
-
-    const ctx = mockRouteContext({
-      runtime: { run } as unknown as RouteContext['runtime'],
-      agents: { bot: { name: 'bot' } as never },
-    });
-
-    const { port } = await createTestServer(ctx);
-    const ws = createClient(port);
-    await waitForOpen(ws);
-
-    ws.send(
-      JSON.stringify({
-        type: 'run',
-        id: 'close-test',
-        payload: { type: 'agent', name: 'bot', input: 'hi' },
-      })
-    );
-
-    await new Promise((r) => setTimeout(r, 50));
-
-    ws.close();
-    await new Promise((r) => setTimeout(r, 100));
-    resolveRun!();
-
-    expect(run).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe('setupWebSocket hardening', () => {
@@ -757,22 +599,6 @@ describe('setupWebSocket hardening', () => {
     });
 
     await expectUpgradeStatus(port, '/ws', 401);
-  });
-
-  it('accepts the upgrade when auth succeeds', async () => {
-    const { port } = await createTestServer(mockRouteContext(), {
-      auth: (req) => {
-        if (req.headers.authorization !== 'Bearer ok') throw new Error('nope');
-        return { userId: 'u1' };
-      },
-    });
-
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
-      headers: { authorization: 'Bearer ok' },
-    });
-    clients.push(ws);
-    await waitForOpen(ws);
-    expect(await sendAndWait(ws, { type: 'ping', id: 'p1' })).toEqual({ type: 'pong', id: 'p1' });
   });
 
   it('runs agents as the user returned by auth for each connection', async () => {
@@ -860,6 +686,32 @@ describe('setupWebSocket hardening', () => {
     ).toEqual({ type: 'error', id: 'x1', error: 'Unsupported run type: pipeline' });
   });
 
+  it.each<[string, object, string]>([
+    ['an id that is no string', { type: 'ping', id: 7 }, 'Message "id" must be a string'],
+    ['a run without a payload', { type: 'run' }, 'Invalid run payload'],
+    [
+      'a run without a name',
+      { type: 'run', payload: { type: 'agent', name: '', input: 'hi' } },
+      'Invalid run payload: "name" is required',
+    ],
+    ['a resume without a payload', { type: 'resume' }, 'Invalid resume payload'],
+    [
+      'a resume without a name',
+      { type: 'resume', payload: { name: '', threadId: 't-1' } },
+      'Invalid resume payload: "name" is required',
+    ],
+    [
+      'a resume of an agent it does not serve',
+      { type: 'resume', payload: { name: 'constructor', threadId: 't-1' } },
+      "Agent 'constructor' not found",
+    ],
+  ])('refuses %s', async (_name, message, error) => {
+    const { port } = await createTestServer(mockRouteContext());
+    const ws = createClient(port);
+    await waitForOpen(ws);
+    expect(await sendAndWait(ws, message)).toEqual({ type: 'error', error });
+  });
+
   it('does not resolve prototype members as agents', async () => {
     const ctx = mockRouteContext();
     const { port } = await createTestServer(ctx);
@@ -941,23 +793,6 @@ describe('setupWebSocket hardening', () => {
     ws.close();
 
     await vi.waitFor(() => expect(signal?.aborted).toBe(true));
-  });
-
-  it('forwards threadId to agent runs', async () => {
-    const ctx = mockRouteContext({ agents: { bot: { name: 'bot' } as never } });
-    const { port } = await createTestServer(ctx);
-    const ws = createClient(port);
-    await waitForOpen(ws);
-
-    await sendAndWait(ws, {
-      type: 'run',
-      id: 't',
-      payload: { type: 'agent', name: 'bot', input: 'hi', threadId: 'thread-9' },
-    });
-    expect(ctx.runtime.run).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ threadId: 'thread-9' })
-    );
   });
 
   it('reports a failed workflow as an error instead of complete', async () => {

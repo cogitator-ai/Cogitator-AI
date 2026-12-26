@@ -106,6 +106,30 @@ describe('applyJsonPatch', () => {
     ).toThrow('into itself');
   });
 
+  it.each<[string, JsonPatchOperation]>([
+    ['a path through an inherited key', { op: 'add', path: '/constructor/x', value: 1 }],
+    ['a value that is not there', { op: 'copy', from: '/none', path: '/x' }],
+    ['a pointer without its slash', { op: 'add', path: 'text', value: 1 }],
+    ['the end of an array where nothing is yet', { op: 'replace', path: '/list/2', value: 1 }],
+    ['an item past the end', { op: 'remove', path: '/list/2' }],
+    ['a read past the end', { op: 'test', path: '/list/2', value: undefined }],
+    ['"-" where no item is added', { op: 'replace', path: '/list/-', value: 1 }],
+    ['an index with a leading zero', { op: 'remove', path: '/list/01' }],
+    ['an index that is not a number', { op: 'remove', path: '/list/1x' }],
+  ])('refuses %s', (_name, operation) => {
+    expect(() => applyJsonPatch({ text: 'x', list: [1, 2] }, [operation])).toThrow();
+  });
+
+  it('leaves keys it wrote as any other, so a later operation can change and remove them', () => {
+    expect(
+      applyJsonPatch({}, [
+        { op: 'add', path: '/a', value: 1 },
+        { op: 'replace', path: '/a', value: 2 },
+        { op: 'move', from: '/a', path: '/b' },
+      ])
+    ).toEqual({ b: 2 });
+  });
+
   it('writes __proto__ as a key of its own, never as the prototype', () => {
     const patched = applyJsonPatch({}, [
       { op: 'add', path: '/__proto__', value: { polluted: true } },

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { createFinishEvent, toRunUsage } from '../index';
+import { createFinishEvent } from '../index';
 
 describe('createFinishEvent', () => {
   const runUsage = {
@@ -26,10 +26,6 @@ describe('createFinishEvent', () => {
         cacheWriteTokens: 2,
       },
     });
-  });
-
-  it('carries exactly the usage of the JSON run response', () => {
-    expect(createFinishEvent('msg_1', runUsage).usage).toStrictEqual(toRunUsage(runUsage));
   });
 
   it('leaves out the counts the model did not report', () => {

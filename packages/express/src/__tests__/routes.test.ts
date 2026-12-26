@@ -1,184 +1,358 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { RunOptions } from '@cogitator-ai/types';
 import express from 'express';
-import type { Server } from 'http';
-import request from 'supertest';
+import type { AddressInfo } from 'net';
 import { CogitatorServer } from '../server.js';
 import type { CogitatorServerConfig } from '../types.js';
+import { serve } from './local-server.js';
 
-function createMockCogitator() {
-  return {
-    run: vi.fn().mockResolvedValue({
-      output: 'mocked output',
-      threadId: 'thread-1',
-      usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
-      toolCalls: [],
-      trace: { traceId: 'trace-1', spans: [] },
-    }),
-    memory: null,
-    getMemory: async () => null,
-  } as unknown as CogitatorServerConfig['cogitator'];
+type Cogitator = CogitatorServerConfig['cogitator'];
+type Config = NonNullable<CogitatorServerConfig['config']>;
+type Overrides = Partial<CogitatorServerConfig> & Pick<Config, 'auth' | 'authorizeThread' | 'deps'>;
+
+type Agents = NonNullable<Overrides['agents']>;
+
+const lookup = {
+  name: 'lookup',
+  toJSON: () => ({
+    name: 'lookup',
+    description: 'Looks things up',
+    parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+  }),
+};
+
+function agentWith(config: object) {
+  return { name: 'bot', config: { instructions: 'secret system prompt', ...config } };
 }
 
-function createMockAgent() {
+const agents = { bot: agentWith({ tools: [] }) } as unknown as Agents;
+
+function runtimeWith(memory?: object) {
+  const run = vi.fn(async (_agent: unknown, _options: RunOptions) => ({
+    output: 'done',
+    threadId: 'thread-1',
+    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
+    toolCalls: [],
+    trace: { traceId: 'trace-1', spans: [] },
+  }));
+  return { run, resume: vi.fn(), memory, getMemory: async () => memory };
+}
+
+async function start(runtime: object, overrides: Overrides = {}) {
+  const { auth, authorizeThread, deps, ...options } = overrides;
+  const app = express();
+  await new CogitatorServer({
+    app,
+    cogitator: runtime as Cogitator,
+    ...options,
+    config: { basePath: '/api', auth, authorizeThread, deps },
+  }).init();
+  const { port } = (await serve(app)).address() as AddressInfo;
+  return (path: string, init?: RequestInit) => fetch(`http://127.0.0.1:${port}/api${path}`, init);
+}
+
+function post(body: unknown, headers: Record<string, string> = {}): RequestInit {
   return {
-    name: 'test-agent',
-    config: {
-      instructions: 'You are helpful',
-      tools: [
-        {
-          name: 'calculator',
-          description: 'does math',
-          parameters: { type: 'object', properties: {} },
-          toJSON: () => ({
-            name: 'calculator',
-            description: 'does math',
-            parameters: { type: 'object', properties: {} },
-          }),
-        },
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('what the server lists', () => {
+  it('is alive', async () => {
+    const request = await start(runtimeWith());
+    const res = await request('/health');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      status: 'ok',
+      uptime: expect.any(Number),
+      timestamp: expect.any(Number),
+    });
+  });
+
+  it('lists agents with their description and tools, never their instructions', async () => {
+    const request = await start(runtimeWith(), {
+      agents: {
+        plain: agentWith({}),
+        helper: agentWith({ description: 'Helps', tools: [lookup] }),
+      } as unknown as Agents,
+    });
+    expect(await (await request('/agents')).json()).toEqual({
+      agents: [
+        { name: 'plain', tools: [] },
+        { name: 'helper', description: 'Helps', tools: ['lookup'] },
       ],
-    },
-  } as unknown as NonNullable<CogitatorServerConfig['agents']>[string];
-}
-
-describe('Route handlers', () => {
-  let app: ReturnType<typeof express>;
-  let server: Server;
-  let baseUrl: string;
-
-  beforeAll(async () => {
-    app = express();
-    const cogitator = createMockCogitator();
-    const agent = createMockAgent();
-
-    const srv = new CogitatorServer({
-      app,
-      cogitator,
-      agents: { 'test-agent': agent },
-      config: { basePath: '/api', enableSwagger: false },
-    });
-    await srv.init();
-
-    await new Promise<void>((resolve) => {
-      server = app.listen(0, '127.0.0.1', () => resolve());
-    });
-
-    const addr = server.address() as { port: number };
-    baseUrl = `http://127.0.0.1:${addr.port}`;
-  });
-
-  afterAll(async () => {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  });
-
-  describe('GET /api/health', () => {
-    it('returns 200 with status ok', async () => {
-      const res = await request(baseUrl).get('/api/health');
-      expect(res.status).toBe(200);
-      expect(res.body.status).toBe('ok');
-      expect(typeof res.body.uptime).toBe('number');
-      expect(typeof res.body.timestamp).toBe('number');
     });
   });
 
-  describe('GET /api/ready', () => {
-    it('returns 200', async () => {
-      const res = await request(baseUrl).get('/api/ready');
-      expect(res.status).toBe(200);
-      expect(res.body.status).toBe('ok');
+  it('lists a tool two agents share once, with its JSON Schema', async () => {
+    const shared = agentWith({ tools: [lookup] });
+    const request = await start(runtimeWith(), {
+      agents: { plain: agentWith({}), first: shared, second: shared } as unknown as Agents,
+    });
+    expect(await (await request('/tools')).json()).toEqual({ tools: [lookup.toJSON()] });
+  });
+
+  it('lists workflows with their nodes', async () => {
+    const nodes = new Map([
+      ['first', {}],
+      ['last', {}],
+    ]);
+    const request = await start(runtimeWith(), {
+      workflows: {
+        flow: { name: 'flow', entryPoint: 'first', nodes },
+      } as unknown as Overrides['workflows'],
+    });
+    expect(await (await request('/workflows')).json()).toEqual({
+      workflows: [{ name: 'flow', entryPoint: 'first', nodes: ['first', 'last'] }],
     });
   });
 
-  describe('GET /api/agents', () => {
-    it('lists available agents', async () => {
-      const res = await request(baseUrl).get('/api/agents');
-      expect(res.status).toBe(200);
-      expect(res.body.agents).toHaveLength(1);
-      expect(res.body.agents[0].name).toBe('test-agent');
-      expect(res.body.agents[0].tools).toContain('calculator');
-    });
-  });
+  it('shows the blackboard of a swarm that has one', async () => {
+    const swarms = {
+      board: { strategy: 'blackboard', blackboard: { enabled: true, sections: { plan: 'v1' } } },
+      plain: { strategy: 'round-robin' },
+    } as unknown as Overrides['swarms'];
+    const request = await start(runtimeWith(), { swarms });
 
-  describe('POST /api/agents/:name/run', () => {
-    it('returns 404 for unknown agent', async () => {
-      const res = await request(baseUrl).post('/api/agents/unknown/run').send({ input: 'hello' });
-      expect(res.status).toBe(404);
-      expect(res.body.error.code).toBe('NOT_FOUND');
+    expect(await (await request('/swarms/board/blackboard')).json()).toEqual({
+      sections: { plan: 'v1' },
     });
-
-    it('returns 400 when input is missing', async () => {
-      const res = await request(baseUrl).post('/api/agents/test-agent/run').send({});
-      expect(res.status).toBe(400);
-      expect(res.body.error.code).toBe('INVALID_INPUT');
-    });
-
-    it('returns 200 with run result', async () => {
-      const res = await request(baseUrl)
-        .post('/api/agents/test-agent/run')
-        .send({ input: 'hello' });
-      expect(res.status).toBe(200);
-      expect(res.body.output).toBe('mocked output');
-      expect(res.body.usage.totalTokens).toBe(30);
-    });
-  });
-
-  describe('GET /api/tools', () => {
-    it('lists unique tools from all agents', async () => {
-      const res = await request(baseUrl).get('/api/tools');
-      expect(res.status).toBe(200);
-      expect(res.body.tools).toHaveLength(1);
-      expect(res.body.tools[0].name).toBe('calculator');
-    });
-  });
-
-  describe('GET /api/workflows', () => {
-    it('returns empty workflow list', async () => {
-      const res = await request(baseUrl).get('/api/workflows');
-      expect(res.status).toBe(200);
-      expect(res.body.workflows).toHaveLength(0);
-    });
-  });
-
-  describe('GET /api/swarms', () => {
-    it('returns empty swarm list', async () => {
-      const res = await request(baseUrl).get('/api/swarms');
-      expect(res.status).toBe(200);
-      expect(res.body.swarms).toHaveLength(0);
-    });
-  });
-
-  describe('Threads without memory', () => {
-    it('returns 503 when memory not configured', async () => {
-      const res = await request(baseUrl).get('/api/threads/thread-123');
-      expect(res.status).toBe(503);
-      expect(res.body.error.code).toBe('UNAVAILABLE');
-    });
-  });
-
-  describe('404 handler', () => {
-    it('returns 404 for unknown routes', async () => {
-      const res = await request(baseUrl).get('/api/unknown-endpoint');
-      expect(res.status).toBe(404);
-      expect(res.body.error.code).toBe('NOT_FOUND');
-    });
+    const without = await request('/swarms/plain/blackboard');
+    expect(without.status).toBe(400);
+    expect(await without.json()).toMatchObject({ error: { code: 'INVALID_INPUT' } });
   });
 });
 
-describe('CogitatorServer', () => {
-  it('init() guard prevents double initialization', async () => {
-    const app = express();
-    const cogitator = createMockCogitator();
-    const srv = new CogitatorServer({
-      app,
-      cogitator,
-      config: { basePath: '/test', enableSwagger: false },
+describe('names the server does not serve', () => {
+  it.each([
+    ['/agents/:name/run', { input: 'hi' }],
+    ['/agents/:name/stream', { input: 'hi' }],
+    ['/agents/:name/resume', { threadId: 't-1' }],
+    ['/agents/:name/resume/stream', { threadId: 't-1' }],
+    ['/workflows/:name/run', {}],
+    ['/workflows/:name/stream', {}],
+    ['/swarms/:name/run', { input: 'hi' }],
+    ['/swarms/:name/stream', { input: 'hi' }],
+    ['/swarms/:name/blackboard', undefined],
+  ])('get 404 on %s, inherited object keys included', async (path, body) => {
+    const runtime = runtimeWith();
+    const request = await start(runtime, { agents });
+    for (const name of ['nobody', 'constructor']) {
+      const res = await request(path.replace(':name', name), body && post(body));
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({
+        error: { message: expect.stringContaining(name), code: 'NOT_FOUND' },
+      });
+    }
+    expect(runtime.run).not.toHaveBeenCalled();
+    expect(runtime.resume).not.toHaveBeenCalled();
+  });
+});
+
+describe('request bodies', () => {
+  it('are refused when they are broken, too large or not JSON', async () => {
+    const runtime = runtimeWith();
+    const request = await start(runtime, { agents });
+    const refused: Array<[RequestInit, number, object]> = [
+      [post('{"input": '), 400, { message: 'Invalid JSON body', code: 'INVALID_INPUT' }],
+      [post({ input: 'x'.repeat(1024 * 1024 + 1) }), 413, { code: 'PAYLOAD_TOO_LARGE' }],
+      [post('hi', { 'content-type': 'text/plain' }), 415, { code: 'UNSUPPORTED_MEDIA_TYPE' }],
+    ];
+    for (const [init, status, error] of refused) {
+      const res = await request('/agents/bot/run', init);
+      expect(res.status).toBe(status);
+      expect(await res.json()).toMatchObject({ error });
+    }
+    expect(runtime.run).not.toHaveBeenCalled();
+  });
+
+  it.each(['/agents/bot/run', '/agents/bot/stream', '/swarms/team/run', '/swarms/team/stream'])(
+    'are refused on %s when they are no object',
+    async (path) => {
+      const runtime = runtimeWith();
+      const request = await start(runtime, {
+        agents,
+        swarms: { team: { name: 'team', strategy: 'round-robin', agents: [] } } as never,
+      });
+      const res = await request(path, post([]));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: 'INVALID_INPUT' } });
+      expect(runtime.run).not.toHaveBeenCalled();
+    }
+  );
+});
+
+describe('callers', () => {
+  it('get 401 without the reason when auth throws', async () => {
+    const runtime = runtimeWith();
+    const request = await start(runtime, {
+      agents,
+      auth: () => {
+        throw new Error('session store at 10.0.0.5 is down');
+      },
     });
+    const res = await request('/agents/bot/run', post({ input: 'hi' }));
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: { message: 'Unauthorized', code: 'UNAUTHORIZED' } });
+    expect(runtime.run).not.toHaveBeenCalled();
+  });
 
-    expect(srv.isInitialized).toBe(false);
-    await srv.init();
-    expect(srv.isInitialized).toBe(true);
+  it.each(['/agents/bot/run', '/agents/bot/stream'])(
+    'run on %s as the user auth names, whatever the body says',
+    async (path) => {
+      const runtime = runtimeWith();
+      const request = await start(runtime, {
+        agents,
+        auth: (req) => ({ userId: String(req.headers['x-user']) }),
+      });
+      const res = await request(path, post({ input: 'hi', userId: 'admin' }, { 'x-user': 'ada' }));
+      await res.text();
+      expect(runtime.run).toHaveBeenCalledOnce();
+      expect(runtime.run.mock.calls[0]![1].userId).toBe('ada');
+    }
+  );
 
-    const useSpy = vi.spyOn(app, 'use');
-    await srv.init();
-    expect(useSpy).not.toHaveBeenCalled();
+  it('get a stream that no cache keeps and no proxy holds back', async () => {
+    const request = await start(runtimeWith(), { agents });
+    const res = await request('/agents/bot/stream', post({ input: 'hi' }));
+    await res.text();
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+    expect(res.headers.get('cache-control')).toContain('no-cache');
+    expect(res.headers.get('x-accel-buffering')).toBe('no');
+  });
+
+  it.each([
+    ['run', { input: 'hi' }],
+    ['resume', { threadId: 't-1' }],
+  ])('get 500 without the reason when their %s fails', async (route, body) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const failing = () => Promise.reject(new Error('connect ECONNREFUSED 10.0.0.5:5432'));
+    const runtime = { ...runtimeWith(), run: failing, resume: failing };
+    const request = await start(runtime, { agents });
+    const res = await request(`/agents/bot/${route}`, post(body));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({
+      error: { message: 'Internal server error', code: 'INTERNAL_ERROR' },
+    });
+  });
+
+  it.each([
+    ['run', { input: 'hi' }],
+    ['resume', { threadId: 't-1' }],
+  ])('stop their JSON %s when they leave', async (route, body) => {
+    let started!: (signal: AbortSignal) => void;
+    const running = new Promise<AbortSignal>((resolve) => (started = resolve));
+    const held = (options: Pick<RunOptions, 'signal'>) =>
+      new Promise((_, reject) => {
+        options.signal!.addEventListener('abort', () => reject(new Error('aborted')));
+        started(options.signal!);
+      });
+    const runtime = {
+      ...runtimeWith(),
+      run: (_agent: unknown, options: RunOptions) => held(options),
+      resume: (_agent: unknown, _threadId: string, options: RunOptions) => held(options),
+    };
+    const request = await start(runtime, { agents });
+    const client = new AbortController();
+    const answer = request(`/agents/bot/${route}`, {
+      ...post(body),
+      signal: client.signal,
+    }).catch(() => undefined);
+
+    const signal = await running;
+    expect(signal.aborted).toBe(false);
+    client.abort();
+    await vi.waitFor(() => expect(signal.aborted).toBe(true));
+    await answer;
+  });
+});
+
+describe('thread routes', () => {
+  const requests: Array<[string, RequestInit | undefined]> = [
+    ['/threads/t1', undefined],
+    ['/threads/t1/messages', post({ role: 'user', content: 'hi' })],
+    ['/threads/t1', { method: 'DELETE' }],
+  ];
+
+  it('answer 503 without a memory', async () => {
+    const request = await start(runtimeWith());
+    for (const [path, init] of requests) {
+      const res = await request(path, init);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ error: { code: 'UNAVAILABLE' } });
+    }
+  });
+
+  it.each([
+    ['reports a failure', async () => ({ success: false, error: 'ECONNREFUSED 10.0.0.5:5432' })],
+    ['throws', () => Promise.reject(new Error('ECONNREFUSED 10.0.0.5:5432'))],
+  ])('hide why the memory %s', async (_name, failing) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const request = await start(
+      runtimeWith({
+        getThread: async () => ({ success: true, data: null }),
+        createThread: async () => ({ success: true, data: {} }),
+        getEntries: failing,
+        addEntry: failing,
+        clearThread: failing,
+      })
+    );
+    for (const [path, init] of requests) {
+      const res = await request(path, init);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({
+        error: { message: 'Internal server error', code: 'INTERNAL_ERROR' },
+      });
+    }
+  });
+
+  it('keep the metadata of a message', async () => {
+    const addEntry = vi.fn(async () => ({ success: true, data: {} }));
+    const request = await start(
+      runtimeWith({
+        getThread: async () => ({ success: true, data: null }),
+        createThread: async () => ({ success: true, data: {} }),
+        addEntry,
+      })
+    );
+    const message = { role: 'user', content: 'hi', metadata: { source: 'import' } };
+    expect((await request('/threads/t1/messages', post(message))).status).toBe(201);
+    expect(addEntry).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: 't1',
+        message: { role: 'user', content: 'hi' },
+        metadata: { source: 'import' },
+      })
+    );
+  });
+});
+
+describe('readiness', () => {
+  it('follows the memory and never says why it is down, while the server stays alive', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    let healthy = true;
+    const request = await start(
+      runtimeWith({
+        healthCheck: async () =>
+          healthy ? { success: true } : { success: false, error: 'redis://user:secret@10.0.0.5' },
+      })
+    );
+
+    const ready = await request('/ready');
+    expect(ready.status).toBe(200);
+    expect(await ready.json()).toEqual({ status: 'ok', checks: { memory: 'ok' } });
+
+    healthy = false;
+    const down = await request('/ready');
+    expect(down.status).toBe(503);
+    expect(await down.json()).toEqual({ status: 'error', checks: { memory: 'error' } });
+    expect((await request('/health')).status).toBe(200);
+    expect(logged).toHaveBeenCalled();
   });
 });

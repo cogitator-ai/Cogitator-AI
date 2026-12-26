@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, onTestFinished, vi } from 'vitest';
 import type { MemoryEntry, MemoryQueryOptions } from '@cogitator-ai/types';
 import { parseThreadPageQuery, readThreadPage } from '../thread-page';
 
@@ -90,30 +90,70 @@ describe('thread pages', () => {
     expect(older.updatedAt).toBe(40);
   });
 
-  it('gives no cursor on the page that reaches the start of the thread', async () => {
-    const page = await readThreadPage(memoryOf([entry('a', 1), entry('b', 2)]), 't1', {
-      limit: 2,
-    });
+  it('fails when the memory cannot read the thread, instead of answering an empty one', async () => {
+    const page = await readThreadPage(memoryOf([entry('a', 1), entry('b', 2)]), 't1', { limit: 1 });
+    const failed = { success: false as const, error: 'db down' };
 
-    expect(page.nextCursor).toBeUndefined();
+    await expect(readThreadPage({ getEntries: async () => failed }, 't1')).rejects.toThrow(
+      'db down'
+    );
+    const { getEntries } = memoryOf([entry('a', 1), entry('b', 2)]);
+    const second = {
+      getEntries: async (options: MemoryQueryOptions) =>
+        options.before ? getEntries(options) : failed,
+    };
+    await expect(
+      readThreadPage(second, 't1', { limit: 1, cursor: page.nextCursor })
+    ).rejects.toThrow('db down');
   });
 
-  it('reads limit and cursor from a query, refusing what the server never gave', () => {
-    expect(parseThreadPageQuery({ limit: '25' })).toEqual({ ok: true, value: { limit: 25 } });
-    expect(parseThreadPageQuery({})).toEqual({ ok: true, value: {} });
-    expect(parseThreadPageQuery({ limit: '0' }).ok).toBe(false);
-    expect(parseThreadPageQuery({ limit: '1001' }).ok).toBe(false);
-    expect(parseThreadPageQuery({ limit: 'ten' }).ok).toBe(false);
-    expect(parseThreadPageQuery({ cursor: 'not-a-cursor' }).ok).toBe(false);
-    const forged = (cursor: unknown) =>
-      btoa(JSON.stringify(cursor)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    expect(parseThreadPageQuery({ cursor: forged({ t: 1.5, n: 1 }) }).ok).toBe(false);
-    expect(parseThreadPageQuery({ cursor: forged({ t: -1, n: 1 }) }).ok).toBe(true);
-    expect(parseThreadPageQuery({ cursor: forged({ t: -9e15, n: 1 }) }).ok).toBe(false);
-    expect(parseThreadPageQuery({ cursor: forged({ t: 9e15, n: 1 }) }).ok).toBe(false);
-    expect(parseThreadPageQuery({ cursor: forged({ t: 1, n: 0 }) }).ok).toBe(false);
-    expect(parseThreadPageQuery({ cursor: forged({ t: 1, n: 100_001 }) }).ok).toBe(false);
-    expect(parseThreadPageQuery({ cursor: forged({ t: 1, n: 3 }) }).ok).toBe(true);
+  it('asks the memory for no more than a page needs', async () => {
+    const memory = memoryOf(Array.from({ length: 50 }, (_, at) => entry(`m${at}`, at)));
+    const getEntries = vi.spyOn(memory, 'getEntries');
+    await readThreadPage(memory, 't1', { limit: 2 });
+    expect(getEntries.mock.calls[0]?.[0].limit).toBe(3);
+    await readThreadPage(memory, 't1');
+    expect(getEntries.mock.calls[1]?.[0]).not.toHaveProperty('limit');
+  });
+
+  it('answers a thread without messages', async () => {
+    vi.useFakeTimers({ now: 1_000 });
+    onTestFinished(() => void vi.useRealTimers());
+    expect(await readThreadPage(memoryOf([]), 't1', { limit: 2 })).toEqual({
+      id: 't1',
+      messages: [],
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+  });
+
+  const cursorOf = (cursor: unknown) => btoa(JSON.stringify(cursor)).replace(/=+$/, '');
+
+  it.each([
+    [{}, {}],
+    [{ limit: '', cursor: '' }, {}],
+    [{ limit: '25' }, { limit: 25 }],
+    [{ limit: 1 }, { limit: 1 }],
+    [{ limit: ['5', '1000'] }, { limit: 1000 }],
+    [{ cursor: cursorOf({ t: -1, n: 1 }) }, { cursor: cursorOf({ t: -1, n: 1 }) }],
+    [{ cursor: cursorOf({ t: 1, n: 100_000 }) }, { cursor: cursorOf({ t: 1, n: 100_000 }) }],
+  ])('reads the page of the query %j', (query, value) => {
+    expect(parseThreadPageQuery(query)).toEqual({ ok: true, value });
+  });
+
+  it.each([
+    { limit: '0' },
+    { limit: '1001' },
+    { limit: 'ten' },
+    { cursor: 'not-a-cursor' },
+    { cursor: cursorOf({ t: 1.5, n: 1 }) },
+    { cursor: cursorOf({ t: -8_640_000_000_000_000, n: 1 }) },
+    { cursor: cursorOf({ t: 9e15, n: 1 }) },
+    { cursor: cursorOf({ t: 1, n: 0 }) },
+    { cursor: cursorOf({ t: 1, n: 1.5 }) },
+    { cursor: cursorOf({ t: 1, n: 100_001 }) },
+  ])('refuses %j, which the server never gave', (query) => {
+    expect(parseThreadPageQuery(query)).toEqual({ ok: false, message: expect.any(String) });
   });
 
   it('reads thousands of entries of one time to the end of the thread', async () => {

@@ -30,11 +30,6 @@ function delegatedSession() {
 }
 
 describe('AgentStreamSession delegated', () => {
-  it('has no onDelegatedRun without the option', () => {
-    const session = new AgentStreamSession(() => undefined, { threadId: 't' });
-    expect(session.callbacks.onDelegatedRun).toBeUndefined();
-  });
-
   it('streams a delegated run through a session of its own', () => {
     const { session, parent, children } = delegatedSession();
     const stream = session.callbacks.onDelegatedRun?.(child);

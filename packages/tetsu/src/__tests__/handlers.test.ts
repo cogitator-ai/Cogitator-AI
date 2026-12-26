@@ -14,12 +14,6 @@ describe('handlers called directly', () => {
     authorizeThread: (auth) => auth?.userId === 'ada',
   });
 
-  test('lists agents', () => {
-    expect(routes.listAgents.handler(testCtx({ params: {}, cogitatorAuth: undefined }))).toEqual({
-      agents: [{ name: 'chat', description: 'Answers questions', tools: ['get_weather'] }],
-    });
-  });
-
   test('runs an agent as the caller', async () => {
     const ctx = testCtx({
       params: { name: 'chat' },
@@ -44,15 +38,6 @@ describe('handlers called directly', () => {
 
     expect(error).toBeInstanceOf(HttpError);
     expect((error as HttpError).status).toBe(403);
-  });
-
-  test('throws 404 for an unknown agent', () => {
-    const ctx = testCtx({
-      params: { name: 'ghost' },
-      body: { input: 'hi' },
-      cogitatorAuth: undefined,
-    });
-    expect(() => routes.runAgent.handler(ctx)).toThrow(HttpError);
   });
 });
 

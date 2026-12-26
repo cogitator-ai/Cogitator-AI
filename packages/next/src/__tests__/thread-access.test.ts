@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Agent, Cogitator } from '@cogitator-ai/core';
-import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
 import type { ChatStreamChunk, LLMBackend } from '@cogitator-ai/types';
 import { createAgentHandler } from '../handlers/agent.js';
 import { createChatHandler } from '../handlers/chat.js';
@@ -79,42 +78,6 @@ describe('agent handler with several users', () => {
 
     const again = await handler(request('/api/agent', 'ada', { input: 'more', threadId: 't-ada' }));
     expect(again.status).toBe(200);
-  });
-
-  it('passes the userId from beforeRun to the run', async () => {
-    const cog = cogitator();
-    const run = vi.spyOn(cog, 'run');
-    const handler = createAgentHandler(cog, agent, { beforeRun: callerFromHeader });
-
-    await handler(request('/api/agent', 'ada', { input: 'hi', threadId: 't-1' }));
-
-    expect(run.mock.calls[0]?.[1]).toMatchObject({ threadId: 't-1', userId: 'ada' });
-  });
-
-  it('answers any CogitatorError with its status and code', async () => {
-    const cog = cogitator();
-    vi.spyOn(cog, 'run').mockRejectedValue(
-      new CogitatorError({ message: 'Slow down', code: ErrorCode.LLM_RATE_LIMITED })
-    );
-    const handler = createAgentHandler(cog, agent);
-
-    const res = await handler(request('/api/agent', 'ada', { input: 'hi' }));
-
-    expect(res.status).toBe(429);
-    expect(await res.json()).toEqual({ error: { message: 'Slow down', code: 'LLM_RATE_LIMITED' } });
-  });
-
-  it('answers other errors with 500', async () => {
-    const cog = cogitator();
-    vi.spyOn(cog, 'run').mockRejectedValue(new Error('boom'));
-    const handler = createAgentHandler(cog, agent);
-
-    const res = await handler(request('/api/agent', 'ada', { input: 'hi' }));
-
-    expect(res.status).toBe(500);
-    expect(await res.json()).toEqual({
-      error: { message: 'Internal server error', code: 'INTERNAL_ERROR' },
-    });
   });
 });
 

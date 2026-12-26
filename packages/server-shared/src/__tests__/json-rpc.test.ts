@@ -1,151 +1,88 @@
 import { describe, it, expect } from 'vitest';
 import {
+  JSON_RPC_ERROR_CODES,
+  JsonRpcParseError,
+  createErrorResponse,
+  createSuccessResponse,
   isValidRequest,
   parseJsonRpcRequest,
-  createSuccessResponse,
-  createErrorResponse,
-  JsonRpcParseError,
 } from '../json-rpc';
-import type { JsonRpcRequest, JsonRpcError } from '../json-rpc';
 
-describe('JSON-RPC 2.0', () => {
-  describe('isValidRequest', () => {
-    it('should validate a correct request', () => {
-      expect(
-        isValidRequest({
-          jsonrpc: '2.0',
-          method: 'test',
-          id: 1,
-        })
-      ).toBe(true);
-    });
+describe('isValidRequest', () => {
+  it.each([
+    ['a numeric id', { jsonrpc: '2.0', method: 'test', id: 1 }],
+    ['a string id and params', { jsonrpc: '2.0', method: 'test', params: { a: 1 }, id: 'abc' }],
+    ['a null id', { jsonrpc: '2.0', method: 'test', id: null }],
+    ['no id, a notification', { jsonrpc: '2.0', method: 'test' }],
+  ])('accepts %s', (_name, request) => {
+    expect(isValidRequest(request)).toBe(true);
+  });
 
-    it('should validate request with params', () => {
-      expect(
-        isValidRequest({
-          jsonrpc: '2.0',
-          method: 'test',
-          params: { foo: 'bar' },
-          id: 'abc',
-        })
-      ).toBe(true);
-    });
+  it.each([
+    ['no version', { method: 'test', id: 1 }],
+    ['a wrong version', { jsonrpc: '1.0', method: 'test', id: 1 }],
+    ['no method', { jsonrpc: '2.0', id: 1 }],
+    ['a method that is not a string', { jsonrpc: '2.0', method: 123, id: 1 }],
+    ['an object for an id', { jsonrpc: '2.0', method: 'test', id: { $ne: null } }],
+    ['a boolean id', { jsonrpc: '2.0', method: 'test', id: true }],
+    ['null', null],
+    ['a string', 'string'],
+    [
+      'an array that carries the fields of a request',
+      Object.assign([], { jsonrpc: '2.0', method: 'test', id: 1 }),
+    ],
+  ])('refuses %s', (_name, request) => {
+    expect(isValidRequest(request)).toBe(false);
+  });
+});
 
-    it('should reject missing jsonrpc field', () => {
-      expect(isValidRequest({ method: 'test', id: 1 })).toBe(false);
-    });
+describe('parseJsonRpcRequest', () => {
+  it('reads a request and a batch as sent', () => {
+    const first = { jsonrpc: '2.0', method: 'message/send', params: { message: 'hi' }, id: 1 };
+    const second = { jsonrpc: '2.0', method: 'tasks/get', id: 2 };
+    expect(parseJsonRpcRequest(first)).toEqual(first);
+    expect(parseJsonRpcRequest([first, second])).toEqual([first, second]);
+  });
 
-    it('should reject wrong jsonrpc version', () => {
-      expect(isValidRequest({ jsonrpc: '1.0', method: 'test', id: 1 })).toBe(false);
-    });
+  it.each([
+    ['null', null],
+    ['text', 'not json'],
+    ['an object that is no request', { foo: 'bar' }],
+    ['an empty batch', []],
+    [
+      'a batch with one invalid request',
+      [{ jsonrpc: '2.0', method: 'ok', id: 1 }, { invalid: true }],
+    ],
+  ])('refuses %s with invalidRequest', (_name, body) => {
+    let thrown: unknown;
+    try {
+      parseJsonRpcRequest(body);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(JsonRpcParseError);
+    expect(thrown).toMatchObject({ code: JSON_RPC_ERROR_CODES.invalidRequest });
+  });
+});
 
-    it('should reject missing method', () => {
-      expect(isValidRequest({ jsonrpc: '2.0', id: 1 })).toBe(false);
-    });
-
-    it('should reject non-string method', () => {
-      expect(isValidRequest({ jsonrpc: '2.0', method: 123, id: 1 })).toBe(false);
-    });
-
-    it('should accept notifications (missing id)', () => {
-      expect(isValidRequest({ jsonrpc: '2.0', method: 'test' })).toBe(true);
-    });
-
-    it('should reject null', () => {
-      expect(isValidRequest(null)).toBe(false);
-    });
-
-    it('should reject non-object', () => {
-      expect(isValidRequest('string')).toBe(false);
-      expect(isValidRequest(42)).toBe(false);
+describe('responses', () => {
+  it('use the error codes JSON-RPC 2.0 reserves', () => {
+    expect(JSON_RPC_ERROR_CODES).toEqual({
+      parseError: -32700,
+      invalidRequest: -32600,
+      methodNotFound: -32601,
+      invalidParams: -32602,
+      internalError: -32603,
     });
   });
 
-  describe('parseJsonRpcRequest', () => {
-    it('should parse a valid single request', () => {
-      const result = parseJsonRpcRequest({
-        jsonrpc: '2.0',
-        method: 'message/send',
-        params: { message: 'hello' },
-        id: 1,
-      });
-      expect(result).not.toBeInstanceOf(Array);
-      expect((result as JsonRpcRequest).method).toBe('message/send');
+  it('carry the version, the id and either a result or an error', () => {
+    expect(createSuccessResponse('abc', { data: 'test' })).toEqual({
+      jsonrpc: '2.0',
+      result: { data: 'test' },
+      id: 'abc',
     });
-
-    it('should parse a batch of requests', () => {
-      const result = parseJsonRpcRequest([
-        { jsonrpc: '2.0', method: 'method1', id: 1 },
-        { jsonrpc: '2.0', method: 'method2', id: 2 },
-      ]);
-      expect(Array.isArray(result)).toBe(true);
-      expect(result).toHaveLength(2);
-    });
-
-    it('should throw on invalid input', () => {
-      expect(() => parseJsonRpcRequest(null)).toThrow(JsonRpcParseError);
-      expect(() => parseJsonRpcRequest('not json')).toThrow(JsonRpcParseError);
-    });
-
-    it('should throw on invalid request structure', () => {
-      expect(() => parseJsonRpcRequest({ foo: 'bar' })).toThrow(JsonRpcParseError);
-    });
-
-    it('should throw on empty batch', () => {
-      expect(() => parseJsonRpcRequest([])).toThrow(JsonRpcParseError);
-    });
-
-    it('should throw if batch contains invalid requests', () => {
-      expect(() =>
-        parseJsonRpcRequest([{ jsonrpc: '2.0', method: 'ok', id: 1 }, { invalid: true }])
-      ).toThrow(JsonRpcParseError);
-    });
-  });
-
-  describe('createSuccessResponse', () => {
-    it('should create a valid success response', () => {
-      const response = createSuccessResponse(1, { data: 'test' });
-      expect(response).toEqual({
-        jsonrpc: '2.0',
-        result: { data: 'test' },
-        id: 1,
-      });
-    });
-
-    it('should handle string id', () => {
-      const response = createSuccessResponse('abc', 'result');
-      expect(response.id).toBe('abc');
-    });
-
-    it('should handle null result', () => {
-      const response = createSuccessResponse(1, null);
-      expect(response.result).toBeNull();
-    });
-  });
-
-  describe('createErrorResponse', () => {
-    it('should create a valid error response', () => {
-      const error: JsonRpcError = { code: -32600, message: 'Invalid request' };
-      const response = createErrorResponse(1, error);
-      expect(response).toEqual({
-        jsonrpc: '2.0',
-        error: { code: -32600, message: 'Invalid request' },
-        id: 1,
-      });
-    });
-
-    it('should handle null id for parse errors', () => {
-      const response = createErrorResponse(null, { code: -32700, message: 'Parse error' });
-      expect(response.id).toBeNull();
-    });
-
-    it('should include error data when provided', () => {
-      const response = createErrorResponse(1, {
-        code: -32001,
-        message: 'Task not found',
-        data: { taskId: 'task_123' },
-      });
-      expect(response.error?.data).toEqual({ taskId: 'task_123' });
-    });
+    const error = { code: -32001, message: 'Task not found', data: { taskId: 'task_123' } };
+    expect(createErrorResponse(null, error)).toEqual({ jsonrpc: '2.0', error, id: null });
   });
 });

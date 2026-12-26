@@ -9,6 +9,7 @@ import {
 import type { Agent, Cogitator } from '@cogitator-ai/core';
 import type { RunOptions, RunResult } from '@cogitator-ai/types';
 import { createAGUIHandler } from '../handlers/agui.js';
+import type { AGUIHandlerOptions } from '../types.js';
 
 const agent = { name: CONFORMANCE_NAMES.agent, config: { tools: [] } } as unknown as Agent;
 
@@ -93,6 +94,46 @@ describe('createAGUIHandler', () => {
     expect(runtime.aguiRuns[0]?.threadId).toBe(mapped);
     expect(runtime.aguiResumes[0]?.threadId).toBe(mapped);
     expect(new Set(authorized)).toEqual(new Set([mapped]));
+  });
+
+  it.each<[string, AGUIHandlerOptions, RequestInit, number, string]>([
+    ['a body that is no JSON', {}, { body: '{' }, 400, 'INVALID_INPUT'],
+    ['a body that is no AG-UI input', {}, { body: '{}' }, 400, 'INVALID_INPUT'],
+    [
+      'a body declared larger than 1 MiB',
+      {},
+      { headers: { 'content-type': 'application/json', 'content-length': '2000000' } },
+      413,
+      'PAYLOAD_TOO_LARGE',
+    ],
+    [
+      'a caller beforeRun throws for',
+      { beforeRun: () => Promise.reject(new Error('no session')) },
+      {},
+      401,
+      'UNAUTHORIZED',
+    ],
+    [
+      'a thread authorizeThread refuses',
+      { authorizeThread: () => false },
+      {},
+      403,
+      'THREAD_FORBIDDEN',
+    ],
+  ])('refuses %s before a run', async (_name, options, init, status, code) => {
+    const runtime = new AGUIConformanceRuntime();
+    const handler = createAGUIHandler(runtime as unknown as Cogitator, agent, options);
+    const response = await handler(
+      new Request('http://localhost/api/agui', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(aguiConformanceInput()),
+        ...init,
+      })
+    );
+    expect(response.status).toBe(status);
+    expect(await response.json()).toMatchObject({ error: { code } });
+    expect(runtime.aguiRuns).toHaveLength(0);
   });
 
   it('stops the run when the client leaves, even with a signal from beforeRun', async () => {

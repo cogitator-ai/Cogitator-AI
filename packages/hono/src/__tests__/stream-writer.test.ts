@@ -1,266 +1,95 @@
-import { describe, it, expect, vi } from 'vitest';
-import type { SSEStreamingApi } from 'hono/streaming';
+import { describe, expect, it } from 'vitest';
+import { parseSseFrames } from '@cogitator-ai/server-shared';
+import { Hono } from 'hono';
+import { streamSSE } from 'hono/streaming';
 import { HonoStreamWriter } from '../streaming/hono-stream-writer.js';
 
-function mockStream() {
-  const events: Array<{ data: string; event?: string }> = [];
-  let aborted = false;
-  const stream = {
-    writeSSE: vi.fn(async (event: { data: string; event?: string }) => {
-      events.push(event);
-    }),
-    abort: vi.fn(() => {
-      aborted = true;
-    }),
-  };
-  return { stream: stream as unknown as SSEStreamingApi, events, isAborted: () => aborted };
-}
+const approval = {
+  toolCallId: 'call-1',
+  toolName: 'refund',
+  description: 'Refunds an order',
+  arguments: { id: 'A-1' },
+};
+const interrupt = { id: 'int-1', kind: 'input', reason: 'pick', message: 'Which one?' } as const;
+const usage = { inputTokens: 5, outputTokens: 10, totalTokens: 15 };
 
-function parseEvent(events: Array<{ data: string; event?: string }>, index: number) {
-  return JSON.parse(events[index].data);
+async function written(
+  drive: (writer: HonoStreamWriter) => void | Promise<void>
+): Promise<Response> {
+  const app = new Hono();
+  app.get('/', (c) =>
+    streamSSE(c, async (stream) => {
+      const writer = new HonoStreamWriter(stream);
+      await drive(writer);
+      await writer.flush();
+      writer.close();
+    })
+  );
+  return app.request('/');
 }
 
 describe('HonoStreamWriter', () => {
-  it('start() writes a start event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.start('msg-1');
-    expect(events).toHaveLength(1);
-    expect(events[0].event).toBeUndefined();
-    const parsed = parseEvent(events, 0);
-    expect(parsed).toEqual({ type: 'start', messageId: 'msg-1' });
-  });
-
-  it('interruptRequired() writes an interrupt-required event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.interruptRequired('thread-1', [
-      { id: 'int_1', kind: 'input', reason: 'pick_order', message: 'Which order?' },
-    ]);
-    expect(parseEvent(events, 0)).toEqual({
-      type: 'interrupt-required',
-      threadId: 'thread-1',
-      interrupts: [{ id: 'int_1', kind: 'input', reason: 'pick_order', message: 'Which order?' }],
+  it('writes each event as an SSE frame, skips empty deltas and ends with [DONE]', async () => {
+    const res = await written((writer) => {
+      void writer.start('msg-1', 'thread-1');
+      void writer.reasoningStart('rsn-1');
+      void writer.reasoningDelta('rsn-1', '');
+      void writer.reasoningDelta('rsn-1', 'hmm');
+      void writer.reasoningEnd('rsn-1');
+      void writer.textStart('txt-1');
+      void writer.textDelta('txt-1', '');
+      void writer.toolCallDelta('call-1', '');
+      void writer.textDelta('txt-1', 'line one\nline two');
+      void writer.textEnd('txt-1');
+      void writer.toolCallStart('call-1', 'refund');
+      void writer.toolCallDelta('call-1', '{"id":');
+      void writer.toolCallEnd('call-1');
+      void writer.toolResult('res-1', 'call-1', { ok: true });
+      void writer.approvalRequired('thread-1', [approval]);
+      void writer.interruptRequired('thread-1', [interrupt]);
+      void writer.workflowEvent('node_started', { node: 'a' });
+      void writer.swarmEvent('agent_started', { agent: 'b' });
+      void writer.error('Slow down', 'LLM_RATE_LIMITED');
+      void writer.finish('msg-1', usage);
     });
-  });
 
-  it('textDelta() skips empty strings', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.textDelta('txt-1', '');
-    expect(events).toHaveLength(0);
-  });
-
-  it('textDelta() writes non-empty strings', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.textDelta('txt-1', 'hello');
-    expect(events).toHaveLength(1);
-    const parsed = parseEvent(events, 0);
-    expect(parsed).toEqual({ type: 'text-delta', id: 'txt-1', delta: 'hello' });
-  });
-
-  it('toolCallDelta() skips empty strings', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.toolCallDelta('tool-1', '');
-    expect(events).toHaveLength(0);
-  });
-
-  it('toolCallDelta() writes non-empty strings', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.toolCallDelta('tool-1', '{"name":');
-    expect(events).toHaveLength(1);
-    const parsed = parseEvent(events, 0);
-    expect(parsed).toEqual({ type: 'tool-call-delta', id: 'tool-1', argsTextDelta: '{"name":' });
-  });
-
-  it('finish() writes finish event and [DONE] sentinel', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.finish('msg-1', { inputTokens: 5, outputTokens: 10, totalTokens: 15 });
-    expect(events).toHaveLength(2);
-    const parsed = parseEvent(events, 0);
-    expect(parsed).toEqual({
-      type: 'finish',
-      messageId: 'msg-1',
-      usage: { inputTokens: 5, outputTokens: 10, totalTokens: 15 },
-    });
-    expect(events[1]).toEqual({ data: '[DONE]' });
-  });
-
-  it('finish() does nothing after close()', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.start('msg-1');
-    writer.close();
-    const countBefore = events.length;
-    await writer.finish('msg-1');
-    expect(events).toHaveLength(countBefore);
-  });
-
-  it('write() calls after close() are no-ops', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.start('msg-1');
-    writer.close();
-    const countBefore = events.length;
-    await writer.textDelta('txt-1', 'hello');
-    await writer.error('boom', 'INTERNAL');
-    await writer.textStart('txt-2');
-    expect(events).toHaveLength(countBefore);
-  });
-
-  it('close() sets the closed flag without aborting the stream', () => {
-    const { stream, isAborted } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    expect(writer.isClosed).toBe(false);
-    writer.close();
-    expect(writer.isClosed).toBe(true);
-    expect(isAborted()).toBe(false);
-    expect(stream.abort).not.toHaveBeenCalled();
-  });
-
-  it('close() is idempotent', () => {
-    const { stream, isAborted } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    writer.close();
-    writer.close();
-    expect(writer.isClosed).toBe(true);
-    expect(isAborted()).toBe(false);
-  });
-
-  it('flushes the error event when closed after a failure', async () => {
-    const { stream, events, isAborted } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.error('failed', 'INTERNAL');
-    writer.close();
-    expect(parseEvent(events, 0)).toEqual({ type: 'error', message: 'failed', code: 'INTERNAL' });
-    expect(isAborted()).toBe(false);
-  });
-
-  it('textStart() writes text-start event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.textStart('txt-1');
-    expect(parseEvent(events, 0)).toEqual({ type: 'text-start', id: 'txt-1' });
-  });
-
-  it('textEnd() writes text-end event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.textEnd('txt-1');
-    expect(parseEvent(events, 0)).toEqual({ type: 'text-end', id: 'txt-1' });
-  });
-
-  it('writes the reasoning part sequence and skips empty reasoning deltas', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.reasoningStart('rsn-1');
-    await writer.reasoningDelta('rsn-1', '');
-    await writer.reasoningDelta('rsn-1', 'thinking');
-    await writer.reasoningEnd('rsn-1');
-    expect(events.map((e) => JSON.parse(e.data))).toEqual([
+    const body = await res.text();
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+    expect(parseSseFrames(body).map((frame) => frame.event)).toEqual([
+      { type: 'start', messageId: 'msg-1', threadId: 'thread-1' },
       { type: 'reasoning-start', id: 'rsn-1' },
-      { type: 'reasoning-delta', id: 'rsn-1', delta: 'thinking' },
+      { type: 'reasoning-delta', id: 'rsn-1', delta: 'hmm' },
       { type: 'reasoning-end', id: 'rsn-1' },
+      { type: 'text-start', id: 'txt-1' },
+      { type: 'text-delta', id: 'txt-1', delta: 'line one\nline two' },
+      { type: 'text-end', id: 'txt-1' },
+      { type: 'tool-call-start', id: 'call-1', toolName: 'refund' },
+      { type: 'tool-call-delta', id: 'call-1', argsTextDelta: '{"id":' },
+      { type: 'tool-call-end', id: 'call-1' },
+      { type: 'tool-result', id: 'res-1', toolCallId: 'call-1', result: { ok: true } },
+      { type: 'approval-required', threadId: 'thread-1', approvals: [approval] },
+      { type: 'interrupt-required', threadId: 'thread-1', interrupts: [interrupt] },
+      { type: 'workflow', event: 'node_started', data: { node: 'a' } },
+      { type: 'swarm', event: 'agent_started', data: { agent: 'b' } },
+      { type: 'error', message: 'Slow down', code: 'LLM_RATE_LIMITED' },
+      { type: 'finish', messageId: 'msg-1', usage },
     ]);
+    expect(body.endsWith('data: [DONE]\n\n')).toBe(true);
   });
 
-  it('toolCallStart() writes tool-call-start event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.toolCallStart('tc-1', 'search');
-    expect(parseEvent(events, 0)).toEqual({
-      type: 'tool-call-start',
-      id: 'tc-1',
-      toolName: 'search',
+  it('writes nothing once closed', async () => {
+    let closed: boolean | undefined;
+    const res = await written(async (writer) => {
+      await writer.start('msg-1');
+      writer.close();
+      closed = writer.isClosed;
+      void writer.textDelta('txt-1', 'late');
+      void writer.error('late');
+      void writer.finish('msg-1');
     });
-  });
-
-  it('toolCallEnd() writes tool-call-end event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.toolCallEnd('tc-1');
-    expect(parseEvent(events, 0)).toEqual({ type: 'tool-call-end', id: 'tc-1' });
-  });
-
-  it('toolResult() writes tool-result event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.toolResult('tr-1', 'tc-1', { answer: 42 });
-    expect(parseEvent(events, 0)).toEqual({
-      type: 'tool-result',
-      id: 'tr-1',
-      toolCallId: 'tc-1',
-      result: { answer: 42 },
-    });
-  });
-
-  it('workflowEvent() writes workflow event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.workflowEvent('step-complete', { step: 3 });
-    expect(parseEvent(events, 0)).toEqual({
-      type: 'workflow',
-      event: 'step-complete',
-      data: { step: 3 },
-    });
-  });
-
-  it('swarmEvent() writes swarm event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.swarmEvent('agent-joined', { agentId: 'a1' });
-    expect(parseEvent(events, 0)).toEqual({
-      type: 'swarm',
-      event: 'agent-joined',
-      data: { agentId: 'a1' },
-    });
-  });
-
-  it('error() writes error event', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.error('something failed', 'INTERNAL');
-    const parsed = parseEvent(events, 0);
-    expect(parsed).toEqual({ type: 'error', message: 'something failed', code: 'INTERNAL' });
-  });
-
-  it('full protocol sequence produces correct events', async () => {
-    const { stream, events } = mockStream();
-    const writer = new HonoStreamWriter(stream);
-    await writer.start('msg-1');
-    await writer.textStart('txt-1');
-    await writer.textDelta('txt-1', 'hello ');
-    await writer.textDelta('txt-1', 'world');
-    await writer.textEnd('txt-1');
-    await writer.toolCallStart('tc-1', 'calculator');
-    await writer.toolCallDelta('tc-1', '{"expr":');
-    await writer.toolCallDelta('tc-1', '"2+2"}');
-    await writer.toolCallEnd('tc-1');
-    await writer.toolResult('tr-1', 'tc-1', 4);
-    await writer.finish('msg-1', { inputTokens: 10, outputTokens: 20, totalTokens: 30 });
-    writer.close();
-
-    const types = events.map((e) => {
-      if (e.data === '[DONE]') return '[DONE]';
-      return JSON.parse(e.data).type;
-    });
-    expect(types).toEqual([
-      'start',
-      'text-start',
-      'text-delta',
-      'text-delta',
-      'text-end',
-      'tool-call-start',
-      'tool-call-delta',
-      'tool-call-delta',
-      'tool-call-end',
-      'tool-result',
-      'finish',
-      '[DONE]',
-    ]);
+    const body = await res.text();
+    expect(closed).toBe(true);
+    expect(parseSseFrames(body).map((frame) => frame.event.type)).toEqual(['start']);
+    expect(body).not.toContain('[DONE]');
   });
 });

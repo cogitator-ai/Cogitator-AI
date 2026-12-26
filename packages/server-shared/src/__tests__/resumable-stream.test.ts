@@ -109,7 +109,7 @@ function opened<T>(opening: StreamOpening<T>): T {
   return opening.stream;
 }
 
-async function startRun(hub: ResumableStreams<Auth>, auth?: Auth) {
+async function startRun<Caller = Auth>(hub: ResumableStreams<Caller>, auth?: Caller) {
   const run = controlledRun();
   const first = opened(await hub.startAgentRun({ auth, execute: run.execute, describeError }));
   await run.running;
@@ -266,6 +266,58 @@ describe('InMemoryStreamReplayStore', () => {
     expect(seen).toEqual([2]);
     expect((await store.get('s'))?.subscribers).toBe(0);
     expect(await store.subscribe('unknown', { event: () => {}, end: () => {} })).toBeUndefined();
+  });
+
+  it('never writes a new stream over one it keeps', async () => {
+    const store = new InMemoryStreamReplayStore();
+    await filled(store, 's', 1);
+    await expect(store.create(record('s'))).rejects.toThrow('already exists');
+    expect((await store.get('s'))?.lastSeq).toBe(1);
+  });
+
+  it('takes no event, end or cancel for a stream that is over or unknown', async () => {
+    let now = 5;
+    const store = new InMemoryStreamReplayStore({ now: () => now });
+    await filled(store, 's', 1);
+    const heard = { event: vi.fn(), end: vi.fn() };
+    const cancelled = vi.fn();
+    await store.subscribe('s', heard);
+    await store.onCancel('s', cancelled);
+    await store.finish('s');
+    now = 6;
+    await store.append('s', entry(2));
+    await store.finish('s');
+    await store.cancel('s');
+
+    expect(await store.get('s')).toMatchObject({ lastSeq: 1, finishedAt: 5, subscribers: 0 });
+    expect(heard.event).not.toHaveBeenCalled();
+    expect(heard.end).toHaveBeenCalledOnce();
+    expect(cancelled).not.toHaveBeenCalled();
+    for (const gone of [store.append('x', entry(1)), store.finish('x'), store.cancel('x')]) {
+      await expect(gone).resolves.toBeUndefined();
+    }
+  });
+
+  it('knows since when nobody reads a stream, and tells a listener that left nothing', async () => {
+    let now = 5;
+    const store = new InMemoryStreamReplayStore({ now: () => now });
+    await filled(store, 's', 1);
+    const reader = { event: () => undefined, end: () => undefined };
+    const leaveFirst = await store.subscribe('s', reader);
+    const leaveSecond = await store.subscribe('s', reader);
+    await leaveFirst?.();
+    expect(await store.get('s')).not.toHaveProperty('detachedAt');
+    await leaveSecond?.();
+    now = 9;
+    await leaveSecond?.();
+    expect(await store.get('s')).toMatchObject({ detachedAt: 5, subscribers: 0 });
+
+    const cancelled = vi.fn();
+    await (
+      await store.onCancel('s', cancelled)
+    )?.();
+    await store.cancel('s');
+    expect(cancelled).not.toHaveBeenCalled();
   });
 
   it('refuses limits that are not positive whole numbers', () => {
@@ -458,6 +510,26 @@ describe('ResumableStreams', () => {
     expect((await hub.reconnect(id, { auth: { tenant: 'globex' } })).ok).toBe(false);
     expect((await hub.reconnect(id, {})).ok).toBe(false);
     expect((await hub.reconnect(id, { auth: { tenant: 'acme' } })).ok).toBe(true);
+  });
+
+  it('knows a caller again whatever order the fields of its identity come in', async () => {
+    const hub = new ResumableStreams<Record<string, unknown>>();
+    const { run, first } = await startRun(hub, {
+      userId: 'alice',
+      org: { id: 1, plan: 'pro' },
+      roles: ['admin', 'dev'],
+    });
+    run.finish();
+    const id = formatStreamEventId(first.streamId, 1);
+    const reconnect = async (auth: Record<string, unknown>) =>
+      (await hub.reconnect(id, { auth })).ok;
+
+    const org = { plan: 'pro', id: 1 };
+    expect(await reconnect({ roles: ['admin', 'dev'], org, userId: 'alice' })).toBe(true);
+    expect(await reconnect({ roles: ['admin'], org, userId: 'alice' })).toBe(false);
+    expect(await reconnect({ roles: ['admin', 'dev'], org: { id: 2 }, userId: 'alice' })).toBe(
+      false
+    );
   });
 
   it('binds a stream to the key owner gives', async () => {

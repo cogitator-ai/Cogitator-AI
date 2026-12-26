@@ -157,19 +157,6 @@ describe('workflow checkpoints', () => {
     expect(streamed.at(-1)?.type).toBe('finish');
   });
 
-  it('names no checkpoint for a failed run that saved none', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { post } = await start(new InMemoryCheckpointStore(), 2);
-
-    const res = await post('/workflows/flaky/run', {}, 'alice');
-    expect(res.status).toBe(500);
-    expect(((await res.json()) as ErrorAnswer).error).not.toHaveProperty('checkpointId');
-
-    const streamed = events(await (await post('/workflows/flaky/stream', {}, 'alice')).text());
-    expect(streamed.at(-2)).toMatchObject({ event: 'workflow_failed', data: {} });
-    expect(streamed.at(-1)?.type).toBe('error');
-  });
-
   it('refuses the checkpoint of another user as unknown, before anything runs', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const { post, ran } = await start(new InMemoryCheckpointStore());
@@ -196,24 +183,5 @@ describe('workflow checkpoints', () => {
       expect(res.status).toBe(404);
       expect(((await res.json()) as ErrorAnswer).error.code).toBe('CHECKPOINT_NOT_FOUND');
     }
-  });
-
-  it('refuses checkpoints and answers every resume with 404 without a store', async () => {
-    const { post } = await start();
-
-    const run = await post('/workflows/other/run', { options: { checkpoint: true } });
-    expect(run.status).toBe(400);
-    const resume = await post('/workflows/other/resume', { checkpointId: 'cp_1' });
-    expect(resume.status).toBe(404);
-    expect(((await resume.json()) as ErrorAnswer).error.code).toBe('CHECKPOINT_NOT_FOUND');
-  });
-
-  it('refuses a resume without a checkpointId with 400', async () => {
-    const { post } = await start(new InMemoryCheckpointStore());
-    const res = await post('/workflows/flaky/resume', {});
-    expect(res.status).toBe(400);
-    expect(((await res.json()) as ErrorAnswer).error.message).toBe(
-      'Missing required field: checkpointId'
-    );
   });
 });

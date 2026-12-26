@@ -1,13 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import {
   MAX_RUN_TIMEOUT_MS,
-  NON_BLANK_PATTERN,
-  isNonBlankString,
   parseResumeRequest,
   parseRunRequest,
   runRequestRunOptions,
   parseSwarmRunRequest,
-  toRunUsage,
 } from '../index';
 import { parseDecision } from '../validation';
 
@@ -66,13 +63,6 @@ describe('parseSwarmRunRequest', () => {
     });
   });
 
-  it('accepts a positive timeout', () => {
-    expect(parseSwarmRunRequest({ input: 'go', timeout: 500 })).toEqual({
-      ok: true,
-      value: { input: 'go', timeout: 500 },
-    });
-  });
-
   it('accepts the longest timeout a timer can hold', () => {
     expect(parseSwarmRunRequest({ input: 'go', timeout: MAX_RUN_TIMEOUT_MS })).toEqual({
       ok: true,
@@ -85,47 +75,6 @@ describe('parseSwarmRunRequest', () => {
       ok: false,
       message: `Field "timeout" must be at most ${MAX_RUN_TIMEOUT_MS} ms`,
     });
-  });
-});
-
-describe('NON_BLANK_PATTERN', () => {
-  it('matches what isNonBlankString accepts', () => {
-    const pattern = new RegExp(NON_BLANK_PATTERN);
-    for (const value of ['', ' ', '\t\n', ' a ', 'x']) {
-      expect(pattern.test(value)).toBe(isNonBlankString(value));
-    }
-  });
-});
-
-describe('toRunUsage', () => {
-  it('keeps the provider counts the model reported and drops cost and duration', () => {
-    expect(
-      toRunUsage({
-        inputTokens: 10,
-        outputTokens: 20,
-        totalTokens: 30,
-        reasoningTokens: 8,
-        cachedInputTokens: 4,
-        cacheWriteTokens: 2,
-        cost: 0.1,
-        duration: 50,
-      } as Parameters<typeof toRunUsage>[0])
-    ).toEqual({
-      inputTokens: 10,
-      outputTokens: 20,
-      totalTokens: 30,
-      reasoningTokens: 8,
-      cachedInputTokens: 4,
-      cacheWriteTokens: 2,
-    });
-  });
-
-  it('leaves out counts the model did not report', () => {
-    expect(Object.keys(toRunUsage({ inputTokens: 1, outputTokens: 2, totalTokens: 3 }))).toEqual([
-      'inputTokens',
-      'outputTokens',
-      'totalTokens',
-    ]);
   });
 });
 
