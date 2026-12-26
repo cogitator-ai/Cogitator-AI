@@ -136,11 +136,11 @@ function createStandaloneClient(ioredis: IoRedis, config: RedisStandaloneConfig)
 function createClusterClient(ioredis: IoRedis, config: RedisClusterConfig): RedisClient {
   const cluster = new ioredis.Cluster(config.nodes, {
     scaleReads: config.scaleReads ?? 'master',
+    lazyConnect: config.lazyConnect ?? false,
     redisOptions: {
       password: config.password,
       tls: config.tls ? {} : undefined,
       maxRetriesPerRequest: config.maxRetriesPerRequest ?? 3,
-      lazyConnect: config.lazyConnect ?? false,
     },
     clusterRetryStrategy: (times: number) => Math.min(100 + times * 2, 2000),
     natMap: config.natMap,

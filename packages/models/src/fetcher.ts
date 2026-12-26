@@ -128,12 +128,11 @@ function normalizeProvider(litellmProvider: string | undefined, modelId: string)
   if (normalizedModelId.startsWith('gemini') || normalizedModelId.startsWith('palm')) {
     return 'google';
   }
-  if (
-    normalizedModelId.startsWith('llama') ||
-    normalizedModelId.startsWith('mistral') ||
-    normalizedModelId.startsWith('mixtral')
-  ) {
+  if (normalizedModelId.startsWith('llama')) {
     return 'meta';
+  }
+  if (normalizedModelId.startsWith('mistral') || normalizedModelId.startsWith('mixtral')) {
+    return 'mistral';
   }
 
   return 'unknown';
