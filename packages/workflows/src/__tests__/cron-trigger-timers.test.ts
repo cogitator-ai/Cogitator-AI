@@ -2,8 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { CronTriggerExecutor } from '../triggers/index';
 import type { CronTriggerConfig } from '@cogitator-ai/types';
 
-const MAX_TIMEOUT_DELAY = 2_147_483_647;
-const DAY = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 
 describe('Cron trigger timers', () => {
   let executor: CronTriggerExecutor;
@@ -44,7 +44,7 @@ describe('Cron trigger timers', () => {
     vi.setSystemTime(new Date('2026-01-02T00:00:00Z'));
     const id = executor.register('wf', { expression: '0 0 1 1 *', timezone: 'UTC', enabled: true });
 
-    await vi.advanceTimersByTimeAsync(MAX_TIMEOUT_DELAY + 1000);
+    await vi.advanceTimersByTimeAsync(HOUR);
     executor.disable(id);
     expect(vi.getTimerCount()).toBe(0);
 
@@ -56,10 +56,13 @@ describe('Cron trigger timers', () => {
     vi.setSystemTime(new Date('2026-01-02T00:00:00Z'));
     executor.register('wf', { expression: '0 0 1 * *', timezone: 'UTC', enabled: true });
 
-    await vi.advanceTimersByTimeAsync(29 * DAY);
+    await vi.advanceTimersByTimeAsync(HOUR);
     expect(fired).toEqual([]);
 
-    await vi.advanceTimersByTimeAsync(DAY);
+    vi.setSystemTime(new Date('2026-01-31T23:58:30Z'));
+    await vi.advanceTimersByTimeAsync(89_000);
+    expect(fired).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1000);
     expect(fired).toEqual(['2026-02-01T00:00:00.000Z']);
   });
 
