@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { BridgeClient } from '../client';
 import { BridgeError } from '../errors';
 import { hostBridge, type BridgeHost } from '../host';
@@ -111,25 +113,21 @@ describe('hostBridge', () => {
     expect(errors).toEqual([]);
   });
 
-  it('keeps the socket and the database to the owner', async () => {
-    const host = await startHost();
-    if (!posix) return;
+  it.runIf(posix)(
+    'keeps the socket and the database to the owner in a folder others can enter',
+    async () => {
+      chmodSync(home, 0o755);
+      const umask = process.umask();
+      const host = await startHost();
+      const client = await clientFor(claudeCaller);
+      await client.status();
 
-    expect(statSync(host.paths.socket).mode & 0o777).toBe(0o600);
-    expect(statSync(host.paths.database).mode & 0o777).toBe(0o600);
-  });
-
-  it('keeps them to the owner in a folder that others can enter, from the moment they exist', async () => {
-    if (!posix) return;
-    chmodSync(home, 0o755);
-    const host = await startHost();
-    const client = await clientFor(claudeCaller);
-    await client.status();
-
-    for (const file of [host.paths.socket, host.paths.database, `${host.paths.database}-wal`]) {
-      expect(statSync(file).mode & 0o777, file).toBe(0o600);
+      for (const file of [host.paths.socket, host.paths.database, `${host.paths.database}-wal`]) {
+        expect(statSync(file).mode & 0o777, file).toBe(0o600);
+      }
+      expect(process.umask()).toBe(umask);
     }
-  });
+  );
 
   it('refuses a second dispatcher while the first runs, naming it', async () => {
     await startHost();
@@ -150,6 +148,16 @@ describe('hostBridge', () => {
     await expect(hostBridge({ home, limits: { maxDepth: 0 } })).rejects.toMatchObject({
       code: 'invalid_input',
     });
+
+    const host = await startHost();
+    expect(host.info.pid).toBe(process.pid);
+  });
+
+  it.runIf(posix)('gives the store back when it cannot listen on its socket', async () => {
+    const { socket } = bridgePaths({ home });
+    mkdirSync(join(socket, 'in the way'), { recursive: true });
+    await expect(hostBridge({ home })).rejects.toThrow();
+    rmSync(socket, { recursive: true });
 
     const host = await startHost();
     expect(host.info.pid).toBe(process.pid);
@@ -196,6 +204,7 @@ describe('hostBridge', () => {
       { now: Date.now(), ttlMs: 60_000, isAlive: () => true }
     );
     store.close();
+    writeFileSync(paths.socket, 'left behind');
 
     const host = await startHost();
 
@@ -237,6 +246,40 @@ describe('hostBridge', () => {
       'Another bridge dispatcher took over, this one stops'
     );
     store.close();
+  });
+
+  it('stops when its store cannot be written to any more', async () => {
+    const host = await startHost({ tickMs: 15 });
+    const client = await clientFor(claudeCaller);
+    const database = new Database(host.paths.database);
+    database.exec('DROP TABLE meta');
+    database.close();
+
+    expect(await host.stopped).toBe('failed');
+    await until(() => client.closed, 'the client to notice');
+    expect(errors.map((error) => error.message)).toContain('no such table: meta');
+  });
+
+  it('drops a connection that stopped reading, and serves the others', async () => {
+    const host = await startHost();
+    const claude = await clientFor(claudeCaller);
+    await clientFor(codexCaller);
+    await claude.createJob({ to: 'codex', body: 'Carrier' });
+    for (let index = 0; index < 11; index += 1) {
+      await claude.send({ job: 1, kind: 'note', body: `${index} ${'x'.repeat(190_000)}` });
+    }
+    const deaf = connect(host.paths.socket);
+    deaf.pause();
+    for (let id = 1; id <= 14; id += 1) {
+      deaf.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'letters/list' })}\n`);
+    }
+
+    await until(() => errors.length > 0, 'the connection to be dropped');
+    expect(errors.map((error) => error.message)).toEqual([
+      'A bridge connection stopped reading and was dropped',
+    ]);
+    expect((await claude.job(1)).lettersUsed).toBe(12);
+    deaf.destroy();
   });
 
   it('fails jobs past their time on its own clock', async () => {
@@ -476,6 +519,21 @@ describe('BridgeClient', () => {
       by: 'person',
     });
     expect(await person.forPerson()).toEqual([]);
+  });
+
+  it('lets the person take the limit of a harness back, and no agent', async () => {
+    await startHost();
+    const claude = await clientFor(claudeCaller);
+    const codex = await clientFor(codexCaller);
+    const person = await clientFor();
+    await codex.limited({ detail: "You've hit your usage limit." });
+
+    for (const agent of [claude, codex]) {
+      await expect(agent.unlimit('codex')).rejects.toMatchObject({ code: 'not_a_party' });
+    }
+    expect((await person.status()).limited).toMatchObject([{ harness: 'codex' }]);
+    expect(await person.unlimit('codex')).toBe(true);
+    expect((await person.status()).limited).toEqual([]);
   });
 
   it('passes a question on to the person when its recipient says so', async () => {

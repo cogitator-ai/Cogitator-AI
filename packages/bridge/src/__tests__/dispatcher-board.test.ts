@@ -298,6 +298,36 @@ describe('the handover of a job', () => {
     expect(created.letter.body).not.toContain('burst');
   });
 
+  it('reads no file the rules of whoever stands above the caller keep from it', async () => {
+    const judged: (string | undefined)[] = [];
+    await start({
+      rights: ({ ask, delegator }) => {
+        judged.push(delegator?.name);
+        const kept = delegator?.name === claude.name && ask.paths?.[0]?.endsWith('limiter.ts');
+        return kept ? 'ask' : 'allow';
+      },
+    });
+    writeFileSync(join(project, 'src', 'open.ts'), 'export const open = 1;\n');
+    await job();
+    const helper = await bridge.register({
+      harness: 'gemini',
+      sessionId: 'gemini-1',
+      cwd: project,
+      project,
+    });
+
+    const created = await bridge.createJob(codex.name, {
+      to: helper.name,
+      body: 'Look at both',
+      context: { files: [{ path: 'src/limiter.ts' }, { path: 'src/open.ts' }] },
+    });
+
+    expect(created.letter.body).not.toContain('burst');
+    expect(created.letter.body).toContain('do not let it be read without asking');
+    expect(created.letter.body).toContain('  1| export const open = 1;');
+    expect(new Set(judged)).toEqual(new Set([codex.name, claude.name]));
+  });
+
   it("tells the caller's text from its own by length, whatever the text holds", async () => {
     await start();
     const tricky =

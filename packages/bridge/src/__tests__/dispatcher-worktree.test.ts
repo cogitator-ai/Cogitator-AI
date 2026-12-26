@@ -18,6 +18,7 @@ import { SqliteBridgeStore } from '../store/sqlite';
 import { BRIDGE_SENDER, DEFAULT_LIMITS, type AgentRecord, type BridgeJob } from '../types';
 import { DISCARDED_REFS } from '../worktree';
 import { Clock, FakeAdapter } from './bridge-kit';
+import { gitRepo } from './helpers';
 
 let scratch: string;
 let repo: string;
@@ -86,14 +87,10 @@ async function handOver(
 beforeEach(async () => {
   scratch = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-jobs-')));
   repo = join(scratch, 'demo');
-  mkdirSync(repo);
-  git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  write(repo, 'README.md', 'demo\n');
-  write(repo, 'src/limiter.ts', 'export const limit = 1;\n');
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', 'init');
+  gitRepo(repo, {
+    'README.md': 'demo\n',
+    'src/limiter.ts': 'export const limit = 1;\n',
+  });
 
   store = await SqliteBridgeStore.open(':memory:');
   clock = new Clock();

@@ -1,4 +1,11 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,14 +21,18 @@ afterEach(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
 
+const written = (name: string) =>
+  vi.waitFor(() => expect(existsSync(join(scratch, name))).toBe(true), { timeout: 5_000 });
+
 describe('a check of a job', () => {
-  it('passes when its command exits with 0, in the folder it was given', async () => {
+  it('passes when its command exits with 0, in the folder and the environment it was given', async () => {
+    const command = 'pwd && echo "$MARK" >&2';
     const result = await runCheck(
-      { name: 'where', command: 'pwd && echo to-stderr >&2' },
-      { cwd: scratch, timeoutMs: 10_000 }
+      { name: 'where', command },
+      { cwd: scratch, timeoutMs: 10_000, env: { ...process.env, MARK: 'to-stderr' } }
     );
 
-    expect(result).toMatchObject({ name: 'where', command: 'pwd && echo to-stderr >&2', ok: true });
+    expect(result).toMatchObject({ name: 'where', command, ok: true });
     expect(result.code).toBe(0);
     expect(result.output?.split('\n').sort()).toEqual([scratch, 'to-stderr'].sort());
     expect(result.durationMs).toBeGreaterThanOrEqual(0);
@@ -40,7 +51,19 @@ describe('a check of a job', () => {
     expect(checkName({ command: 'pnpm test' })).toBe('pnpm test');
   });
 
-  it('is ended with what it started when it runs too long, or when it is told to stop', async () => {
+  it('says so when its command cannot be started, instead of passing or throwing', async () => {
+    writeFileSync(join(scratch, 'file'), '');
+    const skipped = expect.stringMatching(/^it could not be started: ./);
+
+    expect(
+      await runCheck({ command: 'true' }, { cwd: join(scratch, 'file'), timeoutMs: 10_000 })
+    ).toMatchObject({ ok: false, skipped });
+    expect(
+      await runCheck({ command: 'true\0' }, { cwd: scratch, timeoutMs: 10_000 })
+    ).toMatchObject({ ok: false, skipped });
+  });
+
+  it('is ended with what it started when it runs too long, or when it is told to stop, with time to clean up', async () => {
     const slow = await runCheck(
       { command: 'sleep 30 & sleep 30' },
       { cwd: scratch, timeoutMs: 200 }
@@ -50,11 +73,16 @@ describe('a check of a job', () => {
 
     const stop = new AbortController();
     const running = runCheck(
-      { command: 'sleep 30' },
+      {
+        command:
+          "trap 'echo done > cleaned; exit 0' TERM; echo > ready; while :; do sleep 0.05; done",
+      },
       { cwd: scratch, timeoutMs: 60_000, signal: stop.signal }
     );
-    setTimeout(() => stop.abort(), 100);
+    await written('ready');
+    stop.abort();
     expect(await running).toMatchObject({ ok: false, skipped: 'the checks were stopped' });
+    expect(existsSync(join(scratch, 'cleaned'))).toBe(true);
 
     expect(
       await runCheck({ command: 'true' }, { cwd: scratch, timeoutMs: 1_000, signal: stop.signal })
@@ -64,17 +92,20 @@ describe('a check of a job', () => {
   it('kills what ignores the request to stop, and ends only when it is gone', async () => {
     writeFileSync(
       join(scratch, 'stubborn.js'),
-      "process.on('SIGTERM', () => {});\nrequire('node:fs').writeFileSync('pid', String(process.pid));\nsetInterval(() => {}, 1000);\n"
+      "process.on('SIGTERM', () => {});\nconst { renameSync, writeFileSync } = require('node:fs');\nwriteFileSync('pid.new', String(process.pid));\nrenameSync('pid.new', 'pid');\nsetInterval(() => {}, 1000);\n"
     );
 
-    const result = await runCheck(
-      { command: `${JSON.stringify(process.execPath)} stubborn.js & sleep 30` },
-      { cwd: scratch, timeoutMs: 500 }
+    const stop = new AbortController();
+    const running = runCheck(
+      { command: `${JSON.stringify(process.execPath)} stubborn.js > /dev/null 2>&1 & sleep 30` },
+      { cwd: scratch, timeoutMs: 60_000, signal: stop.signal }
     );
-
-    expect(result).toMatchObject({ ok: false, timedOut: true });
+    await written('pid');
     const pid = Number(readFileSync(join(scratch, 'pid'), 'utf8'));
     expect(pid).toBeGreaterThan(0);
+    stop.abort();
+
+    expect(await running).toMatchObject({ ok: false, skipped: 'the checks were stopped' });
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
   });
 

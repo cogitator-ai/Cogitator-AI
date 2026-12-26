@@ -346,6 +346,13 @@ describe('suggestFrom', () => {
     );
     expect(suggestion.best).toBe('codex');
     expect(suggestion.reason).toContain('The intervals do not overlap: the difference holds');
+
+    const third = await suggestFrom(
+      [...results('codex', 40, 0), ...results('claude-code', 5, 35), ...results('qwen', 38, 2)],
+      { ...options, harnesses: [...options.harnesses, 'qwen'], type: 'code' }
+    );
+    expect(third.best).toBe('codex');
+    expect(third.reason).toContain('The intervals overlap: the difference is not established');
   });
 
   it('falls back to the jobs of every type, then to the order of the bridge', async () => {
@@ -437,6 +444,9 @@ describe('suggestFrom', () => {
       available: false,
       unavailable: 'the bridge has no way to start a session of it',
     });
+    expect(suggestionLines(suggestion).find((line) => line.includes('codex'))).toContain(
+      'takes no job now: out of its limit until 15:00'
+    );
   });
 
   it('keeps an agent of last resort for last, and takes it when no other takes jobs', async () => {

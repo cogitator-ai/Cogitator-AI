@@ -22,6 +22,7 @@ import {
   runFolder,
   treeOf,
 } from '../recipes/run-folder';
+import { gitRepo } from './helpers';
 
 let scratch: string;
 let repo: string;
@@ -36,12 +37,7 @@ beforeEach(() => {
   bare = join(scratch, 'plain');
   mkdirSync(join(repo, 'packages', 'app'), { recursive: true });
   mkdirSync(bare);
-  git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  writeFileSync(join(repo, 'README.md'), 'demo\n');
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', 'init');
+  gitRepo(repo);
 });
 
 afterEach(() => {

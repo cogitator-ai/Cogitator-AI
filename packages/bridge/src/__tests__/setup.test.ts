@@ -1,8 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { claudeCodeAdapter } from '../adapters/claude';
 import { CommandMissingError } from '../adapters/exec';
 import type { ToolsServerCommand } from '../adapters/tools-server';
@@ -20,12 +18,12 @@ import {
   claudeToolsHook,
   claudeWaitHook,
 } from '../adapters/claude';
+import { bundleFixtures } from './fixtures/bundle';
 import { socketDir } from './helpers';
 
-const TSX = pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href;
-const WAIT = fileURLToPath(new URL('./fixtures/wait.ts', import.meta.url));
-const TOOLS_SERVER = fileURLToPath(new URL('./fixtures/tools-server.ts', import.meta.url));
-const BRIDGE_COMMAND = `${process.execPath} --import ${TSX} ${WAIT} bridge`;
+const compiled = socketDir();
+const { wait: WAIT, toolsServer: TOOLS_SERVER } = await bundleFixtures(compiled.dir);
+const BRIDGE_COMMAND = `${process.execPath} ${WAIT} bridge`;
 const posix = process.platform !== 'win32';
 
 let fakes: FakeHarnesses;
@@ -45,7 +43,7 @@ const env = (): NodeJS.ProcessEnv => fakes.env({ ...process.env, COGITATOR_BRIDG
 
 const server = (): ToolsServerCommand => ({
   command: process.execPath,
-  args: ['--import', TSX, TOOLS_SERVER, '--home', home],
+  args: [TOOLS_SERVER, '--home', home],
 });
 
 const claude = (options: Partial<Parameters<typeof claudeSetup>[0]> = {}) =>
@@ -83,7 +81,7 @@ const claudeConfig = (): {
 } => JSON.parse(read(fakes.home, 'claude-config', '.claude.json')) as never;
 
 beforeEach(() => {
-  fakes = installFakeHarnesses();
+  fakes = installFakeHarnesses({ dir: folder() });
   home = folder();
   project = folder();
 });
@@ -95,6 +93,8 @@ afterEach(async () => {
   for (const remove of folders.splice(0)) remove();
 });
 
+afterAll(() => compiled.remove());
+
 describe.skipIf(!posix)('setting Claude Code up for a project', () => {
   it('registers the server, adds the hooks and the notes, and says each change before it makes it', async () => {
     const steps = await claude().install(wanted());
@@ -105,7 +105,7 @@ describe.skipIf(!posix)('setting Claude Code up for a project', () => {
       `Add the notes of the bridge in ${join(project, 'CLAUDE.md')} (a new file)`,
     ]);
     expect(steps[0].lines).toEqual([
-      `claude mcp add --scope local bridge -- ${process.execPath} --import ${TSX} ${TOOLS_SERVER} --home ${home}`,
+      `claude mcp add --scope local bridge -- ${process.execPath} ${TOOLS_SERVER} --home ${home}`,
     ]);
     expect(steps[1].lines).toEqual([
       `+ hooks.Stop: ${BRIDGE_COMMAND} wait --hook claude-code --timeout 43140 --home ${home} --tools`,
@@ -123,7 +123,7 @@ describe.skipIf(!posix)('setting Claude Code up for a project', () => {
 
     expect(claudeConfig().projects?.[project].mcpServers?.bridge).toMatchObject({
       command: process.execPath,
-      args: ['--import', TSX, TOOLS_SERVER, '--home', home],
+      args: [TOOLS_SERVER, '--home', home],
     });
     expect(json(project, '.claude', 'settings.local.json')).toEqual({
       hooks: {
@@ -427,13 +427,13 @@ describe.skipIf(!posix)('setting Codex up', () => {
       `Add the notes of the bridge in ${join(project, 'AGENTS.md')} (a new file)`,
     ]);
     expect(steps[0].lines).toEqual([
-      `codex mcp add bridge -- ${process.execPath} --import ${TSX} ${TOOLS_SERVER} --home ${home}`,
+      `codex mcp add bridge -- ${process.execPath} ${TOOLS_SERVER} --home ${home}`,
     ]);
     await apply(steps);
 
     expect((await registered()).transport).toMatchObject({
       command: process.execPath,
-      args: ['--import', TSX, TOOLS_SERVER, '--home', home],
+      args: [TOOLS_SERVER, '--home', home],
     });
     expect(read(project, 'AGENTS.md')).toBe(`${bridgeNotes({ takeJobs: true })}\n`);
     expect(await codex().install(wanted({ takeJobs: true }))).toEqual([]);

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import {
   existsSync,
@@ -19,6 +19,7 @@ import {
   type FakeRunOptions,
   type FakeTurn,
 } from '../testing/fake-harnesses';
+import { gitRepo } from './helpers';
 
 interface CodexEvent {
   type: string;
@@ -941,9 +942,18 @@ describe('fake claude permission dialogs', () => {
       ['echo two', null, "The user doesn't want to proceed with this tool use."],
     ]);
     expect(await sessionOf(sessionId)).not.toHaveProperty('waitingFor');
-    await expect(fakes.answerPermission(sessionId, 'allow')).rejects.toThrow(
-      /shows no permission dialog/
-    );
+  });
+
+  it('waits for a dialog to open, and says there is none when it does not come', async () => {
+    const sessionId = await fakes.openClaudeWindow({ cwd: work });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const answered = fakes.answerPermission(sessionId, 'allow');
+      vi.setSystemTime(Date.now() + 90_000);
+      await expect(answered).rejects.toThrow(/shows no permission dialog/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('lists a background session with an open dialog as blocked on a permission prompt', async () => {
@@ -1208,13 +1218,7 @@ describe('fake claude background isolation', () => {
   const git = (cwd: string, ...args: string[]): string =>
     execFileSync('git', args, { cwd, encoding: 'utf8' }).trimEnd();
   const repository = (): void => {
-    git(work, 'init', '-q', '-b', 'main');
-    git(work, 'config', 'user.name', 'Test');
-    git(work, 'config', 'user.email', 'test@example.com');
-    mkdirSync(join(work, 'src'), { recursive: true });
-    writeFileSync(join(work, 'src', 'a.txt'), 'first\n');
-    git(work, 'add', '-A');
-    git(work, 'commit', '-q', '-m', 'init');
+    gitRepo(work, { 'src/a.txt': 'first\n' });
     fakes.trustFolder(work);
   };
   const edits = async (id: string) =>

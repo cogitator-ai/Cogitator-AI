@@ -6,11 +6,8 @@ import {
   realpathSync,
   writeFileSync,
 } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BridgeAdapter } from '../adapter';
 import {
   CLAUDE_TOOLS_PERMISSION,
@@ -28,16 +25,20 @@ import { bridgePaths } from '../paths';
 import { adapterConformanceCases, type AdapterConformanceTarget } from '../testing/conformance';
 import { installFakeHarnesses, type FakeHarnesses } from '../testing/fake-harnesses';
 import type { CallerIdentity } from '../types';
-import { socketDir } from './helpers';
+import { bundleFixtures } from './fixtures/bundle';
+import { gitRepo, socketDir } from './helpers';
 
-const TSX = pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href;
-const WAIT = fileURLToPath(new URL('./fixtures/wait.ts', import.meta.url));
+const compiled = socketDir();
+const { wait: WAIT, toolsServer: TOOLS_SERVER } = await bundleFixtures(compiled.dir);
 /** How the hook of a session reaches the bridge in these tests: the wait of the command line */
-const BRIDGE_COMMAND = `${process.execPath} --import ${TSX} ${WAIT} bridge`;
-const TOOLS_SERVER = fileURLToPath(new URL('./fixtures/tools-server.ts', import.meta.url));
+const BRIDGE_COMMAND = `${process.execPath} ${WAIT} bridge`;
 /** What a command of a session does to reach the bridge's socket, as its command line would */
 const CONNECT =
   "require('node:net').connect(process.argv[1]).on('connect', () => { console.log('connected'); process.exit(0); }).on('error', (error) => { console.log(error.code); process.exit(3); })";
+
+/** Keeps the turn of a thread going until `letGo` */
+const HELD = 'run: until [ -e go ]; do sleep 0.05; done';
+const letGo = (): void => writeFileSync(join(project, 'go'), '');
 
 const posix = process.platform !== 'win32';
 
@@ -60,17 +61,6 @@ function env(bridgeHome = home): NodeJS.ProcessEnv {
   return fakes.env({ ...process.env, COGITATOR_BRIDGE_HOME: bridgeHome });
 }
 
-/** Makes `dir` a git repository with one commit. */
-function gitInit(dir: string): void {
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
-  git('init', '-q', '-b', 'main');
-  git('config', 'user.name', 'Test');
-  git('config', 'user.email', 'test@example.com');
-  writeFileSync(join(dir, 'README.md'), 'demo\n');
-  git('add', '-A');
-  git('commit', '-q', '-m', 'init');
-}
-
 function claudeAdapter(options: Parameters<typeof claudeCodeAdapter>[0] = {}): BridgeAdapter {
   return claudeCodeAdapter({
     env: env(),
@@ -88,7 +78,7 @@ function codex(options: Parameters<typeof codexAdapter>[0] = {}): BridgeAdapter 
 
 /** How a session starts the bridge's server of tools in these tests, for the bridge in `home` */
 function toolsServer(): ToolsServerCommand {
-  return { command: process.execPath, args: ['--import', TSX, TOOLS_SERVER, '--home', home] };
+  return { command: process.execPath, args: [TOOLS_SERVER, '--home', home] };
 }
 
 const connecting = (): string =>
@@ -135,7 +125,7 @@ async function until<T>(
 }
 
 beforeEach(() => {
-  fakes = installFakeHarnesses();
+  fakes = installFakeHarnesses({ dir: folder() });
   home = folder();
   project = folder();
   hosts = [];
@@ -150,6 +140,8 @@ afterEach(async () => {
   await fakes.cleanup();
   for (const remove of folders.splice(0)) remove();
 });
+
+afterAll(() => compiled.remove());
 
 describe.skipIf(!posix)('the Claude Code adapter', () => {
   it('starts a background session with the first letter and the hook that wakes it', async () => {
@@ -699,7 +691,7 @@ describe.skipIf(!posix)('the Claude Code adapter', () => {
   });
 
   it('has a session it starts change the files of the job in place, not in a worktree of Claude Code', async () => {
-    gitInit(project);
+    gitRepo(project);
     fakes.trustFolder(project);
     await startHost([claudeAdapter()]);
     const conductor = await orchestrator();
@@ -718,7 +710,7 @@ describe.skipIf(!posix)('the Claude Code adapter', () => {
   });
 
   it('starts a session in the worktree of its job, and brings what it changed there back', async () => {
-    gitInit(project);
+    gitRepo(project);
     fakes.trustFolder(project);
     await startHost([claudeAdapter({ toolsServer: toolsServer() })], { rights: () => 'allow' });
     const conductor = await orchestrator();
@@ -1079,7 +1071,7 @@ describe.skipIf(!posix)('the Codex adapter', () => {
 
     const { job } = await conductor.createJob({
       to: 'codex',
-      body: 'Write the tests\nrun: printf "%s|%s|%s" "$CODEX_THREAD_ID" "$COGITATOR_BRIDGE_AGENT" "$FAKE_CODEX_SANDBOX"\nsleep: 1000\nsay: 14 tests written',
+      body: `Write the tests\nrun: printf "%s|%s|%s" "$CODEX_THREAD_ID" "$COGITATOR_BRIDGE_AGENT" "$FAKE_CODEX_SANDBOX"\n${HELD}\nsay: 14 tests written`,
     });
     const agent = await until(
       async () => (await conductor.agents({ harness: 'codex', statuses: ['active'] }))[0],
@@ -1089,6 +1081,7 @@ describe.skipIf(!posix)('the Codex adapter', () => {
     expect(agent.name).toBe(job.to);
     expect((await conductor.letters({ job: 1 }))[0].state).toBe('delivered');
     expect((await conductor.job(1)).state).toBe('working');
+    letGo();
     const turn = await fakes.waitForTurn('codex', agent.sessionId, () => true);
     expect(turn.ran[0].stdout).toBe(`${agent.sessionId}|${agent.name}|read-only`);
     expect(turn.input.split('\n').slice(-2)).toEqual(['', codexReportNotice(1)]);
@@ -1119,13 +1112,14 @@ describe.skipIf(!posix)('the Codex adapter', () => {
     const host = await startHost([codex()]);
     const looked = vi.spyOn(host.dispatcher, 'job');
     const conductor = await orchestrator();
-    await conductor.createJob({ to: 'codex', body: 'Write the tests\nsleep: 1500\nsay: All good' });
+    await conductor.createJob({ to: 'codex', body: `Write the tests\n${HELD}\nsay: All good` });
     const agent = await until(
       async () => (await conductor.agents({ harness: 'codex', statuses: ['active'] }))[0],
       'the thread to start'
     );
 
     await host.dispatcher.send(agent.name, { job: 1, kind: 'report', body: 'Done: 14 tests pass' });
+    letGo();
     await fakes.waitForTurn('codex', agent.sessionId, () => true);
     await until(
       () => looked.mock.results.length > 0 || undefined,
@@ -1143,13 +1137,14 @@ describe.skipIf(!posix)('the Codex adapter', () => {
     const host = await startHost([codex()]);
     const read = vi.spyOn(host.dispatcher, 'letters');
     const conductor = await orchestrator();
-    await conductor.createJob({ to: 'codex', body: 'Write the tests\nsleep: 1500\nsay: Waiting' });
+    await conductor.createJob({ to: 'codex', body: `Write the tests\n${HELD}\nsay: Waiting` });
     const agent = await until(
       async () => (await conductor.agents({ harness: 'codex', statuses: ['active'] }))[0],
       'the thread to start'
     );
 
     await host.dispatcher.send(agent.name, { job: 1, kind: 'question', body: 'Mock Redis?' });
+    letGo();
     await fakes.waitForTurn('codex', agent.sessionId, () => true);
     await until(
       () => read.mock.results.length > 0 || undefined,
@@ -1230,10 +1225,8 @@ describe.skipIf(!posix)('the Codex adapter', () => {
       command: stalled,
       env: env(),
       logDir: join(home, 'sessions'),
-      threadStartedMs: 300,
     });
-
-    await expect(
+    const refused = expect(
       adapter.createSession?.({
         agentName: 'codex@demo',
         harness: 'codex',
@@ -1243,8 +1236,18 @@ describe.skipIf(!posix)('the Codex adapter', () => {
         firstLetter: { text: '[agent bridge] job #1', body: 'x', job: 1 } as never,
       })
     ).rejects.toThrow('codex exec did not say which thread it started');
+    const pid = await until(() => {
+      const written = join(home, 'stalled.pid');
+      return existsSync(written) ? Number(readFileSync(written, 'utf8')) || undefined : undefined;
+    }, 'the stalled process to start');
 
-    const pid = Number(readFileSync(join(home, 'stalled.pid'), 'utf8'));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 60_000);
+      await refused;
+    } finally {
+      vi.useRealTimers();
+    }
     await until(() => {
       try {
         process.kill(pid, 0);

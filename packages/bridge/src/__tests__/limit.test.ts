@@ -59,6 +59,8 @@ describe('limitOf', () => {
     expect(limitOf('the quota of the team is fine', NOW)).toBeUndefined();
     expect(limitOf('', NOW)).toBeUndefined();
     expect(limitOf("You've hit your usage limit. Try again at 25:99.", NOW)?.until).toBeUndefined();
+    expect(limitOf("You've hit your usage limit. Try again at 25:10.", NOW)?.until).toBeUndefined();
+    expect(limitOf("You've hit your usage limit. Try again at 12:75.", NOW)?.until).toBeUndefined();
     expect(limitOf("You've hit your usage limit. Try again at 13 PM.", NOW)?.until).toBeUndefined();
     expect(
       limitOf("You've hit your usage limit. Try again at Jan 5th, 2020 3:07 PM.", NOW)?.until
@@ -112,6 +114,8 @@ describe('limitResetOf', () => {
   it('takes a date without a year for the next such date', () => {
     expect(limitResetOf('resets Nov 19 8:00am', NOW)).toBe(at(2026, 10, 19, 8, 0));
     expect(limitResetOf('resets Dec 1', NOW)).toBe(Date.UTC(2026, 11, 1));
+    const december = at(2026, 11, 20, 10, 30);
+    expect(limitResetOf('resets Jan 2 8:00am', december)).toBe(at(2027, 0, 2, 8, 0));
     expect(limitResetOf('resets Foo 1', NOW)).toBeUndefined();
     expect(limitResetOf('no time here', NOW)).toBeUndefined();
     expect(limitResetOf('resets soon', NOW)).toBeUndefined();
@@ -134,6 +138,16 @@ describe('limitOfError', () => {
     expect(limitOfError(spent, NOW)).toEqual({ detail: '[openai] Insufficient funds' });
   });
 
+  it('believes no wait that cannot be right', () => {
+    for (const retryAfter of [0, -5_000, 40 * 86_400_000, '60', Number.NaN]) {
+      const limited = Object.assign(new Error('Slow down'), {
+        code: 'LLM_RATE_LIMITED',
+        retryAfter,
+      });
+      expect(limitOfError(limited, NOW), String(retryAfter)).toEqual({ detail: 'Slow down' });
+    }
+  });
+
   it('takes no error without such a code for a limit, whatever its words', () => {
     expect(limitOfError(new Error('429 Too Many Requests'), NOW)).toBeUndefined();
     expect(limitOfError(new Error('GitHub API rate limit exceeded'), NOW)).toBeUndefined();
@@ -150,5 +164,6 @@ describe('limitClock', () => {
   it('shows the time, with the day when it is not today', () => {
     expect(limitClock(at(2026, 10, 18, 15, 7), NOW)).toBe('15:07');
     expect(limitClock(at(2026, 10, 20, 9, 5), NOW)).toBe('Nov 20 09:05');
+    expect(limitClock(at(2026, 11, 18, 15, 7), NOW)).toBe('Dec 18 15:07');
   });
 });

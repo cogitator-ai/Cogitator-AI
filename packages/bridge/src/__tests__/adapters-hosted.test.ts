@@ -16,7 +16,7 @@ import { makeKit, MINUTE, type Kit } from './bridge-kit';
 let kit: Kit;
 
 afterEach(async () => {
-  await kit.close();
+  await (kit as Kit | undefined)?.close();
 });
 
 function deferred<T>() {
@@ -599,6 +599,35 @@ describe('a call a hosted agent asks leave for', () => {
     expect(asked).toEqual(['Run in /work/demo:\ngit push origin main', 'Run in /work/demo:\nls']);
   });
 
+  it('shows what a call that runs no command would touch', async () => {
+    const { bridge, claude, approve } = await working({ rights: () => 'allow' });
+    const calls: [string, Record<string, unknown>][] = [
+      ['web_fetch', { url: 'https://example.com' }],
+      ['read_file', { path: 'README.md' }],
+      ['edit_file', { paths: ['src/a.ts', '/etc/hosts'] }],
+      ['deploy', { target: 'prod' }],
+    ];
+
+    for (const [toolName, args] of calls) {
+      void approve({
+        ...PUSH,
+        toolCallId: toolName,
+        toolName,
+        description: '',
+        arguments: args,
+      });
+    }
+    await settle(kit);
+
+    const asked = (await bridge.inbox(claude.name)).map((letter) => letter.body);
+    expect(asked).toEqual([
+      'Fetch https://example.com',
+      'Read: /work/demo/README.md',
+      'Change: /work/demo/src/a.ts, /etc/hosts',
+      'Call deploy with {"target":"prod"}',
+    ]);
+  });
+
   it('goes to the agent that handed the job over, whose answer the call gets', async () => {
     const { bridge, claude, approve } = await working({ rights: () => 'allow' });
 
@@ -757,12 +786,28 @@ describe('a call a hosted agent asks leave for', () => {
       env: { A: '1' },
     });
     expect(of('run_command', { command: 'ls', env: {} })).not.toHaveProperty('env');
-    expect(of('run_command', { command: 'ls', env: { A: 1 } })).toEqual({
-      tool: 'run_command',
-      access: 'other',
-    });
-    expect(of('run_command', {})).toEqual({ tool: 'run_command', access: 'other' });
-    expect(of('edit_file', {})).toEqual({ tool: 'edit_file', access: 'other' });
+    for (const env of [
+      { A: 1 },
+      { '': '1' },
+      [{ name: 'A', value: '1' }, 'B=2'],
+      [{ name: 'A' }],
+      [null],
+      'LD_PRELOAD=/tmp/x.so',
+    ]) {
+      expect(of('run_command', { command: 'ls', env })).toEqual({
+        tool: 'run_command',
+        access: 'other',
+      });
+    }
+    for (const [tool, args] of [
+      ['run_command', {}],
+      ['read_file', {}],
+      ['edit_file', { path: ' ' }],
+      ['web_fetch', { url: 7 }],
+      ['deploy', { url: 'https://example.com', path: 'README.md' }],
+    ] as const) {
+      expect(of(tool, args)).toEqual({ tool, access: 'other' });
+    }
   });
 });
 
@@ -905,7 +950,7 @@ describe('agents behind a session provider as hosted sessions', () => {
         turns.push(turn);
         const session = turn.metadata.acpSession ?? 'new';
         await turn.saveMetadata({ acpSession: 'session-1' });
-        await turn.setPermissionMode('acceptEdits');
+        await turn.setPermissionMode('plan');
         return { output: `${String(session)}: ${turn.input[0].text}` };
       },
     };
@@ -916,7 +961,7 @@ describe('agents behind a session provider as hosted sessions', () => {
 
     expect(turns.map((turn) => turn.threadId)).toEqual(['bridge-abc', 'bridge-abc']);
     expect(turns[0].turnId).not.toBe(turns[1].turnId);
-    expect(turns[1].permissionMode()).toBe('acceptEdits');
+    expect(turns[1].permissionMode()).toBe('plan');
     expect(turns[0].input).toEqual([{ type: 'text', text: 'one' }]);
   });
 
@@ -925,15 +970,18 @@ describe('agents behind a session provider as hosted sessions', () => {
     const provider = {
       async runTurn(turn: ProviderTurn) {
         modes.push(turn.permissionMode());
-        return { output: 'I cannot help with that', refused: true };
+        return { output: turn.input[0].text, refused: true };
       },
     };
     const session = await providerSessions({ provider, root: '/work', permissionMode: 'plan' })(
       context
     );
 
-    await expect(session.turn('one').result).rejects.toThrow('I cannot help with that');
-    expect(modes).toEqual(['plan']);
+    await expect(session.turn('I cannot help with that').result).rejects.toThrow(
+      'I cannot help with that'
+    );
+    await expect(session.turn(' \n').result).rejects.toThrow('the agent refused the job');
+    expect(modes).toEqual(['plan', 'plan']);
   });
 
   it('hands the provider the way to ask leave for a call its rules do not settle', async () => {
@@ -1015,12 +1063,14 @@ describe('agents behind a session provider as hosted sessions', () => {
   it('makes a provider for the folder of each session, and closes the ones it made', async () => {
     const made: { cwd: string; closed: boolean }[] = [];
     const open = providerSessions({
+      root: '/work/demo',
       provider: (opened) => {
         const record = { cwd: opened.cwd, closed: false };
         made.push(record);
         return {
           runTurn: async () => ({ output: `done in ${opened.cwd}` }),
           close: async () => {
+            await ticks();
             record.closed = true;
           },
         };

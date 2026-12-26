@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import type { BridgeAdapter, HealthCheck } from '../adapter';
 import { hostedAdapter } from '../adapters/hosted';
-import { adapterConformanceCases, type AdapterConformanceTarget } from '../testing/conformance';
+import {
+  adapterConformanceCases,
+  type AdapterConformanceTarget,
+  type AdapterScenario,
+} from '../testing/conformance';
 import { socketDir } from './helpers';
 
 const folders: (() => void)[] = [];
@@ -168,6 +173,124 @@ describe('the adapter contract, kept by hosted sessions', () => {
     );
 
     await expect(identifies?.run()).rejects.toThrow('gives processOf');
+  });
+
+  describe('what an adapter does wrong', () => {
+    const PAGER: BridgeAdapter = {
+      harness: 'pager',
+      delivery: 'page',
+      capabilities: { createSession: false, push: true, steer: false, nativeWindow: true },
+      deliver: async () => undefined,
+      identify: ({ env }) =>
+        env.PAGER ? { harness: 'pager', sessionId: env.PAGER, cwd: '/work/demo' } : undefined,
+      health: async () => [
+        { id: 'pager', title: 'The pager is on', status: 'ok' },
+        { id: 'signal', title: 'The signal is weak', status: 'warn', fix: 'Go outside' },
+      ],
+    };
+
+    /** Runs one case against the pager with a part of it changed, and counts what it let go. */
+    async function run(name: AdapterScenario, wrong: Partial<BridgeAdapter> = {}) {
+      let released = 0;
+      const target: AdapterConformanceTarget = {
+        home,
+        cwd: '/work/demo',
+        supports: ['identify', 'health'],
+        create: () => ({ ...PAGER, ...wrong }),
+        received: async () => undefined,
+        processOf: (sessionId) => ({ env: { PAGER: sessionId }, cwd: '/work/demo' }),
+        release: async () => void (released += 1),
+      };
+      const found = adapterConformanceCases(target).find((entry) => entry.name === name);
+      const failure = await found?.run().then(
+        () => undefined,
+        (error: Error) => error.message
+      );
+      return { failure, released };
+    }
+
+    it.each(['declares-itself', 'identifies-its-sessions', 'reports-health'] as const)(
+      'is nothing when %s holds',
+      async (name) => {
+        expect(await run(name)).toEqual({ failure: undefined, released: 1 });
+      }
+    );
+
+    const health = (checks: unknown[]): Partial<BridgeAdapter> => ({
+      health: async () => checks as HealthCheck[],
+    });
+    const caller = { harness: 'pager', sessionId: 'pager-1', cwd: '/work/demo' };
+
+    it.each<[string, AdapterScenario, Partial<BridgeAdapter>, string]>([
+      ['a harness name in upper case', 'declares-itself', { harness: 'Pager' }, 'harness name'],
+      ['no word for its delivery', 'declares-itself', { delivery: ' ' }, 'how letters travel'],
+      [
+        'sessions it says it starts and does not',
+        'declares-itself',
+        { capabilities: { ...PAGER.capabilities, createSession: true } },
+        'createSession is there exactly when',
+      ],
+      [
+        'letters it delivers without saying so',
+        'declares-itself',
+        { capabilities: { ...PAGER.capabilities, push: false } },
+        'says it pushes',
+      ],
+      [
+        'a process of no session it takes for one',
+        'identifies-its-sessions',
+        { identify: () => caller },
+        'a process of no session is nobody',
+      ],
+      [
+        'a process it takes for one of another session',
+        'identifies-its-sessions',
+        { identify: ({ env }) => (env.PAGER ? caller : undefined) },
+        'pager-1',
+      ],
+      [
+        'a process it takes for one of another harness',
+        'identifies-its-sessions',
+        {
+          identify: ({ env }) =>
+            env.PAGER ? { ...caller, harness: 'codex', sessionId: env.PAGER } : undefined,
+        },
+        'codex',
+      ],
+      ['health that says nothing', 'reports-health', health([]), 'health says something'],
+      [
+        'two health checks of one id',
+        'reports-health',
+        health([
+          { id: 'a', title: 'One', status: 'ok' },
+          { id: 'a', title: 'Two', status: 'ok' },
+        ]),
+        'ids repeat',
+      ],
+      [
+        'a status nobody knows',
+        'reports-health',
+        health([{ id: 'a', title: 'One', status: 'fine' }]),
+        'status of a',
+      ],
+      [
+        'a health check without a title',
+        'reports-health',
+        health([{ id: 'a', title: ' ', status: 'ok' }]),
+        'title of a',
+      ],
+      [
+        'a warning without what to do about it',
+        'reports-health',
+        health([{ id: 'a', title: 'One', status: 'warn', fix: ' ' }]),
+        'a is warn and says what to do',
+      ],
+    ])('is noticed: %s', async (_what, name, wrong, message) => {
+      const { failure, released } = await run(name, wrong);
+
+      expect(failure).toContain(message);
+      expect(released).toBe(1);
+    });
   });
 
   it('notices an adapter that lost something its target says it has', async () => {

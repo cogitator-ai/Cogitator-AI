@@ -159,16 +159,16 @@ describe('findProjectRoot', () => {
   });
 
   it('reads no .git that is not a small plain file', () => {
-    const outside = findProjectRoot(dir);
     const big = join(dir, 'big');
     const linked = join(dir, 'linked');
+    mkdirSync(join(dir, '.git'));
     mkdirSync(big);
     mkdirSync(linked);
     writeFileSync(join(big, '.git'), `gitdir: ${'x'.repeat(10_000)}`);
     if (process.platform !== 'win32') symlinkSync('/dev/zero', join(linked, '.git'));
 
-    expect([big, outside]).toContain(findProjectRoot(big));
-    expect([linked, outside]).toContain(findProjectRoot(linked));
+    expect(findProjectRoot(big)).toBe(dir);
+    expect(findProjectRoot(linked)).toBe(dir);
   });
 
   it('is the folder itself for a submodule, whose .git file points elsewhere', () => {
@@ -183,9 +183,8 @@ describe('findProjectRoot', () => {
   it('is the folder itself outside any repository', () => {
     const plain = join(dir, 'plain', 'folder');
     mkdirSync(plain, { recursive: true });
-    const root = findProjectRoot(plain);
 
-    expect([plain, findProjectRoot(dir)]).toContain(root);
+    expect(findProjectRoot(plain)).toBe(plain);
   });
 });
 
@@ -300,6 +299,16 @@ describe('address book', () => {
     );
     expect(() => name('codex:r')).toThrow(expect.objectContaining({ code: 'ambiguous_agent' }));
     expect(name('codex-2@demo')).toBe('codex-2@demo');
+  });
+
+  it('takes a whole name or id before one that only starts with it, and no id by a few letters', () => {
+    addCodex('codex@demo', 'thread-1', { sessionName: 'Tests of the limiter' });
+    addCodex('codex-2@demo', 'thread-12', { sessionName: 'Tests' });
+    const reached = (address: string) => resolveAddress(store, address, context);
+
+    expect(reached('codex:tests')).toMatchObject({ agent: { name: 'codex-2@demo' } });
+    expect(reached('codex:thread-1')).toMatchObject({ agent: { name: 'codex@demo' } });
+    expect(() => reached('codex:thr')).toThrow(expect.objectContaining({ code: 'no_session' }));
   });
 
   it('starts a session when none fits, named as asked, or says it cannot', () => {

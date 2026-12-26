@@ -95,10 +95,13 @@ describe('register', () => {
     ).rejects.toThrow(code('invalid_input'));
   });
 
-  it('refuses a folder that is not absolute, a session name with a line break and unknown fields', async () => {
+  it('refuses an identity without a session, a folder that is not absolute, a session name with a line break and unknown fields', async () => {
     kit = await makeKit();
     const identity = { harness: 'codex', sessionId: 't9', cwd: '/work/demo' };
 
+    await expect(kit.bridge.register({ ...identity, sessionId: ' ' })).rejects.toThrow(
+      code('invalid_input')
+    );
     await expect(kit.bridge.register({ ...identity, cwd: '.' })).rejects.toThrow(
       /must be absolute/
     );
@@ -174,13 +177,6 @@ describe('register', () => {
     expect(await names('Codex')).toEqual(['codex@demo']);
     expect(await names('claude')).toEqual(['claude@demo']);
     expect(await kit.bridge.agents({ seenBefore: 0 })).toEqual([]);
-  });
-
-  it('refuses an identity without a session', async () => {
-    kit = await makeKit();
-    await expect(
-      kit.bridge.register({ harness: 'codex', sessionId: ' ', cwd: '/work/demo' })
-    ).rejects.toThrow(code('invalid_input'));
   });
 
   it('refuses two adapters for one harness', async () => {
@@ -284,8 +280,13 @@ describe('sessions that come and go', () => {
     expect((await bridge.createJob(claude.name, { to: 'codex', body: 'Do it' })).job.to).toBe(
       'codex@demo'
     );
-    const returned = (await bridge.readJournal()).filter((entry) => entry.data?.returned === true);
-    expect(returned.map((entry) => entry.agent)).toEqual(['claude@demo', 'codex@demo']);
+    const seen = (await bridge.readJournal()).filter((entry) => entry.type === 'agent.registered');
+    expect(seen.map((entry) => [entry.agent, entry.data?.returned === true])).toEqual([
+      ['claude@demo', false],
+      ['codex@demo', false],
+      ['claude@demo', true],
+      ['codex@demo', true],
+    ]);
   });
 });
 
@@ -688,20 +689,6 @@ describe('what the bridge refuses', () => {
     expect((await bridge.job(1)).state).toBe('input-required');
   });
 
-  it('an id used again for a letter that says something else', async () => {
-    kit = await makeKit();
-    const { bridge, claude, codex } = kit;
-    await bridge.createJob(claude.name, { to: 'codex', body: 'Do it', letterId: 'job-a' });
-    await bridge.send(codex.name, { job: 1, kind: 'note', body: 'One', id: 'n-1' });
-
-    await expect(
-      bridge.createJob(claude.name, { to: 'codex', body: 'Do something else', letterId: 'job-a' })
-    ).rejects.toThrow(/belongs to another letter/);
-    await expect(
-      bridge.send(codex.name, { job: 1, kind: 'note', body: 'Two', id: 'n-1' })
-    ).rejects.toThrow(code('invalid_letter'));
-  });
-
   it('anything more on a job that is over', async () => {
     kit = await makeKit();
     const { bridge, claude, codex } = kit;
@@ -771,17 +758,38 @@ describe('a letter sent twice', () => {
     expect(await bridge.inbox(claude.name)).toHaveLength(1);
   });
 
-  it('is refused when the id belongs to another letter', async () => {
+  it('is refused when the id belongs to another letter, or to one that says something else', async () => {
     kit = await makeKit();
     const { bridge, claude, codex } = kit;
     await bridge.createJob(claude.name, { to: 'codex', body: 'Do it', letterId: 'job-a' });
+    await bridge.send(codex.name, { job: 1, kind: 'note', body: 'One', id: 'n-1' });
 
     await expect(
-      bridge.createJob(codex.name, { to: 'claude', body: 'x', letterId: 'job-a' })
-    ).rejects.toThrow(code('invalid_letter'));
+      bridge.createJob(claude.name, { to: 'codex', body: 'Do something else', letterId: 'job-a' })
+    ).rejects.toThrow(/belongs to another letter/);
     await expect(
-      bridge.send(codex.name, { job: 1, kind: 'note', body: 'x', id: 'job-a' })
+      bridge.send(codex.name, { job: 1, kind: 'note', body: 'Two', id: 'n-1' })
     ).rejects.toThrow(code('invalid_letter'));
+
+    await bridge.createJob(claude.name, { to: 'codex', body: 'Do more' });
+    for (const [caller, body, letterId] of [
+      [codex, 'Do it', 'job-a'],
+      [codex, 'One', 'n-1'],
+    ] as const) {
+      await expect(bridge.createJob(caller.name, { to: 'claude', body, letterId })).rejects.toThrow(
+        code('invalid_letter')
+      );
+    }
+    for (const [caller, job, kind] of [
+      [claude, 1, 'note'],
+      [codex, 2, 'note'],
+      [codex, 1, 'question'],
+    ] as const) {
+      await expect(bridge.send(caller.name, { job, kind, body: 'One', id: 'n-1' })).rejects.toThrow(
+        code('invalid_letter')
+      );
+    }
+    expect(await bridge.letters()).toHaveLength(3);
   });
 
   it('is held back when it repeats the one before it, and the journal says so', async () => {
@@ -1063,6 +1071,9 @@ describe('limits', () => {
 
     clock.advance(5 * MINUTE);
     expect(await bridge.sweep()).toEqual({ failed: [], reminded: [letter.id] });
+    expect(await bridge.readJournal()).toContainEqual(
+      expect.objectContaining({ type: 'letter.reminded', letter: letter.id, agent: claude.name })
+    );
     const [reminder] = await bridge.inbox(claude.name);
     expect(reminder).toMatchObject({ kind: 'note', from: BRIDGE_SENDER });
     expect(reminder.body).toContain(
@@ -1384,12 +1395,13 @@ describe('inbox', () => {
     kit = await makeKit();
     const { bridge, claude, codex } = kit;
     const { letter: task } = await bridge.createJob(claude.name, { to: 'codex', body: 'Do it' });
+    expect((await bridge.acknowledge(codex.name, task.id)).state).toBe('read');
+    expect((await bridge.job(1)).state).toBe('working');
     const note = await bridge.send(codex.name, { job: 1, kind: 'note', body: 'FYI' });
     const question = await bridge.send(codex.name, { job: 1, kind: 'question', body: 'Which?' });
 
     expect((await bridge.acknowledge(claude.name, note.letter.id)).state).toBe('handled');
     expect((await bridge.acknowledge(claude.name, question.letter.id)).state).toBe('read');
-    expect((await bridge.acknowledge(codex.name, task.id)).state).toBe('read');
     await expect(bridge.acknowledge(codex.name, note.letter.id)).rejects.toThrow(
       code('unknown_letter')
     );
