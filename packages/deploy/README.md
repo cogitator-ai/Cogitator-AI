@@ -57,7 +57,7 @@ console.log(result.url); // https://my-app.fly.dev
 | `registerProvider(provider)`                        | Add a custom `DeployProvider`                                                                     |
 | `getProvider(target)`                               | The registered provider, throws for an unknown target                                             |
 
-`DeployOptions`: `projectDir`, `target`, `dryRun` (plan and generate, then return `{ success: true, url: '(dry run)' }` without writing artifacts or deploying), `noPush` (drop the registry), `configOverrides` (a partial `DeployConfig`), `configPath` (the config file to read, by default the first of `cogitator.yml`, `cogitator.yaml`, `.cogitator.yml`, `.cogitator.yaml` in `projectDir`, the same lookup as `loadConfig`) and `env` (where secrets come from, by default the project's `.env` under the process environment). `status`, `destroy` and `logsCommand` take `{ configPath }` too, and `logsCommand` resolves to the command. `deploy()` does not throw on failed preflight checks: it returns `{ success: false, error }` listing each failed check and its fix.
+`DeployOptions`: `projectDir`, `target`, `dryRun` (plan and generate, then return `{ success: true, url: '(dry run)' }` without writing artifacts or deploying), `noPush` (drop the registry), `configOverrides` (a partial `DeployConfig`), `configPath` (the config file to read, by default the first of `cogitator.yml`, `cogitator.yaml`, `.cogitator.yml`, `.cogitator.yaml` in `projectDir`, the same lookup as `loadConfig`) and `env` (where secrets come from, by default the project's `.env` under the process environment). `status`, `destroy` and `logsCommand` take `{ configPath }` too, `destroy` throws when the config file cannot be read, since the file may name the app to take down, and `logsCommand` resolves to the command. `deploy()` does not throw on failed preflight checks: it returns `{ success: false, error }` listing each failed check and its fix.
 
 `ProjectAnalyzer` (`analyze(projectDir, overrides?, { configPath, env }?)`, `detectBuild(projectDir)`), `ArtifactGenerator`, `DockerProvider` and `FlyProvider` are exported for building your own pipeline.
 
@@ -158,15 +158,15 @@ With `services.ollama: false` the local roles reach the Ollama of the host inste
 
 Preflight starts with the project checks every target shares: `package.json` exists (a `cogitator wizard` assistant has none, it runs with `cogitator up` or `cogitator daemon start`), the project is a server or a worker, the `start` script does not load a `.env` file with `--env-file` (`.env` stays out of the image, use `--env-file-if-exists`), and secrets were found. Other problems (invalid config, unparsable `package.json`, missing start script, `tsconfig.json` without a `build` script, a server without a known health path, local Ollama, Redis or Postgres on Fly, `instances > 1` on Docker) are returned as `plan.warnings`.
 
-The image is a production build in three stages. `base` is `node:24-alpine`, or `oven/bun:1-alpine` when the start command runs `bun`. `builder` adds the native toolchain (`python3`, `make`, `g++`), installs from the lockfile with the package manager's cache in a BuildKit cache mount, runs the build and drops the dev dependencies. `runtime` copies the result, runs as the image's unprivileged user (`node` or `bun`) under `tini`, so signals reach the app and child processes are reaped, and sets `NODE_ENV=production`. A server also gets `PORT`, `EXPOSE` and a `HEALTHCHECK` on its health path. A Node app whose package manager is Bun builds on the Node image with Bun copied in and `node-gyp` installed, so native dependencies such as `better-sqlite3` compile. A `start` script of the form `node [flags] dist/index.js` becomes the `CMD` directly, without its `--env-file` flags: the container gets its environment from the deployment. `file:` and `link:` dependencies are copied in before the install step. A Yarn Berry project on Plug'n'Play (Yarn's default linker) installs its package archives into the image's `.yarn/cache`, keeps only the production ones, and starts with the PnP resolver loaded through `NODE_OPTIONS` (`.pnp.cjs`, and `.pnp.loader.mjs` for ES modules).
+The image is a production build in three stages. `base` is `node:24-alpine`, or `oven/bun:1-alpine` when the start command runs `bun`. `builder` adds the native toolchain (`python3`, `make`, `g++`), installs from the lockfile with the package manager's cache in a BuildKit cache mount, runs the build and drops the dev dependencies. `runtime` copies the result, runs as the image's unprivileged user (`node` or `bun`) under `tini`, so signals reach the app and child processes are reaped, and sets `NODE_ENV=production`. A server also gets `PORT`, `EXPOSE` and a `HEALTHCHECK` on its health path. A Node app whose package manager is Bun builds on the Node image with Bun copied in and `node-gyp` installed, so native dependencies such as `better-sqlite3` compile. A `start` script of the form `node [flags] dist/index.js` becomes the `CMD` directly, without its `--env-file` flags: the container gets its environment from the deployment. `file:` and `link:` packages (dependencies, overrides and resolutions) are copied in before the install step. The install reads `.npmrc`, `.yarnrc.yml` and `bunfig.toml` with their registry credentials, and the image gets these files without them: the tokens and passwords are taken out in a build stage, so no layer of the image has them. A Yarn Berry project on Plug'n'Play (Yarn's default linker) installs its package archives into the image's `.yarn/cache`, keeps only the production ones, and starts with the PnP resolver loaded through `NODE_OPTIONS` (`.pnp.cjs`, and `.pnp.loader.mjs` for ES modules).
 
 ## Deploy Targets
 
 ### Docker
 
-Artifacts are written to `.cogitator/`: `Dockerfile`, `.dockerignore`, `Dockerfile.dockerignore` and `docker-compose.prod.yml`. A root `.dockerignore` is created when the project has none, so `.env` and `node_modules` never enter the image.
+Artifacts are written to `.cogitator/`: `Dockerfile`, `.dockerignore`, `Dockerfile.dockerignore` and `docker-compose.prod.yml`. A root `.dockerignore` is created when the project has none, so `.env` files, in subdirectories too, and `node_modules` never enter the image.
 
-`deploy` builds and tags the image (`<registry>/<image>:latest`) with BuildKit (`DOCKER_BUILDKIT=1`), pushes it when a registry is configured, then runs `docker compose up -d` for the app plus the Redis, PostgreSQL and Ollama services it needs (health-gated, data in named volumes). Each key appears once in the app's Compose `environment`: a `REDIS_URL` / `DATABASE_URL` in `env` replaces the bundled service URL, and one listed in `secrets` is read from your environment with the bundled URL as fallback. The app container must then keep running for a few seconds (`new DockerProvider({ startupCheckMs })`, 8 seconds by default): one that exits or restarts fails the deploy with its last log lines, so a missing secret is reported instead of a restart loop. The result's `url` is `http://localhost:<port>` for a server, a worker without a port has none. `status` reports whether the `app` service is running, `logsCommand` builds `docker compose logs` (`--follow`, `--tail`, 100 lines by default, `--timestamps`, one service), `destroy` runs `docker compose down` and keeps volumes, the pulled models among them.
+`deploy` builds and tags the image (`<registry>/<image>:latest`) with BuildKit (`DOCKER_BUILDKIT=1`), pushes it when a registry is configured, then runs `docker compose up -d` for the app plus the Redis, PostgreSQL and Ollama services it needs (health-gated, data in named volumes). Each key appears once in the app's Compose `environment`: a `REDIS_URL` / `DATABASE_URL` in `env` replaces the bundled service URL, and one listed in `secrets` is read from your environment with the bundled URL as fallback. A URL of this machine that was only detected (`REDIS_URL=redis://localhost:6379` in `.env`) stays out, since the container would look for it inside itself. The app container must then keep running for a few seconds (`new DockerProvider({ startupCheckMs })`, 8 seconds by default): one that exits or restarts fails the deploy with its last log lines, so a missing secret is reported instead of a restart loop. The result's `url` is `http://localhost:<port>` for a server, a worker without a port has none. `status` reports whether the `app` service is running, `logsCommand` builds `docker compose logs` (`--follow`, `--tail`, 100 lines by default, `--timestamps`, one service), `destroy` runs `docker compose down` and keeps volumes, the pulled models among them.
 
 Preflight checks: Docker installed, daemon running, Compose v2 available, BuildKit (`docker buildx`) available for the Dockerfile's cache mounts, registry credentials (read from the Docker config, credential helpers and stores), secrets.
 
@@ -196,7 +196,11 @@ import type {
 class KubernetesProvider implements DeployProvider {
   readonly name = 'kubernetes';
 
-  async preflight(config: DeployConfig, projectDir: string): Promise<PreflightResult> {
+  async preflight(
+    config: DeployConfig,
+    projectDir: string,
+    env?: NodeJS.ProcessEnv
+  ): Promise<PreflightResult> {
     return { checks: [], passed: true };
   }
   async generate(config: DeployConfig, projectDir: string): Promise<GeneratedArtifacts> {
@@ -206,7 +210,8 @@ class KubernetesProvider implements DeployProvider {
   async deploy(
     config: DeployConfig,
     artifacts: GeneratedArtifacts,
-    projectDir: string
+    projectDir: string,
+    env?: NodeJS.ProcessEnv
   ): Promise<DeployResult> {
     // write artifacts.files to artifacts.outputDir, apply manifests, ...
     return { success: true, url: 'https://agents.example.com' };
@@ -232,7 +237,7 @@ deployer.registerProvider(new KubernetesProvider());
 await deployer.deploy({ projectDir: process.cwd(), target: 'kubernetes' });
 ```
 
-`Deployer.deploy()` runs preflight, calls your provider's `generate(config, projectDir)` and hands the result to its `deploy()` (with `dryRun` it stops after `generate()`). Writing the files to disk is up to the provider. `logsCommand` is optional and may return the command or a promise of it: `Deployer.logsCommand(target, config, projectDir, options)` resolves to the command for the caller to run with the terminal attached, the way `cogitator deploy logs` does. The example reuses the built-in Dockerfile: `ProjectAnalyzer.detectBuild(projectDir)` reports the TypeScript setup, package manager, lockfile, build script and start command that `ArtifactGenerator` needs.
+`Deployer.deploy()` runs preflight, calls your provider's `generate(config, projectDir)` and hands the result to its `deploy()` (with `dryRun` it stops after `generate()`). Writing the files to disk is up to the provider. `env` is where secrets come from: the `env` of `DeployOptions`, else the project's `.env` under the process environment. `logsCommand` is optional and may return the command or a promise of it: `Deployer.logsCommand(target, config, projectDir, options)` resolves to the command for the caller to run with the terminal attached, the way `cogitator deploy logs` does. The example reuses the built-in Dockerfile: `ProjectAnalyzer.detectBuild(projectDir)` reports the TypeScript setup, package manager, lockfile, build script and start command that `ArtifactGenerator` needs.
 
 All external commands are executed without a shell, so paths with spaces and user-supplied values are passed verbatim.
 

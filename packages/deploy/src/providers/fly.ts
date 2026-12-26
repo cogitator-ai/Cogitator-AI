@@ -84,7 +84,11 @@ export class FlyProvider implements DeployProvider {
     return checks;
   }
 
-  async preflight(config: DeployConfig, projectDir: string): Promise<PreflightResult> {
+  async preflight(
+    config: DeployConfig,
+    projectDir: string,
+    env: NodeJS.ProcessEnv = resolveDeployEnv(projectDir)
+  ): Promise<PreflightResult> {
     const checks: PreflightCheck[] = [...this.nameChecks(config)];
 
     const binary = resolveFlyBinary();
@@ -114,7 +118,7 @@ export class FlyProvider implements DeployProvider {
       });
     }
 
-    checks.push(...secretChecks(config.secrets ?? [], resolveDeployEnv(projectDir)));
+    checks.push(...secretChecks(config.secrets ?? [], env));
 
     return {
       checks,
@@ -129,11 +133,11 @@ export class FlyProvider implements DeployProvider {
   async deploy(
     config: DeployConfig,
     artifacts: GeneratedArtifacts,
-    projectDir: string
+    projectDir: string,
+    env: NodeJS.ProcessEnv = resolveDeployEnv(projectDir)
   ): Promise<DeployResult> {
     const outputDir = writeArtifacts(projectDir, artifacts);
     const app = this.appName(config);
-    const env = resolveDeployEnv(projectDir);
 
     const appExists = this.fly(['status', '--app', app, '--json'], { cwd: projectDir }).success;
     if (!appExists) {
@@ -222,13 +226,14 @@ export class FlyProvider implements DeployProvider {
     if (!list.success) return `Failed to list Fly volumes: ${list.error}`;
     let existing: unknown;
     try {
-      existing = JSON.parse(list.output || '[]');
+      existing = JSON.parse(list.output || '[]') ?? [];
     } catch {
-      existing = [];
+      existing = undefined;
     }
-    const exists =
-      Array.isArray(existing) && existing.some((entry) => isRecord(entry) && entry.name === name);
-    if (exists) return undefined;
+    if (!Array.isArray(existing)) {
+      return `Could not read the volumes of "${app}" from flyctl, and a volume it already has must not be created twice: ${list.output.slice(0, 200)}`;
+    }
+    if (existing.some((entry) => isRecord(entry) && entry.name === name)) return undefined;
 
     const create = this.fly(
       [
@@ -301,6 +306,7 @@ export class FlyProvider implements DeployProvider {
 
   async destroy(config: DeployConfig, projectDir: string): Promise<void> {
     const app = this.appName(config);
+    if (!isFlyAppName(app)) throw new Error(`"${app}" is not a valid Fly app name`);
     const result = this.fly(['apps', 'destroy', app, '--yes'], { cwd: projectDir });
     if (!result.success) {
       throw new Error(`Failed to destroy Fly app "${app}": ${result.error}`);

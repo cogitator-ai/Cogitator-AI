@@ -63,6 +63,31 @@ interface InstallSteps {
   build: string;
 }
 
+/** A `COPY` instruction, in its JSON form when a path has a space, which separates paths otherwise. */
+function copyFiles(sources: readonly string[], target: string): string {
+  const paths = [...sources, target];
+  return paths.some((path) => /\s/.test(path))
+    ? `COPY ${JSON.stringify(paths)}`
+    : `COPY ${paths.join(' ')}`;
+}
+
+/** Edits that take the registry credentials out of a file the install reads. */
+const CREDENTIAL_EDITS: Record<string, string> = {
+  '.npmrc': '/_auth|[Pp]assword|[Tt]oken/d',
+  '.yarnrc.yml': 's/(npmAuth(Token|Ident)):.*/\\1: ""/',
+  'bunfig.toml': '/[Pp]assword|[Tt]oken/d',
+};
+
+/**
+ * Takes registry credentials out of the installed tree. The install needs them, the image must
+ * not carry them: a stage before the runtime one runs this, so no layer of the image has them.
+ */
+function stripCredentials(files: readonly string[] | undefined): string[] {
+  return Object.entries(CREDENTIAL_EDITS)
+    .filter(([file]) => files?.includes(file))
+    .map(([file, edit]) => `RUN sed -i -E '${edit}' ${file}`);
+}
+
 function copyInstallFiles(
   pm: DockerfilePackageManager,
   files: readonly string[] | undefined
@@ -71,8 +96,8 @@ function copyInstallFiles(
   const directories = files.filter((file) => file.endsWith('/')).map((dir) => dir.slice(0, -1));
   const plain = files.filter((file) => !file.endsWith('/'));
   return [
-    `COPY ${['package.json', ...plain].join(' ')} ./`,
-    ...directories.map((dir) => `COPY ${dir} ./${dir}`),
+    copyFiles(['package.json', ...plain], './'),
+    ...directories.map((dir) => copyFiles([dir], `./${dir}`)),
   ];
 }
 
@@ -141,6 +166,11 @@ function installSteps(options: DockerfileOptions, pm: DockerfilePackageManager):
   }
 }
 
+/** `text` as one word of a shell command. */
+function shellWord(text: string): string {
+  return /^[\w./:%@+=,-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
 /**
  * The image's HEALTHCHECK. It probes 127.0.0.1 rather than `localhost`: inside an Alpine image
  * `localhost` resolves to `::1` first, which a server bound to `0.0.0.0` (IPv4 only) refuses,
@@ -151,7 +181,8 @@ function healthcheck(config: DeployConfig, port: number): string | undefined {
   if (!path) return undefined;
   const interval = config.health?.interval ?? '30s';
   const timeout = config.health?.timeout ?? '5s';
-  return `HEALTHCHECK --interval=${interval} --timeout=${timeout} CMD wget -q --spider http://127.0.0.1:${port}${path} || exit 1`;
+  const url = shellWord(`http://127.0.0.1:${port}${path}`);
+  return `HEALTHCHECK --interval=${interval} --timeout=${timeout} CMD wget -q --spider ${url} || exit 1`;
 }
 
 function lines(...entries: (string | undefined | false)[]): string {
@@ -214,7 +245,10 @@ export function generateDockerfile(options: DockerfileOptions): string {
     `CMD ${JSON.stringify(startCommand)}`,
   ];
 
+  const strip = stripCredentials(options.installFiles);
+
   if (!hasTypeScript) {
+    const source = strip.length > 0 ? ['', 'FROM base AS source', 'COPY . .', ...strip] : [];
     return lines(
       '# syntax=docker/dockerfile:1',
       ...base,
@@ -222,10 +256,14 @@ export function generateDockerfile(options: DockerfileOptions): string {
       'FROM base AS deps',
       ...steps.copy,
       steps.installProd,
+      ...strip,
+      ...source,
       '',
       ...runtimeStage([
         `COPY --from=deps --chown=${user}:${user} /app ./`,
-        `COPY --chown=${user}:${user} . .`,
+        source.length > 0
+          ? `COPY --from=source --chown=${user}:${user} /app ./`
+          : `COPY --chown=${user}:${user} . .`,
       ])
     );
   }
@@ -243,6 +281,7 @@ export function generateDockerfile(options: DockerfileOptions): string {
     'COPY . .',
     options.hasBuildScript === false ? undefined : steps.build,
     steps.prune,
+    ...strip,
     '',
     ...runtimeStage([`COPY --from=builder --chown=${user}:${user} /app ./`])
   );

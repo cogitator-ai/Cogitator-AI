@@ -1,3 +1,4 @@
+import { parse } from 'yaml';
 import { describe, it, expect } from 'vitest';
 import { generateDockerfile } from '../templates/dockerfile';
 import { generateDockerCompose } from '../templates/docker-compose';
@@ -180,6 +181,53 @@ describe('generateDockerfile', () => {
     expect(df).toContain('COPY --chown=node:node . .');
   });
 
+  it('quotes a health path the shell of the check would split or run', () => {
+    const health = (path: string) =>
+      /--spider (.*) \|\| exit 1/.exec(
+        generateDockerfile({ config: { health: { path } }, hasTypeScript: false })
+      )?.[1];
+    expect(health('/health?a=1&b=2')).toBe("'http://127.0.0.1:3000/health?a=1&b=2'");
+    expect(health("/x'$(id)")).toBe("'http://127.0.0.1:3000/x'\\''$(id)'");
+    expect(health('/api/health')).toBe('http://127.0.0.1:3000/api/health');
+  });
+
+  it('copies paths with a space as one path', () => {
+    const dockerfile = generateDockerfile({
+      config: {},
+      hasTypeScript: false,
+      packageManager: 'npm',
+      installFiles: ['package-lock.json', 'my libs/', 'vendor/'],
+    });
+    expect(dockerfile).toContain('COPY package.json package-lock.json ./');
+    expect(dockerfile).toContain('COPY ["my libs","./my libs"]');
+    expect(dockerfile).toContain('COPY vendor ./vendor');
+  });
+
+  it.each([true, false])(
+    'takes registry credentials out before the runtime image copies a file (TypeScript: %s)',
+    (hasTypeScript) => {
+      const dockerfile = generateDockerfile({
+        config: {},
+        hasTypeScript,
+        packageManager: 'npm',
+        installFiles: ['package-lock.json', '.npmrc', '.yarnrc.yml', 'bunfig.toml'],
+      });
+      const stages = dockerfile.split(/^FROM .* AS /m).slice(1);
+      const runtime = stages.find((stage) => stage.startsWith('runtime'))!;
+      const sources = [...runtime.matchAll(/^COPY (?:--from=(\S+) )?/gm)].map((m) => m[1]);
+      expect(sources.length).toBeGreaterThan(0);
+      for (const source of sources) {
+        const stage = stages.find((candidate) => candidate.startsWith(`${source}\n`))!;
+        const after = stage.slice(Math.max(stage.lastIndexOf('COPY '), stage.lastIndexOf('npm ')));
+        for (const file of ['.npmrc', '.yarnrc.yml', 'bunfig.toml']) {
+          expect(after).toMatch(
+            new RegExp(`^RUN sed -i -E '.*' ${file.replace('.', '\\.')}$`, 'm')
+          );
+        }
+      }
+    }
+  );
+
   it('honours health check settings', () => {
     const df = generateDockerfile({
       config: { port: 8080, health: { path: 'ready', interval: '10s', timeout: '2s' } },
@@ -205,6 +253,22 @@ describe('generateDockerCompose', () => {
     });
     expect(compose).toContain('OPENAI_API_KEY: ${OPENAI_API_KEY:-}');
     expect(compose).toContain('GREETING: "cost $$5"');
+  });
+
+  it('tags the image without the scheme of the registry URL', () => {
+    expect(generateDockerCompose({ image: 'bot', registry: 'https://ghcr.io/acme/' })).toContain(
+      'image: "ghcr.io/acme/bot:latest"'
+    );
+  });
+
+  it('writes an odd environment name as one key', () => {
+    const env = { 'A: x\n      EVIL': '1', PLAIN: '2' };
+    const compose = parse(generateDockerCompose({ image: 'bot', env }));
+    expect(compose.services.app.environment).toMatchObject(env);
+    expect(compose.services.app.environment).not.toHaveProperty('EVIL');
+    expect(generateFlyToml({ app: 'bot', env: { 'a.b': '1', PLAIN: '2' } })).toContain(
+      '  "a.b" = "1"\n  PLAIN = "2"\n'
+    );
   });
 
   it('writes each environment key once, letting env and secrets override service URLs', () => {

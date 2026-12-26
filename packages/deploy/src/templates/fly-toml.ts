@@ -1,5 +1,6 @@
 import type { DeployConfig } from '@cogitator-ai/types';
 import { volumeMountPath, volumeName } from '../volumes.js';
+import { isEnvName } from '../utils/env.js';
 import { healthPath, servesHttp } from './health.js';
 
 export function parseMemoryMb(memory: string): number {
@@ -73,7 +74,9 @@ export function generateFlyToml(config: DeployConfig): string {
     '[build]',
     '',
     '[env]',
-    ...envEntries.map(([key, value]) => `  ${key} = ${tomlString(value)}`),
+    ...envEntries.map(
+      ([key, value]) => `  ${isEnvName(key) ? key : tomlString(key)} = ${tomlString(value)}`
+    ),
     '',
     ...(volume
       ? [

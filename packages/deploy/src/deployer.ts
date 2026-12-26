@@ -5,6 +5,8 @@ import type {
   DeployTarget,
   PreflightResult,
 } from '@cogitator-ai/types';
+import { findConfigFile, loadConfig } from '@cogitator-ai/config';
+import { resolveDeployEnv } from './utils/env.js';
 import type { DeployCommand, DeployLogsOptions, DeployProvider } from './providers/base.js';
 import { DockerProvider } from './providers/docker.js';
 import { FlyProvider } from './providers/fly.js';
@@ -101,7 +103,11 @@ export class Deployer {
       delete config.registry;
     }
 
-    const providerPreflight = await provider.preflight(config, options.projectDir);
+    const providerPreflight = await provider.preflight(
+      config,
+      options.projectDir,
+      options.env ?? resolveDeployEnv(options.projectDir)
+    );
     const checks = [...analysis.checks, ...providerPreflight.checks];
     const preflight: PreflightResult = {
       checks,
@@ -128,7 +134,12 @@ export class Deployer {
       return { success: true, url: '(dry run)' };
     }
 
-    return provider.deploy(config, artifacts, options.projectDir);
+    return provider.deploy(
+      config,
+      artifacts,
+      options.projectDir,
+      options.env ?? resolveDeployEnv(options.projectDir)
+    );
   }
 
   async status(
@@ -161,6 +172,10 @@ export class Deployer {
     return provider.logsCommand(resolved, projectDir, logs);
   }
 
+  /**
+   * Takes the deployment down. It throws when the config file cannot be read: the file may name
+   * the app, and without it the name of package.json could be another one.
+   */
   async destroy(
     target: DeployTargetName,
     config: DeployConfig,
@@ -168,6 +183,8 @@ export class Deployer {
     options: DeployLookupOptions = {}
   ): Promise<void> {
     const provider = this.getProvider(target);
+    const configPath = options.configPath ?? findConfigFile(projectDir);
+    if (configPath) loadConfig({ configPath, skipEnv: true });
     const resolved = this.resolveConfig(projectDir, target, config, options).config;
     return provider.destroy(resolved, projectDir);
   }
