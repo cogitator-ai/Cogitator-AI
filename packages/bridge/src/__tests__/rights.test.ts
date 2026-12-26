@@ -89,6 +89,16 @@ describe('the rights the settings of a project give', () => {
     expect(await rights(edit(file), 'a mode of some other harness')).toBe('ask');
   });
 
+  it('leave out a mode the settings switch off, and one where a model decides', async () => {
+    const own = join(project, 'src', 'limiter.ts');
+    expect(await rights(run('pnpm publish'), 'auto')).toBe('ask');
+    expect(await rights(edit(own), 'auto')).toBe('ask');
+
+    settings({ disableBypassPermissionsMode: 'disable' });
+    expect(await rights(run('pnpm publish'), 'bypassPermissions')).toBe('ask');
+    expect(await rights(edit(own), 'acceptEdits')).toBe('allow');
+  });
+
   it('let files be read, except the ones a rule keeps away', async () => {
     settings({ deny: ['Read(.env)'] });
 
@@ -172,6 +182,23 @@ describe('the rights the settings of a project give', () => {
     );
   });
 
+  it('never let an agent allow a command or a change in the folder of the settings of the user', async () => {
+    const userDir = join(project, 'home', 'agent-config');
+    mkdirSync(userDir, { recursive: true });
+    writeFileSync(
+      join(userDir, 'settings.json'),
+      JSON.stringify({ permissions: { allow: ['Bash', 'Edit'] } })
+    );
+    const judge = settingsRights({ settings: { userDirs: [userDir], managedDirs: [] } });
+    const judged = (ask: PermissionAsk) =>
+      judge({ job: job(), delegator: agentRecord({ project, cwd: project }), ask });
+
+    expect(await judged(run('pnpm test'))).toBe('allow');
+    expect(await judged(run(`tee ${join(userDir, 'settings.json')}`))).toBe('ask');
+    expect(await judged(edit(join(project, 'src', 'a.ts')))).toBe('allow');
+    expect(await judged(edit(join(userDir, 'settings.json')))).toBe('ask');
+  });
+
   it('never let an agent allow a change to the settings it is judged by', async () => {
     settings({ allow: ['Edit'] });
     const own = join(project, '.claude', 'settings.local.json');
@@ -202,6 +229,8 @@ describe('the rights the settings of a project give', () => {
     expect(await rights(issue)).toBe('allow');
     expect(await rights({ tool: 'mcp__slack__post', access: 'other' })).toBe('ask');
     expect(await rights({ tool: 'Bash', access: 'command' })).toBe('ask');
+    expect(await rights({ tool: 'Edit', access: 'edit' }, 'acceptEdits')).toBe('ask');
+    expect(await rights({ tool: 'Read', access: 'read', paths: [] })).toBe('ask');
   });
 
   it('read the local file of the project too, and the mode the settings set', async () => {

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Tool } from '@cogitator-ai/types';
 import { BridgeClient } from '../client';
+import { BridgeError } from '../errors';
 import { hostBridge, type BridgeHost } from '../host';
 import { memoryBoard } from '../memory';
 import { recipeAdapter } from '../recipes';
@@ -12,7 +13,7 @@ import { TOOL_CALL_HINT_KEY } from '../tools/caller';
 import { BRIDGE_INSTRUCTIONS } from '../tools/guidance';
 import { bridgeTools } from '../tools/tools';
 import { FakeAdapter } from './bridge-kit';
-import { socketDir, tempDir } from './helpers';
+import { gitRepo, socketDir, tempDir } from './helpers';
 
 let home: string;
 let removeHome: () => void;
@@ -180,12 +181,7 @@ describe('bridgeTools', () => {
   it('give a job a worktree and its checks, show what it changed, and take or drop its work', async () => {
     const git = (...args: string[]) =>
       execFileSync('git', args, { cwd: project, encoding: 'utf8' }).trimEnd();
-    git('init', '-q', '-b', 'main');
-    git('config', 'user.name', 'Test');
-    git('config', 'user.email', 'test@example.com');
-    writeFileSync(join(project, 'README.md'), 'demo\n');
-    git('add', '-A');
-    git('commit', '-q', '-m', 'init');
+    gitRepo(project);
     let started = 0;
     const adapter = new FakeAdapter({
       harness: 'codex',
@@ -267,6 +263,234 @@ describe('bridgeTools', () => {
     );
     expect(existsSync(adapter.sessions[2].cwd)).toBe(false);
   });
+
+  it('say what stands in the way of taking the work of a job, and when there is none', async () => {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: project, stdio: 'pipe' });
+    gitRepo(project, { 'README.md': 'demo\n', 'old.txt': 'old\n' });
+    const adapter = new FakeAdapter({
+      harness: 'codex',
+      createSession: async ({ job }) => ({ sessionId: `thread-${job.number}` }),
+    });
+    await startHost({ adapters: [adapter] });
+    const orchestrator = claude();
+    for (const task of ['Rewrite the readme', 'Look around']) {
+      await orchestrator.call('delegate', { to: 'codex:new', task, worktree: true });
+    }
+    await vi.waitFor(() => expect(adapter.sessions).toHaveLength(2));
+    const worktree = adapter.sessions.find(({ job }) => job.number === 1)?.cwd ?? '';
+    writeFileSync(join(worktree, 'README.md'), 'theirs\n'.repeat(20_000));
+    rmSync(join(worktree, 'old.txt'));
+    writeFileSync(join(project, 'README.md'), 'mine\n');
+    git('commit', '-q', '-am', 'mine');
+    await codex('thread-1').call('report', { job: 1, result: 'Rewritten' });
+    await codex('thread-2').call('report', { job: 2, result: 'Nothing to do' });
+
+    const seen = await orchestrator.call('diff', { job: 1 });
+    expect(seen.split('\n').slice(1, 3)).toEqual(['M README.md  +20000 -1', 'D old.txt  +0 -1']);
+    expect(seen).toMatch(/\n\[cut here: the patch is longer\. .+ in .+job-1-rewrite-the-readme\]$/);
+    expect(await orchestrator.call('accept', { job: 1 })).toContain(
+      `Nothing was taken: the work of job #1 would leave this file of ${project} in conflict: README.md. Its worktree is still there.`
+    );
+    expect(existsSync(worktree)).toBe(true);
+
+    expect(await orchestrator.call('diff', { job: 2 })).toMatch(
+      /^Job #2 changed nothing in its worktree/
+    );
+    expect(await orchestrator.call('accept', { job: 2 })).toBe(
+      'Job #2 changed nothing: there was nothing to take, and its worktree is gone.'
+    );
+    expect(readFileSync(join(project, 'README.md'), 'utf8')).toBe('mine\n');
+  });
+
+  it.each<{
+    tool: string;
+    method: 'createJob' | 'send' | 'escalate' | 'inbox' | 'diff' | 'remember';
+    args: Record<string, unknown>;
+    input: unknown;
+  }>([
+    {
+      tool: 'delegate',
+      method: 'createJob',
+      args: {
+        to: 'codex',
+        task: 'Go',
+        title: 'T',
+        type: ' fix ',
+        cwd: 'api',
+        parent: 4,
+        reviewOf: 3,
+        context: {
+          decisions: ['Keep the name'],
+          files: [{ path: 'a.ts', lines: ' 1-2 ', why: ' the bug ' }],
+        },
+      },
+      input: {
+        to: 'codex',
+        body: 'Go',
+        title: 'T',
+        type: 'fix',
+        cwd: 'api',
+        parent: 4,
+        reviewOf: 3,
+        context: {
+          decisions: ['Keep the name'],
+          files: [{ path: 'a.ts', lines: '1-2', why: 'the bug' }],
+        },
+      },
+    },
+    {
+      tool: 'delegate',
+      method: 'createJob',
+      args: { to: 'codex', task: 'Go', type: ' ' },
+      input: { to: 'codex', body: 'Go' },
+    },
+    {
+      tool: 'build',
+      method: 'createJob',
+      args: {
+        to: 'codex',
+        task: 'Go',
+        title: 'T',
+        type: ' fix ',
+        cwd: 'api',
+        checks: ['pnpm test'],
+        by: ' claude ',
+        focus: ' names ',
+      },
+      input: {
+        to: 'recipe',
+        body: 'Go',
+        title: 'T',
+        type: 'fix',
+        cwd: 'api',
+        recipe: {
+          name: 'build',
+          input: {
+            to: 'codex',
+            checks: [{ command: 'pnpm test' }],
+            by: 'claude',
+            focus: 'names',
+          },
+        },
+      },
+    },
+    {
+      tool: 'race',
+      method: 'createJob',
+      args: {
+        to: ['codex', 'claude'],
+        task: 'Go',
+        title: 'T',
+        type: ' fix ',
+        cwd: 'api',
+        judge: ' codex ',
+        context: { done: ['It builds'] },
+      },
+      input: {
+        to: 'recipe',
+        body: 'Go',
+        title: 'T',
+        type: 'fix',
+        cwd: 'api',
+        recipe: {
+          name: 'race',
+          input: { to: ['codex', 'claude'], judge: 'codex', context: { done: ['It builds'] } },
+        },
+      },
+    },
+    {
+      tool: 'debate',
+      method: 'createJob',
+      args: {
+        question: 'Tabs?',
+        title: 'T',
+        debaters: [{ to: 'codex', role: ' critic ' }, { to: 'claude' }],
+        moderator: ' codex ',
+      },
+      input: {
+        to: 'recipe',
+        body: 'Tabs?',
+        title: 'T',
+        recipe: {
+          name: 'debate',
+          input: {
+            debaters: [{ to: 'codex', role: 'critic' }, { to: 'claude' }],
+            moderator: 'codex',
+          },
+        },
+      },
+    },
+    {
+      tool: 'plan',
+      method: 'createJob',
+      args: { task: 'Go', planners: ['codex', 'claude'], title: 'T', cwd: 'api', out: ' p.md ' },
+      input: {
+        to: 'recipe',
+        body: 'Go',
+        title: 'T',
+        cwd: 'api',
+        recipe: { name: 'plan', input: { planners: ['codex', 'claude'], out: 'p.md' } },
+      },
+    },
+    {
+      tool: 'answer',
+      method: 'send',
+      args: { job: 1, letter: 'ltr_1', decision: 'deny' },
+      input: { job: 1, kind: 'answer', body: 'Refused', verdict: 'deny', inReplyTo: 'ltr_1' },
+    },
+    {
+      tool: 'answer',
+      method: 'escalate',
+      args: { job: 1, letter: 'ltr_1', decision: 'person' },
+      input: { letter: 'ltr_1' },
+    },
+    {
+      tool: 'report',
+      method: 'send',
+      args: {
+        job: 1,
+        result: 'Read',
+        findings: [{ severity: 'nit', summary: 'Long', file: ' a.ts ', line: 2, beside: true }],
+      },
+      input: {
+        job: 1,
+        kind: 'report',
+        body: 'Read',
+        findings: [{ severity: 'nit', summary: 'Long', file: 'a.ts', line: 2, beside: true }],
+      },
+    },
+    {
+      tool: 'inbox',
+      method: 'inbox',
+      args: { job: 1, peek: true, unhandled: true },
+      input: { job: 1, peek: true, unhandled: true },
+    },
+    { tool: 'inbox', method: 'inbox', args: { peek: false }, input: {} },
+    {
+      tool: 'diff',
+      method: 'diff',
+      args: { job: 1, paths: ['a.ts'], filesOnly: true },
+      input: { job: 1, paths: ['a.ts'], maxChars: 0 },
+    },
+    {
+      tool: 'remember',
+      method: 'remember',
+      args: { note: 'Redis is slow', lesson: true, job: 1, jobOnly: true },
+      input: { text: 'Redis is slow', kind: 'lesson', job: 1, jobOnly: true },
+    },
+  ])(
+    'hand on to the bridge what $tool was given (case %#)',
+    async ({ tool, method, args, input }) => {
+      const host = await startHost();
+      const heard = vi
+        .spyOn(host.dispatcher, method)
+        .mockRejectedValue(new BridgeError('unknown_job', 'Stopped here'));
+
+      await expect(claude().call(tool, args)).rejects.toThrow('Stopped here');
+
+      expect(heard.mock.calls.map((call) => call[1])).toEqual([input]);
+    }
+  );
 
   it('hand a job over with its context, keep notes on the board and bring them to the next job', async () => {
     writeFileSync(

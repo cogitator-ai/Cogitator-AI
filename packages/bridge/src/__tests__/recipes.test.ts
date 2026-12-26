@@ -903,6 +903,15 @@ describe('the conductor of the bridge', () => {
     await expect(kit.bridge.reject(kit.claude.name, { job: 2 })).rejects.toMatchObject({
       code: 'not_a_party',
     });
+    await kit.bridge.createJob(kit.claude.name, {
+      to: 'recipe',
+      body: 'Review',
+      recipe: { name: 'review', input: { job: 2 } },
+    });
+    expect((await finished(kit, 3)).state).toBe('failed');
+    expect((await kit.bridge.letters({ job: 3, kinds: ['report'] }))[0]?.body).toContain(
+      `Job #2 is between ${kit.codex.name} and ${helper.name}: only they,`
+    );
   });
 
   it('is refused where its steps would be handed over too deep, and reviews no recipe', async () => {
@@ -1084,6 +1093,55 @@ describe('the conductor of the bridge', () => {
     expect(await kit.bridge.jobs({ parent: 2 })).toHaveLength(3);
   });
 
+  it('is not clean when the author does not finish the fixes', async () => {
+    const { kit, claude, codex } = await rig();
+    await kit.bridge.createJob(kit.claude.name, { to: kit.codex.name, body: 'Write the parser' });
+    await taskOf(codex, 1);
+    await kit.bridge.send(kit.codex.name, { job: 1, kind: 'report', body: 'Parser written' });
+    await kit.bridge.createJob(kit.claude.name, {
+      to: 'recipe',
+      body: 'Review the parser',
+      recipe: { name: 'review', input: { job: 1 } },
+    });
+    const review = await taskOf(claude, 3);
+    await kit.bridge.send(review.agent, {
+      job: 3,
+      kind: 'report',
+      body: '[blocker] src/parser.ts:8 - An empty input throws',
+    });
+    await taskOf(codex, 4);
+    await kit.bridge.send(kit.codex.name, {
+      job: 4,
+      kind: 'report',
+      body: 'Out of ideas',
+      outcome: 'failed',
+    });
+
+    const done = await finished(kit, 2);
+    expect(done.findings).toHaveLength(1);
+    const text = (await kit.bridge.letters({ job: 2, kinds: ['report'] }))[0]?.body;
+    expect(text).toContain(
+      `The review of job #1 is not clean: ${kit.codex.name} did not finish the fixes of job #4. 1 blocker at or above major were open before them.`
+    );
+    expect(await kit.bridge.jobs({ parent: 2 })).toHaveLength(2);
+  });
+
+  it('fails when the bridge can start nobody to review, and asks for a name', async () => {
+    kit = await makeKit({ adapters: [recipeAdapter({ pollMs: 20 })] });
+    await kit.bridge.createJob(kit.claude.name, { to: kit.codex.name, body: 'Write the parser' });
+    await kit.bridge.send(kit.codex.name, { job: 1, kind: 'report', body: 'Parser written' });
+    await kit.bridge.createJob(kit.claude.name, {
+      to: 'recipe',
+      body: 'Review the parser',
+      recipe: { name: 'review', input: { job: 1 } },
+    });
+
+    expect((await finished(kit, 2)).state).toBe('failed');
+    expect((await kit.bridge.letters({ job: 2, kinds: ['report'] }))[0]?.body).toContain(
+      'The bridge can start no session to review the work. Name the reviewer'
+    );
+  });
+
   it('reviews no job of others, and none that is still in progress', async () => {
     const { kit, claude } = await rig();
     await kit.bridge.createJob(kit.claude.name, { to: kit.codex.name, body: 'Write the parser' });
@@ -1179,7 +1237,20 @@ describe('a recipe of the host', () => {
     );
   });
 
-  it('goes on from its last finished step after the dispatcher was restarted', async () => {
+  it('needs a name of its own, and one that can be typed', () => {
+    expect(() => recipeAdapter({ recipes: [twice, twice] })).toThrow('Two recipes are named twice');
+    expect(() =>
+      defineRecipe({
+        name: 'Do It',
+        summary: 'Two words',
+        input: z.strictObject({}),
+        workflow: () => new WorkflowBuilder<RecipeState>('do-it').build(),
+      })
+    ).toThrow('Do It');
+  });
+
+  /** Opens one dispatcher after another on the same jobs and checkpoints, as restarts do. */
+  async function restarting() {
     const store = await SqliteBridgeStore.open(':memory:');
     closing.push(async () => store.close());
     const checkpoints = new InMemoryCheckpointStore();
@@ -1210,6 +1281,11 @@ describe('a recipe of the host', () => {
       cwd: '/work/demo',
       project: '/work/demo',
     });
+    return { open, first, orchestrator, worker, checkpoints, errors };
+  }
+
+  it('goes on from its last finished step after the dispatcher was restarted', async () => {
+    const { open, first, orchestrator, worker, checkpoints, errors } = await restarting();
     await first.bridge.createJob(orchestrator.name, {
       to: 'recipe',
       body: 'Name a color',
@@ -1239,6 +1315,35 @@ describe('a recipe of the host', () => {
     await until(async () => {
       expect(await checkpoints.list('twice')).toEqual([]);
     });
+    expect(errors).toEqual([]);
+  });
+
+  it('goes on from its own steps, not from those of another run of the same recipe', async () => {
+    const { open, first, orchestrator, worker, checkpoints, errors } = await restarting();
+    for (const body of ['Name a color', 'Name a plant']) {
+      await first.bridge.createJob(orchestrator.name, {
+        to: 'recipe',
+        body,
+        recipe: { name: 'twice', input: { to: ['codex', 'claude-code:new'] } },
+      });
+      await taskOf(first.codex, body === 'Name a color' ? 2 : 4);
+    }
+    await first.bridge.send(worker.name, { job: 2, kind: 'report', body: 'red' });
+    const color = await taskOf(first.claude, 5);
+    await first.bridge.send(worker.name, { job: 4, kind: 'report', body: 'fern' });
+    const plant = await taskOf(first.claude, 6);
+    await until(async () => expect(await checkpoints.list('twice')).toHaveLength(2));
+    await first.bridge.close();
+
+    const second = open();
+    closing.push(() => second.bridge.close());
+    await second.bridge.send(color.agent, { job: 5, kind: 'report', body: 'blue' });
+    await until(async () => expect(await checkpoints.list('twice')).toHaveLength(1));
+    await second.bridge.send(plant.agent, { job: 6, kind: 'report', body: 'moss' });
+    await until(async () => expect(await checkpoints.list('twice')).toEqual([]));
+
+    const reports = await second.bridge.letters({ to: orchestrator.name, kinds: ['report'] });
+    expect(reports.map((letter) => letter.body)).toEqual(['red | blue', 'fern | moss']);
     expect(errors).toEqual([]);
   });
 });

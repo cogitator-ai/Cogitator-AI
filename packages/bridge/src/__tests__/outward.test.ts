@@ -9,7 +9,7 @@ import { AGENT_QUESTION_REASON, bridgeAgents, type BridgeAgents } from '../outwa
 import { bridgePaths, canonicalPath } from '../paths';
 import type { RenderedLetter, Rights } from '../types';
 import { FakeAdapter } from './bridge-kit';
-import { socketDir, tempDir } from './helpers';
+import { gitRepo, socketDir, tempDir } from './helpers';
 
 let home: string;
 let removeHome: () => void;
@@ -162,7 +162,7 @@ describe('the agents of a bridge, offered to the outside', () => {
     });
     await expect(
       runtime.resume(agents.codex, 'thread-a', { responses: { other: 'Staging' } })
-    ).rejects.toMatchObject({ code: 'invalid_input' });
+    ).rejects.toThrow(/waits for the answer to its question .+, and got none/);
     await expect(
       runtime.resume(agents.codex, 'thread-a', {
         responses: { [question]: 'Staging' },
@@ -201,6 +201,60 @@ describe('the agents of a bridge, offered to the outside', () => {
     await vi.waitFor(async () => expect((await codex.job(2)).state).toBe('working'));
     await codex.send({ job: 2, kind: 'report', body: 'Docs are in' });
     expect((await next).runId).toBe('bridge-job-2');
+  });
+
+  it.each([
+    {
+      how: 'reported',
+      over: (codex: BridgeClient) => codex.send({ job: 1, kind: 'report', body: 'Shipped anyway' }),
+    },
+    {
+      how: 'failed',
+      over: (codex: BridgeClient) => codex.limited({ detail: 'Out of credit' }),
+    },
+  ])(
+    'tells a thread that answers after its job was $how what became of it',
+    async ({ how, over }) => {
+      const { agents, runtime } = await start();
+      const first = runtime.run(agents.codex, { input: 'Ship the fix', threadId: 'thread-a' });
+      const codex = await worker(1);
+      await codex.inbox();
+      await codex.send({ job: 1, kind: 'question', body: 'To staging or to production?' });
+      const question = (await first).interrupts?.[0].id ?? '';
+      await over(codex);
+      await vi.waitFor(async () => {
+        const news = await codex.letters({ job: 1, to: (await codex.job(1)).from });
+        expect(news.filter((letter) => letter.kind !== 'question')).toMatchObject([
+          { state: 'handled' },
+        ]);
+      });
+
+      const answered = runtime.resume(agents.codex, 'thread-a', {
+        responses: { [question]: 'Staging' },
+      });
+      if (how === 'reported') expect((await answered).output).toBe('Shipped anyway');
+      else await expect(answered).rejects.toThrow(/Job #1 failed: .*Out of credit/);
+      expect(await codex.letters({ job: 1, kinds: ['answer'] })).toEqual([]);
+      expect(await runtime.pausedRun('thread-a')).toBeUndefined();
+    }
+  );
+
+  it('hands its jobs over the way it was opened for: with a type, in worktrees of their own', async () => {
+    gitRepo(project);
+    await start();
+    const opened = await bridgeAgents({
+      socketPath: bridgePaths({ home }).socket,
+      project,
+      worktree: true,
+      type: 'research',
+    });
+    doors.push(opened);
+
+    const running = opened.runtime.run(opened.agents.codex, { input: 'Compare the parsers' });
+    const codex = await worker(1);
+    expect(await codex.job(1)).toMatchObject({ type: 'research', isolation: 'worktree' });
+    await codex.send({ job: 1, kind: 'report', body: 'Compared' });
+    expect((await running).output).toBe('Compared');
   });
 
   it('takes a job back when its caller moves on or withdraws instead of answering', async () => {
@@ -378,7 +432,8 @@ describe('the agents of a bridge, offered to the outside', () => {
         project,
         agents: ['codex', 'codex:new'],
       })
-    ).rejects.toMatchObject({ code: 'invalid_input' });
+    ).rejects.toThrow('Two agents are offered under the name "codex"');
+    await expect(door([])).rejects.toThrow('There is no agent to offer');
   });
 
   it('is an A2A service: a message is a job, a question leaves the task waiting, and the next message answers it', async () => {

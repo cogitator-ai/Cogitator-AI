@@ -4,13 +4,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DISCARDED_REFS,
   GitError,
@@ -27,6 +28,7 @@ import {
   snapshotOf,
   squashInto,
 } from '../worktree';
+import { gitRepo } from './helpers';
 
 let scratch: string;
 let repo: string;
@@ -44,15 +46,11 @@ const read = (root: string, path: string): string => readFileSync(join(root, pat
 beforeEach(() => {
   scratch = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-worktree-')));
   repo = join(scratch, 'demo');
-  mkdirSync(repo);
-  git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  write(repo, 'README.md', 'demo\n');
-  write(repo, 'src/limiter.ts', 'export const limit = 1;\n');
-  write(repo, '.gitignore', 'node_modules\n');
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', 'init');
+  gitRepo(repo, {
+    'README.md': 'demo\n',
+    'src/limiter.ts': 'export const limit = 1;\n',
+    '.gitignore': 'node_modules\n',
+  });
 });
 
 afterEach(() => {
@@ -98,6 +96,20 @@ describe('the worktree of a job', () => {
     expect(made.cwd).toBe(made.path);
   });
 
+  it('starts in its top folder when the commit does not have the folder of its caller', async () => {
+    write(repo, 'drafts/plan.md', 'not committed\n');
+
+    const made = await addJobWorktree({
+      project: repo,
+      from: join(repo, 'drafts'),
+      number: 3,
+      title: 'A title that goes on for much longer than the name of a folder should',
+    });
+
+    expect(made.cwd).toBe(made.path);
+    expect(made.branch).toBe('cogitator/job-3-a-title-that-goes-on-for-much-lo');
+  });
+
   it('refuses a folder that is in no repository, and a repository with no commit', async () => {
     const plain = join(scratch, 'plain');
     mkdirSync(plain);
@@ -139,8 +151,12 @@ describe('what a worktree changed', () => {
     write(made.path, 'node_modules/dep/index.js', 'ignored\n');
     writeFileSync(join(made.path, 'logo.bin'), Buffer.from([0, 1, 2, 0, 255]));
     const indexBefore = git(made.path, 'status', '--porcelain');
+    const temp = join(scratch, 'temp');
+    mkdirSync(temp);
+    vi.stubEnv('TMPDIR', temp);
 
     const changes = await changesOf(made.path, made.base);
+    vi.unstubAllEnvs();
 
     expect(changes.files).toEqual([
       { path: 'README.md', kind: 'modified', insertions: 1, deletions: 1 },
@@ -151,6 +167,7 @@ describe('what a worktree changed', () => {
     expect(changes).toMatchObject({ insertions: 3, deletions: 1, commits: 1 });
     expect(changes.head).toBe(git(made.path, 'rev-parse', 'HEAD'));
     expect(git(made.path, 'status', '--porcelain')).toBe(indexBefore);
+    expect(readdirSync(temp)).toEqual([]);
   });
 
   it('is nothing for a worktree nobody touched, and names a file that was deleted', async () => {
@@ -204,6 +221,7 @@ describe('taking the work of a worktree', () => {
     expect(snapshot).not.toBe(committed);
     expect(git(repo, 'rev-parse', `${snapshot}^`)).toBe(committed);
     expect(git(repo, 'show', '-s', '--format=%B', snapshot)).toBe('job #1: work\n\nSecond line');
+    expect(git(repo, 'show', '-s', '--format=%an <%ae>', snapshot)).toBe('Test <test@example.com>');
     expect(git(repo, 'ls-tree', '-r', '--name-only', snapshot).split('\n')).toContain('b.txt');
     expect(git(made.path, 'rev-parse', 'HEAD')).toBe(committed);
     expect(git(made.path, 'status', '--porcelain')).toBe('?? b.txt');

@@ -53,12 +53,6 @@ describe('SqliteBridgeStore', () => {
       expect(jobOf(found!)).toMatchObject({ number, state: 'working', to: 'codex@demo' });
     });
 
-    it('numbers jobs 1, 2, 3 and never reuses a number', () => {
-      expect([store.nextJobNumber(), store.nextJobNumber(), store.nextJobNumber()]).toEqual([
-        1, 2, 3,
-      ]);
-    });
-
     it('lists job tasks by state, party and project, newest job first', async () => {
       const tasks = new TaskManager({ taskStore: store.tasks });
       const create = async (record: Partial<BridgeJobRecord>) => {
@@ -135,7 +129,30 @@ describe('SqliteBridgeStore', () => {
       expect((await ids({ visibleTo: 'alice' })).sort()).toEqual([mine.id, shared.id].sort());
       expect(await ids({ visibleTo: null })).toEqual([shared.id]);
       expect(await ids({})).toHaveLength(3);
-      expect(await ids({ limit: 1, offset: 1 })).toHaveLength(1);
+      const newestFirst = await ids({});
+      expect(await ids({ limit: 1, offset: 1 })).toEqual([newestFirst[1]]);
+    });
+
+    it('puts the task that changed last first, whatever order they came in', async () => {
+      const task = (id: string, offsetMs: number) => ({
+        kind: 'task' as const,
+        id,
+        contextId: 'ctx',
+        status: { state: 'working' as const, timestamp: at(offsetMs) },
+      });
+      for (const [id, offsetMs] of [
+        ['middle', 2_000],
+        ['oldest', 1_000],
+        ['newest', 3_000],
+      ] as const) {
+        await store.tasks.create(task(id, offsetMs));
+      }
+
+      expect((await store.tasks.list()).map((found) => found.id)).toEqual([
+        'newest',
+        'middle',
+        'oldest',
+      ]);
     });
 
     it('ignores an update of a task it does not have, and deletes', async () => {
@@ -151,9 +168,13 @@ describe('SqliteBridgeStore', () => {
 
   describe('agents', () => {
     it('keeps an agent and finds it by name and by session', () => {
-      store.putAgent(agentRecord({ sessionName: 'Rate limiter' }));
+      const named = agentRecord({ sessionName: 'Rate limiter', permissionMode: 'acceptEdits' });
+      const plain = agentRecord({ name: 'claude-2@demo', sessionId: 'session-2' });
+      store.putAgent(named);
+      store.putAgent(plain);
 
-      expect(store.getAgent('claude@demo')).toEqual(agentRecord({ sessionName: 'Rate limiter' }));
+      expect(store.getAgent('claude@demo')).toEqual(named);
+      expect(store.getAgent('claude-2@demo')).toEqual(plain);
       expect(store.agentOfSession('claude-code', 'session-claude')?.name).toBe('claude@demo');
       expect(store.agentOfSession('codex', 'session-claude')).toBeUndefined();
       expect(store.getAgent('nobody')).toBeUndefined();
@@ -241,9 +262,23 @@ describe('SqliteBridgeStore', () => {
         letterInput({ id: 'b', from: 'codex@demo', to: 'claude@demo', kind: 'question' })
       );
 
+      const handedOn = store.nextJobNumber();
+      await tasks.createTask(userMessage('y'), undefined, {
+        agentName: 'gemini@demo',
+        metadata: {
+          [BRIDGE_JOB_KEY]: jobRecord({ number: handedOn, from: 'codex@demo', to: 'gemini@demo' }),
+        },
+      });
+
       store.mergeAgent('codex@demo', 'codex-2@demo');
 
       expect(store.getAgent('codex@demo')).toBeUndefined();
+      expect(jobOf(store.taskOfJob(number)!)?.from).toBe('claude@demo');
+      expect(jobOf(store.taskOfJob(handedOn)!)).toMatchObject({
+        from: 'codex-2@demo',
+        to: 'gemini@demo',
+      });
+      expect(store.taskOfJob(handedOn)?.metadata?.[TASK_AGENT_KEY]).toBe('gemini@demo');
       expect(store.getLetter('a')?.to).toBe('codex-2@demo');
       expect(store.getLetter('b')?.from).toBe('codex-2@demo');
       expect(jobOf(store.taskOfJob(number)!)?.to).toBe('codex-2@demo');
@@ -268,6 +303,46 @@ describe('SqliteBridgeStore', () => {
     it('refuses a second letter with the same id', () => {
       store.insertLetter(letterInput());
       expect(() => store.insertLetter(letterInput())).toThrow(/UNIQUE/);
+    });
+
+    it('gives back every field of a letter as it was stored, and none it was not given', () => {
+      const full = letterInput({
+        id: 'full',
+        kind: 'report',
+        inReplyTo: 'ltr_1',
+        outcome: 'failed',
+        state: 'handled',
+        attempts: 3,
+        deliveredAt: at(1_000),
+        readAt: at(2_000),
+        handledAt: at(3_000),
+        lastError: 'boom',
+        nextAttemptAt: at(4_000),
+        replyDueAt: at(5_000),
+        remindedAt: at(6_000),
+      });
+      const bare = letterInput({ id: 'bare' });
+      const { seq } = store.insertLetter(full);
+      store.insertLetter(bare);
+
+      expect(store.getLetter('full')).toEqual({ ...full, seq });
+      expect(store.getLetter('bare')).toEqual({ ...bare, seq: seq + 1 });
+    });
+
+    it('changes only the fields an update names', () => {
+      const { seq } = store.insertLetter(letterInput());
+      const times = {
+        readAt: at(1_000),
+        handledAt: at(2_000),
+        nextAttemptAt: at(3_000),
+        replyDueAt: at(4_000),
+        remindedAt: at(5_000),
+      };
+
+      store.updateLetter('ltr_1', { ...times, lastError: 'boom' });
+      const updated = store.updateLetter('ltr_1', { attempts: 1 });
+
+      expect(updated).toEqual({ ...letterInput(), seq, ...times, lastError: 'boom', attempts: 1 });
     });
 
     it('updates delivery fields and clears the ones named', () => {
@@ -410,6 +485,8 @@ describe('SqliteBridgeStore', () => {
         job: 1,
         data: { title: 'x' },
       });
+      expect(all[2]).toEqual({ seq: 3, at: at(2), type: 'letter.queued', job: 2, letter: 'b' });
+      expect(all[1]).toMatchObject({ letter: 'a', agent: 'claude@demo' });
       expect(store.readJournal({ job: 1 }).map((entry) => entry.seq)).toEqual([1, 2]);
       expect(store.readJournal({ afterSeq: 1, limit: 1 }).map((entry) => entry.seq)).toEqual([2]);
       expect(store.readJournal({ tail: 2 }).map((entry) => entry.seq)).toEqual([2, 3]);
@@ -504,17 +581,6 @@ describe('SqliteBridgeStore', () => {
   });
 
   describe('transaction', () => {
-    it('keeps everything the work wrote, across awaits', async () => {
-      await store.transaction(async () => {
-        store.insertLetter(letterInput({ id: 'a' }));
-        await Promise.resolve();
-        store.appendJournal({ at: at(), type: 'letter.queued', letter: 'a' });
-      });
-
-      expect(store.getLetter('a')).toBeDefined();
-      expect(store.readJournal()).toHaveLength(1);
-    });
-
     it('keeps nothing when the work throws', async () => {
       await expect(
         store.transaction(async () => {
@@ -526,7 +592,7 @@ describe('SqliteBridgeStore', () => {
       ).rejects.toThrow('boom');
 
       expect(store.getLetter('a')).toBeUndefined();
-      expect(store.nextJobNumber()).toBe(1);
+      expect(await store.transaction(async () => store.nextJobNumber())).toBe(1);
     });
 
     it('does not nest', async () => {
@@ -565,6 +631,59 @@ describe('SqliteBridgeStore', () => {
           expect(statSync(path).mode & 0o777).toBe(0o600);
           expect(statSync(join(dir, 'nested')).mode & 0o777).toBe(0o700);
         }
+      } finally {
+        second.close();
+      }
+    });
+
+    it('shows other processes what a transaction wrote once it is over, and not before', async () => {
+      const path = join(dir, 'bridge.db');
+      const writer = await SqliteBridgeStore.open(path);
+      const reader = await SqliteBridgeStore.open(path, { readonly: true });
+      try {
+        await writer.transaction(async () => {
+          writer.insertLetter(letterInput({ id: 'a' }));
+          await Promise.resolve();
+          writer.appendJournal({ at: at(), type: 'letter.queued', letter: 'a' });
+          expect(reader.getLetter('a')).toBeUndefined();
+        });
+
+        expect(reader.getLetter('a')).toBeDefined();
+        expect(reader.readJournal()).toHaveLength(1);
+      } finally {
+        reader.close();
+        writer.close();
+      }
+    });
+
+    it('remembers the limit of each harness through a restart, until it is dropped', async () => {
+      const path = join(dir, 'bridge.db');
+      const limit = (harness: string, until: string) => ({
+        harness,
+        until,
+        told: true,
+        detail: 'Rate limit reached',
+        since: at(),
+      });
+      const first = await SqliteBridgeStore.open(path);
+      first.acquireLease(
+        { pid: 1, nonce: 'a', socket: '/tmp/s', version: '1' },
+        { now: T0, ttlMs: 1_000, isAlive: () => true }
+      );
+      first.putLimit(limit('codex', at(1_000)));
+      first.putLimit(limit('codex', at(2_000)));
+      first.putLimit(limit('claude-code', at(3_000)));
+      first.close();
+
+      const second = await SqliteBridgeStore.open(path);
+      try {
+        expect(second.listLimits()).toEqual([
+          limit('claude-code', at(3_000)),
+          limit('codex', at(2_000)),
+        ]);
+        second.dropLimit('codex');
+        expect(second.listLimits().map((found) => found.harness)).toEqual(['claude-code']);
+        expect(second.readLease()?.nonce).toBe('a');
       } finally {
         second.close();
       }

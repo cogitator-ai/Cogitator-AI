@@ -93,6 +93,7 @@ describe('the handover of a job', () => {
   });
 
   it('shows the start of a file when no lines are named, and says why a file is not shown', async () => {
+    writeFileSync(join(project, 'src', 'huge.log'), 'x'.repeat(2_000_001));
     const text = await buildHandover(
       {
         files: [
@@ -102,6 +103,7 @@ describe('the handover of a job', () => {
           { path: 'missing.ts' },
           { path: 'limiter.ts', lines: '400-410' },
           { path: '.' },
+          { path: 'huge.log' },
         ],
       },
       sources,
@@ -117,6 +119,7 @@ describe('the handover of a job', () => {
       '- src/missing.ts (the bridge could not read it)',
       '- src/limiter.ts (it has 300 lines, fewer than asked for)',
       '- src (it is not a file)',
+      '- src/huge.log (it is too large to show)',
     ]);
     expect(text).not.toContain('outside\n');
   });
@@ -166,6 +169,54 @@ describe('the handover of a job', () => {
     expect(text).not.toContain('sk-live-1');
     expect(text).not.toContain('outside\n');
     expect(asked).toEqual([join(project, 'src', 'private.ts'), join(project, 'src', 'limiter.ts')]);
+  });
+
+  it.each([
+    '.env.production',
+    '.npmrc',
+    '.netrc',
+    '.pgpass',
+    'id_ed25519',
+    'id_rsa.pub',
+    'tls.key',
+    'release.keystore',
+    'credentials',
+    'credentials.json',
+    'client_secret.json',
+    'SECRETS.yaml',
+    '.ssh/config',
+    '.aws/config',
+    '.gnupg/ring',
+    '.kube/config',
+    '.docker/config.json',
+  ])('never shows %s, whatever the rules of the caller say', async (path) => {
+    mkdirSync(join(project, path, '..'), { recursive: true });
+    writeFileSync(join(project, path), 'hidden-value\n');
+
+    const text = await buildHandover(
+      { files: [{ path }] },
+      { ...sources, cwd: project, mayRead: async () => true },
+      6_000
+    );
+
+    expect(text?.split('\n').slice(2)).toEqual([
+      `- ${path} (it may hold secrets, so the bridge did not read it)`,
+    ]);
+  });
+
+  it('shows files whose names only resemble those of secrets, from any folder it may read', async () => {
+    const other = join(scratch, 'worktree');
+    mkdirSync(other);
+    const names = ['environment.ts', 'monkey.ts', 'secretary.ts', 'credentials-form.tsx'];
+    for (const name of names) writeFileSync(join(other, name), 'shown\n');
+
+    const text = await buildHandover(
+      { files: names.map((name) => ({ path: join(other, name) })) },
+      { ...sources, roots: [project, other] },
+      6_000
+    );
+
+    expect(text?.match(/ {2}1\| shown/g)).toHaveLength(names.length);
   });
 
   it.skipIf(process.platform === 'win32')(

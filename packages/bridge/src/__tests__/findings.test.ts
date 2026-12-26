@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   FindingsSchema,
+  MAX_FINDINGS,
   atLeast,
   findingLine,
   findingsCount,
@@ -88,6 +89,21 @@ describe('the findings of a review', () => {
     expect(read[3]).toMatchObject({ severity: 'minor', file: 'src/long.ts', line: 1 });
     expect(read[3].summary).toHaveLength(2_000);
     expect(read).toHaveLength(4);
+    expect(FindingsSchema.safeParse(read).success).toBe(true);
+  });
+
+  it('fit what a report takes however many there are, and whatever line they name', () => {
+    const lines = Array.from(
+      { length: MAX_FINDINGS + 5 },
+      (_, n) => `[nit] src/a.ts:${n} - no ${n}`
+    );
+
+    const read = parseFindings(['[none]', ...lines].join('\n')) ?? [];
+
+    expect(read).toHaveLength(MAX_FINDINGS);
+    expect(read[0]).toEqual({ severity: 'nit', summary: 'no 0', file: 'src/a.ts' });
+    expect(read[1]).toMatchObject({ line: 1 });
+    expect(parseFindings('[nit] src/a.ts:99999999 - far')?.[0]).not.toHaveProperty('line');
     expect(FindingsSchema.safeParse(read).success).toBe(true);
   });
 

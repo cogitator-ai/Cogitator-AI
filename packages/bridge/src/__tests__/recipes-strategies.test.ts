@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +9,7 @@ import { recipeAdapter } from '../recipes';
 import { SqliteBridgeStore } from '../store/sqlite';
 import type { AgentRecord, BridgeJob } from '../types';
 import { FakeAdapter } from './bridge-kit';
+import { gitRepo } from './helpers';
 
 let scratch: string;
 let repo: string;
@@ -107,13 +108,7 @@ const start = (name: string, input: unknown, body: string) =>
 beforeEach(async () => {
   scratch = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-strategies-')));
   repo = join(scratch, 'demo');
-  mkdirSync(repo);
-  git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  writeFileSync(join(repo, 'README.md'), 'demo\n');
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', 'init');
+  gitRepo(repo);
 
   store = await SqliteBridgeStore.open(':memory:');
   errors = [];
@@ -133,6 +128,63 @@ afterEach(async () => {
   await bridge.close();
   store.close();
   rmSync(scratch, { recursive: true, force: true });
+});
+
+describe('the recipe build', () => {
+  it('sends the author back while the checks do not pass, though the review found nothing', async () => {
+    const checks = [{ command: 'test -f done.txt' }];
+    await start('build', { to: 'codex', by: 'claude', checks }, 'Write the notes');
+    const work = await taskOf(codex, 2);
+    expect(work.cwd).toContain(join('.cogitator', 'worktrees'));
+    await bridge.send(work.agent, { job: 2, kind: 'report', body: 'Written' });
+
+    const review = await taskOf(claude, 3);
+    expect(review.agent).not.toBe(starter.name);
+    expect(review.cwd).toBe(work.cwd);
+    expect(review.text).toContain(
+      `The work is in ${work.cwd}, a git worktree made from commit ${git(repo, 'rev-parse', 'HEAD').slice(0, 10)}`
+    );
+    await bridge.send(review.agent, { job: 3, kind: 'report', body: 'Fine', findings: [] });
+
+    const fix = await taskOf(codex, 4);
+    expect(fix.agent).toBe(work.agent);
+    expect(fix.text).toContain('The checks of the job do not pass');
+    expect(fix.text).not.toContain('To fix:');
+    writeFileSync(join(work.cwd, 'done.txt'), 'done\n');
+    await bridge.send(fix.agent, { job: 4, kind: 'report', body: 'The file was missing' });
+
+    const again = await taskOf(claude, 5);
+    expect(again.agent).toBe(review.agent);
+    expect(again.text).toContain('the checks of the job, which failed');
+    expect(again.text).toContain('and reported:\n> The file was missing');
+    await bridge.send(again.agent, { job: 5, kind: 'report', body: 'Fine', findings: [] });
+
+    const report = await reportOf(1);
+    expect((await bridge.job(1)).state).toBe('completed');
+    expect(report).toContain(`passed the review of ${review.agent} after 1 round of fixes`);
+    expect(report).toContain('Checks: passed');
+    expect(report).toContain('The work is in the worktree of job #2');
+
+    await bridge.reject(starter.name, { job: 2 });
+    await start('review', { job: 2 }, 'Review it once more');
+    expect(await reportOf(6)).toContain(
+      'The work of job #2 is not there to review: it was dropped.'
+    );
+    expect((await bridge.job(6)).state).toBe('failed');
+    expect(errors).toEqual([]);
+  });
+
+  it('is not clean when the rounds run out with checks that do not pass', async () => {
+    const checks = [{ command: 'test -f done.txt' }];
+    await start('build', { to: 'codex', rounds: 0, checks }, 'Write the notes');
+    await bridge.send((await taskOf(codex, 2)).agent, { job: 2, kind: 'report', body: 'Written' });
+    const review = await taskOf(claude, 3);
+    await bridge.send(review.agent, { job: 3, kind: 'report', body: 'Fine', findings: [] });
+
+    const report = await reportOf(1);
+    expect(report).toContain('The review of job #2 is not clean: the checks do not pass.');
+    expect(report).toContain('Checks: not passed');
+  });
 });
 
 describe('the recipe race', () => {
@@ -186,6 +238,31 @@ describe('the recipe race', () => {
     await bridge.reject(starter.name, { job: 3 });
     expect(git(repo, 'status', '--porcelain')).toBe('A  done.txt');
     expect(errors).toEqual([]);
+  });
+
+  it.each([
+    {
+      said: 'TAKE: job #2, it is smaller. No, it breaks a test.\nTAKE: job #3',
+      ends: 'would take job #3:',
+    },
+    { said: 'Both are wrong.\nTAKE: none', ends: 'would take none:' },
+    { said: 'TAKE: job #1', ends: 'named none to take:' },
+    { said: 'The second one is better', ends: 'named none to take:' },
+    { said: 'TAKE: job #2', outcome: 'failed' as const, ends: 'named none to take:' },
+  ])('$ends when the judge said "$said" (case %#)', async ({ said, outcome, ends }) => {
+    await start('race', { to: ['codex', 'claude'], judge: 'codex' }, 'Write the notes');
+    const first = await taskOf(codex, 2);
+    const second = await taskOf(claude, 3);
+    await bridge.send(first.agent, { job: 2, kind: 'report', body: 'Written' });
+    await bridge.send(second.agent, { job: 3, kind: 'report', body: 'Drafted' });
+    const judge = await taskOf(codex, 4);
+    await bridge.send(judge.agent, { job: 4, kind: 'report', body: said, outcome });
+
+    const report = await reportOf(1);
+    expect((await bridge.job(1)).state).toBe('completed');
+    expect(report).toContain(`${judge.agent} compared them in job #4 and ${ends}`);
+    const picked = report.split('\n').filter((line) => line.endsWith(', the pick of the judge'));
+    expect(picked).toEqual(ends.includes('#3') ? [expect.stringContaining('- job #3 by')] : []);
   });
 
   it('takes two sessions of one harness, and says which attempts did not start or finish', async () => {
@@ -270,6 +347,53 @@ describe('a race or a debate the bridge cannot finish as asked', () => {
     expect(report).toContain('Nobody summed it up: No gemini session works in this project');
     expect(report).toContain(`The positions at the end:\n${one.agent}, round 1:\n> Tabs.`);
     expect(report).toContain('debater 3, round 1:\n> gave no answer');
+  });
+
+  it('counts the agreement of those that took part, and takes no summary from a moderator that failed', async () => {
+    await start(
+      'debate',
+      {
+        debaters: [{ to: 'codex', role: 'Advocate' }, 'claude', 'gemini'],
+        moderator: 'codex',
+      },
+      'Tabs or spaces?'
+    );
+    const one = await taskOf(codex, 2);
+    const two = await taskOf(claude, 3);
+    expect(one.text).toContain('You argue in favor of the position or solution in question');
+    for (const job of [2, 3]) {
+      const { agent } = job === 2 ? one : two;
+      await bridge.send(agent, { job, kind: 'report', body: 'Tabs.\nSTANCE: agree' });
+    }
+    await bridge.send((await taskOf(codex, 4)).agent, {
+      job: 4,
+      kind: 'report',
+      body: 'Tabs it is.\nSTANCE: agree',
+    });
+    await bridge.send((await taskOf(claude, 5)).agent, {
+      job: 5,
+      kind: 'report',
+      body: 'Yes, tabs.\nSTANCE: agree',
+    });
+    const moderator = await taskOf(codex, 6);
+    await bridge.send(moderator.agent, {
+      job: 6,
+      kind: 'report',
+      body: 'I lost the thread',
+      outcome: 'failed',
+    });
+
+    const report = await reportOf(1);
+    expect((await bridge.job(1)).state).toBe('completed');
+    expect(report).toContain(
+      'The debate of 3 agents ended after 2 rounds: the 2 that took part hold the same position now.'
+    );
+    expect(report).toContain(
+      `${moderator.agent} was asked to sum it up in job #6 and reported nothing.`
+    );
+    expect(report).not.toContain('I lost the thread');
+    expect(report).toContain(`${one.agent} (Advocate), round 2:\n> Tabs it is.`);
+    expect(report).not.toContain('round 1:\n');
   });
 
   it('refuses a debate that is too long to hand over turn by turn', async () => {

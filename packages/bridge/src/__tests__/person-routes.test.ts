@@ -330,6 +330,7 @@ describe('a chat as a route to the person', () => {
     const second = channelRoute({ channel: after.channel, chatId: 'chat-1' });
     second.attach?.(bridge);
     await second.start();
+    await second.start();
 
     expect(after.sent.map((message) => message.text.split('\n')[0])).toEqual([
       'Still waiting. Job #1 "Ship the fix" in /work/demo',

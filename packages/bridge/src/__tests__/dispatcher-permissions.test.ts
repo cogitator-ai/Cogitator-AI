@@ -334,6 +334,17 @@ describe('a call an agent asks leave for', () => {
     expect(await waiting).toMatchObject({ state: 'decided', verdict: 'deny', by: claude.name });
   });
 
+  it('stops waiting when the dispatcher closes, with nothing decided', async () => {
+    const { bridge, codex, ask } = await asking({ rights: judge('allow') });
+    const sent = await ask();
+
+    const waiting = bridge.verdict(codex.name, { letter: sent.letter.id, timeoutMs: 60_000 });
+    await bridge.status();
+    await bridge.close();
+
+    expect(await waiting).toEqual({ state: 'waiting' });
+  });
+
   it('stops waiting when the connection of the one who waits closes', async () => {
     const { bridge, codex, ask } = await asking({ rights: judge('allow') });
     const sent = await ask();
@@ -390,6 +401,9 @@ describe('a letter passed on to the person', () => {
     await bridge.idle();
 
     expect(passed.needsPerson).toBe(true);
+    expect(await bridge.readJournal()).toContainEqual(
+      expect.objectContaining({ type: 'letter.escalated', letter: letter.id, agent: claude.name })
+    );
     expect(person.asked.map((request) => [request.letter.id, request.again])).toEqual([
       [letter.id, false],
     ]);

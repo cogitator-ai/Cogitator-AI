@@ -17,6 +17,7 @@ import { recipeAdapter, verdictOf } from '../recipes';
 import { SqliteBridgeStore } from '../store/sqlite';
 import type { AgentRecord, BridgeJob } from '../types';
 import { FakeAdapter } from './bridge-kit';
+import { gitRepo } from './helpers';
 
 let scratch: string;
 let repo: string;
@@ -141,13 +142,7 @@ async function draftsAndCritiques(): Promise<void> {
 beforeEach(async () => {
   scratch = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-plan-')));
   repo = join(scratch, 'demo');
-  mkdirSync(repo);
-  git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'config', 'user.name', 'Test');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  writeFileSync(join(repo, 'README.md'), 'demo\n');
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', 'init');
+  gitRepo(repo);
 
   store = await SqliteBridgeStore.open(':memory:');
   errors = [];
@@ -425,6 +420,65 @@ describe('the recipe plan', () => {
     expect(errors).toEqual([]);
   });
 
+  it('is not agreed when the merger left no plan behind while it answered the objections', async () => {
+    await start({ planners: ['codex', 'claude'] });
+    await draftsAndCritiques();
+    writePlan();
+    await say(6, 'Written');
+    await say(7, 'OBJECTION: Steps - a\nVERDICT: objections');
+    await taskOf(8);
+    writePlan('\n');
+    await say(8, 'Answered');
+
+    const report = await reportOf(1);
+    expect(report).toContain('it is not agreed');
+    expect(report).toContain(`(${fileOf('plan.md')} is gone)`);
+    expect(await bridge.jobs({ parent: 1 })).toHaveLength(7);
+    expect(errors).toEqual([]);
+  });
+
+  it('fails when no harness has anything left before the drafts are read', async () => {
+    await start({ planners: ['codex', 'claude', 'claude'] });
+    const one = await say(2, '# One\n');
+    const two = await say(3, '# Two\n');
+    const three = await taskOf(4);
+    await bridge.limited(one.agent, { detail: 'Out of tokens' });
+    await bridge.limited(three.agent, { detail: 'Out of tokens' });
+
+    const report = await reportOf(1);
+    expect((await bridge.job(1)).state).toBe('failed');
+    expect(report).toContain('No joint plan was written: nobody merged the drafts');
+    for (const { agent } of [one, two]) {
+      expect(report).toContain(`${agent} wrote no critique: `);
+      expect(report).toContain(`${agent} was not asked to merge: `);
+    }
+    expect(await bridge.jobs({ parent: 1 })).toHaveLength(3);
+    expect(errors).toEqual([]);
+  });
+
+  it('is not agreed when no harness has anything left to answer the objections', async () => {
+    await start({ planners: ['codex', 'claude', 'claude'] });
+    await say(2, '# One\n');
+    await say(3, '# Two\n');
+    await say(4, '# Three\n');
+    await say(5, '1. take: x');
+    await say(6, '1. take: y');
+    await say(7, '1. take: z');
+    writePlan();
+    const merger = await say(8, 'Written');
+    await say(9, 'OBJECTION: Steps - a\nVERDICT: objections');
+    const silent = await taskOf(10);
+    await bridge.limited(merger.agent, { detail: 'Out of tokens' });
+    await bridge.limited(silent.agent, { detail: 'Out of tokens' });
+
+    const report = await reportOf(1);
+    expect((await bridge.job(1)).state).toBe('completed');
+    expect(report).toContain(`it is not agreed: ${merger.agent} did not answer the objections`);
+    expect(readFileSync(fileOf('plan.md'), 'utf8')).toContain('Steps - a');
+    expect(await bridge.jobs({ parent: 1 })).toHaveLength(9);
+    expect(errors).toEqual([]);
+  });
+
   it('fails when only one agent wrote a draft, and says where it is', async () => {
     await start({ planners: ['codex', 'claude'] });
     const one = await say(2, '# Plan of codex\n');
@@ -464,8 +518,11 @@ describe('the recipe plan', () => {
   it('fails when nobody merges the drafts', async () => {
     await start({ planners: ['codex', 'claude'] });
     await draftsAndCritiques();
-    await say(6, 'Nothing written');
-    await say(7, 'Nothing written either');
+    writePlan('# Half of a plan\n');
+    for (const job of [6, 7]) {
+      const { agent } = await taskOf(job);
+      await bridge.send(agent, { job, kind: 'report', body: 'Broke off', outcome: 'failed' });
+    }
     const report = await reportOf(1);
     expect((await bridge.job(1)).state).toBe('failed');
     expect(report).toContain('No joint plan was written: nobody merged the drafts');

@@ -217,6 +217,13 @@ describe('the jobs of an agent whose harness ran into its limit', () => {
       ],
     });
     expect((await bridge.job(part.job.number)).state).toBe('canceled');
+    const before = (await bridge.letters({ job: job.number })).filter(
+      (letter) => letter.kind === 'question' || letter.to === codex.name
+    );
+    expect(before.map((letter) => [letter.kind, letter.state])).toEqual([
+      ['task', 'handled'],
+      ['question', 'handled'],
+    ]);
 
     const claudeAdapter = (await bridge.agents()).find((agent) => agent.name === now.to);
     expect(claudeAdapter).toMatchObject({ harness: 'claude-code', status: 'active', cwd: job.cwd });
@@ -250,6 +257,35 @@ describe('the jobs of an agent whose harness ran into its limit', () => {
       (line) => line.type === 'job.redirected'
     );
     expect(entry?.data).toMatchObject({ from: codex.name, to: 'claude-3@demo' });
+  });
+
+  it('get the time of the job anew, and no more than the job above them has left', async () => {
+    const { bridge, claude, codex, clock } = await open();
+    const above = await bridge.createJob(claude.name, {
+      to: codex.name,
+      body: 'Fix the limiter',
+      budget: { durationMs: 3_600_000 },
+    });
+    await bridge.inbox(codex.name);
+    const part = await bridge.createJob(codex.name, {
+      to: 'claude:new',
+      body: 'A part of it',
+      budget: { durationMs: 1_800_000 },
+    });
+    await bridge.idle();
+    clock.advance(1_200_000);
+    await bridge.limited(part.job.to);
+    const first = await bridge.job(part.job.number);
+    expect(first.to).toMatch(/^codex/);
+    expect(Date.parse(first.deadlineAt)).toBe(T0 + 3_000_000);
+
+    await bridge.unlimit('claude');
+    await bridge.idle();
+    clock.advance(1_200_000);
+    await bridge.limited(first.to);
+    const second = await bridge.job(part.job.number);
+    expect(second.to).toMatch(/^claude/);
+    expect(second.deadlineAt).toBe(above.job.deadlineAt);
   });
 
   it('fail, and not by the doing of their agent, when nobody else takes jobs', async () => {

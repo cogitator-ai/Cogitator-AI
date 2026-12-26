@@ -276,6 +276,25 @@ describe('delivery through an adapter', () => {
 
     expect(kit.store.getLetter('ltr_1')?.state).toBe('delivered');
   });
+
+  it('closes every adapter, also after one that could not close', async () => {
+    const closed: string[] = [];
+    const closing = (harness: string, close: () => Promise<void>) =>
+      Object.assign(new FakeAdapter({ harness }), { close });
+    kit = await makeKit({
+      adapters: [
+        closing('codex', async () => {
+          throw new Error('codex did not stop');
+        }),
+        closing('gemini', async () => void closed.push('gemini')),
+      ],
+    });
+
+    await kit.bridge.close();
+
+    expect(closed).toEqual(['gemini']);
+    expect(kit.errors.map((error) => error.message)).toEqual(['codex did not stop']);
+  });
 });
 
 describe('a session started for a job', () => {
