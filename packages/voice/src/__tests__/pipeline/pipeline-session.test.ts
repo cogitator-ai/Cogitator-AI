@@ -10,6 +10,7 @@ import type {
   VADProvider,
   VoiceAgentRunner,
 } from '../../types';
+import { EnergyVAD } from '../../vad/energy-vad';
 import { until } from '../helpers';
 
 class FakeStream extends EventEmitter implements STTStream {
@@ -122,6 +123,19 @@ describe('PipelineSession', () => {
       'turn_end',
     ]);
     expect(session.currentState).toBe('idle');
+  });
+
+  it('hears the next utterance after endAudio cut one short', async () => {
+    session = new PipelineSession({ stt, tts, agent, vad: new EnergyVAD() });
+    const log = record();
+    const loud = Buffer.alloc(320, 0x30);
+    for (let turn = 1; turn <= 2; turn++) {
+      session.pushAudio(loud);
+      session.pushAudio(loud);
+      session.endAudio();
+      await until(() => expect(log.filter((entry) => entry === 'turn_end')).toHaveLength(turn));
+    }
+    expect(agent.run).toHaveBeenCalledTimes(2);
   });
 
   it('without a VAD listens from the first chunk until endAudio', async () => {
@@ -263,6 +277,23 @@ describe('PipelineSession', () => {
       expect(log).toEqual([['response', 'the answer'], 'part', ['error', 'tts quota']]);
       tts.streamSynthesize = working;
       await recovers(log);
+    });
+
+    it('of a transcription that cannot start, told once', async () => {
+      const working = stt.createStream;
+      stt.createStream = () => {
+        throw new Error('no stream');
+      };
+      session = new PipelineSession({ stt, tts, agent });
+      const log = record();
+      session.pushAudio(chunk(1));
+      session.pushAudio(chunk(2));
+      session.endAudio();
+      await until(() => expect(session.currentState).toBe('idle'));
+      expect(log).toEqual([['error', 'no stream']]);
+      stt.createStream = working;
+      session.pushAudio(chunk(3));
+      expect(streams[0]!.written).toEqual([chunk(3)]);
     });
 
     it('of the transcription', async () => {

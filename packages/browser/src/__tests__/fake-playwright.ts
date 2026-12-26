@@ -109,6 +109,7 @@ export class FakeContext extends EventEmitter {
 
   /** Like Playwright, tells of the page before the call that opened it returns */
   async newPage(): Promise<FakePage> {
+    await new Promise((resolve) => setImmediate(resolve));
     const page = new FakePage(this);
     this.opened.push(page);
     this.emit('page', page);

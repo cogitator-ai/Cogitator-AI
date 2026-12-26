@@ -95,8 +95,13 @@ export class FakePage {
     return this.locator(`${exact ? 'exact text' : 'text'}:${text}`);
   }
 
-  getByLabel(label: string): FakeLocator {
-    return this.locator(`label:${label}`);
+  /** The first element there under a label the expression matches */
+  getByLabel(label: string | RegExp): FakeLocator {
+    if (typeof label === 'string') return this.locator(`label:${label}`);
+    const known = Object.keys(this.elements).find(
+      (key) => key.startsWith('label:') && label.test(key.slice('label:'.length))
+    );
+    return this.locator(known ?? `label:${String(label)}`);
   }
 
   getByPlaceholder(placeholder: string): FakeLocator {
@@ -134,6 +139,11 @@ export class FakeLocator {
 
   first(): FakeLocator {
     return this.nth(0);
+  }
+
+  /** Labels are only of controls here, so what both match is what the label names */
+  and(other: FakeLocator): FakeLocator {
+    return other;
   }
 
   nth(index: number): FakeLocator {

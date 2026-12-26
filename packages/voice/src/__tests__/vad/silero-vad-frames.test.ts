@@ -179,4 +179,29 @@ describe('SileroVAD frame handling', () => {
       expect(Array.from(feeds[name]!.data as Float32Array).every((v) => v === 0)).toBe(true);
     }
   });
+
+  it.each([
+    ['v4', ['input', 'sr', 'h', 'c'], 'h'],
+    ['v5', ['input', 'state', 'sr'], 'state'],
+  ])('reset() drops the audio a %s model still evaluates', async (_version, inputNames, state) => {
+    mocks.inputNames = inputNames;
+    probabilities(0.9);
+    const vad = new SileroVAD({ modelPath: 'm.onnx' });
+    const evaluate = mocks.run.getMockImplementation()!;
+    mocks.run.mockImplementationOnce(async (feeds: Record<string, Feed>) => {
+      vad.reset();
+      return evaluate(feeds);
+    });
+    const evaluated = vad.process(new Float32Array(1024));
+    const waiting = vad.process(new Float32Array(512));
+    expect(await Promise.all([evaluated, waiting])).toEqual([
+      { type: 'silence' },
+      { type: 'silence' },
+    ]);
+    expect(mocks.run).toHaveBeenCalledTimes(1);
+
+    expect(await vad.process(new Float32Array(512))).toEqual({ type: 'speech_start' });
+    const feeds = mocks.run.mock.calls[1]![0] as Record<string, Feed>;
+    expect(Array.from(feeds[state]!.data as Float32Array).every((v) => v === 0)).toBe(true);
+  });
 });

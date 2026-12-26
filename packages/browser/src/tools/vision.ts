@@ -13,6 +13,7 @@ import {
 import { getAccessibilityTree, type AccessibilityNode } from '../utils/page-helpers';
 import { humanLikeClick } from '../stealth/human-like';
 import { usesHumanLikeMouse } from '../utils/human-mode';
+import { wholeWords } from '../utils/words';
 
 function parseImageDimensions(buffer: Buffer): { width: number; height: number } {
   if (buffer.length >= 24 && buffer.readUInt32BE(0) === 0x89504e47) {
@@ -128,9 +129,7 @@ export function createFindByDescriptionTool(session: BrowserSession) {
         const role = (node.role ?? '').toLowerCase();
         if (name.length >= 2) {
           const nameContainsDescription = name.includes(description);
-          const descriptionContainsName =
-            name.length >= 3 &&
-            new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(description);
+          const descriptionContainsName = name.length >= 3 && wholeWords(name).test(description);
           const roleMatches = description.length >= 3 && role.includes(description);
           if (nameContainsDescription || descriptionContainsName || roleMatches) {
             matches.push({

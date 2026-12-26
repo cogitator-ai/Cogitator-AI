@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import type { BrowserSession } from '../session';
@@ -689,15 +689,27 @@ describe('network tools', () => {
       const folder = join(workDir, 'work');
       await mkdir(folder);
       await mkdir(`${folder}-evil`);
+      await symlink(`${folder}-evil`, join(folder, 'link'));
+      await symlink(join(`${folder}-evil`, 'made.har'), join(folder, 'linked.har'));
       vi.spyOn(process, 'cwd').mockReturnValue(folder);
       const har = createCaptureHarTool(session);
-      for (const path of ['../out.har', '../work-evil/out.har', join(workDir, 'out.har')]) {
+      await har.execute({ action: 'start' }, dummyContext);
+      mock.state.context.emit('requestfinished', mockRequest({ url: 'https://api.test/' }));
+      for (const path of [
+        '../out.har',
+        '../work-evil/out.har',
+        join(workDir, 'out.har'),
+        'link/out.har',
+        'linked.har',
+      ]) {
         await expect(har.execute({ action: 'stop', path }, dummyContext)).rejects.toThrow(
           `HAR output path must be within the working directory: ${path}`
         );
       }
       expect(await readdir(workDir)).toEqual(['work', 'work-evil']);
       expect(await readdir(`${folder}-evil`)).toEqual([]);
+      const kept = stoppedHar(await har.execute({ action: 'stop' }, dummyContext));
+      expect(kept.entries).toBe(1);
     });
   });
 

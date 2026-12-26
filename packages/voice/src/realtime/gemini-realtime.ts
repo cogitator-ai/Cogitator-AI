@@ -162,6 +162,7 @@ export class GeminiRealtimeAdapter extends EventEmitter<GeminiRealtimeEvents> {
           this.emit('error', new Error('Failed to parse WebSocket message'));
           return;
         }
+        if (typeof msg !== 'object' || msg === null) return;
 
         if (msg.error) {
           const err = new Error(

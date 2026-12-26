@@ -146,6 +146,8 @@ describe('browser_type with stealth.humanLikeTyping', () => {
       pressSequentially: vi.fn().mockResolvedValue(undefined),
     };
     page.locator.mockReturnValue(field as never);
+    Object.assign(field, { and: () => field });
+    Object.assign(page, { getByLabel: () => field });
     await createFillFormTool(session).execute({ fields: { name: 'Ann' } }, ctx);
 
     expect(field.fill.mock.calls).toEqual([['']]);

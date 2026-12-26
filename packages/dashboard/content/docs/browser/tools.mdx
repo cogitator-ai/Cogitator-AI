@@ -177,7 +177,7 @@ Drag an element and drop it onto another. Returns `{ dropped: true }`.
 
 ### `browser_fill_form`
 
-Smart form filler. For each key it tries, in order: `input[name]`, `input[placeholder]`, `input[aria-label]`, `textarea[name]`, `select[name]`, then an `input` / `textarea` / `select` inside a `<label>` containing the text, and fills the first match.
+Smart form filler. For each key it tries, in order: `input[name]`, `input[placeholder]`, `input[aria-label]`, `textarea[name]`, `select[name]`, then a field whose whole label is the key (`Name` also finds `Name *`), then one with the key as whole words of its label (`Email` finds `Email address`, `Name` never finds `Username`), and fills the first match. A label is a `<label>` around the field or with its `for`, `aria-label` or `aria-labelledby`, whatever the case.
 
 | Parameter | Type                                            | Description                       |
 | --------- | ----------------------------------------------- | --------------------------------- |
@@ -364,6 +364,8 @@ Start or stop capturing HTTP traffic of all tabs. Stop returns `{ capturing: fal
 | --------- | -------- | -------------------------------------------------------------- |
 | `action`  | `enum`   | `start` \| `stop`                                              |
 | `path`    | `string` | Path inside the working directory for a HAR 1.2 file (on stop) |
+
+A path that leads outside the working directory, also through a symbolic link, is refused, and the capture goes on.
 
 ### `browser_get_api_calls`
 

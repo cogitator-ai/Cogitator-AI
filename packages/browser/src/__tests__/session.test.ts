@@ -1,10 +1,10 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserSessionConfig } from '@cogitator-ai/types';
 import { BrowserSession } from '../session';
-import { FakeBrowser, FakeContext, launched, type FakePage } from './fake-playwright';
+import { FakeBrowser, FakeContext, FakePage, launched } from './fake-playwright';
 
 vi.mock('playwright', () => import('./fake-playwright'));
 
@@ -394,6 +394,17 @@ describe('BrowserSession', () => {
       }
     );
 
+    it('goes back to the tab that was active when a new one does not open', async () => {
+      const session = await start();
+      const first = session.page;
+      await session.newTab();
+      session.switchTab(0);
+      vi.spyOn(FakePage.prototype, 'goto').mockRejectedValueOnce(new Error('no such site'));
+      await expect(session.newTab('https://gone.test')).rejects.toThrow('no such site');
+      expect(session.page).toBe(first);
+      expect(session.tabs).toHaveLength(2);
+    });
+
     it('counts tabs without those the site closed', async () => {
       const { session, pages } = await threeTabs();
       await pages[1]!.close();
@@ -422,6 +433,10 @@ describe('BrowserSession', () => {
       expect(contextOf(session).pages()).toHaveLength(2);
       await second.close();
       await session.newTab();
+      const wider = await start({ pool: { maxPages: 3 } });
+      const opened = await Promise.allSettled([1, 2, 3].map(() => wider.newTab()));
+      expect(opened.map(({ status }) => status)).toEqual(['fulfilled', 'fulfilled', 'rejected']);
+      expect(wider.tabs).toHaveLength(3);
       for (const maxPages of [0, 1.5]) {
         expect(() => new BrowserSession({ pool: { maxPages } })).toThrow('pool.maxPages');
       }
@@ -460,7 +475,9 @@ describe('BrowserSession', () => {
         { name: 'sid', value: 'ü;=', domain: '.site.test', path: '/', httpOnly: true, expires: 9 },
       ];
       const first = await start({ cookies });
+      await writeFile(file, 'an older file', { mode: 0o644 });
       await first.saveCookies(file);
+      if (process.platform !== 'win32') expect((await stat(file)).mode & 0o777).toBe(0o600);
       expect(JSON.parse(await readFile(file, 'utf-8'))).toEqual(cookies);
 
       const second = await start();

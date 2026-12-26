@@ -363,7 +363,53 @@ describe('OpenAIRealtimeAdapter', () => {
     });
   });
 
+  it('tells why a response failed, and ends the turn', async () => {
+    const { ws, log } = await connect();
+    const failed = (status_details?: unknown) =>
+      ws.receive({ type: 'response.done', response: { status: 'failed', status_details } });
+    failed({ error: { code: 'insufficient_quota', message: 'You exceeded your quota' } });
+    failed({ error: { code: 'server_error' } });
+    failed();
+    expect(log).toEqual([
+      ['error', 'The response failed: You exceeded your quota'],
+      'turn_end',
+      ['error', 'The response failed: server_error'],
+      'turn_end',
+      ['error', 'The response failed'],
+      'turn_end',
+    ]);
+  });
+
   describe('one response at a time', () => {
+    it('gives the output of a tool before the response a text asked for, and asks once', async () => {
+      const { ws } = await connect({ tools: [toolOf('look', async () => 'done')] });
+      ws.receive({ type: 'response.created' });
+      adapter.sendText('and hurry');
+      ws.receive(callsDone([['look', 'c1', '{}']]));
+      const sent: unknown[] = [];
+      await until(() => {
+        sent.push(...ws.sent().map(({ type, item }) => (item as { type: string })?.type ?? type));
+        expect(sent).toContain('function_call_output');
+      });
+      expect(sent).toEqual(['message', 'function_call_output', 'response.create']);
+    });
+
+    it('waits with the answer to a tool for a response that began meanwhile', async () => {
+      let finish!: (value: string) => void;
+      const execute = () => new Promise<string>((resolve) => (finish = resolve));
+      const { ws } = await connect({ tools: [toolOf('slow', execute)] });
+      ws.receive(callsDone([['slow', 'c1', '{}']]));
+      ws.receive({ type: 'response.created' });
+      finish('done');
+      const types: unknown[] = [];
+      await until(() => {
+        types.push(...ws.sent().map(({ type }) => type));
+        expect(types).toEqual(['conversation.item.create']);
+      });
+      ws.receive({ type: 'response.done', response: { status: 'completed', output: [] } });
+      expect(ws.sent()).toEqual([{ type: 'response.create' }]);
+    });
+
     const types = (ws: FakeWebSocket) => ws.sent().map((event) => event.type);
 
     it('sends text as a user message and asks for a response', async () => {

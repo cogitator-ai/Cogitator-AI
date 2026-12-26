@@ -1,7 +1,9 @@
+import type { Locator, Page } from 'playwright';
 import { tool, toolset } from '@cogitator-ai/core';
 import type { BrowserSession } from '../session';
 import { humanLikeClick, humanLikeHover, humanLikeScroll } from '../stealth/human-like';
 import { humanTypingDelay, usesHumanLikeMouse, usesHumanLikeTyping } from '../utils/human-mode';
+import { wholeLabel, wholeWords } from '../utils/words';
 import {
   clickSchema,
   typeSchema,
@@ -193,9 +195,19 @@ function buildFieldSelectors(key: string): string[] {
     `input[aria-label="${k}"]`,
     `textarea[name="${k}"]`,
     `select[name="${k}"]`,
-    `label:has-text("${k}") input`,
-    `label:has-text("${k}") textarea`,
-    `label:has-text("${k}") select`,
+  ];
+}
+
+/**
+ * Where a field may be, the surest place first: its attributes, a control whose whole label is
+ * the key, then one with the key as whole words of its label, so "Name" is never "Username"
+ */
+function fieldLocators(page: Page, key: string): Locator[] {
+  const controls = page.locator('input, textarea, select');
+  return [
+    ...buildFieldSelectors(key).map((selector) => page.locator(selector)),
+    controls.and(page.getByLabel(wholeLabel(key))),
+    controls.and(page.getByLabel(wholeWords(key))),
   ];
 }
 
@@ -214,10 +226,7 @@ export function createFillFormTool(session: BrowserSession) {
 
       for (const [key, value] of Object.entries(params.fields)) {
         try {
-          const selectors = buildFieldSelectors(key);
-
-          for (const sel of selectors) {
-            const loc = page.locator(sel);
+          for (const loc of fieldLocators(page, key)) {
             const count = await loc.count();
             if (count === 0) continue;
 

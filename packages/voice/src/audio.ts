@@ -37,15 +37,7 @@ export function wavToPcm(wav: Buffer): { samples: Float32Array; sampleRate: numb
     throw new Error('Invalid WAV file');
   }
   const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
-  const bitsPerSample = view.getUint16(34, true);
-  const numChannels = view.getUint16(22, true);
-  if (bitsPerSample !== 16 || numChannels !== 1) {
-    throw new Error(
-      `Unsupported WAV format: ${numChannels}ch ${bitsPerSample}bit (expected mono 16-bit)`
-    );
-  }
-  const sampleRate = view.getUint32(24, true);
-
+  let sampleRate: number | undefined;
   let offset = 12;
   while (offset + 8 <= wav.length) {
     const chunkId = wav.toString('ascii', offset, offset + 4);
@@ -54,11 +46,22 @@ export function wavToPcm(wav: Buffer): { samples: Float32Array; sampleRate: numb
     if (!streamed && offset + 8 + chunkSize > wav.length) {
       throw new Error('Truncated WAV chunk');
     }
+    if (chunkId === 'fmt ' && chunkSize >= 16) {
+      const numChannels = view.getUint16(offset + 10, true);
+      const bitsPerSample = view.getUint16(offset + 22, true);
+      if (bitsPerSample !== 16 || numChannels !== 1) {
+        throw new Error(
+          `Unsupported WAV format: ${numChannels}ch ${bitsPerSample}bit (expected mono 16-bit)`
+        );
+      }
+      sampleRate = view.getUint32(offset + 12, true);
+    }
     if (chunkId === 'data') {
+      if (sampleRate === undefined) throw new Error('WAV file missing fmt chunk');
       const pcmData = wav.subarray(offset + 8, streamed ? undefined : offset + 8 + chunkSize);
       return { samples: pcm16ToFloat32(pcmData), sampleRate };
     }
-    offset += 8 + chunkSize;
+    offset += 8 + chunkSize + (chunkSize % 2);
   }
 
   throw new Error('WAV file missing data chunk');
@@ -116,6 +119,34 @@ const AUDIO_MIME_TYPES: Record<DetectedAudioFormat, string> = {
   mp4: 'audio/mp4',
 };
 
+const MP3_BITRATES = {
+  mpeg1: [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+  mpeg2: [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+};
+const MP3_SAMPLE_RATES = [44100, 48000, 32000];
+
+/** The bytes the MP3 (MPEG Layer III) frame at `offset` takes, or null when none starts there */
+function mp3FrameLength(audio: Buffer, offset: number): number | null {
+  if (audio[offset] !== 0xff || (audio[offset + 1]! & 0xe6) !== 0xe2) return null;
+  const version = (audio[offset + 1]! >> 3) & 3;
+  const kbps = MP3_BITRATES[version === 3 ? 'mpeg1' : 'mpeg2'][(audio[offset + 2]! >> 4) - 1];
+  const baseRate = MP3_SAMPLE_RATES[(audio[offset + 2]! >> 2) & 3];
+  if (version === 1 || kbps === undefined || baseRate === undefined) return null;
+  const sampleRate = version === 3 ? baseRate : version === 2 ? baseRate / 2 : baseRate / 4;
+  const padding = (audio[offset + 2]! >> 1) & 1;
+  return Math.floor(((version === 3 ? 144 : 72) * kbps * 1000) / sampleRate) + padding;
+}
+
+/**
+ * Whether MP3 frames follow each other from the start. Raw PCM16 can begin like one frame, so the
+ * next one has to start where the first ends, when the audio is that long.
+ */
+function startsWithMp3Frames(audio: Buffer): boolean {
+  const length = mp3FrameLength(audio, 0);
+  if (length === null) return false;
+  return audio.length < length + 4 || mp3FrameLength(audio, length) !== null;
+}
+
 /**
  * Detect a containerized audio format from its magic bytes.
  * Returns `null` for headerless data such as raw PCM16.
@@ -129,7 +160,7 @@ export function detectAudioFormat(audio: Buffer): DetectedAudioFormat | null {
   if (ascii4 === 'OggS') return 'ogg';
   if (ascii4 === 'fLaC') return 'flac';
   if (audio.toString('ascii', 0, 3) === 'ID3') return 'mp3';
-  if (audio[0] === 0xff && (audio[1]! & 0xe0) === 0xe0 && (audio[1]! & 0x06) !== 0) return 'mp3';
+  if (startsWithMp3Frames(audio)) return 'mp3';
   if (audio[0] === 0x1a && audio[1] === 0x45 && audio[2] === 0xdf && audio[3] === 0xa3) {
     return 'webm';
   }

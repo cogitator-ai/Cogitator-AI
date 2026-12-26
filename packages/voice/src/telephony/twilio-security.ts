@@ -112,7 +112,7 @@ export function validateTwilioWebhook(options: ValidateTwilioWebhookOptions): bo
     const actual = createHash('sha256').update(body).digest('hex');
     return equalStrings(actual, bodyHash.toLowerCase());
   }
-  const params: Record<string, string[]> = {};
+  const params = Object.create(null) as Record<string, string[]>;
   for (const [key, value] of new URLSearchParams(body.toString())) {
     (params[key] ??= []).push(value);
   }

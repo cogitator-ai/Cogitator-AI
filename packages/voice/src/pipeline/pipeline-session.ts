@@ -210,6 +210,7 @@ export class PipelineSession extends EventEmitter<PipelineSessionEvents> {
   endAudio(): void {
     if (this.closed) return;
     void this.vadQueue.then(() => {
+      this.vad?.reset();
       if (this.state === 'listening') {
         void this.finishListening();
       }
@@ -336,8 +337,14 @@ export class PipelineSession extends EventEmitter<PipelineSessionEvents> {
   }
 
   private openStream(): void {
-    const options = this.streamOptions();
-    const stream = options ? this.stt.createStream(options) : this.stt.createStream();
+    let stream: STTStream;
+    try {
+      const options = this.streamOptions();
+      stream = options ? this.stt.createStream(options) : this.stt.createStream();
+    } catch (err) {
+      this.emitError(err);
+      return;
+    }
     this.stream = stream;
 
     stream.on('partial', (text: string) => {
@@ -408,7 +415,7 @@ export class PipelineSession extends EventEmitter<PipelineSessionEvents> {
         this.state = 'speaking';
         const completed = await this.speak(content, signal);
         if (!completed) return;
-        if (this.playback && !(await this.playback.mark())) return;
+        await this.playback?.mark();
       }
 
       if (!this.isCurrent(signal)) return;

@@ -135,9 +135,8 @@ describe('interaction tools', () => {
       'input[aria-label="Email"]',
       'textarea[name="Email"]',
       'select[name="Email"]',
-      'label:has-text("Email") input',
-      'label:has-text("Email") textarea',
-      'label:has-text("Email") select',
+      'label:email *',
+      'label:Your Email address',
     ])('finds a field by %s', async (selector) => {
       const page = new FakePage({ [selector]: 2 });
       const tool = createFillFormTool(page.session());
@@ -181,6 +180,20 @@ describe('interaction tools', () => {
         skipped: ['missing', 'agree'],
         errors: [{ field: 'agree', error: 'Not a checkbox or radio button' }],
       });
+    });
+
+    it('prefers the whole label and never takes a part of a word for a label', async () => {
+      const page = new FakePage({ 'label:Username': 1, 'label:Name of pet': 1, 'label:Name:': 1 });
+      const tool = createFillFormTool(page.session());
+      await tool.execute({ fields: { Name: 'Ann' } }, toolContext);
+      expect(page.calls).toEqual([['fill', 'label:Name:[0]', 'Ann']]);
+
+      const other = new FakePage({ 'label:Username': 1 });
+      const result = await createFillFormTool(other.session()).execute(
+        { fields: { Name: 'Ann' } },
+        toolContext
+      );
+      expect(result.skipped).toEqual(['Name']);
     });
 
     it('keeps a field name inside its selector', async () => {

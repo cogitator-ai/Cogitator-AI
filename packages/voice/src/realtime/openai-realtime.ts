@@ -66,6 +66,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Why a response failed, from its `status_details` */
+function failureMessage(details: unknown): string {
+  const error = isRecord(details) ? details.error : undefined;
+  if (isRecord(error)) {
+    for (const reason of [error.message, error.code, error.type]) {
+      if (typeof reason === 'string' && reason) return `The response failed: ${reason}`;
+    }
+  }
+  return 'The response failed';
+}
+
 /**
  * OpenAI Realtime API (GA interface) adapter. Audio in both directions is PCM16 mono at 24kHz,
  * or G.711 μ-law at 8 kHz (`audio/pcmu`) with `audioFormat: 'pcmu'`.
@@ -180,6 +191,7 @@ export class OpenAIRealtimeAdapter extends EventEmitter<OpenAIRealtimeEvents> {
    */
   private createResponse(): void {
     if (!this.responseActive) {
+      this.clearPendingCreate();
       this.send({ type: 'response.create' });
       return;
     }
@@ -190,9 +202,13 @@ export class OpenAIRealtimeAdapter extends EventEmitter<OpenAIRealtimeEvents> {
 
   private flushCreate(): void {
     if (!this.pendingCreate) return;
-    clearTimeout(this.pendingCreate);
-    this.pendingCreate = null;
+    this.clearPendingCreate();
     this.send({ type: 'response.create' });
+  }
+
+  private clearPendingCreate(): void {
+    if (this.pendingCreate) clearTimeout(this.pendingCreate);
+    this.pendingCreate = null;
   }
 
   interrupt(): void {
@@ -227,8 +243,7 @@ export class OpenAIRealtimeAdapter extends EventEmitter<OpenAIRealtimeEvents> {
     const ws = this.ws;
     this.connected = false;
     this.responseActive = false;
-    if (this.pendingCreate) clearTimeout(this.pendingCreate);
-    this.pendingCreate = null;
+    this.clearPendingCreate();
     this.abortCalls('Realtime session closed');
     if (!ws) return;
     this.ws = null;
@@ -321,7 +336,6 @@ export class OpenAIRealtimeAdapter extends EventEmitter<OpenAIRealtimeEvents> {
 
       case 'response.done':
         this.responseActive = false;
-        this.flushCreate();
         this.handleResponseDone(event.response);
         break;
 
@@ -381,6 +395,10 @@ export class OpenAIRealtimeAdapter extends EventEmitter<OpenAIRealtimeEvents> {
     }
 
     if (calls.length === 0) {
+      this.flushCreate();
+      if (isRecord(response) && response.status === 'failed') {
+        this.emit('error', new Error(failureMessage(response.status_details)));
+      }
       this.emit('turn_end');
       return;
     }
@@ -419,7 +437,7 @@ export class OpenAIRealtimeAdapter extends EventEmitter<OpenAIRealtimeEvents> {
         });
       }
     }
-    this.send({ type: 'response.create' });
+    this.createResponse();
   }
 
   private async executeToolCall(
