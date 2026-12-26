@@ -1,5 +1,14 @@
 # @cogitator-ai/acp
 
+## 0.2.21
+
+### Patch Changes
+
+- Updated dependencies [[`30680fc`](https://github.com/cogitator-ai/Cogitator-AI/commit/30680fcb16ffdda29ec5b661a69510d5979280e6)]:
+  - @cogitator-ai/core@0.86.4
+  - @cogitator-ai/app-server@0.3.10
+  - @cogitator-ai/mcp@19.12.15
+
 ## 0.2.20
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/koa",
-  "version": "0.15.20",
+  "version": "0.15.21",
   "description": "Koa server adapter for Cogitator AI runtime",
   "type": "module",
   "exports": {
