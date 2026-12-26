@@ -1,5 +1,26 @@
 # create-cogitator-app
 
+## 0.15.4
+
+### Patch Changes
+
+- [#444](https://github.com/cogitator-ai/Cogitator-AI/pull/444) [`77d603f`](https://github.com/cogitator-ai/Cogitator-AI/commit/77d603fb17290aca27b42848aab0c87be555dd4d) - Fixes in the CLI and the scaffolder:
+
+  - A second `cogitator add` keeps your edits in `package.json`, `cogitator.yml`, `.gitignore` and `AGENTS.md`. The first one recorded the merged files as generated, so the next one replaced them
+  - `cogitator wizard --edit` refuses a config that is not valid instead of writing it again without its `security` settings, which could open a bot to everyone
+  - `cogitator plugin install --yes` and `update --yes` print the permissions they grant, with `--json` to stderr
+  - One Ctrl-C or a stop by systemd lets `cogitator up` finish the answers in progress. The assistant got the signal twice, from the system and from its supervisor, and quit at once
+  - `cogitator daemon stop` kills the assistant too when it does not stop in time, not only its supervisor
+  - `cogitator daemon restart` runs the entry the daemon was started with by `--config`
+  - `cogitator daemon install` writes a systemd unit that works in a folder with a space in its path
+  - The `check_project` tool of `cogitator mcp` reads the `.env` of the project, as `cogitator doctor` does
+  - Secrets with `"`, `\` or a tab reach the generated `.env` unchanged for Node, dotenv and Docker Compose
+  - The generated `fetch_url` refuses the reserved address ranges the runtime refuses, and the calculator no longer knows names such as `constructor`
+
+- Updated dependencies []:
+  - @cogitator-ai/config@0.36.13
+  - @cogitator-ai/deploy@0.7.26
+
 ## 0.15.3
 
 ### Patch Changes

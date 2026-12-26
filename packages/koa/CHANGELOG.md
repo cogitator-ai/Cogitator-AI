@@ -1,5 +1,15 @@
 # @cogitator-ai/koa
 
+## 0.15.20
+
+### Patch Changes
+
+- Updated dependencies [[`20e8a6d`](https://github.com/cogitator-ai/Cogitator-AI/commit/20e8a6d4900cf9f304b418d9e7f1adc94e9dc8f0)]:
+  - @cogitator-ai/types@0.94.0
+  - @cogitator-ai/core@0.86.3
+  - @cogitator-ai/memory@0.29.16
+  - @cogitator-ai/server-shared@0.17.8
+
 ## 0.15.19
 
 ### Patch Changes

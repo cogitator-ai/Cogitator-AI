@@ -1,5 +1,12 @@
 # @cogitator-ai/server-shared
 
+## 0.17.8
+
+### Patch Changes
+
+- Updated dependencies [[`20e8a6d`](https://github.com/cogitator-ai/Cogitator-AI/commit/20e8a6d4900cf9f304b418d9e7f1adc94e9dc8f0)]:
+  - @cogitator-ai/types@0.94.0
+
 ## 0.17.7
 
 ### Patch Changes

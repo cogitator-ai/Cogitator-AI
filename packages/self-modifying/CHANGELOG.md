@@ -1,5 +1,27 @@
 # @cogitator-ai/self-modifying
 
+## 19.4.72
+
+### Patch Changes
+
+- [#444](https://github.com/cogitator-ai/Cogitator-AI/pull/444) [`775574f`](https://github.com/cogitator-ai/Cogitator-AI/commit/775574fc6e3ebd7f8711a2d45d3ca4baaa07dbcf) - Security: a generated tool could leave the sandbox. `import/**/('x')` passed the check of the code, and the error it fails with belongs to the host and led to its `process`. Any `import` is refused now, and the worker holds no host constructor that could build code.
+
+  More fixes:
+
+  - A required review that fails, cannot be read, or says `"Reject"` or `"false"` no longer lets the tool pass
+  - `maxMemory` counts typed arrays, and holds when the process runs with `--max-old-space-size`, for example through `NODE_OPTIONS`. V8 puts that flag above the limit of a worker, so a tool could take gigabytes
+  - Limits of `0` in resource constraints are limits, and `maxToolsActive` is checked against the generated tools in use
+  - Safety rules for `config_change` see the values that change, such as `temperature <= 1`
+  - A rollback restores the reflection depth and the tool strategy, takes back the tools made since the checkpoint also after the run, and picks the newest of checkpoints made in one millisecond
+  - Checkpoints keep the whole agent config and tools that are instances of a class
+  - A mode switch that did not help gives the agent its own temperature back
+  - `generateTool()` asked twice for the same tool does not activate it twice
+  - JSON after a bracket in the prose of an answer is found, and a brace inside a string no longer cuts a generated function short
+
+- Updated dependencies [[`20e8a6d`](https://github.com/cogitator-ai/Cogitator-AI/commit/20e8a6d4900cf9f304b418d9e7f1adc94e9dc8f0)]:
+  - @cogitator-ai/types@0.94.0
+  - @cogitator-ai/core@0.86.3
+
 ## 19.4.71
 
 ### Patch Changes

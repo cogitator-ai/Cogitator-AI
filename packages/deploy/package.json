@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/deploy",
-  "version": "0.7.25",
+  "version": "0.7.26",
   "description": "One-command deployment for Cogitator agents",
   "keywords": [
     "cogitator",

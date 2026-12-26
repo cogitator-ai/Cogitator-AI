@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/rag",
-  "version": "0.9.28",
+  "version": "0.9.29",
   "description": "Retrieval Augmented Generation for Cogitator AI agents",
   "keywords": [
     "cogitator",
@@ -43,7 +43,7 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@cogitator-ai/memory": "workspace:>=0.29.15"
+    "@cogitator-ai/memory": "workspace:>=0.29.16"
   },
   "peerDependenciesMeta": {
     "@cogitator-ai/memory": {

@@ -1,5 +1,27 @@
 # @cogitator-ai/channels
 
+## 0.23.0
+
+### Minor Changes
+
+- [#444](https://github.com/cogitator-ai/Cogitator-AI/pull/444) [`20e8a6d`](https://github.com/cogitator-ai/Cogitator-AI/commit/20e8a6d4900cf9f304b418d9e7f1adc94e9dc8f0) - `browser_upload_file` takes only files of the working directory, with symbolic links followed. A page could talk an agent into uploading any file the process can read, such as a private key.
+
+  To upload from other folders, name them in the new `uploadDirs` of `BrowserSession`, or in `capabilities.browser.uploadDirs` of an assistant:
+
+  ```ts
+  new BrowserSession({ uploadDirs: ['/srv/reports'] });
+  ```
+
+### Patch Changes
+
+- Updated dependencies [[`20e8a6d`](https://github.com/cogitator-ai/Cogitator-AI/commit/20e8a6d4900cf9f304b418d9e7f1adc94e9dc8f0), [`a32fac2`](https://github.com/cogitator-ai/Cogitator-AI/commit/a32fac214302e492372587e6ff99211a97143237)]:
+  - @cogitator-ai/browser@0.5.0
+  - @cogitator-ai/types@0.94.0
+  - @cogitator-ai/core@0.86.3
+  - @cogitator-ai/mcp@19.12.14
+  - @cogitator-ai/memory@0.29.16
+  - @cogitator-ai/rag@0.9.29
+
 ## 0.22.14
 
 ### Patch Changes
