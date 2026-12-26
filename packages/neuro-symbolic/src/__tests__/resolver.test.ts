@@ -60,6 +60,33 @@ describe('facts and rules', () => {
   });
 });
 
+describe('names', () => {
+  it('keeps the variables of a query apart from those of the clauses', () => {
+    const program = 'p(X, X). q(X, b).';
+    expect(solve(program, 'p(X__1, 5)')).toBe('X__1 = 5.');
+    expect(solve(program, 'X__1 = a, X___2 = c, q(d, R)')).toBe('X__1 = a, X___2 = c, R = b.');
+  });
+
+  it.each([
+    ['length(amazon, 6400).', 'length(amazon, L)', 'L = 6400.'],
+    ['length(amazon, 6400).', 'length([a, b], L)', 'L = 2.'],
+    ['last(X, tom) :- runner(X). runner(bob).', 'last(bob, W)', 'W = tom.'],
+    [
+      'member(X, [X|_]). member(X, [_|T]) :- member(X, T).',
+      'member(c, [a, b]) ; member(X, [a, b])',
+      'X = a ;\nX = b.',
+    ],
+  ])('asks the clauses of a program where a builtin has no answer: %s', (program, goal, answer) => {
+    expect(solve(program, goal)).toBe(answer);
+  });
+
+  it('leaves the search in a long list to the builtin when a program defines it too', () => {
+    const list = Array.from({ length: 200 }, (_, i) => i).join(', ');
+    const own = 'member(X, [X|_]). member(X, [_|T]) :- member(X, T).';
+    expect(solve(own, `\\+ member(x, [${list}])`)).toBe('true.');
+  });
+});
+
 describe('cut', () => {
   it.each([
     ['a(X) :- b(X). a(z). b(1) :- !. b(2).', 'a(X)', 'X = 1 ;\nX = z.'],
@@ -167,8 +194,47 @@ describe('limits', () => {
     expect(result.success).toBe(false);
     expect(result.explanation).toBe('Search depth limit (20) reached');
     expect(query('p(1).', 'p(2)').explanation).toBeUndefined();
-    expect(query('p(1). p(X) :- p(X).', 'p(X)', { maxDepth: 5 }).explanation).toBeUndefined();
+    expect(query('p(1). p(X) :- p(X).', 'p(X)', { maxDepth: 5 }).explanation).toBe(
+      'Search depth limit (5) reached, the answer may be incomplete'
+    );
   });
+
+  it.each([
+    ['\\+ far(0)', false],
+    ['\\+ \\+ far(0)', false],
+    ['(far(0) -> R = near ; R = far)', false],
+    ['forall(far(0), fail)', false],
+    ['forall(member(X, [1]), far(0))', false],
+    ['\\+ forall(member(X, [1]), far(0))', false],
+    ['\\+ forall(member(X, [1, 2]), X > 1)', true],
+    ['(near(0) -> R = near ; R = far)', true],
+    ['\\+ \\+ near(0)', true],
+    ['findall(X, few(X), L)', true],
+  ])('concludes nothing from a search that was cut off: %s', (goal, success) => {
+    const program = `
+      far(0) :- far(1). far(X) :- X > 0, X < 90, Y is X + 1, far(Y). far(90).
+      near(X) :- far(X). near(0).
+      few(1). few(X) :- few(Y), X is Y + 1.`;
+    const result = query(program, goal, { maxDepth: 30 });
+    expect(result.success).toBe(success);
+    const certain = success && !goal.startsWith('findall');
+    expect(result.explanation).toEqual(
+      certain ? undefined : expect.stringMatching(/^Search depth limit \(30\) reached/)
+    );
+  });
+
+  it('unifies lists of thousands of elements', () => {
+    expect(query('', 'length(A, 9000), length(B, 9000), A = B').success).toBe(true);
+  });
+
+  it.each(['length(L, 1000000)', 'functor(T, f, 1000000)'])(
+    'refuses to build a term as large as in %s',
+    (goal) => {
+      const result = query('', goal);
+      expect(result.success).toBe(false);
+      expect(result.explanation).toMatch(/Resolution aborted: .* the limit is 100000/);
+    }
+  );
 
   it.each([
     'true, loop',

@@ -192,6 +192,7 @@ describe('executeQuery', () => {
       ask(select().where(a, 'a', t).orderBy('a').limit(limit).offset(offset));
     expect((await page(2, 0)).map((row) => row.a)).toEqual(['Acme', 'Alice']);
     expect((await page(2, 3)).map((row) => row.a)).toEqual(['France', 'Paris']);
+    expect(await page(0, 0)).toEqual([]);
   });
 
   it('aggregates everything, or each group', async () => {
@@ -237,6 +238,8 @@ describe('executeQuery', () => {
   it('counts only the rows that have the variable', async () => {
     const counted = select().where(a, r, b).count('ghost', 'none').count('*', 'all');
     expect(await ask(counted)).toEqual([{ none: 0, all: 5 }]);
+    const nothing = select().where(a, 'causes', b).count('*', 'n').max('r.weight', 'max');
+    expect(await ask(nothing)).toEqual([{ n: 0, max: null }]);
   });
 
   it('runs a query written as text', async () => {

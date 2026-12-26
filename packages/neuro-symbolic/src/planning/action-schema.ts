@@ -177,9 +177,21 @@ export function createAction(
   };
 }
 
-const MAX_DOMAIN_SIZE = 1000;
+/** The parameters an action runs with: its own and the defaults of those it leaves out */
+export function effectiveParameters(
+  action: PlanAction,
+  schema: ActionSchema
+): Record<string, unknown> {
+  const parameters = { ...action.parameters };
+  for (const { name, default: value } of schema.parameters) {
+    if (value !== undefined && !Object.hasOwn(parameters, name)) parameters[name] = value;
+  }
+  return parameters;
+}
 
-function resolveDomain(domainRef: string, state: PlanState): unknown[] {
+const MAX_RANGE_SIZE = 1_000_000;
+
+function resolveDomain(domainRef: string, state: PlanState): Iterable<unknown> {
   const value = state.variables[domainRef];
   if (Array.isArray(value)) return value;
   if (typeof value === 'object' && value !== null && 'min' in value && 'max' in value) {
@@ -187,10 +199,19 @@ function resolveDomain(domainRef: string, state: PlanState): unknown[] {
     if (typeof min !== 'number' || typeof max !== 'number') return [];
     if (!Number.isFinite(min) || !Number.isFinite(max) || max < min) return [];
     const start = Math.ceil(min);
-    const size = Math.min(Math.floor(max) - start + 1, MAX_DOMAIN_SIZE);
-    return Array.from({ length: Math.max(0, size) }, (_, i) => start + i);
+    const end = Math.floor(max);
+    if (end - start >= MAX_RANGE_SIZE) {
+      throw new RangeError(
+        `The range ${domainRef} has ${end - start + 1} values, a quantifier goes through ${MAX_RANGE_SIZE} at most`
+      );
+    }
+    return integers(start, end);
   }
   return [];
+}
+
+function* integers(start: number, end: number): Generator<number> {
+  for (let value = start; value <= end; value++) yield value;
 }
 
 export function valuesEqual(a: unknown, b: unknown): boolean {
@@ -285,26 +306,20 @@ export function evaluatePrecondition(
     case 'not':
       return !evaluatePrecondition(precondition.condition, state, parameters);
 
-    case 'exists': {
-      const domain = resolveDomain(precondition.domain, state);
-      return domain.some((val) => {
-        const extendedState: PlanState = {
-          ...state,
-          variables: { ...state.variables, [precondition.variable]: val },
-        };
-        return evaluatePrecondition(precondition.condition, extendedState, parameters);
-      });
-    }
-
+    case 'exists':
     case 'forall': {
-      const domain = resolveDomain(precondition.domain, state);
-      return domain.every((val) => {
-        const extendedState: PlanState = {
-          ...state,
-          variables: { ...state.variables, [precondition.variable]: val },
-        };
-        return evaluatePrecondition(precondition.condition, extendedState, parameters);
-      });
+      const decisive = precondition.type === 'exists';
+      const variables = { ...state.variables };
+      for (const value of resolveDomain(precondition.domain, state)) {
+        variables[precondition.variable] = value;
+        const holds = evaluatePrecondition(
+          precondition.condition,
+          { ...state, variables },
+          parameters
+        );
+        if (holds === decisive) return decisive;
+      }
+      return !decisive;
     }
 
     default:
@@ -392,10 +407,11 @@ export function applyEffect(
 }
 
 export function applyAction(action: PlanAction, state: PlanState, schema: ActionSchema): PlanState {
+  const parameters = effectiveParameters(action, schema);
   let currentState = state;
 
   for (const effect of schema.effects) {
-    currentState = applyEffect(effect, currentState, action.parameters, state);
+    currentState = applyEffect(effect, currentState, parameters, state);
   }
 
   return currentState;

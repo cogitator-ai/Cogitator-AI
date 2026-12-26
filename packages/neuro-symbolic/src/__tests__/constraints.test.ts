@@ -218,6 +218,81 @@ describe.each(backends)('%s', (_name, run) => {
     expect(assignments(await between(2.2, 3.8)).n).toBe(3);
   });
 
+  it.each<[string, (b: ConstraintBuilder) => Expr, RegExp]>([
+    ['a number as a constraint', (b) => b.int('n').add(1), /constraint .* expects a boolean/],
+    ['an unknown variable', () => variable('ghost').eq(1), /Unknown variable: ghost/],
+    ['a boolean in a sum', (b) => b.bool('f').add(1).eq(2), /add expects numeric operands/],
+    ['a number compared with a boolean', (b) => b.int('n').eq(true), /eq expects a boolean/],
+    ['mod of reals', (b) => b.real('r').mod(2).eq(1), /mod requires integer operands/],
+    ['bit-vectors of two widths', (b) => b.bitvec('v', 8).eq(b.bitvec('w', 4)), /different widths/],
+    [
+      'a bit-vector with an integer',
+      (b) => b.bitvec('v', 8).eq(b.int('n')),
+      /cannot mix bit-vectors and integer/,
+    ],
+    [
+      'a bit-vector with a real',
+      (b) => b.bitvec('v', 8).eq(b.real('r')),
+      /cannot mix bit-vectors and real/,
+    ],
+    [
+      'a negative bit-vector literal',
+      (b) => b.bitvec('v', 8).gt(-1),
+      /non-negative integer literals/,
+    ],
+    ['a power of a bit-vector', (b) => b.bitvec('v', 8).pow(2).eq(1), /pow is not supported/],
+    ['a fractional bound of a count', (b) => atMost(1.5, b.bool('f')), /constant integer bound/],
+  ])('refuses %s', async (_what, build, message) => {
+    const b = ConstraintBuilder.create();
+    b.assert(build(b));
+    expect(await run(b.build())).toEqual({
+      status: 'error',
+      message: expect.stringMatching(message),
+    });
+  });
+
+  it.each<[string, (b: ConstraintBuilder) => Expr]>([
+    [
+      'a division guarded by or',
+      (b) => {
+        const d = b.int('d', 0, 0);
+        return d.eq(0).or(constant(10).div(d).gt(1));
+      },
+    ],
+    [
+      'a division guarded by implies',
+      (b) => {
+        const d = b.int('d', 0, 0);
+        return implies(d.neq(0), constant(10).div(d).gt(1));
+      },
+    ],
+    ['7 div 2', (b) => b.int('n', 7, 7).div(2).eq(3)],
+    ['-7 div 2', (b) => b.int('n', -7, -7).div(2).eq(-4)],
+    ['-7 div -2', (b) => b.int('n', -7, -7).div(-2).eq(4)],
+    ['-7 mod 2', (b) => b.int('n', -7, -7).mod(2).eq(1)],
+    ['-1 mod -3', (b) => b.int('n', -1, -1).mod(-3).eq(2)],
+    ['a real quotient', (b) => b.real('r', 7, 7).div(2).eq(3.5)],
+    ['a sum past the width', (b) => b.bitvec('v', 8).add(1).eq(0)],
+    ['a difference below 0', (b) => b.bitvec('v', 8).sub(1).eq(255)],
+    ['a product past the width', (b) => b.bitvec('v', 8).mul(2).eq(b.bitvec('w', 8).add(255))],
+    ['a literal past the width', (b) => b.bitvec('v', 8).eq(300)],
+  ])('agrees that %s works', async (_what, build) => {
+    const b = ConstraintBuilder.create();
+    b.assert(build(b));
+    const result = await run(b.build());
+    expect(result.status).toBe('sat');
+  });
+
+  it('gives a bit-vector without a width 32 bits', async () => {
+    const problem = (value: number): ConstraintProblem => ({
+      id: 'p',
+      variables: [{ name: 'v', type: 'bitvec' }],
+      constraints: [{ id: 'c', isHard: true, expression: variable('v').eq(value).expression }],
+    });
+    expect(assignments(await run(problem(4_000_000_000))).v).toBe(4_000_000_000);
+    expect(assignments(await run(problem(2 ** 32 + 1))).v).toBe(1);
+  });
+
   it('refuses two variables of one name', async () => {
     const result = await run({
       id: 'dup',
@@ -339,6 +414,14 @@ describe('simple-sat without a finite domain', () => {
       violatedSoft: [third, fourth],
       softScore: 5,
     });
+    const odd = ConstraintBuilder.create().assert(p.eq(true)).soft(x.add(p).eq(1)).soft(y.eq(1), 0);
+    const [, sum, free] = odd.build().constraints;
+    expect(solver.evaluate(odd.build(), { p: true, x: 0, y: 0 })).toEqual({
+      satisfied: true,
+      violatedHard: [],
+      violatedSoft: [sum.id, free.id],
+      softScore: 1,
+    });
   });
 
   it('gives the same answer for the same seed', () => {
@@ -369,6 +452,17 @@ describe.skipIf(backends.length < 2)('z3 beyond finite domains', () => {
     expect(r).toBeGreaterThan(1.5);
     expect(r).toBeLessThan(1.75);
   });
+
+  it.each(['maximize', 'minimize'] as const)(
+    'does not call a value the optimum when there is none: %s',
+    async (direction) => {
+      const result = await z3((b) => b[direction](b.int('n')));
+      expect(result).toEqual({
+        status: 'unknown',
+        reason: expect.stringMatching(/^The objective has no m(ax|in)imum/),
+      });
+    }
+  );
 
   it('proves unsatisfiability without bounds', async () => {
     const result = await z3((b) => {
@@ -468,39 +562,6 @@ describe.skipIf(backends.length < 2)('z3 beyond finite domains', () => {
     expect(result).toEqual({
       status: 'unknown',
       reason: expect.stringMatching(/exceeds safe integer range/),
-    });
-  });
-
-  it.each<[string, (b: ConstraintBuilder) => Expr, RegExp]>([
-    ['a number as a constraint', (b) => b.int('n').add(1), /constraint .* expects a boolean/],
-    ['an unknown variable', () => variable('ghost').eq(1), /Unknown variable: ghost/],
-    ['a boolean in a sum', (b) => b.bool('f').add(1).eq(2), /add expects numeric operands/],
-    ['a number compared with a boolean', (b) => b.int('n').eq(true), /eq expects a boolean/],
-    ['mod of reals', (b) => b.real('r').mod(2).eq(1), /mod requires integer operands/],
-    ['bit-vectors of two widths', (b) => b.bitvec('v', 8).eq(b.bitvec('w', 4)), /different widths/],
-    [
-      'a bit-vector with an integer',
-      (b) => b.bitvec('v', 8).eq(b.int('n')),
-      /cannot mix bit-vectors and integer/,
-    ],
-    [
-      'a bit-vector with a real',
-      (b) => b.bitvec('v', 8).eq(b.real('r')),
-      /cannot mix bit-vectors and real/,
-    ],
-    [
-      'a negative bit-vector literal',
-      (b) => b.bitvec('v', 8).gt(-1),
-      /non-negative integer literals/,
-    ],
-    ['a power of a bit-vector', (b) => b.bitvec('v', 8).pow(2).eq(1), /pow is not supported/],
-    ['a fractional bound of a count', (b) => atMost(1.5, b.bool('f')), /constant integer bound/],
-  ])('refuses %s', async (_what, build, message) => {
-    const b = ConstraintBuilder.create();
-    b.assert(build(b));
-    expect(await solveWithZ3(b.build())).toEqual({
-      status: 'error',
-      message: expect.stringMatching(message),
     });
   });
 });

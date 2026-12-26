@@ -1,7 +1,8 @@
 import type { Clause, CompoundTerm, Term, KnowledgeBaseStats } from '@cogitator-ai/types';
 import { parseProgram, parseClause } from './parser';
 import { z } from 'zod';
-import { termToString, termsEqual } from './unification';
+import { getVariables, goalsToString, termToString, termsEqual } from './unification';
+import { isBuiltin, isControlConstruct, yieldsToClauses } from './builtins';
 
 const termSchema: z.ZodType<Term> = z.lazy(() =>
   z.union([
@@ -44,6 +45,19 @@ export interface KnowledgeBaseOptions {
   allowDuplicates?: boolean;
 }
 
+/** Whether this is a plain fact that a builtin of the same name hides from every query */
+function neverFound({ head, body }: Clause): boolean {
+  const { functor, args } = head;
+  return (
+    body.length === 0 &&
+    functor !== 'true' &&
+    functor !== 'not' &&
+    (isBuiltin(functor, args.length) || isControlConstruct(functor, args.length)) &&
+    !yieldsToClauses(functor, args.length) &&
+    getVariables(head).size === 0
+  );
+}
+
 export class KnowledgeBase {
   private clauses = new Map<string, Clause[]>();
   private factCount = 0;
@@ -54,6 +68,10 @@ export class KnowledgeBase {
     this.options = {
       allowDuplicates: options.allowDuplicates ?? false,
     };
+  }
+
+  private keyOf(head: CompoundTerm): string {
+    return this.getKey(head.functor, head.args.length);
   }
 
   private getKey(functor: string, arity: number): string {
@@ -102,7 +120,7 @@ export class KnowledgeBase {
 
   assert(clauseString: string): boolean {
     const result = parseClause(clauseString);
-    if (!result.success || !result.value) {
+    if (!result.success || !result.value || neverFound(result.value)) {
       return false;
     }
     this.addClause(result.value);
@@ -115,6 +133,16 @@ export class KnowledgeBase {
       return {
         success: false,
         errors: [result.error?.message || 'Parse error'],
+      };
+    }
+
+    const hidden = new Set(result.value.filter(neverFound).map(({ head }) => this.keyOf(head)));
+    if (hidden.size > 0) {
+      return {
+        success: false,
+        errors: [...hidden].map(
+          (key) => `${key} is built in and a fact of that name is never found: rename the predicate`
+        ),
       };
     }
 
@@ -156,6 +184,7 @@ export class KnowledgeBase {
     if (index === -1) return false;
 
     const removed = existing.splice(index, 1)[0];
+    if (existing.length === 0) this.clauses.delete(key);
     if (removed.body.length === 0) {
       this.factCount--;
     } else {
@@ -232,8 +261,7 @@ export class KnowledgeBase {
     if (clause.body.length === 0) {
       return `${head}.`;
     }
-    const body = clause.body.map(termToString).join(', ');
-    return `${head} :- ${body}.`;
+    return `${head} :- ${goalsToString(clause.body)}.`;
   }
 
   clone(): KnowledgeBase {

@@ -138,7 +138,7 @@ export async function multiHopQuery(
   let currentNodes: GraphNode[] = [];
 
   const startResult = await ctx.adapter.getNode(startNodeId);
-  if (!startResult.success || !startResult.data) {
+  if (!startResult.success || startResult.data?.agentId !== ctx.agentId) {
     return result;
   }
 
@@ -174,7 +174,7 @@ export async function multiHopQuery(
         if (nextPaths.length >= MAX_INTERMEDIATE_PATHS) break;
 
         const targetResult = await ctx.adapter.getNode(edge.targetNodeId);
-        if (!targetResult.success || !targetResult.data) continue;
+        if (!targetResult.success || targetResult.data?.agentId !== ctx.agentId) continue;
 
         const targetNode = targetResult.data;
         nextNodes.push(targetNode);

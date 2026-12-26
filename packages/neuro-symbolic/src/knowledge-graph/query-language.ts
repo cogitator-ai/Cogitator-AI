@@ -396,7 +396,7 @@ function applyAggregates(
     return results;
   }
 
-  if (aggregates.length > 0 && bindings.length > 0) {
+  if (aggregates.length > 0) {
     const result: QueryBinding = {};
 
     for (const agg of aggregates) {
@@ -486,7 +486,7 @@ export async function executeQuery(
     bindings = bindings.slice(query.offset);
   }
 
-  if (query.limit && query.limit > 0) {
+  if (query.limit !== undefined && query.limit >= 0) {
     bindings = bindings.slice(0, query.limit);
   }
 

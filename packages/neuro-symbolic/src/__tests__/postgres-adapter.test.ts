@@ -677,11 +677,7 @@ describe('PostgresGraphAdapter mergeNodes', () => {
     expect(merged.properties).not.toHaveProperty('leaked');
     const forSource = (id: string) => [
       [
-        'UPDATE kg.graph_edges SET source_node_id = $1 WHERE source_node_id = $2 AND target_node_id != $1',
-        ['t', id],
-      ],
-      [
-        'UPDATE kg.graph_edges SET target_node_id = $1 WHERE target_node_id = $2 AND source_node_id != $1',
+        'UPDATE kg.graph_edges SET source_node_id = CASE WHEN source_node_id = $2 THEN $1 ELSE source_node_id END, target_node_id = CASE WHEN target_node_id = $2 THEN $1 ELSE target_node_id END WHERE $2 IN (source_node_id, target_node_id) AND $1 NOT IN (source_node_id, target_node_id)',
         ['t', id],
       ],
       ['DELETE FROM kg.graph_nodes WHERE id = $1', [id]],

@@ -1,5 +1,6 @@
 import type { Clause, CompoundTerm, LogicQueryResult } from '@cogitator-ai/types';
-import { termToString } from './unification';
+import { goalsToString, termToString } from './unification';
+import { parseProgram, parseQuery } from './parser';
 import type { KnowledgeBase } from './knowledge-base';
 
 export interface NLToLogicPromptContext {
@@ -128,7 +129,7 @@ export interface ExplainResultPromptContext {
 }
 
 export function createExplainResultPrompt(context: ExplainResultPromptContext): string {
-  const queryStr = context.query.map(termToString).join(', ');
+  const queryStr = goalsToString(context.query);
   const solutionsStr = context.result.solutions
     .map((s, i) => {
       const bindings: string[] = [];
@@ -195,7 +196,7 @@ export interface DebugQueryPromptContext {
 }
 
 export function createDebugQueryPrompt(context: DebugQueryPromptContext): string {
-  const queryStr = context.query.map(termToString).join(', ');
+  const queryStr = goalsToString(context.query);
   const predicates = context.knowledgeBase.getPredicates();
   const kbSnapshot = context.knowledgeBase.toString().slice(0, 1000);
 
@@ -221,7 +222,7 @@ Analysis:`;
 }
 
 export function formatQueryForLLM(query: CompoundTerm[]): string {
-  return query.map(termToString).join(', ') + '?';
+  return goalsToString(query) + '?';
 }
 
 export function formatClauseForLLM(clause: Clause): string {
@@ -229,8 +230,7 @@ export function formatClauseForLLM(clause: Clause): string {
   if (clause.body.length === 0) {
     return `${head}.`;
   }
-  const body = clause.body.map(termToString).join(', ');
-  return `${head} :- ${body}.`;
+  return `${head} :- ${goalsToString(clause.body)}.`;
 }
 
 export function formatKnowledgeBaseForLLM(kb: KnowledgeBase, maxClauses: number = 50): string {
@@ -255,23 +255,36 @@ export interface ParseLLMResponseResult {
   error?: string;
 }
 
-export function parseLLMQueryResponse(response: string): ParseLLMResponseResult {
-  const lines = response
+/**
+ * The lines of an answer that may hold code, without the marks of a list. Where a line has code in
+ * backticks the prose around it is left out.
+ */
+function codeLines(response: string): string[] {
+  return response
     .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('//'));
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^(#|\/\/|```)/.test(line))
+    .flatMap((line) => {
+      const quoted = [...line.matchAll(/`([^`]+)`/g)].map((match) => match[1].trim());
+      if (quoted.length > 0) return quoted;
+      return [line.replace(/^(?:\d+[.)]\s*(?=\D)|[-*]\s+)/, '').trim()];
+    });
+}
 
-  const queries: string[] = [];
+/** Prose may parse too: `Done.` reads as a call of the variable Done, a word alone as an atom */
+function isQuery(line: string): boolean {
+  const { value: goals } = parseQuery(line);
+  if (!goals) return false;
+  const guessed = goals.some(
+    ({ functor, args }) => functor === 'call' && args[0].type === 'variable'
+  );
+  return !guessed && (/[.?]$/.test(line) || goals.some(({ args }) => args.length > 0));
+}
 
-  for (const line of lines) {
-    const cleaned = line.replace(/^\d+\.\s*/, '').trim();
-
-    if (cleaned.endsWith('?') || cleaned.endsWith('.')) {
-      queries.push(cleaned.endsWith('?') ? cleaned : cleaned.replace(/\.$/, '?'));
-    } else if (cleaned.includes('(') && cleaned.includes(')')) {
-      queries.push(cleaned + '?');
-    }
-  }
+export function parseLLMQueryResponse(response: string): ParseLLMResponseResult {
+  const queries = codeLines(response)
+    .filter(isQuery)
+    .map((line) => `${line.replace(/[.?]$/, '').trimEnd()}?`);
 
   return {
     success: queries.length > 0,
@@ -281,25 +294,16 @@ export function parseLLMQueryResponse(response: string): ParseLLMResponseResult 
 }
 
 export function parseLLMFactsResponse(response: string): ParseLLMResponseResult {
-  const lines = response
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('//'));
-
   const facts: string[] = [];
   const rules: string[] = [];
 
-  for (const line of lines) {
-    const cleaned = line.replace(/^\d+\.\s*/, '').trim();
+  for (const line of codeLines(response)) {
+    const { value: clauses } = parseProgram(line);
+    if (!clauses || !line.includes('(')) continue;
 
-    if (!cleaned.includes('(') || !cleaned.endsWith('.')) {
-      continue;
-    }
-
-    if (cleaned.includes(':-')) {
-      rules.push(cleaned);
-    } else {
-      facts.push(cleaned);
+    for (const clause of clauses) {
+      const text = clauses.length === 1 ? line : formatClauseForLLM(clause);
+      (clause.body.length > 0 ? rules : facts).push(text);
     }
   }
 

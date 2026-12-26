@@ -61,6 +61,18 @@ describe('ReasoningEngine', () => {
     expect((await engine.multiHopQuery('missing', ['works_at'])).paths).toEqual([]);
   });
 
+  it('never hands out a node of another agent', async () => {
+    const graph = await companyGraph(new MemoryGraphAdapter());
+    const { ids } = graph;
+    await graph.node('Spy', { agentId: 'other' });
+    await graph.edge('Alice', 'Spy');
+    const engine = engineOf(graph);
+    expect((await engine.multiHopQuery(ids.Spy, [])).paths).toEqual([]);
+    const { paths, steps } = await engine.multiHopQuery(ids.Alice, ['knows']);
+    expect(paths.map((path) => path.nodes.at(-1)?.name)).toEqual(['Bob']);
+    expect(steps.map((step) => step.toNode)).toEqual([ids.Bob]);
+  });
+
   it('infers transitive, inverse and composed relations', async () => {
     const graph = await companyGraph(new MemoryGraphAdapter());
     const read = reader(graph);

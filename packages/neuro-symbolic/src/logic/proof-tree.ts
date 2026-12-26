@@ -1,5 +1,5 @@
 import type { ProofNode, ProofTree, Term, Substitution } from '@cogitator-ai/types';
-import { termToString, applySubstitution } from './unification';
+import { termToString, goalsToString, applySubstitution } from './unification';
 
 export interface ProofTreeOptions {
   maxDepth?: number;
@@ -68,8 +68,7 @@ function formatNode(
   if (opts.showClauseUsed && node.clause) {
     const clauseHead = termToString(node.clause.head);
     if (node.clause.body.length > 0) {
-      const clauseBody = node.clause.body.map(termToString).join(', ');
-      line += ` ← ${clauseHead} :- ${clauseBody}`;
+      line += ` ← ${clauseHead} :- ${goalsToString(node.clause.body)}`;
     } else {
       line += ` ← ${clauseHead}`;
     }
@@ -157,7 +156,7 @@ export function formatProofPath(path: ProofPath, template?: Term): string {
     if (node.clause) {
       const clauseStr =
         node.clause.body.length > 0
-          ? `${termToString(node.clause.head)} :- ${node.clause.body.map(termToString).join(', ')}`
+          ? `${termToString(node.clause.head)} :- ${goalsToString(node.clause.body)}`
           : termToString(node.clause.head);
       lines.push(`${indent}${goalStr} [using: ${clauseStr}]`);
     } else {

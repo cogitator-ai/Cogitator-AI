@@ -31,7 +31,7 @@ export function createLogicTools(ns: NeuroSymbolic) {
     execute: async ({ query, maxSolutions }, _context: ToolContext) => {
       const result = ns.queryLogic(query, maxSolutions ? { maxSolutions } : undefined);
 
-      if (!result.success || !result.data) {
+      if (!result.data || result.error) {
         return {
           success: false,
           error: result.error || 'Query failed',
@@ -48,10 +48,11 @@ export function createLogicTools(ns: NeuroSymbolic) {
       });
 
       return {
-        success: result.data.success,
+        success: true,
         solutionCount: solutions.length,
         solutions,
         formatted: formatSolutions(result.data),
+        ...(result.data.explanation && { note: result.data.explanation }),
         duration: result.duration,
       };
     },

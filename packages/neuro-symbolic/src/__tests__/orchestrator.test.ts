@@ -66,6 +66,7 @@ describe('logic', () => {
     const ns = createNeuroSymbolic();
     expect(ns.loadLogicProgram(FAMILY)).toEqual({ success: true, errors: [] });
     expect(ns.getLogicSolutions('grandparent(tom, X)?')).toBe('X = ann.');
+    expect(ns.getLogicSolutions('grandparent(ann, tom)')).toBe('false.');
     expect(ns.queryLogic('parent(X, Y)', { maxSolutions: 1 }).data?.solutions).toHaveLength(1);
     expect(ns.proveLogic('grandparent(tom, ann)')).toMatchObject({ success: true, data: true });
     expect(ns.proveLogic('grandparent(ann, tom)')).toMatchObject({ success: false, data: false });
@@ -87,6 +88,10 @@ describe('logic', () => {
       success: false,
       error: 'Search depth limit (10) reached',
     });
+    expect(ns.getLogicSolutions('loop')).toBe('Error: Search depth limit (10) reached');
+    expect(ns.getLogicSolutions('X = 1 ; loop')).toBe(
+      'X = 1.\n% Search depth limit (10) reached, the answer may be incomplete'
+    );
   });
 });
 
@@ -189,6 +194,9 @@ describe('planning', () => {
     ns.registerActions([switchOn]);
     expect(ns.validatePlan(lightPlan(1)).data?.valid).toBe(true);
     expect(ns.validatePlan(lightPlan(2)).data?.valid).toBe(false);
+    expect(ns.repairPlan(lightPlan(2)).success).toBe(false);
+    ns.updateConfig({ planning: { maxPlanLength: 2 } });
+    expect(ns.repairPlan(lightPlan(2)).success).toBe(true);
   });
 
   it('repairs a plan, or says why not and keeps the suggestions', () => {

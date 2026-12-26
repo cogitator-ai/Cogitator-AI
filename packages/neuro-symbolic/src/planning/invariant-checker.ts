@@ -7,7 +7,12 @@ import type {
   InvariantCheckResult,
 } from '@cogitator-ai/types';
 import { nanoid } from 'nanoid';
-import { ActionRegistry, evaluatePrecondition, applyAction } from './action-schema';
+import {
+  ActionRegistry,
+  applyAction,
+  effectiveParameters,
+  evaluatePrecondition,
+} from './action-schema';
 
 export interface InvariantCheckerConfig {
   checkInvariants: boolean;
@@ -22,6 +27,8 @@ const DEFAULT_CONFIG: InvariantCheckerConfig = {
   checkAlways: true,
   maxSteps: 1000,
 };
+
+const EVERY_STATE = new Set<SafetyProperty['type']>(['invariant', 'always', 'never']);
 
 export class InvariantChecker {
   private registry: ActionRegistry;
@@ -98,9 +105,16 @@ export class InvariantChecker {
     return [...this.properties];
   }
 
+  /**
+   * Checks every property over the states of the plan. A plan longer than `maxSteps` is followed
+   * only that far, and what has to hold in every state is then not satisfied, for the rest is
+   * unknown: `violatingStates` is empty unless a violation was seen.
+   */
   checkPlan(plan: Plan): InvariantCheckResult[] {
     const results: InvariantCheckResult[] = [];
     const stateTrace = this.simulatePlan(plan);
+    const cutShort =
+      plan.actions.length > this.config.maxSteps && stateTrace.length > this.config.maxSteps;
 
     const propertiesToCheck = this.properties.filter((p) => {
       if (p.type === 'invariant' && !this.config.checkInvariants) return false;
@@ -111,7 +125,8 @@ export class InvariantChecker {
 
     for (const property of propertiesToCheck) {
       const result = this.checkProperty(property, stateTrace, plan.actions);
-      results.push(result);
+      const unproved = cutShort && result.satisfied && EVERY_STATE.has(property.type);
+      results.push(unproved ? { ...result, satisfied: false, violatingStates: [] } : result);
     }
 
     return results;
@@ -129,8 +144,9 @@ export class InvariantChecker {
         break;
       }
 
+      const parameters = effectiveParameters(action, schema);
       const applicable = schema.preconditions.every((pre) =>
-        evaluatePrecondition(pre, currentState, action.parameters)
+        evaluatePrecondition(pre, currentState, parameters)
       );
       if (!applicable) {
         break;

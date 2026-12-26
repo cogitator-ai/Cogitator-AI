@@ -136,6 +136,27 @@ describe('safety properties over a plan', () => {
   });
 });
 
+describe('a plan longer than maxSteps', () => {
+  const long = walk('up', 'up', 'up');
+
+  it.each([
+    ['invariant', n('lt', 3), { satisfied: false, states: [] }],
+    ['always', n('lt', 9), { satisfied: false, states: [] }],
+    ['never', n('eq', 3), { satisfied: false, states: [] }],
+    ['always', n('lt', 1), { satisfied: false, states: [1, 2] }],
+    ['eventually', n('eq', 2), { satisfied: true }],
+    ['eventually', n('eq', 3), { satisfied: false }],
+  ] as const)('is not proved safe by its first steps: %s %j', (type, condition, verdict) => {
+    expect(check(type, condition, long, { maxSteps: 2 })).toMatchObject(verdict);
+  });
+
+  it('is judged as a whole when it ends or stops within them', () => {
+    expect(check('always', n('lt', 9), long, { maxSteps: 3 })).toEqual(ok);
+    const stuck = walk('up', 'blocked', 'up', 'up');
+    expect(check('always', n('lt', 9), stuck, { maxSteps: 2 })).toEqual(ok);
+  });
+});
+
 describe('the list of properties', () => {
   it('judges one state and forgets a removed property', () => {
     const checker = createInvariantChecker(registry);

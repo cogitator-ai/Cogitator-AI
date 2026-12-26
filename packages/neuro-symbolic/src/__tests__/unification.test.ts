@@ -172,6 +172,14 @@ describe('termToString', () => {
     expect(term(termToString(parsed))).toEqual(parsed);
   });
 
+  it.each(['{}', '[]', '.', '/*', '|', ','])(
+    'quotes the atom %s, which reads otherwise',
+    (value) => {
+      const atom: Term = { type: 'atom', value };
+      expect(term(termToString(atom))).toEqual(atom);
+    }
+  );
+
   it('prints numbers that are not finite by name', () => {
     expect(
       [NaN, Infinity, -Infinity].map((value) => termToString({ type: 'number', value }))

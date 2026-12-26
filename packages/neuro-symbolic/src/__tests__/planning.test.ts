@@ -154,6 +154,18 @@ describe('preconditions', () => {
     expect(evaluatePrecondition(condition, world, { five: 5 })).toBe(holds);
   });
 
+  it('look at every value of a long range, and refuse one without end in sight', () => {
+    const upTo = (max: number, condition: Precondition, type: 'exists' | 'forall') =>
+      evaluatePrecondition(
+        { type, variable: 'i', domain: 'long', condition },
+        state({ long: { min: 1, max } })
+      );
+    expect(upTo(5000, compare('i', 'lt', 5000), 'forall')).toBe(false);
+    expect(upTo(5000, compare('i', 'lte', 5000), 'forall')).toBe(true);
+    expect(upTo(5000, is('i', 5000), 'exists')).toBe(true);
+    expect(() => upTo(1e12, is('i', 1), 'exists')).toThrow(/long has 1000000000000 values/);
+  });
+
   it('do not leak the bound variable of a quantifier', () => {
     const inside: Precondition = {
       type: 'forall',
@@ -338,6 +350,28 @@ describe('plan validation', () => {
         '',
       ].join('\n')
     );
+  });
+});
+
+describe('a parameter that is left out', () => {
+  const speed = { name: 'speed', type: 'number', required: false, default: 5 };
+  const go = registryOf(
+    schema('go', [compare('limit', 'gte', '?speed')], [set('speed', '?speed')], [speed])
+  );
+  const trip = (parameters: Record<string, unknown>) =>
+    plan({
+      initialState: state({ limit: 5 }),
+      actions: [createAction('go', parameters)],
+      goalConditions: [is('speed', 5)],
+    });
+
+  it('has its default in conditions and effects', () => {
+    expect(simulatePlan(trip({}), go)).toMatchObject({
+      success: true,
+      finalState: { variables: { speed: 5 } },
+    });
+    expect(validatePlan(trip({}), go).valid).toBe(true);
+    expect(validatePlan(trip({ speed: 9 }), go).valid).toBe(false);
   });
 });
 

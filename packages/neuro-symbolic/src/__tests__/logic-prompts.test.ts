@@ -22,6 +22,29 @@ describe('model answers', () => {
     });
   });
 
+  it('finds the query in the prose, in a list and in backticks', () => {
+    const response = [
+      'Here is the query you asked for.',
+      '- `parent(X, john).`',
+      '2) ?- age(X, A), A > 30.',
+      'The query `likes(X, Y)` uses `X` for the person.',
+      '```prolog',
+      '* old(X)?',
+      '```',
+      'Done.',
+    ].join('\n');
+    expect(parseLLMQueryResponse(response).queries).toEqual([
+      'parent(X, john)?',
+      '?- age(X, A), A > 30?',
+      'likes(X, Y)?',
+      'old(X)?',
+    ]);
+    expect(parseLLMFactsResponse('- `old(tom).`\nThese (roughly) are all. \np(1). p(2).')).toEqual({
+      success: true,
+      facts: ['old(tom).', 'p(1).', 'p(2).'],
+    });
+  });
+
   it('tells facts from rules and drops the prose around them', () => {
     const response =
       'Here are the facts:\n# old(tom).\n// old(ann).\n10. parent(tom, bob).\nold(X) :- age(X, A), A > 90.\nadult(tom)\nDone.';

@@ -77,6 +77,7 @@ describe('MemoryGraphAdapter', () => {
   it.each<[Partial<NodeQuery>, string[]]>([
     [{}, ['Alice', 'Bob', 'Acme', 'Paris', 'France']],
     [{ types: ['location', 'organization'] }, ['Acme', 'Paris', 'France']],
+    [{ types: [] }, ['Alice', 'Bob', 'Acme', 'Paris', 'France']],
     [{ minConfidence: 0.7 }, ['Alice', 'Bob', 'Paris', 'France']],
     [{ minConfidence: 0.6 }, ['Alice', 'Bob', 'Acme', 'Paris', 'France']],
     [{ namePattern: '^a' }, ['Alice', 'Acme']],
@@ -158,8 +159,13 @@ describe('MemoryGraphAdapter', () => {
       ['Alice', 'works_at', 1],
       ['Bob', 'works_at', 5],
     ]);
-    expect(await adapter.mergeNodes('missing', [ids.Bob])).toEqual(missing('Target node'));
-    expect(unwrap(await adapter.getNode(ids.Bob))).not.toBeNull();
+
+    await graph.edge('Bob', 'Bob', { type: 'causes', weight: 7 });
+    unwrap(await adapter.mergeNodes(ids.Alice, [ids.Bob]));
+    const own = unwrap(await adapter.getEdgesBetween(ids.Alice, ids.Alice));
+    expect(own.map((edge) => [edge.type, edge.weight])).toEqual([['causes', 7]]);
+    expect(await adapter.mergeNodes('missing', [ids.Alice])).toEqual(missing('Target node'));
+    expect(unwrap(await adapter.getNode(ids.Alice))).not.toBeNull();
   });
 
   it('clears and counts the graph of one agent', async () => {

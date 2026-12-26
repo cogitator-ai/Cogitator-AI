@@ -20,6 +20,30 @@ describe('KnowledgeBase', () => {
     expect(() => createKnowledgeBase('broken(.')).toThrow(/Failed to load logic program/);
   });
 
+  it('refuses a fact that a builtin would hide from every query', () => {
+    const kb = new KnowledgeBase();
+    expect(kb.consult('ok(1). call(alice, bob). a = b.')).toEqual({
+      success: false,
+      errors: ['call/2', '=/2'].map((name) => expect.stringContaining(`${name} is built in`)),
+    });
+    expect(kb.assert('forall(a, b).')).toBe(false);
+    expect(kb.getPredicates()).toEqual([]);
+    expect(kb.consult('not(X) :- X, !, fail. not(_). true. length(amazon, 6400).').success).toBe(
+      true
+    );
+  });
+
+  it.each([
+    'h :- x, (a ; b).',
+    'h :- a ; b.',
+    'h :- x, (a -> b ; c), \\+ (d, e).',
+    'h(X) :- X = (a :- b), y.',
+  ])('prints %s so that it means the same when read back', (text) => {
+    const kb = createKnowledgeBase(text);
+    expect(kb.toString()).toBe(text);
+    expect(createKnowledgeBase(kb.toString()).getAllClauses()).toEqual(kb.getAllClauses());
+  });
+
   it('counts facts, rules and body goals as clauses come and go', () => {
     const kb = createKnowledgeBase(
       `${FAMILY} sibling(X, Y) :- parent(P, X), parent(P, Y), X \\= Y, true.`
@@ -66,6 +90,7 @@ describe('KnowledgeBase', () => {
     expect([kb.hasPredicate('p', 1), kb.hasPredicate('p', 3)]).toEqual([true, false]);
     kb.retract(kb.getClauses('p', 1)[0]);
     expect(kb.hasPredicate('p', 1)).toBe(false);
+    expect(kb.getPredicates()).toEqual(['p/2']);
     expect(kb.getClauses('p', 2)).toHaveLength(1);
     kb.clear();
     expect(kb.getStats()).toMatchObject({ factCount: 0, ruleCount: 0, predicates: [] });

@@ -17,7 +17,7 @@ import {
   getVariables,
   termToString,
 } from './unification';
-import { isBuiltin, executeBuiltin } from './builtins';
+import { isBuiltin, executeBuiltin, yieldsToClauses } from './builtins';
 import { parseQuery } from './parser';
 
 interface Goal {
@@ -39,9 +39,12 @@ interface ResolverContext {
   startTime: number;
   exploredNodes: number;
   maxDepthReached: number;
+  /** Part of the search was given up at the depth limit, so what was not found may still exist */
   depthLimitHit: boolean;
   timedOut: boolean;
   clauseCounter: number;
+  /** Sets the variables of clauses apart from those of the query */
+  clauseMark: string;
   barrierCounter: number;
   onSolution: SolutionHandler;
 }
@@ -130,19 +133,27 @@ function solveWith(
   }
 }
 
+/**
+ * The first solution, or null. `cutOff` says the search ended at the depth limit without one: then
+ * there may be a solution, and nothing may be concluded from its absence.
+ */
 function solveOnce(
   goals: CompoundTerm[],
   subst: Substitution,
   depth: number,
   node: ProofNode,
   ctx: ResolverContext
-): Substitution | null {
-  let found: Substitution | null = null;
-  solveWith(goals, subst, depth, node, ctx, (solution) => {
-    found = solution;
+): { solution: Substitution | null; cutOff: boolean } {
+  const hitBefore = ctx.depthLimitHit;
+  ctx.depthLimitHit = false;
+  let solution: Substitution | null = null;
+  solveWith(goals, subst, depth, node, ctx, (found) => {
+    solution = found;
     return true;
   });
-  return found;
+  const cutOff = solution === null && ctx.depthLimitHit;
+  ctx.depthLimitHit = hitBefore || cutOff;
+  return { solution, cutOff };
 }
 
 function resolve(
@@ -327,9 +338,11 @@ function resolveIfThenElse(
   if (!condGoal) return finish(node, { success: false });
 
   const condNode = child(node, condGoal, subst, depth + 1);
-  const condSubst = solveOnce([condGoal], subst, depth + 1, condNode, ctx);
+  const { solution: condSubst, cutOff } = solveOnce([condGoal], subst, depth + 1, condNode, ctx);
   condNode.status = condSubst ? 'success' : 'failure';
   if (ctx.timedOut) return finish(node, { success: false, stop: true });
+
+  if (cutOff) return finish(node, { success: false });
 
   const branch = condSubst ? thenBranch : elseBranch;
   if (branch === null) return finish(node, { success: false });
@@ -362,10 +375,10 @@ function resolveNegation(
 
   const negNode = child(node, term, subst, depth + 1);
   const testNode = child(negNode, negated, subst, depth + 1);
-  const proof = solveOnce([negated], subst, depth + 1, testNode, ctx);
+  const { solution, cutOff } = solveOnce([negated], subst, depth + 1, testNode, ctx);
   if (ctx.timedOut) return finish(node, { success: false, stop: true });
 
-  if (proof) {
+  if (solution || cutOff) {
     negNode.status = 'failure';
     return finish(node, { success: false });
   }
@@ -439,14 +452,23 @@ function resolveForall(
 
   const forallNode = child(node, term, subst, depth + 1);
   let holds = true;
+  let counterexample = false;
+  const hitBefore = ctx.depthLimitHit;
+  ctx.depthLimitHit = false;
   solveWith([condition], subst, depth + 1, forallNode, ctx, (solution) => {
-    if (!solveOnce([action], solution, depth + 1, forallNode, ctx)) {
+    const attempt = solveOnce([action], solution, depth + 1, forallNode, ctx);
+    if (!attempt.solution) {
       holds = false;
+      counterexample = !attempt.cutOff;
       return true;
     }
     return false;
   });
   if (ctx.timedOut) return finish(node, { success: false, stop: true });
+
+  if (counterexample) ctx.depthLimitHit = false;
+  if (ctx.depthLimitHit) holds = false;
+  ctx.depthLimitHit ||= hitBefore;
 
   forallNode.status = holds ? 'success' : 'failure';
   if (!holds) return finish(node, { success: false });
@@ -516,7 +538,9 @@ function resolveBuiltin(
 
   if (!result.success) {
     builtinNode.status = 'failure';
-    return finish(node, { success: false });
+    return yieldsToClauses(term.functor, term.args.length) && !isRecursive(term, ctx.kb)
+      ? resolveUserPredicate(term, rest, subst, depth, node, ctx)
+      : finish(node, { success: false });
   }
 
   let success = false;
@@ -532,6 +556,15 @@ function resolveBuiltin(
 
   builtinNode.status = success ? 'success' : 'failure';
   return finish(node, { success });
+}
+
+/** A program often brings its own `append/3` or `member/2`: the builtin already stands for those */
+function isRecursive({ functor, args }: CompoundTerm, kb: KnowledgeBase): boolean {
+  return kb
+    .getClauses(functor, args.length)
+    .some(({ body }) =>
+      body.some((goal) => goal.functor === functor && goal.args.length === args.length)
+    );
 }
 
 function resolveUserPredicate(
@@ -550,7 +583,7 @@ function resolveUserPredicate(
 
   for (const clause of clauses) {
     ctx.clauseCounter++;
-    const renamed = renameClause(clause, `_${ctx.clauseCounter}`);
+    const renamed = renameClause(clause, `${ctx.clauseMark}${ctx.clauseCounter}`);
     const unified = unify(term, renamed.head, subst);
     if (unified === null) continue;
 
@@ -598,8 +631,10 @@ export class SLDResolver {
     const startTime = Date.now();
 
     const queryVariables: string[] = [];
+    let clauseMark = '_';
     for (const goal of goals) {
       for (const name of getVariables(goal)) {
+        while (name.includes(`_${clauseMark}`)) clauseMark += '_';
         if (isReportedVariable(name) && !queryVariables.includes(name)) {
           queryVariables.push(name);
         }
@@ -622,6 +657,7 @@ export class SLDResolver {
       depthLimitHit: false,
       timedOut: false,
       clauseCounter: 0,
+      clauseMark,
       barrierCounter: ROOT_BARRIER,
       onSolution: (subst) => {
         const solution: Substitution = new Map();
@@ -647,8 +683,9 @@ export class SLDResolver {
 
     if (ctx.timedOut) {
       explanation = `Query timed out after ${this.config.timeout}ms`;
-    } else if (!explanation && ctx.depthLimitHit && solutions.length === 0) {
+    } else if (!explanation && ctx.depthLimitHit) {
       explanation = `Search depth limit (${this.config.maxDepth}) reached`;
+      if (solutions.length > 0) explanation += ', the answer may be incomplete';
     }
 
     const proofTree: ProofTree = {

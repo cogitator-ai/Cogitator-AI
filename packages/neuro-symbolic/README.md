@@ -114,6 +114,10 @@ ns.queryLogic('findall(X, human(X), L), length(L, N)', { maxSolutions: 1 });
 
 Variables starting with `_` (including the anonymous `_`) are not reported in answers. When a query runs out of time or depth, `result.error` / `result.data.explanation` says so.
 
+A search that was cut off at `maxDepth` proves nothing: `\+`, `forall/2` and the else branch of an if-then-else fail then instead of taking the missing answer for a "no". Solutions found next to such a search come with an explanation that the answer may be incomplete, and `getLogicSolutions` adds it as a `%` comment.
+
+Your clauses answer where a builtin of the same name has no answer, so `length(amazon, 6400)` can be a fact. A fact named like a control construct or an operator, such as `call(alice, bob)`, would never be found: loading it is an error.
+
 ### Proof Trees
 
 Enable `traceExecution` to capture the proof tree:
@@ -266,8 +270,10 @@ import { isZ3Available, solveWithZ3, solveSAT } from '@cogitator-ai/neuro-symbol
 const result = (await isZ3Available()) ? await solveWithZ3(problem) : solveSAT(problem);
 ```
 
-- **Z3**: integers, reals, booleans and bit-vectors (unsigned semantics); mixed Int/Real expressions are coerced automatically; objectives and soft constraints use Z3's optimiser.
+- **Z3**: integers, reals, booleans and bit-vectors (unsigned semantics); mixed Int/Real expressions are coerced automatically; objectives and soft constraints use Z3's optimiser. An objective without a bound gives `unknown` with the reason.
 - **Built-in solver**: exhaustive search when every variable has a finite domain (≤ 2^20 assignments) — exact `sat`/`unsat`, optimal objective, minimal soft-constraint violations; local search for real or unbounded variables (may return `unknown`).
+
+Both read a problem the same way: division of integers is whole (`-7 div 2` is -4, the remainder is never negative), bit-vectors wrap around at their width (32 bits unless `bitWidth` says otherwise), and an undeclared variable or an operand of a wrong type is an `error`, not `unsat`.
 
 ### Expression Types
 
@@ -368,7 +374,7 @@ checker.addEventually('arrived', { type: 'simple', variable: 'robotAt', value: '
 console.log(formatInvariantResults(checker.checkPlan(plan)));
 ```
 
-The trajectory stops at the first action whose preconditions do not hold.
+The trajectory stops at the first action whose preconditions do not hold. A plan longer than `maxSteps` (1000 by default) is followed only that far, so an invariant that held up to there is reported as not satisfied, with empty `violatingStates`.
 
 ### Plan Repair
 

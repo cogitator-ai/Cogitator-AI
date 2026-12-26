@@ -2,10 +2,17 @@ import type {
   ConstraintProblem,
   ConstraintVariable,
   Constraint,
-  ConstraintExpression,
   SolverResult,
   ConstraintModel,
 } from '@cogitator-ai/types';
+import {
+  compileExpression,
+  DEFAULT_BIT_WIDTH,
+  kindOfVariable,
+  literalsOf,
+  type Assignment,
+  type Kind,
+} from './expression';
 
 export interface SimpleSATConfig {
   timeout: number;
@@ -18,7 +25,6 @@ const DEFAULT_CONFIG: SimpleSATConfig = {
   maxIterations: 10000,
 };
 
-type Assignment = Map<string, boolean | number>;
 type RandomFn = () => number;
 
 function createSeededRandom(seed: number): RandomFn {
@@ -33,134 +39,63 @@ function isBetterObjective(value: number, best: number, type: 'minimize' | 'maxi
   return type === 'minimize' ? value < best : value > best;
 }
 
-function evaluateExpression(
-  expr: ConstraintExpression,
-  assignment: Assignment
-): boolean | number | null {
-  switch (expr.type) {
-    case 'variable': {
-      const value = assignment.get(expr.name);
-      if (value === undefined) return null;
-      return value;
-    }
-
-    case 'constant':
-      return expr.value;
-
-    case 'operation': {
-      const operands = expr.operands.map((op) => evaluateExpression(op, assignment));
-
-      if (operands.some((op) => op === null)) {
-        return null;
-      }
-
-      switch (expr.operator) {
-        case 'not':
-          return operands[0] === true ? false : operands[0] === false ? true : null;
-
-        case 'and':
-          return operands.every((op) => op === true);
-
-        case 'or':
-          return operands.some((op) => op === true);
-
-        case 'implies':
-          return !operands[0] || !!operands[1];
-
-        case 'iff':
-          return operands[0] === operands[1];
-
-        case 'eq':
-          return operands[0] === operands[1];
-
-        case 'neq':
-          return operands[0] !== operands[1];
-
-        case 'gt':
-          return (operands[0] as number) > (operands[1] as number);
-
-        case 'gte':
-          return (operands[0] as number) >= (operands[1] as number);
-
-        case 'lt':
-          return (operands[0] as number) < (operands[1] as number);
-
-        case 'lte':
-          return (operands[0] as number) <= (operands[1] as number);
-
-        case 'add':
-          return operands.reduce((a, b) => (a as number) + (b as number), 0);
-
-        case 'sub':
-          return (operands[0] as number) - (operands[1] as number);
-
-        case 'mul':
-          return operands.reduce((a, b) => (a as number) * (b as number), 1);
-
-        case 'div':
-          if ((operands[1] as number) === 0) return null;
-          return (operands[0] as number) / (operands[1] as number);
-
-        case 'mod':
-          if ((operands[1] as number) === 0) return null;
-          return (operands[0] as number) % (operands[1] as number);
-
-        case 'pow':
-          return Math.pow(operands[0] as number, operands[1] as number);
-
-        case 'abs':
-          return Math.abs(operands[0] as number);
-
-        case 'min':
-          return Math.min(...(operands as number[]));
-
-        case 'max':
-          return Math.max(...(operands as number[]));
-
-        case 'ite':
-          return operands[0] === true ? operands[1] : operands[2];
-
-        case 'allDifferent': {
-          const seen = new Set<number | boolean>();
-          for (const op of operands) {
-            if (seen.has(op!)) return false;
-            seen.add(op!);
-          }
-          return true;
-        }
-
-        case 'atMost': {
-          const k = operands[0] as number;
-          const trueCount = operands.slice(1).filter((op) => op === true).length;
-          return trueCount <= k;
-        }
-
-        case 'atLeast': {
-          const k = operands[0] as number;
-          const trueCount = operands.slice(1).filter((op) => op === true).length;
-          return trueCount >= k;
-        }
-
-        case 'exactly': {
-          const k = operands[0] as number;
-          const trueCount = operands.slice(1).filter((op) => op === true).length;
-          return trueCount === k;
-        }
-
-        default:
-          return null;
-      }
-    }
-  }
+interface CompiledConstraint {
+  id: string;
+  isHard: boolean;
+  weight: number;
+  holds: (assignment: Assignment) => boolean;
 }
 
-function checkConstraint(constraint: Constraint, assignment: Assignment): boolean {
-  const result = evaluateExpression(constraint.expression, assignment);
-  return result === true;
+interface CompiledProblem {
+  variables: ConstraintVariable[];
+  constraints: CompiledConstraint[];
+  objective?: {
+    type: 'minimize' | 'maximize';
+    evaluate: (assignment: Assignment) => boolean | number | null;
+  };
+  /** Values worth a try where the domain is too large to go through */
+  landmarks: number[];
+}
+
+const MAX_LANDMARKS = 60;
+
+function compileConstraint(
+  constraint: Constraint,
+  kindOf: (name: string) => Kind | undefined
+): CompiledConstraint {
+  const { kind, evaluate } = compileExpression(constraint.expression, kindOf);
+  if (kind !== 'bool') {
+    throw new Error(`constraint ${constraint.name ?? constraint.id} expects a boolean operand`);
+  }
+  return {
+    id: constraint.id,
+    isHard: constraint.isHard,
+    weight: constraint.weight ?? 1,
+    holds: (assignment) => evaluate(assignment) === true,
+  };
+}
+
+function compileProblem(problem: ConstraintProblem): CompiledProblem {
+  const kinds = new Map(problem.variables.map((v) => [v.name, kindOfVariable(v)]));
+  const kindOf = (name: string) => kinds.get(name);
+  const { objective } = problem;
+  const compiled = objective && compileExpression(objective.expression, kindOf);
+  if (compiled?.kind === 'bool') throw new Error('objective expects numeric operands');
+
+  const literals = problem.constraints.flatMap(({ expression }) => literalsOf(expression));
+  const landmarks = [...new Set(literals.flatMap((value) => [value, value - 1, value + 1]))];
+
+  return {
+    variables: problem.variables,
+    constraints: problem.constraints.map((c) => compileConstraint(c, kindOf)),
+    ...(objective &&
+      compiled && { objective: { type: objective.type, evaluate: compiled.evaluate } }),
+    landmarks: landmarks.slice(0, MAX_LANDMARKS),
+  };
 }
 
 function checkAllConstraints(
-  constraints: Constraint[],
+  constraints: CompiledConstraint[],
   assignment: Assignment
 ): {
   satisfied: boolean;
@@ -173,14 +108,12 @@ function checkAllConstraints(
   let softScore = 0;
 
   for (const constraint of constraints) {
-    const satisfied = checkConstraint(constraint, assignment);
-
-    if (!satisfied) {
+    if (!constraint.holds(assignment)) {
       if (constraint.isHard) {
         violatedHard.push(constraint.id);
       } else {
         violatedSoft.push(constraint.id);
-        softScore += constraint.weight || 1;
+        softScore += constraint.weight;
       }
     }
   }
@@ -264,7 +197,7 @@ function finiteDomain(variable: ConstraintVariable): (boolean | number)[] | null
       return Array.from({ length: max - min + 1 }, (_, i) => min + i);
     }
     case 'bitvec': {
-      const width = variable.bitWidth ?? 8;
+      const width = variable.bitWidth ?? DEFAULT_BIT_WIDTH;
       if (width > MAX_EXHAUSTIVE_BITVEC_WIDTH) return null;
       const min = Math.max(0, Math.ceil(variable.domain?.min ?? 0));
       const max = Math.min(2 ** width - 1, Math.floor(variable.domain?.max ?? 2 ** width - 1));
@@ -276,7 +209,11 @@ function finiteDomain(variable: ConstraintVariable): (boolean | number)[] | null
   }
 }
 
-function flipVariable(assignment: Assignment, variable: ConstraintVariable): Assignment[] {
+function flipVariable(
+  assignment: Assignment,
+  variable: ConstraintVariable,
+  landmarks: number[]
+): Assignment[] {
   const neighbors: Assignment[] = [];
   const current = assignment.get(variable.name);
   if (current === undefined) return neighbors;
@@ -299,6 +236,9 @@ function flipVariable(assignment: Assignment, variable: ConstraintVariable): Ass
         const next = val + delta;
         if (next >= min && next <= max) withValue(next);
       }
+      for (const value of landmarks) {
+        if (Number.isInteger(value) && value >= min && value <= max) withValue(value);
+      }
       break;
     }
 
@@ -309,11 +249,14 @@ function flipVariable(assignment: Assignment, variable: ConstraintVariable): Ass
         const next = val + delta;
         if (next >= min && next <= max) withValue(next);
       }
+      for (const value of landmarks) {
+        if (value >= min && value <= max) withValue(value);
+      }
       break;
     }
 
     case 'bitvec': {
-      const bitWidth = variable.bitWidth || 8;
+      const bitWidth = variable.bitWidth ?? DEFAULT_BIT_WIDTH;
       const maxVal = 2 ** bitWidth - 1;
       const val = current as number;
       for (let bit = 0; bit < Math.min(bitWidth, 31); bit++) {
@@ -323,6 +266,9 @@ function flipVariable(assignment: Assignment, variable: ConstraintVariable): Ass
       for (const delta of [-1, 1]) {
         const next = val + delta;
         if (next >= 0 && next <= maxVal) withValue(next);
+      }
+      for (const value of landmarks) {
+        if (Number.isInteger(value) && value >= 0 && value <= maxVal) withValue(value);
       }
       break;
     }
@@ -350,7 +296,7 @@ function generateRandomAssignment(variables: ConstraintVariable[], random: Rando
         break;
       }
       case 'bitvec': {
-        const maxVal = 2 ** (v.bitWidth || 8) - 1;
+        const maxVal = 2 ** (v.bitWidth ?? DEFAULT_BIT_WIDTH) - 1;
         assignment.set(v.name, Math.floor(random() * (maxVal + 1)));
         break;
       }
@@ -360,14 +306,14 @@ function generateRandomAssignment(variables: ConstraintVariable[], random: Rando
   return assignment;
 }
 
-function objectiveOf(problem: ConstraintProblem, assignment: Assignment): number | undefined {
+function objectiveOf(problem: CompiledProblem, assignment: Assignment): number | undefined {
   if (!problem.objective) return undefined;
-  const value = evaluateExpression(problem.objective.expression, assignment);
+  const value = problem.objective.evaluate(assignment);
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
 function toCandidate(
-  problem: ConstraintProblem,
+  problem: CompiledProblem,
   assignment: Assignment,
   softScore: number
 ): Candidate {
@@ -380,7 +326,7 @@ function toCandidate(
 function isBetterCandidate(
   candidate: Candidate,
   best: Candidate | null,
-  problem: ConstraintProblem
+  problem: CompiledProblem
 ): boolean {
   if (!best) return true;
   if (candidate.softScore !== best.softScore) return candidate.softScore < best.softScore;
@@ -392,12 +338,12 @@ function isBetterCandidate(
   return isBetterObjective(value, bestValue, problem.objective.type);
 }
 
-function needsOptimization(problem: ConstraintProblem): boolean {
+function needsOptimization(problem: CompiledProblem): boolean {
   return problem.objective !== undefined || problem.constraints.some((c) => !c.isHard);
 }
 
 function solveExhaustively(
-  problem: ConstraintProblem,
+  problem: CompiledProblem,
   domains: (boolean | number)[][],
   config: SimpleSATConfig
 ): SolverResult {
@@ -436,13 +382,13 @@ function solveExhaustively(
   return best ? { status: 'sat', model: best.model } : { status: 'unsat' };
 }
 
-function cost(constraints: Constraint[], assignment: Assignment): number {
+function cost(constraints: CompiledConstraint[], assignment: Assignment): number {
   const check = checkAllConstraints(constraints, assignment);
   return check.violatedHard.length * HARD_VIOLATION_COST + check.softScore;
 }
 
 function solveWithLocalSearch(
-  problem: ConstraintProblem,
+  problem: CompiledProblem,
   config: SimpleSATConfig,
   random: RandomFn
 ): SolverResult {
@@ -474,7 +420,7 @@ function solveWithLocalSearch(
 
     let moved = false;
     for (const variable of problem.variables) {
-      for (const neighbor of flipVariable(assignment, variable)) {
+      for (const neighbor of flipVariable(assignment, variable, problem.landmarks)) {
         const neighborCost = cost(problem.constraints, neighbor);
         const improvesCost = neighborCost < currentCost;
         const improvesObjective =
@@ -505,7 +451,7 @@ function solveWithLocalSearch(
       stagnation = 0;
     } else if (!moved) {
       const randomVar = problem.variables[Math.floor(random() * problem.variables.length)];
-      const neighbors = flipVariable(assignment, randomVar);
+      const neighbors = flipVariable(assignment, randomVar, problem.landmarks);
       if (neighbors.length > 0) {
         assignment = neighbors[Math.floor(random() * neighbors.length)];
         currentCost = cost(problem.constraints, assignment);
@@ -539,16 +485,40 @@ export function solveSAT(
     seen.add(variable.name);
   }
 
+  let compiled: CompiledProblem;
+  try {
+    compiled = compileProblem(problem);
+  } catch (error) {
+    return { status: 'error', message: error instanceof Error ? error.message : String(error) };
+  }
+
   const domains = problem.variables.map(finiteDomain);
   const finite = domains.every((d): d is (boolean | number)[] => d !== null);
   if (finite) {
     const size = domains.reduce((acc, d) => acc * Math.max(d.length, 1), 1);
     if (size <= MAX_EXHAUSTIVE_ASSIGNMENTS) {
-      return solveExhaustively(problem, domains, mergedConfig);
+      return solveExhaustively(compiled, domains, mergedConfig);
     }
   }
 
-  return solveWithLocalSearch(problem, mergedConfig, random);
+  return solveWithLocalSearch(compiled, mergedConfig, random);
+}
+
+function kindOfValue(value: boolean | number | undefined): Kind {
+  if (typeof value === 'boolean') return 'bool';
+  return value === undefined || Number.isInteger(value) ? 'int' : 'real';
+}
+
+function compileOrBreak(
+  constraint: Constraint,
+  kindOf: (name: string) => Kind | undefined
+): CompiledConstraint {
+  try {
+    return compileConstraint(constraint, kindOf);
+  } catch {
+    const { id, isHard, weight = 1 } = constraint;
+    return { id, isHard, weight, holds: () => false };
+  }
 }
 
 export class SimpleSATSolver {
@@ -563,11 +533,13 @@ export class SimpleSATSolver {
   }
 
   check(problem: ConstraintProblem, assignment: Record<string, boolean | number>): boolean {
-    const assignmentMap = new Map(Object.entries(assignment));
-    const result = checkAllConstraints(problem.constraints, assignmentMap);
-    return result.satisfied;
+    return this.evaluate(problem, assignment).satisfied;
   }
 
+  /**
+   * What an assignment breaks. A constraint that has no meaning, such as a sum with a boolean,
+   * counts as broken, and a variable nobody declared has the type of its value.
+   */
   evaluate(
     problem: ConstraintProblem,
     assignment: Record<string, boolean | number>
@@ -577,8 +549,13 @@ export class SimpleSATSolver {
     violatedSoft: string[];
     softScore: number;
   } {
-    const assignmentMap = new Map(Object.entries(assignment));
-    return checkAllConstraints(problem.constraints, assignmentMap);
+    const values = new Map(Object.entries(assignment));
+    const kinds = new Map(problem.variables.map((v) => [v.name, kindOfVariable(v)]));
+    const kindOf = (name: string) => kinds.get(name) ?? kindOfValue(values.get(name));
+    return checkAllConstraints(
+      problem.constraints.map((constraint) => compileOrBreak(constraint, kindOf)),
+      values
+    );
   }
 }
 

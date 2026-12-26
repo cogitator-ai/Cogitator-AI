@@ -126,6 +126,21 @@ describe('repairPlan', () => {
     expect(repair(door, twoGoals, { maxInsertions: 1 }).success).toBe(false);
   });
 
+  it('lists the repairs it made, not the ones it could have made', () => {
+    const lights = [action('lamp', {}, { light: true }), action('torch', {}, { light: true })];
+    const result = repair(lights, { actions: steps('fly'), goals: { light: true } });
+    expect(result.steps).toEqual(['lamp']);
+    expect(result.explanation.split('Applied repairs:\n')[1]).toBe(
+      '  - Remove undefined action: fly\n  - Append lamp to achieve goal'
+    );
+  });
+
+  it('makes no plan longer than it may be', () => {
+    const over = { start: { unlocked: true }, actions: steps('walk_in'), goals: { inside: true } };
+    expect(repair(door, over, { maxPlanLength: 2 }).steps).toEqual(['open_door', 'walk_in']);
+    expect(repair(door, over, { maxPlanLength: 1 }).success).toBe(false);
+  });
+
   it('offers the surest repair first', () => {
     const { offers } = repair(door, { actions: steps('walk_in', 'fly') });
     expect(offers).toEqual([
