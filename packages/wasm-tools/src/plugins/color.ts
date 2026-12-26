@@ -33,6 +33,12 @@ interface ColorOutput {
   error?: string;
 }
 
+/** The alpha of a hex color: two decimals when they give the byte back, else three, as CSS writes it. */
+function alphaOf(byte: number): number {
+  const short = Math.round((byte / 255) * 100) / 100;
+  return Math.round(short * 255) === byte ? short : Math.round((byte / 255) * 1000) / 1000;
+}
+
 function parseColor(rawInput: unknown): RgbColor {
   if (typeof rawInput !== 'string') {
     throw new Error('Color input must be a string');
@@ -43,7 +49,6 @@ function parseColor(rawInput: unknown): RgbColor {
   }
   const lower = str.toLowerCase();
 
-  // 1. HEX format: #rgb, #rgba, #rrggbb, #rrggbbaa
   if (lower.startsWith('#')) {
     const hex = lower.slice(1);
     if (!/^[0-9a-f]+$/i.test(hex)) {
@@ -62,7 +67,7 @@ function parseColor(rawInput: unknown): RgbColor {
         r: parseInt(hex[0] + hex[0], 16),
         g: parseInt(hex[1] + hex[1], 16),
         b: parseInt(hex[2] + hex[2], 16),
-        a: Math.round((parseInt(hex[3] + hex[3], 16) / 255) * 100) / 100,
+        a: alphaOf(parseInt(hex[3] + hex[3], 16)),
       };
     }
     if (hex.length === 6) {
@@ -78,13 +83,12 @@ function parseColor(rawInput: unknown): RgbColor {
         r: parseInt(hex.slice(0, 2), 16),
         g: parseInt(hex.slice(2, 4), 16),
         b: parseInt(hex.slice(4, 6), 16),
-        a: Math.round((parseInt(hex.slice(6, 8), 16) / 255) * 100) / 100,
+        a: alphaOf(parseInt(hex.slice(6, 8), 16)),
       };
     }
     throw new Error(`Invalid hex color: expected 3, 4, 6, or 8 characters, got ${hex.length}`);
   }
 
-  // 2. RGB / RGBA format
   const rgbMatch = /^rgba?\s*\((.+)\)$/.exec(lower);
   if (rgbMatch) {
     const inner = rgbMatch[1].trim();
@@ -156,7 +160,6 @@ function parseColor(rawInput: unknown): RgbColor {
     };
   }
 
-  // 3. HSL / HSLA format
   const hslMatch = /^hsla?\s*\((.+)\)$/.exec(lower);
   if (hslMatch) {
     const inner = hslMatch[1].trim();

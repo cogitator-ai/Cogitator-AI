@@ -37,6 +37,7 @@ describe('calc plugin', () => {
     ['2 - -3', 5],
     ['+4 / 2 * 3', 6],
     ['((1))', 1],
+    [' 1 + 1\n', 2],
   ])('evaluates %s', (expression, expected) => {
     expect(calc({ expression }).result).toBe(expected);
   });
@@ -114,6 +115,7 @@ describe('json plugin', () => {
     ['$.store.books[0:1]..*', ['A', 10, ['x'], 'x']],
     ['$.store.books[0:1]..[*]', ['A', 10, ['x'], 'x']],
     ['$..books[0]..[0]', ['x']],
+    ['$.store.books..[0].title', ['A']],
   ])('resolves multi-value path %s', (query, expected) => {
     expect(json({ json: doc, query })).toEqual({ result: expected, type: 'array', found: true });
   });
@@ -232,6 +234,22 @@ describe('csv plugin', () => {
     expect(csv({ data: written, operation: 'parse', ...dialect }).result).toEqual(rows);
   });
 
+  it('keeps rows of one empty field, which are not blank lines', () => {
+    const rows = [['a'], [''], ['b'], ['']];
+    const written = csv({ data: rows, operation: 'stringify', headers: [''] }).result;
+    expect(written).toBe('""\na\n""\nb\n""');
+    expect(csv({ data: written, operation: 'parse', headers: true })).toMatchObject({
+      result: rows,
+      headers: [''],
+    });
+  });
+
+  it('doubles a quote character that means something in a replacement', () => {
+    const written = csv({ data: [['a$,b']], operation: 'stringify', quote: '$' }).result;
+    expect(written).toBe('$a$$,b$');
+    expect(csv({ data: written, operation: 'parse', quote: '$' }).result).toEqual([['a$,b']]);
+  });
+
   it.each([
     [{ operation: 'parse', data: 'a', delimiter: ';;' }, 'single character'],
     [{ operation: 'parse', data: 'a', quote: '' }, 'single character'],
@@ -292,7 +310,27 @@ describe('xml plugin', () => {
 
   it('keeps CDATA as text, markup and entities untouched', () => {
     const out = xml({ xml: '<a>1 <![CDATA[<b>&amp;</b>]]></a>', query: '/a/text()' });
-    expect(out.result).toBe('1<b>&amp;</b>');
+    expect(out.result).toBe('1 <b>&amp;</b>');
+  });
+
+  it.each([
+    ['<p>Hello <b>big</b> world</p>', 'Hello big world'],
+    ['<p>\n  Hello <b> big</b><i> <u>x</u> </i>\n</p>', 'Hello  big x '],
+    ['<p>a<!-- c --> b</p>', 'a b'],
+    ['<p>\n  alone\n</p>', 'alone'],
+    ['<p>\n  <b>x</b>\n  <b>y</b>\n</p>', 'xy'],
+  ])('keeps the spaces of a text and drops those of the layout in %j', (document, text) => {
+    expect(xml({ xml: document, query: '/p/text()' }).result).toBe(text);
+  });
+
+  it('has no nodes for the layout between elements', () => {
+    const out = xml({ xml: '<a>\n  <b> </b>\n  <c>\n 1 </c>\n</a>' });
+    expect(out.result).toMatchObject({
+      children: [
+        { name: 'b', children: [] },
+        { name: 'c', children: [{ type: 'text', value: '1' }] },
+      ],
+    });
   });
 
   it('never expands an entity a document declares', () => {

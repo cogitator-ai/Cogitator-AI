@@ -354,13 +354,22 @@ function parseRange(rangeStr: unknown): Comparator[][] {
       if (!lm || !rm) {
         throw new Error(`Invalid hyphen range: ${s}`);
       }
-      const lMajor = parseInt(lm[1], 10);
-      const lMinor = isWild(lm[2]) ? 0 : parseInt(lm[2], 10);
-      const lPatch = isWild(lm[3]) ? 0 : parseInt(lm[3], 10);
-      const leftVer = parseSemver(`${lMajor}.${lMinor}.${lPatch}${lm[4] ? `-${lm[4]}` : ''}`);
-      const comps: Comparator[] = [{ op: '>=', ver: leftVer }];
+      const comps: Comparator[] = [];
+      if (isWild(lm[1])) {
+        comps.push({ op: '*', ver: null });
+      } else {
+        const lMinor = isWild(lm[2]) ? '0' : lm[2];
+        const lPatch = isWild(lm[2]) || isWild(lm[3]) ? '0' : lm[3];
+        const prerelease = lm[4] ? `-${lm[4]}` : '';
+        comps.push({
+          op: '>=',
+          ver: parseSemver(`${lm[1]}.${lMinor}.${lPatch}${prerelease}`),
+        });
+      }
 
-      if (isWild(rm[2])) {
+      if (isWild(rm[1])) {
+        comps.push({ op: '*', ver: null });
+      } else if (isWild(rm[2])) {
         comps.push({
           op: '<',
           ver: parseSemver(`${parseInt(rm[1], 10) + 1}.0.0-0`),

@@ -106,6 +106,23 @@ describe('compression plugin', () => {
     expect(compression({ data, operation: 'decompress' }).result).toBe('payload');
   });
 
+  it('reads every member of a file and the zeros that pad it', () => {
+    const open = (...parts: Buffer[]) =>
+      compression({ data: Buffer.concat(parts).toString('base64'), operation: 'decompress' });
+    const [one, two] = [gzipSync('one '.repeat(50)), gzipSync('two')];
+    expect(open(one, two, gzipSync('')).result).toBe(`${'one '.repeat(50)}two`);
+    expect(open(two, Buffer.alloc(300)).result).toBe('two');
+    expect(open(two, Buffer.from('garbage after the end')).error).toContain('Invalid gzip header');
+    two[two.length - 8] ^= 1;
+    expect(open(one, two).error).toContain('CRC32 mismatch');
+  });
+
+  it.each([8, 16])('refuses a header whose text (flag %i) never ends', (flag) => {
+    const header = Buffer.from([0x1f, 0x8b, 8, flag, 0, 0, 0, 0, 0, 255]);
+    const data = Buffer.concat([header, Buffer.alloc(20, 1)]).toString('base64');
+    expect(compression({ data, operation: 'decompress' }).error).toContain('Truncated');
+  });
+
   it('refuses a wrong checksum, a wrong size, another method and a cut stream', () => {
     const change = (index: number, value: number) => {
       const gz = gzipSync(Buffer.from('important data '.repeat(20)));

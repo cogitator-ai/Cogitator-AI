@@ -39,6 +39,14 @@ describe('color plugin: convert', () => {
     expect(res.output).toMatchObject({ hex, rgb: { r, g, b, a }, hsl: { h, s, l, a: hslAlpha } });
   });
 
+  it('gives every alpha of a hex color back', () => {
+    for (let alpha = 0; alpha < 255; alpha++) {
+      const color = `#00ff00${alpha.toString(16).padStart(2, '0')}`;
+      expect(convert(color).output.hex).toBe(color);
+    }
+    expect(convert('#00ff0088').output.rgb?.a).toBe(0.533);
+  });
+
   it('comes back to the same color through rgb() and hsl()', () => {
     for (const color of [
       '#ff0000',

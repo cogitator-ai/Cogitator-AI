@@ -22,7 +22,7 @@ interface CalcOutput {
 function safeEval(expression: string): number {
   const sanitized = expression.replace(/[^0-9+\-*/().%\s]/g, '');
 
-  if (sanitized !== expression.trim()) {
+  if (sanitized !== expression) {
     throw new Error('Invalid characters in expression');
   }
 

@@ -125,6 +125,14 @@ function hasWhitespaceOrControl(value: string): boolean {
   return false;
 }
 
+/** Whether a host that ends in a number is an address: such a host is never a name, and `10.1` means `10.0.0.1`. */
+function isNumericHost(host: string): boolean {
+  const parts = host.replace(/\.$/, '').split('.');
+  if (parts.length > 4 || !parts.every((part) => /^\d{1,10}$/.test(part))) return false;
+  const last = Number(parts.pop());
+  return parts.every((part) => Number(part) <= 255) && last < 256 ** (4 - parts.length);
+}
+
 function validateUrl(value: string): ValidationResult {
   const trimmed = value.trim();
   if (hasWhitespaceOrControl(trimmed)) return { valid: false };
@@ -161,7 +169,9 @@ function validateUrl(value: string): ValidationResult {
     host = colon === -1 ? hostPort : hostPort.slice(0, colon);
     port = colon === -1 ? '' : hostPort.slice(colon + 1);
     const lowerHost = host.toLowerCase();
-    if (!IPV4_REGEX.test(lowerHost) && !isValidHostname(lowerHost)) return { valid: false };
+    if (/^\d+\.?$/.test(lowerHost.slice(lowerHost.lastIndexOf('.', lowerHost.length - 2) + 1))) {
+      if (!isNumericHost(lowerHost)) return { valid: false };
+    } else if (!isValidHostname(lowerHost)) return { valid: false };
     host = lowerHost;
   }
 

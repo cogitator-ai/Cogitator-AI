@@ -123,6 +123,19 @@ describe('invokeWasm', () => {
     expect(pluginState.close).toHaveBeenCalledTimes(1);
   });
 
+  it('times out a plugin that never gets ready and closes it when it does', async () => {
+    let ready = (_plugin: unknown): void => undefined;
+    pluginState.createPlugin.mockImplementation(() => new Promise((resolve) => (ready = resolve)));
+    await expect(
+      invokeWasm(invocation({ wasmModule: 'https://example.com/slow.wasm', timeout: 20 }))
+    ).rejects.toThrow('WASM tool tool timed out after 20ms');
+    expect(pluginState.close).not.toHaveBeenCalled();
+
+    ready({ call: pluginState.call, close: pluginState.close });
+    await vi.waitFor(() => expect(pluginState.close).toHaveBeenCalledTimes(1));
+    expect(pluginState.call).not.toHaveBeenCalled();
+  });
+
   it('does not start a plugin when the signal is already aborted', async () => {
     const controller = new AbortController();
     controller.abort();

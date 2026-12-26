@@ -131,7 +131,7 @@ const agent = new Agent({
 
 ### Hot-Reload with WasmToolManager
 
-Watch WASM files and automatically reload on changes:
+Watch WASM files and automatically reload on changes. The pattern is a file, a folder or a glob with `*`, `**`, `?`, `[ab]` and `{a,b}`. A path that exists is taken as it is, whatever characters it has.
 
 ```typescript
 import { WasmToolManager } from '@cogitator-ai/wasm-tools';
@@ -330,7 +330,7 @@ const regex = createRegexTool({ timeout: 10000 });
 // Supports: match, matchAll, test, replace, split
 ```
 
-Patterns with nested unbounded quantifiers (e.g. `(a+)+`, `(\w+\s?)+`) are rejected up front. Other catastrophic patterns (e.g. overlapping alternations like `(a|aa)+$`) are stopped by the execution timeout, which terminates the worker.
+Patterns that may take exponential time are rejected up front: an unbounded quantifier inside another (`(a+)+`), and a repeated group that can match one text in several ways (`(a|aa)+$`, `(\w|\d)*$`, `(a{1,3})+`). A group whose parts are told apart, such as `(foo|fob)+` or `([\w-]{1,63}\.)+`, is fine. What is slow in another way is stopped by the execution timeout, which terminates the worker.
 
 ### createCsvTool(options?)
 
@@ -402,7 +402,7 @@ const compression = createCompressionTool({ timeout: 30000 });
 // Decompress: { data: "H4sIAAAA...", operation: "decompress" } → { result: "hello", ... }
 ```
 
-Defaults: `compress` reads UTF-8 and returns base64; `decompress` reads base64 and returns UTF-8. Use `inputEncoding`/`outputEncoding: 'base64'` for binary data. `level` is an integer 0-9. Decompression verifies the gzip CRC32 and size and is capped at 64 MB of output.
+Defaults: `compress` reads UTF-8 and returns base64; `decompress` reads base64 and returns UTF-8. Use `inputEncoding`/`outputEncoding: 'base64'` for binary data. `level` is an integer 0-9. Decompression reads every member of the file, verifies the CRC32 and size of each and is capped at 64 MB of output.
 
 ### createSigningTool(options?)
 
@@ -432,7 +432,7 @@ const color = createColorTool({ timeout: 5000 });
 // → { ratio: 21, normalText: { aa: true, aaa: true }, largeText: { aa: true, aaa: true } }
 ```
 
-Supports `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `hsl()`, and `hsla()` inputs with alpha preservation. Contrast calculations follow WCAG 2.x relative luminance and evaluate AA/AAA conformance for normal and large text.
+Supports `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `hsl()`, and `hsla()` inputs with alpha preservation (`a` has two decimals, or three when a hex alpha needs them). Contrast calculations follow WCAG 2.x relative luminance and evaluate AA/AAA conformance for normal and large text.
 
 ### createSemverTool(options?)
 

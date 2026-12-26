@@ -1,4 +1,5 @@
 import chokidar, { type FSWatcher } from 'chokidar';
+import { watchTarget } from './glob.js';
 import type { FileWatcherCallbacks } from './types.js';
 
 const DEFAULT_DEBOUNCE_MS = 100;
@@ -12,12 +13,15 @@ export class FileWatcher {
     this.debounceMs = debounceMs;
   }
 
+  /** Watches a file, a folder, or the files a glob such as `./plugins/*.wasm` matches. */
   watch(pattern: string, callbacks: FileWatcherCallbacks): void {
     if (this.watcher) {
       throw new Error('Watcher already started. Call close() first.');
     }
 
-    this.watcher = chokidar.watch(pattern, {
+    const { path: root, depth, matches } = watchTarget(pattern);
+    this.watcher = chokidar.watch(root, {
+      ...(depth !== undefined && { depth }),
       persistent: true,
       ignoreInitial: false,
       awaitWriteFinish: {
@@ -27,14 +31,15 @@ export class FileWatcher {
     });
 
     this.watcher.on('add', (path) => {
-      this.debounce(path, () => callbacks.onAdd(path));
+      if (matches(path)) this.debounce(path, () => callbacks.onAdd(path));
     });
 
     this.watcher.on('change', (path) => {
-      this.debounce(path, () => callbacks.onChange(path));
+      if (matches(path)) this.debounce(path, () => callbacks.onChange(path));
     });
 
     this.watcher.on('unlink', (path) => {
+      if (!matches(path)) return;
       this.clearDebounce(path);
       callbacks.onUnlink(path);
     });
