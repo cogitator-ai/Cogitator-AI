@@ -1,5 +1,13 @@
 # @cogitator-ai/deploy
 
+## 0.7.25
+
+### Patch Changes
+
+- Updated dependencies [[`c7974bf`](https://github.com/cogitator-ai/Cogitator-AI/commit/c7974bf3ded0f25b29ba0e14ccdc0140e079d65f), [`911b7ae`](https://github.com/cogitator-ai/Cogitator-AI/commit/911b7aeb2f8aebbf770b8e0b8b756a1aee92aa76)]:
+  - @cogitator-ai/types@0.93.1
+  - @cogitator-ai/config@0.36.12
+
 ## 0.7.24
 
 ### Patch Changes

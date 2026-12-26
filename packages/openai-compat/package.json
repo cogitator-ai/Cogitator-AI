@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/openai-compat",
-  "version": "21.3.57",
+  "version": "21.3.58",
   "description": "OpenAI-compatible server for Cogitator agents: Chat Completions, Responses and Assistants APIs",
   "keywords": [
     "cogitator",
@@ -54,8 +54,8 @@
     "vitest": "^5.1.1"
   },
   "peerDependencies": {
-    "@cogitator-ai/core": "workspace:>=0.86.1",
-    "@cogitator-ai/types": "workspace:>=0.93.0",
+    "@cogitator-ai/core": "workspace:>=0.86.2",
+    "@cogitator-ai/types": "workspace:>=0.93.1",
     "ioredis": "^5.0.0 || ^6.0.0",
     "pg": "^8.0.0"
   },

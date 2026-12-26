@@ -1,5 +1,13 @@
 # @cogitator-ai/memory
 
+## 0.29.15
+
+### Patch Changes
+
+- [#443](https://github.com/cogitator-ai/Cogitator-AI/pull/443) [`c7974bf`](https://github.com/cogitator-ai/Cogitator-AI/commit/c7974bf3ded0f25b29ba0e14ccdc0140e079d65f) - `findShortestPath` follows edges in their direction in every graph adapter, and the other way only when an edge is `bidirectional`. The Postgres adapter of `memory` already did. SQLite and the three adapters of `neuro-symbolic` walked every edge both ways, so they returned a path from Acme to Alice for "Alice works at Acme", and `findPath` described it as `Acme --[works_at]--> Alice`. The `find_graph_path` tool now tells the model to try the nodes the other way round when it finds nothing. The Neo4j adapter sends one query for each level of the search, and a start node that does not exist is an error there too.
+- Updated dependencies [[`c7974bf`](https://github.com/cogitator-ai/Cogitator-AI/commit/c7974bf3ded0f25b29ba0e14ccdc0140e079d65f), [`911b7ae`](https://github.com/cogitator-ai/Cogitator-AI/commit/911b7aeb2f8aebbf770b8e0b8b756a1aee92aa76)]:
+  - @cogitator-ai/types@0.93.1
+
 ## 0.29.14
 
 ### Patch Changes

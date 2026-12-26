@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/voice",
-  "version": "0.11.4",
+  "version": "0.11.5",
   "description": "Voice/Realtime agent capabilities for Cogitator",
   "keywords": [
     "cogitator",
@@ -44,7 +44,7 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@cogitator-ai/core": "workspace:>=0.86.1",
+    "@cogitator-ai/core": "workspace:>=0.86.2",
     "openai": "^6.0.0 || ^7.0.0"
   },
   "peerDependenciesMeta": {

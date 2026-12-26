@@ -1,5 +1,18 @@
 # @cogitator-ai/bridge
 
+## 0.15.9
+
+### Patch Changes
+
+- Updated dependencies [[`65f07d8`](https://github.com/cogitator-ai/Cogitator-AI/commit/65f07d8854f2156bdcbc452d76ad018ee6f24979), [`c7974bf`](https://github.com/cogitator-ai/Cogitator-AI/commit/c7974bf3ded0f25b29ba0e14ccdc0140e079d65f), [`f59d679`](https://github.com/cogitator-ai/Cogitator-AI/commit/f59d6793eae31acf9b8368e56a7320c1e77b0d59), [`c67c752`](https://github.com/cogitator-ai/Cogitator-AI/commit/c67c752dfe40aa95d1706c750581aaeaeaa1c4da), [`911b7ae`](https://github.com/cogitator-ai/Cogitator-AI/commit/911b7aeb2f8aebbf770b8e0b8b756a1aee92aa76)]:
+  - @cogitator-ai/evals@0.15.2
+  - @cogitator-ai/memory@0.29.15
+  - @cogitator-ai/types@0.93.1
+  - @cogitator-ai/core@0.86.2
+  - @cogitator-ai/a2a@0.12.8
+  - @cogitator-ai/workflows@0.15.22
+  - @cogitator-ai/server-shared@0.17.7
+
 ## 0.15.8
 
 ### Patch Changes

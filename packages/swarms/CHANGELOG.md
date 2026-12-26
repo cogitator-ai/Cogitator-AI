@@ -1,5 +1,28 @@
 # @cogitator-ai/swarms
 
+## 0.16.9
+
+### Patch Changes
+
+- [#443](https://github.com/cogitator-ai/Cogitator-AI/pull/443) [`c67c752`](https://github.com/cogitator-ai/Cogitator-AI/commit/c67c752dfe40aa95d1706c750581aaeaeaa1c4da) - Swarms:
+
+  - Negotiation: `turnOrder: 'priority'` and `'dynamic'` decide who speaks first, they had no effect before. `weights` come before the `weight` of an agent, as in the other strategies. `majority-rules` without any offer is a deadlock, not an agreement without terms.
+  - Pipeline: a gate that goes back to the first stage gives it the task again together with the gate's output, not the output alone.
+  - Auction: a negative score counts as 0 instead of 0.5, and a score after a bold `**SCORE:**` is read.
+  - Consensus: votes that differ only in a space after the punctuation count as one decision. `get_consensus_status` judges `wouldReachConsensus` as the strategy does: by all who may vote, not on a tie, and unanimity as unanimity.
+  - An aborted swarm no longer waits out the delay before a retry.
+  - A limit of 0 gives no messages and no blackboard history instead of all, and `maxCostPerRun: 0` keeps the assessor to free models where it has them.
+
+  A2A:
+
+  - Canceling a task while its blocking `message/send` runs answers the send with the canceled task instead of error -32002.
+  - The Fastify adapter answers a body over the limit with 413, as Express and Koa do.
+
+- Updated dependencies [[`c7974bf`](https://github.com/cogitator-ai/Cogitator-AI/commit/c7974bf3ded0f25b29ba0e14ccdc0140e079d65f), [`f59d679`](https://github.com/cogitator-ai/Cogitator-AI/commit/f59d6793eae31acf9b8368e56a7320c1e77b0d59), [`911b7ae`](https://github.com/cogitator-ai/Cogitator-AI/commit/911b7aeb2f8aebbf770b8e0b8b756a1aee92aa76)]:
+  - @cogitator-ai/types@0.93.1
+  - @cogitator-ai/core@0.86.2
+  - @cogitator-ai/workflows@0.15.22
+
 ## 0.16.8
 
 ### Patch Changes

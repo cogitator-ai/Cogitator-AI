@@ -1,5 +1,16 @@
 # @cogitator-ai/test-utils
 
+## 0.15.7
+
+### Patch Changes
+
+- [#443](https://github.com/cogitator-ai/Cogitator-AI/pull/443) [`65f07d8`](https://github.com/cogitator-ai/Cogitator-AI/commit/65f07d8854f2156bdcbc452d76ad018ee6f24979) - Evals stop passing a limit on nothing: `cost()` and `tokenUsage()` are `NaN` with a `count` of 0 when no run reported usage, so `threshold('cost', 0.01)` fails instead of reading the runs as free, and `saveBaseline()` refuses to save such a figure. The same goes for a statistical metric of your own that returns no `values`. The CSV report quotes metric names, so one with a comma no longer shifts the columns, and gets an `error` column when a case errored or a metric failed.
+
+  `MockMemoryAdapter` now keeps the contract of the built-in adapters: `createThread` on an existing id keeps its entries, `addEntry` keeps `createdAt` and `type` and refuses a missing thread or an id in use, reads return copies and leave tool calls out unless asked, bad limits and filters are refused. `withTimeout()` clears its timer, so a finished test no longer holds the process open, and the memory conformance kit no longer fails a correct adapter whose ids happen to contain `4111`.
+
+- Updated dependencies [[`c7974bf`](https://github.com/cogitator-ai/Cogitator-AI/commit/c7974bf3ded0f25b29ba0e14ccdc0140e079d65f), [`911b7ae`](https://github.com/cogitator-ai/Cogitator-AI/commit/911b7aeb2f8aebbf770b8e0b8b756a1aee92aa76)]:
+  - @cogitator-ai/types@0.93.1
+
 ## 0.15.6
 
 ### Patch Changes
