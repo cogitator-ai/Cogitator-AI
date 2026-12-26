@@ -324,26 +324,26 @@ vi.mock('@cogitator-ai/models', async (importOriginal) => ({
   initializeModels: async () => undefined,
 }));
 
-vi.mock('@cogitator-ai/mcp', () => ({
-  MCPClient: {
-    connect: vi.fn(async (config: { command: string }) => ({
-      getTools: async (options?: {
-        namePrefix?: string;
-        requiresApproval?: boolean;
-        server?: string;
-      }) => {
-        mcpToolOptions.set(config.command, options);
-        return (mcpServerTools.get(config.command) ?? []).map((name) => ({
-          name: `${options?.namePrefix ?? ''}${name}`,
-          description: `${name} on ${config.command}`,
-          parameters: {},
-          execute: vi.fn(),
-        }));
-      },
-      close: vi.fn(async () => undefined),
-    })),
-  },
-}));
+const connectMcp = vi.hoisted(() =>
+  vi.fn(async (config: { command: string }) => ({
+    getTools: async (options?: {
+      namePrefix?: string;
+      requiresApproval?: boolean;
+      server?: string;
+    }) => {
+      mcpToolOptions.set(config.command, options);
+      return (mcpServerTools.get(config.command) ?? []).map((name) => ({
+        name: `${options?.namePrefix ?? ''}${name}`,
+        description: `${name} on ${config.command}`,
+        parameters: {},
+        execute: vi.fn(),
+      }));
+    },
+    close: vi.fn(async () => undefined),
+  }))
+);
+
+vi.mock('@cogitator-ai/mcp', () => ({ MCPClient: { connect: connectMcp } }));
 
 const minimalConfig = {
   name: 'test-bot',
@@ -564,9 +564,8 @@ describe('RuntimeBuilder', () => {
   });
 
   it('starts without an MCP server that does not connect, and closes the others', async () => {
-    const { MCPClient } = await import('@cogitator-ai/mcp');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    vi.mocked(MCPClient.connect).mockRejectedValueOnce(new Error('spawn ENOENT'));
+    connectMcp.mockRejectedValueOnce(new Error('spawn ENOENT'));
     mcpServerTools.set('good-mcp', ['search']);
     const built = await new RuntimeBuilder(
       {
@@ -578,7 +577,7 @@ describe('RuntimeBuilder', () => {
 
     expect(toolNames(built.agent)).toContain('mcp_good_search');
     expect(warn.mock.calls.some((call) => String(call[0]).includes('"bad"'))).toBe(true);
-    const client = await vi.mocked(MCPClient.connect).mock.results[1]?.value;
+    const client = await connectMcp.mock.results.at(-1)?.value;
     await built.cleanup();
     expect(client?.close).toHaveBeenCalledTimes(1);
     warn.mockRestore();
