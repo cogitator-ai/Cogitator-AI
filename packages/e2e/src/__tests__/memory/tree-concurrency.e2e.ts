@@ -110,33 +110,34 @@ async function expectCheckoutNeverLandsOnDeleted(
 });
 
 /**
- * Holds the next call of the driver's `method` that `matches` its first two arguments in the
- * driver's queue for `ms` before it reaches the server, as a slow network or a busy pool would.
- * Resolves `reached` when the call is made and `landed` when the server answered it.
+ * Holds the next call of the driver's `method` that `matches` its first two arguments until
+ * `letGo`, before it reaches the server, as a slow network or a busy pool would. Resolves
+ * `reached` when the call is made and `landed` when the server answered it.
  */
 function holdUp(
   method: 'updateOne' | 'bulkWrite',
-  matches: (first: unknown, second: unknown) => boolean,
-  ms: number
-): { reached: Promise<void>; landed: Promise<void> } {
+  matches: (first: unknown, second: unknown) => boolean
+): { reached: Promise<void>; letGo: () => void; landed: Promise<void> } {
   const prototype = Collection.prototype as unknown as Record<string, unknown>;
   const original = prototype[method] as (this: Collection<Document>, ...args: unknown[]) => unknown;
   let reach!: () => void;
+  let letGo!: () => void;
   let land!: () => void;
   const reached = new Promise<void>((resolve) => (reach = resolve));
+  const held = new Promise<void>((resolve) => (letGo = resolve));
   const landed = new Promise<void>((resolve) => (land = resolve));
   prototype[method] = async function (this: Collection<Document>, ...args: unknown[]) {
     if (!matches(args[0], args[1])) return original.apply(this, args);
     prototype[method] = original;
     reach();
-    await new Promise((resolve) => setTimeout(resolve, ms));
+    await held;
     try {
       return await original.apply(this, args);
     } finally {
       land();
     }
   };
-  return { reached, landed };
+  return { reached, letGo, landed };
 }
 
 /** Whether a thread update is an append publishing its entry as the leaf */
@@ -232,6 +233,21 @@ function isPublish(filter: unknown, update: unknown): boolean {
     await client.close();
   }
 
+  /** Moves the end of the lease on the thread into the past, as waiting it out would */
+  async function runOutLease(threadId: string): Promise<void> {
+    const client = new MongoClient(mongoUrl!);
+    await client.connect();
+    const { modifiedCount } = await client
+      .db(database)
+      .collection<{ _id: string }>('memory_threads')
+      .updateOne(
+        { _id: threadId, lease: { $type: 'object' } },
+        { $set: { 'lease.until': new Date(Date.now() - 1000) } }
+      );
+    await client.close();
+    expect(modifiedCount).toBe(1);
+  }
+
   /** The delete that stalled lands at last */
   async function landLateDelete(entryId: string): Promise<void> {
     const client = new MongoClient(mongoUrl!);
@@ -248,11 +264,13 @@ function isPublish(filter: unknown, update: unknown): boolean {
     const threadId = 'late-append';
     await appender.createThread('agent', {}, threadId);
     await add(appender, threadId, 'a');
-    const publish = holdUp('updateOne', isPublish, 6_500);
+    const publish = holdUp('updateOne', isPublish);
 
     const appending = add(appender, threadId, 'late');
     await publish.reached;
+    await runOutLease(threadId);
     ok(await clearer.clearThread(threadId));
+    publish.letGo();
     const late = await appending;
 
     const thread = ok(await clearer.getThread(threadId));
@@ -260,7 +278,7 @@ function isPublish(filter: unknown, update: unknown): boolean {
     expect(ok(await clearer.getEntry(late.id))?.parentId).toBeNull();
     const path = ok(await clearer.getPath({ threadId }));
     expect(path.map((entry) => entry.message.content)).toEqual(['late']);
-  }, 30_000);
+  });
 
   it('finishes a delete whose re-parenting reaches the server after its lease ran out', async () => {
     const [deleter, other] = [await open(), await open()];
@@ -269,12 +287,14 @@ function isPublish(filter: unknown, update: unknown): boolean {
     const a = await add(deleter, threadId, 'a');
     const b = await add(deleter, threadId, 'b');
     const c = await add(deleter, threadId, 'c');
-    const reparent = holdUp('bulkWrite', () => true, 6_500);
+    const reparent = holdUp('bulkWrite', () => true);
 
     const deleting = deleter.deleteEntry(b.id);
     await reparent.reached;
+    await runOutLease(threadId);
     const checkedOut = await other.checkout!(threadId, b.id);
     const d = await add(other, threadId, 'd');
+    reparent.letGo();
     await reparent.landed;
     ok(await deleting);
 
@@ -285,7 +305,7 @@ function isPublish(filter: unknown, update: unknown): boolean {
     expect(ok(await other.getThread(threadId))?.activeLeafId).toBe(d.id);
     const path = ok(await other.getPath({ threadId }));
     expect(path.map((entry) => entry.message.content)).toEqual(['a', 'c', 'd']);
-  }, 30_000);
+  });
 
   it('keeps a delete that lands after its lease ran out from leaving anything on the entry', async () => {
     const adapter = await open();

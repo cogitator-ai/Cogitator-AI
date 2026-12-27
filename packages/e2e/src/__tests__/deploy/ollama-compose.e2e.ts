@@ -75,7 +75,7 @@ describeCompose('deploy: compose file with a local Ollama model', () => {
     rmSync(projectDir, { recursive: true, force: true });
   });
 
-  it('is a valid compose file with the app, redis, ollama and the pull job', () => {
+  it('is one Compose takes, whose app waits for its services and the models it needs', () => {
     expect(Object.keys(resolved.services).sort()).toEqual([
       'app',
       'ollama',
@@ -83,28 +83,21 @@ describeCompose('deploy: compose file with a local Ollama model', () => {
       'redis',
     ]);
     expect(Object.keys(resolved.volumes ?? {}).sort()).toEqual(['ollama-data', 'redis-data']);
-  });
-
-  it('keeps the models in a named volume', () => {
     expect(resolved.services.ollama.volumes).toEqual([
       expect.objectContaining({ source: 'ollama-data', target: '/root/.ollama' }),
     ]);
-  });
-
-  it('pulls the chat and embedding models before the app starts', () => {
     expect(resolved.services['ollama-pull'].command).toEqual(['qwen3:8b', 'nomic-embed-text']);
-    expect(resolved.services.app.depends_on).toMatchObject({
-      redis: { condition: 'service_healthy' },
-      ollama: { condition: 'service_healthy' },
-      'ollama-pull': { condition: 'service_completed_successfully' },
-    });
-  });
-
-  it('points the app at the ollama service', () => {
-    expect(resolved.services.app.environment).toMatchObject({
-      OLLAMA_HOST: 'http://ollama:11434',
-      OLLAMA_URL: 'http://ollama:11434',
-      REDIS_URL: 'redis://redis:6379',
+    expect(resolved.services.app).toMatchObject({
+      depends_on: {
+        redis: { condition: 'service_healthy' },
+        ollama: { condition: 'service_healthy' },
+        'ollama-pull': { condition: 'service_completed_successfully' },
+      },
+      environment: {
+        OLLAMA_HOST: 'http://ollama:11434',
+        OLLAMA_URL: 'http://ollama:11434',
+        REDIS_URL: 'redis://redis:6379',
+      },
     });
   });
 });

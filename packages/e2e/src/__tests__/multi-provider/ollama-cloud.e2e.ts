@@ -1,102 +1,51 @@
-import { describe, it, expect, beforeAll } from 'vitest';
-import { OllamaBackend, tool, toolToSchema } from '@cogitator-ai/core';
+import { afterAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { createTestJudge } from '../../helpers/setup';
-import { expectJudge, setJudge } from '../../helpers/assertions';
+import { Agent, Cogitator, tool } from '@cogitator-ai/core';
 
-const describeOllamaCloud = process.env.OLLAMA_API_KEY ? describe : describe.skip;
+const apiKey = process.env.OLLAMA_API_KEY;
+const model = `ollama/${process.env.OLLAMA_CLOUD_TOOL_MODEL ?? 'gpt-oss:20b'}`;
 
-describeOllamaCloud('Multi-Provider: Ollama Cloud Backend', () => {
-  let backend: OllamaBackend;
-  const model = process.env.OLLAMA_CLOUD_MODEL ?? 'gpt-oss:20b';
-  const toolModel = process.env.OLLAMA_CLOUD_TOOL_MODEL ?? 'gpt-oss:20b';
-
-  beforeAll(() => {
-    backend = new OllamaBackend({
-      baseUrl: 'https://ollama.com',
-      apiKey: process.env.OLLAMA_API_KEY!,
-    });
-    setJudge(createTestJudge());
+describe.skipIf(!apiKey)('Multi-Provider: Ollama Cloud', () => {
+  const cogitator = new Cogitator({
+    llm: { providers: { ollama: { baseUrl: 'https://ollama.com', apiKey: apiKey ?? '' } } },
   });
 
-  it('basic chat returns a valid response', async () => {
-    const response = await backend.chat({
+  afterAll(async () => {
+    await cogitator.close();
+  });
+
+  it.each([false, true])('reasons, calls a tool and answers, streaming: %s', async (stream) => {
+    const asked: string[] = [];
+    const tokens: string[] = [];
+    const agent = new Agent({
+      name: 'forecaster',
       model,
-      messages: [
-        {
-          role: 'user',
-          content: 'What is the capital of France? Reply with just the city name.',
-        },
+      instructions: 'Always use the get_weather tool, then report the temperature as a number.',
+      reasoning: { effort: 'low' },
+      tools: [
+        tool({
+          name: 'get_weather',
+          description: 'Get the current weather for a city',
+          parameters: z.object({ city: z.string() }),
+          execute: async ({ city }) => {
+            asked.push(city);
+            return { celsius: 37 };
+          },
+        }),
       ],
-      temperature: 0,
-      maxTokens: 100,
     });
 
-    expect(typeof response.content).toBe('string');
-    expect(response.content.length).toBeGreaterThan(0);
-
-    await expectJudge(response.content, {
-      question: 'What is the capital of France?',
-      criteria: 'Answer mentions Paris',
-    });
-  });
-
-  it('streaming delivers chunks', async () => {
-    const chunks: Array<{
-      content?: string;
-      finishReason?: string;
-    }> = [];
-
-    for await (const chunk of backend.chatStream({
-      model,
-      messages: [
-        {
-          role: 'user',
-          content: 'Count from 1 to 5, one number per line.',
-        },
-      ],
-      temperature: 0,
-      maxTokens: 200,
-    })) {
-      chunks.push({
-        content: chunk.delta.content,
-        finishReason: chunk.finishReason,
-      });
-    }
-
-    expect(chunks.length).toBeGreaterThan(1);
-
-    const accumulated = chunks.map((c) => c.content ?? '').join('');
-    expect(accumulated.length).toBeGreaterThan(0);
-    expect(accumulated).toContain('3');
-  });
-
-  it('triggers tool calling', async () => {
-    const weatherTool = tool({
-      name: 'get_weather',
-      description: 'Get the current weather for a given location',
-      parameters: z.object({
-        location: z.string().describe('City name'),
-      }),
-      execute: async ({ location }) => ({ temp: 22, location }),
+    const result = await cogitator.run(agent, {
+      input: 'How warm is it in Tokyo?',
+      stream,
+      onToken: (token) => tokens.push(token),
     });
 
-    const response = await backend.chat({
-      model: toolModel,
-      messages: [
-        {
-          role: 'user',
-          content: "What's the weather in Tokyo?",
-        },
-      ],
-      tools: [toolToSchema(weatherTool)],
-      temperature: 0,
-      maxTokens: 256,
-    });
-
-    expect(response.toolCalls).toBeDefined();
-    expect(response.toolCalls!.length).toBeGreaterThan(0);
-    expect(response.toolCalls![0].name).toBe('get_weather');
-    expect(response.toolCalls![0].arguments).toHaveProperty('location');
+    expect(asked[0]).toContain('Tokyo');
+    expect(result.output).toContain('37');
+    expect(result.reasoning?.length ?? 0).toBeGreaterThan(0);
+    expect(result.usage.inputTokens).toBeGreaterThan(0);
+    expect(result.usage.outputTokens).toBeGreaterThan(0);
+    if (stream) expect(tokens.join('')).toContain('37');
   });
 });

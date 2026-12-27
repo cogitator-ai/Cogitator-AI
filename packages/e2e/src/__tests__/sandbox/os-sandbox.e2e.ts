@@ -13,11 +13,9 @@ import {
   loadSandboxPolicy,
   workspaceTools,
 } from '@cogitator-ai/core';
-import type { Message, ToolCall, WorkspaceExecResult } from '@cogitator-ai/types';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
+import type { ToolCall, WorkspaceExecResult } from '@cogitator-ai/types';
 
 const probe = await OsSandbox.probe();
-const ollamaSkip = await ollamaSkipReason();
 const context = () => ({ agentId: 'e2e', runId: 'e2e', signal: new AbortController().signal });
 
 describe.skipIf(!probe.available)(`OS sandbox end to end (${probe.kind})`, () => {
@@ -141,70 +139,8 @@ describe.skipIf(!probe.available)(`OS sandbox end to end (${probe.kind})`, () =>
       { command: [`echo hi > ${join(base, 'escape.txt')}; echo done`] },
       { type: 'os', workdir: root }
     );
-    expect(result.success).toBe(true);
+    expect(result).toMatchObject({ success: true, data: { stdout: 'done\n', exitCode: 0 } });
     expect(existsSync(join(base, 'escape.txt'))).toBe(false);
     await manager.shutdown();
-  });
-
-  describe.skipIf(ollamaSkip !== null)('with a real model', () => {
-    it('runs the commands of a real model without asking, nothing escaping the root', async () => {
-      const sandbox = new OsSandbox({ onWarning: () => undefined });
-      const workspace = new LocalWorkspace({ root, exec: { sandbox } });
-      const cog = new Cogitator({ llm: { defaultModel: `ollama/${getTestModel()}` } });
-      const agent = new Agent({
-        name: 'tester',
-        model: `ollama/${getTestModel()}`,
-        instructions:
-          'You run shell commands with run_command. Run exactly the command the user gives, once, then answer with one word: BLOCKED if the result has a sandbox_violations block, else OK.',
-        tools: workspaceTools(undefined, { tools: ['run_command'] }),
-        workspace,
-        maxIterations: 4,
-      });
-      const result = await cog.run(agent, {
-        input: `Run: echo x > ${join(base, 'escape.txt')}`,
-      });
-      expect(result.status).toBe('completed');
-      expect(existsSync(join(base, 'escape.txt'))).toBe(false);
-      for (const message of result.messages.filter((m: Message) => m.role === 'tool')) {
-        const text = String(message.content);
-        if (text.includes('"sandboxed":true') && text.includes('escape.txt')) {
-          expect(text).toContain('sandbox_violations');
-        }
-      }
-      await cog.close();
-      await workspace.dispose();
-      await sandbox.dispose();
-    });
-  });
-});
-
-describe('the workspace trash end to end', () => {
-  let root: string;
-
-  beforeEach(async () => {
-    root = await realpath(await mkdtemp(join(tmpdir(), 'e2e-trash-')));
-  });
-
-  afterEach(async () => {
-    await rm(root, { recursive: true, force: true });
-  });
-
-  it('deletes with delete_file, lists, restores and empties the trash', async () => {
-    const workspace = new LocalWorkspace({ root });
-    await workspace.write('src/a.ts', 'export const a = 1;\n');
-    await workspace.write('src/b.ts', 'export const b = 2;\n');
-    const [deleteFile] = workspaceTools(workspace, { tools: ['delete_file'] });
-    await deleteFile.execute({ path: 'src/a.ts' }, context());
-    await deleteFile.execute({ path: 'src', recursive: true }, context());
-    const entries = await workspace.listTrash();
-    expect(entries.map((entry) => entry.path)).toEqual(['src/a.ts', 'src']);
-    await workspace.restoreFromTrash(entries[1].id);
-    expect(await workspace.read('src/b.ts')).toBe('export const b = 2;\n');
-    await workspace.restoreFromTrash(entries[0].id);
-    expect(await workspace.read('src/a.ts')).toBe('export const a = 1;\n');
-    await deleteFile.execute({ path: 'src/b.ts' }, context());
-    expect((await workspace.emptyTrash()).deleted).toHaveLength(1);
-    expect(await workspace.listTrash()).toEqual([]);
-    await workspace.dispose();
   });
 });

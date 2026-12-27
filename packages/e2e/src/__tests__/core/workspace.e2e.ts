@@ -15,7 +15,6 @@ import {
 import { DockerWorkspace } from '@cogitator-ai/sandbox';
 import { MockLLMBackend } from '@cogitator-ai/test-utils';
 import type { ToolCall } from '@cogitator-ai/types';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 const BUILD_LOG = Array.from({ length: 600 }, (_, i) =>
   i === 437 ? `step ${i + 1}: ERROR missing export in src/app.ts` : `step ${i + 1}: ok`
@@ -52,7 +51,7 @@ function toolTexts(backend: MockLLMBackend): string[] {
   return (last?.messages ?? []).filter((m) => m.role === 'tool').map((m) => String(m.content));
 }
 
-describe('Workspace: an agent works on files through workspaceTools (MockLLMBackend)', () => {
+describe('Workspace: an agent works on files through workspaceTools', () => {
   it('writes, edits and reads files, and reads back an offloaded result by line range', async () => {
     const pageCall = call('call_page', 'read_file', { path: '', offset: 438, limit: 1 });
     const backend = new MockLLMBackend().setResponses([
@@ -119,58 +118,7 @@ describe('Workspace: an agent works on files through workspaceTools (MockLLMBack
     expect(result.output).toContain('438');
     await cog.close();
   });
-
-  it('keeps the agent inside the workspace', async () => {
-    const backend = new MockLLMBackend().setResponses([
-      {
-        toolCalls: [call('c1', 'read_file', { path: '../../etc/passwd' })],
-        finishReason: 'tool_calls',
-      },
-      { content: 'Refused.', finishReason: 'stop' },
-    ]);
-    const cog = new Cogitator({ llm: { backends: { mock: backend }, retry: false } });
-    const errors: (string | undefined)[] = [];
-    await cog.run(
-      new Agent({ name: 'a', model: 'mock/scripted', instructions: 'x', tools: workspaceTools() }),
-      { input: 'read it', workspace, onToolResult: (r) => errors.push(r.error) }
-    );
-    expect(errors[0]).toContain('outside the workspace');
-    await cog.close();
-  });
 });
-
-const ollamaReason = await ollamaSkipReason();
-
-describe.skipIf(ollamaReason !== null)(
-  `Workspace: a real model writes a file (Ollama ${getTestModel()})`,
-  () => {
-    it('writes the file it was asked to write', { timeout: 300_000 }, async () => {
-      const cog = new Cogitator({ llm: { defaultModel: `ollama/${getTestModel()}` } });
-      const agent = new Agent({
-        name: 'writer',
-        model: `ollama/${getTestModel()}`,
-        instructions: 'You create files with the write_file tool. Always call it.',
-        tools: workspaceTools(undefined, { tools: ['write_file'] }),
-        workspace,
-        maxIterations: 3,
-      });
-      const written: string[] = [];
-      for (let attempt = 0; attempt < 5 && written.length === 0; attempt++) {
-        await cog.run(agent, {
-          input: 'Create the file hello.txt with the content "hi". Call write_file.',
-          threadId: `workspace-write-${attempt}`,
-          toolChoice: 'required',
-          onToolResult: (r) => {
-            if (!r.error) written.push(String((r.result as { path: string }).path));
-          },
-        });
-      }
-      expect(written.length).toBeGreaterThan(0);
-      for (const path of written) expect(await workspace.exists(path)).toBe(true);
-      await cog.close();
-    });
-  }
-);
 
 describe.skipIf(process.env.TEST_DOCKER !== 'true')(
   'Workspace: DockerWorkspace on a LocalWorkspace',

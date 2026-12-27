@@ -1,235 +1,243 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { z } from 'zod';
-import { Cogitator, Agent, tool } from '@cogitator-ai/core';
-import { RAGPipelineBuilder, MarkdownLoader, createSearchTool } from '@cogitator-ai/rag';
-import { InMemoryEmbeddingAdapter } from '@cogitator-ai/memory';
-import type { EmbeddingService } from '@cogitator-ai/types';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Agent, Cogitator, tool } from '@cogitator-ai/core';
 import {
-  EvalSuite,
   Dataset,
+  EvalSuite,
+  RunStore,
+  compareRuns,
   contains,
   exactMatch,
+  loadRun,
+  relevance,
+  retrievalRecall,
   toolCalls,
   trajectory,
-  passAtK,
-  retrievalRecall,
-  retrievalPrecision,
-  retrievalMRR,
 } from '@cogitator-ai/evals';
 import { evalMatchers } from '@cogitator-ai/evals/matchers';
+import { InMemoryEmbeddingAdapter } from '@cogitator-ai/memory';
+import { MarkdownLoader, RAGPipelineBuilder, createSearchTool } from '@cogitator-ai/rag';
+import type { EmbeddingService } from '@cogitator-ai/types';
+import { startFakeOllama, type FakeMessage, type FakeOllama } from '../../helpers/fake-ollama';
 
 expect.extend(evalMatchers);
 
-const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY;
-const MODEL = 'google/gemini-3.5-flash-lite';
-const describeIf = GOOGLE_API_KEY ? describe : describe.skip;
+const MODEL = 'ollama/qwen2.5:0.5b';
+const VOCABULARY = ['refund', 'vacation', 'password'];
 
-const VOCAB = ['refund', 'invoice', 'password', 'login', 'vacation', 'holiday'];
+const embed = (text: string) =>
+  VOCABULARY.map((term) => text.toLowerCase().split(term).length - 1 + 0.01);
 
-/** Counts vocabulary words, so retrieval is deterministic and costs no embedding calls */
-function keywordEmbedding(): EmbeddingService {
-  const embed = (text: string) => {
-    const lower = text.toLowerCase();
-    const vector = VOCAB.map((term) => lower.split(term).length - 1);
-    return vector.some((v) => v > 0) ? vector : VOCAB.map(() => 0.01);
-  };
-  return {
-    model: 'keyword-test',
-    dimensions: VOCAB.length,
-    embed: async (text) => embed(text),
-    embedBatch: async (texts) => texts.map(embed),
-  };
-}
+const embeddingService: EmbeddingService = {
+  model: 'keyword-test',
+  dimensions: VOCABULARY.length,
+  embed: async (text) => embed(text),
+  embedBatch: async (texts) => texts.map(embed),
+};
 
-describeIf('Evals E2E: agent-native evaluation', () => {
+describe('Evals: agents of a real runtime', () => {
+  let dir: string;
+  let fake: FakeOllama | undefined;
   let cogitator: Cogitator;
-  const dir = mkdtempSync(join(tmpdir(), 'cogitator-agent-evals-'));
 
-  beforeAll(() => {
+  /** Runs `reply` as the model, a token of input at $1 and one of output at $2 */
+  async function runtime(reply: Parameters<typeof startFakeOllama>[0]) {
+    fake = await startFakeOllama(reply, ['qwen2.5:0.5b']);
     cogitator = new Cogitator({
-      llm: { defaultModel: MODEL, providers: { google: { apiKey: GOOGLE_API_KEY! } } },
+      llm: {
+        providers: { ollama: { baseUrl: fake.url } },
+        pricing: { [MODEL]: { input: 1_000_000, output: 2_000_000 } },
+      },
       memory: { adapter: 'memory' },
     });
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'cogitator-evals-'));
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await cogitator.close();
+    await fake?.close();
+    fake = undefined;
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('scores tool calls and the trajectory of an agent with a tool', async () => {
-    const getWeather = tool({
-      name: 'get_weather',
-      description: 'Current weather of a city',
-      parameters: z.object({ city: z.string().describe('City name only, such as "Paris"') }),
-      execute: async ({ city }) => ({ city, forecast: 'sunny', celsius: 21 }),
-    });
-    const agent = new Agent({
-      name: 'weather-agent',
-      model: MODEL,
-      instructions:
-        'Answer weather questions. Always call get_weather once with the bare city name, then answer in one sentence.',
-      tools: [getWeather],
-      temperature: 0,
-    });
-
-    const suite = new EvalSuite({
-      dataset: Dataset.from([
-        {
-          input: 'What is the weather in Paris right now?',
-          expectedToolCalls: [{ name: 'get_weather', arguments: { city: 'Paris' } }],
-        },
-      ]),
-      target: { agent, cogitator },
-      metrics: [
-        toolCalls({ score: 'recall', arguments: 'ignore' }),
-        toolCalls({ name: 'toolArguments' }),
-        trajectory({ order: 'in-order' }),
-      ],
-      retries: 2,
-      timeout: 60_000,
-    });
-
-    const result = await suite.run();
-    const [caseResult] = result.results;
-
-    expect(caseResult.error).toBeUndefined();
-    expect(caseResult).toHaveCalledTool('get_weather');
-    expect(caseResult).toFollowTrajectory(['get_weather'], { order: 'in-order' });
-    const weather = caseResult.toolResults?.find((r) => r.name === 'get_weather');
-    expect(weather?.result).toMatchObject({ forecast: 'sunny', celsius: 21 });
-    expect(String((weather?.result as { city: string }).city)).toMatch(/paris/i);
-    expect(caseResult).toScoreAtLeast('toolCalls', 1);
-    expect(result).toScoreAtLeast('trajectory', 0.5);
-    const args = caseResult.scores.find((s) => s.name === 'toolArguments')!;
-    expect(args.score).toBeGreaterThanOrEqual(0);
-    expect(args.metadata).toMatchObject({ recall: expect.any(Number) });
-  });
-
-  it('runs a multi-turn case on one thread so memory carries the conversation', async () => {
-    const agent = new Agent({
-      name: 'memory-agent',
-      model: MODEL,
-      instructions: 'You are a concise assistant. Remember what the user tells you.',
-      temperature: 0,
-    });
-
-    const suite = new EvalSuite({
-      dataset: Dataset.from([
-        {
-          input: 'My favorite color is teal. Reply with just OK.',
-          turns: ['What is my favorite color? Answer with one word.'],
-          expected: 'teal',
-        },
-      ]),
-      target: { agent, cogitator },
-      metrics: [contains()],
-      retries: 2,
-      timeout: 60_000,
-    });
-
-    const [caseResult] = (await suite.run()).results;
-
-    expect(caseResult.error).toBeUndefined();
-    expect(caseResult.turns).toHaveLength(2);
-    expect(caseResult.turns![1].input).toBe('What is my favorite color? Answer with one word.');
-    expect(caseResult.output.toLowerCase()).toContain('teal');
-    expect(caseResult).toScoreAtLeast('contains', 1);
-  });
-
-  it('runs trials and scores pass@k', async () => {
-    const agent = new Agent({
-      name: 'math-agent',
-      model: MODEL,
-      instructions: 'Reply with only the number, nothing else.',
-      temperature: 0,
-    });
-
-    const suite = new EvalSuite({
-      dataset: Dataset.from([
-        { input: 'What is 6 * 7?', expected: '42' },
-        { input: 'What is 15 + 27?', expected: '42' },
-      ]),
-      target: { agent, cogitator },
-      metrics: [exactMatch()],
-      statisticalMetrics: [passAtK('exactMatch', { k: 1 }), passAtK('exactMatch', { k: 3 })],
-      trials: 3,
-      retries: 2,
-      timeout: 60_000,
-    });
-
-    const result = await suite.run();
-
-    expect(result.stats.total).toBe(2);
-    for (const r of result.results) {
-      expect(r.trials).toHaveLength(3);
-      expect(r.trials!.every((t) => t.scores.some((s) => s.name === 'exactMatch'))).toBe(true);
-    }
-    const passAt1 = result.aggregated['passAtK(exactMatch,1)'];
-    const passAt3 = result.aggregated['passAtK(exactMatch,3)'];
-    expect(passAt1.metadata).toEqual({ metric: 'exactMatch', k: 1, threshold: 1, cases: 2 });
-    expect(passAt3.metadata).toEqual({ metric: 'exactMatch', k: 3, threshold: 1, cases: 2 });
-    expect(passAt1.mean).toBeCloseTo(result.aggregated.exactMatch.mean, 10);
-    const anyPassed = result.results.map((r) =>
-      r.trials!.some((t) => t.scores[0].score === 1) ? 1 : 0
-    );
-    expect(passAt3.mean).toBeCloseTo((anyPassed[0] + anyPassed[1]) / 2, 10);
-  });
-
-  it('scores retrieval through an agent with the rag_search tool', async () => {
+  it('scores the tools, the passages and the answers of a conversation, judged and paid for', async () => {
     writeFileSync(
       join(dir, 'handbook.md'),
-      '# Refunds\n\nA refund is issued within 5 days after the invoice is cancelled.\n\n# Accounts\n\nReset your password from the login page.\n\n# Time off\n\nEvery employee gets 25 vacation days and all public holiday dates off.'
+      'A refund is issued within 5 days.\n\nEvery employee gets 25 vacation days.\n\nReset your password online.'
     );
     const pipeline = new RAGPipelineBuilder()
       .withLoader(new MarkdownLoader())
-      .withEmbeddingService(keywordEmbedding())
+      .withEmbeddingService(embeddingService)
       .withEmbeddingAdapter(new InMemoryEmbeddingAdapter())
       .withConfig({
-        chunking: { strategy: 'recursive', chunkSize: 90, chunkOverlap: 0 },
+        chunking: { strategy: 'recursive', chunkSize: 45, chunkOverlap: 0 },
         retrieval: { strategy: 'similarity', topK: 1 },
       })
       .build();
     await pipeline.ingest(join(dir, 'handbook.md'));
 
-    const agent = new Agent({
-      name: 'handbook-agent',
-      model: MODEL,
-      instructions:
-        'Answer questions about the company handbook. Always call rag_search once with a short query, then answer only from its results.',
-      tools: [tool(createSearchTool(pipeline))],
-      temperature: 0,
+    const isJudge = (messages: FakeMessage[]) =>
+      messages.some(({ content }) => content.includes('evaluating the relevance'));
+    await runtime((messages) => {
+      const last = messages.at(-1)!;
+      if (isJudge(messages)) {
+        return { content: JSON.stringify({ score: 0.75, reasoning: 'to the point' }) };
+      }
+      if (last.role !== 'tool') {
+        return { toolCalls: [{ name: 'rag_search', arguments: { query: last.content } }] };
+      }
+      const { results } = JSON.parse(last.content) as { results: Array<{ content: string }> };
+      return { content: results[0]!.content };
     });
 
-    const suite = new EvalSuite({
+    const result = await new EvalSuite({
       dataset: Dataset.from([
         {
-          input: 'How long does a refund take after an invoice is cancelled?',
-          expectedToolCalls: [{ name: 'rag_search' }],
-          expectedPassages: ['A refund is issued within 5 days'],
+          input: 'How long does a refund take?',
+          turns: ['And how many vacation days are there?'],
+          expected: '25 vacation days',
+          expectedToolCalls: [
+            { name: 'rag_search', arguments: { query: 'How long does a refund take?' } },
+            { name: 'rag_search' },
+          ],
+          expectedPassages: ['A refund is issued within 5 days', '25 vacation days'],
         },
       ]),
-      target: { agent, cogitator },
+      target: {
+        cogitator,
+        agent: new Agent({
+          name: 'handbook',
+          model: MODEL,
+          instructions: 'Answer from the handbook.',
+          tools: [tool(createSearchTool(pipeline))],
+        }),
+      },
       metrics: [
-        trajectory({ order: 'in-order' }),
+        contains(),
+        toolCalls({ arguments: 'subset' }),
+        trajectory(),
         retrievalRecall(),
-        retrievalPrecision(),
-        retrievalMRR(),
+        relevance(),
       ],
-      retries: 2,
-      timeout: 60_000,
+      judge: { model: MODEL },
+    }).run();
+
+    const [scored] = result.results;
+    expect(scored!.error).toBeUndefined();
+    expect(scored!.turns?.map((turn) => turn.output)).toEqual([
+      'A refund is issued within 5 days.',
+      'Every employee gets 25 vacation days.',
+    ]);
+    expect(Object.fromEntries(scored!.scores.map(({ name, score }) => [name, score]))).toEqual({
+      contains: 1,
+      toolCalls: 1,
+      trajectory: 1,
+      retrievalRecall: 1,
+      relevance: 0.75,
+    });
+    expect(scored).toHaveCalledTool('rag_search', { query: 'How long does a refund take?' });
+    expect(scored).toHaveRetrieved('25 vacation days');
+
+    const asked = fake!.requests.filter(({ messages }) => !isJudge(messages));
+    expect(asked[2]!.messages.map(({ role }) => role)).toEqual([
+      'system',
+      'user',
+      'assistant',
+      'tool',
+      'assistant',
+      'user',
+    ]);
+    const call = 12 * 1 + 7 * 2;
+    expect(result.stats).toMatchObject({
+      targetCost: 4 * call,
+      judgeCost: call,
+      cost: 5 * call,
+    });
+  });
+
+  it('compares two saved runs by the prompt versions their agent ran on', async () => {
+    await runtime((messages) => {
+      const city = messages.at(-1)!.content.includes('France') ? 'Paris' : 'Rome';
+      return { content: messages[0]!.content.includes('sentence') ? `It is ${city}.` : city };
+    });
+    const agent = new Agent({ name: 'capitals', model: MODEL, instructions: 'Answer.' });
+    const store = new RunStore(join(dir, 'runs'));
+    const runWith = async (instructions: string) => {
+      await cogitator.prompts.deploy(agent, instructions);
+      const result = await new EvalSuite({
+        name: 'capitals',
+        dataset: Dataset.from([
+          { input: 'The capital of France?', expected: 'Paris' },
+          { input: 'The capital of Italy?', expected: 'Rome' },
+        ]),
+        target: { agent, cogitator },
+        metrics: [exactMatch(), contains()],
+      }).run();
+      return { result, path: store.save(result) };
+    };
+
+    const base = await runWith('Reply with the city only.');
+    const head = await runWith('Reply with a full sentence.');
+
+    const saved = loadRun(base.path);
+    expect(saved.prompts).toEqual([expect.objectContaining({ key: 'capitals', version: 1 })]);
+    expect(saved.config.target).toEqual({ kind: 'agent', name: 'capitals', model: MODEL });
+    const traces = saved.results.map((result) => result.traceId);
+    expect(new Set(traces).size).toBe(2);
+    for (const trace of traces) expect(trace).toMatch(/^[0-9a-f]{32}$/);
+
+    const comparison = compareRuns(
+      store.load(base.result.runId),
+      store.latest({ name: 'capitals' })!,
+      { seed: 1 }
+    );
+    expect(comparison.head.runId).toBe(head.result.runId);
+    expect(comparison.metrics.exactMatch).toMatchObject({ base: 1, head: 0 });
+    expect(comparison.metrics.exactMatch!.regressed).toHaveLength(2);
+    expect(comparison.metrics.contains).toMatchObject({ base: 1, head: 1 });
+    expect(comparison.warnings).toEqual([
+      expect.stringMatching(/^Prompt 'capitals' differs: the base run used v1 .* the head run v2/),
+    ]);
+    expect(readFileSync(base.path, 'utf8')).toContain('"Paris"');
+  });
+
+  it('hangs up on the model when an attempt times out', async () => {
+    let closed = false;
+    const silent = createServer((_req, res) => {
+      res.once('close', () => {
+        closed = true;
+      });
+    });
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+    cogitator = new Cogitator({
+      llm: {
+        providers: {
+          ollama: { baseUrl: `http://127.0.0.1:${(silent.address() as AddressInfo).port}` },
+        },
+      },
     });
 
-    const [caseResult] = (await suite.run()).results;
+    const result = await new EvalSuite({
+      dataset: Dataset.from([{ input: 'Write an essay.' }]),
+      target: {
+        cogitator,
+        agent: new Agent({ name: 'essayist', model: MODEL, instructions: 'Write.' }),
+      },
+      metrics: [contains()],
+      timeout: 1_000,
+    }).run();
 
-    expect(caseResult.error).toBeUndefined();
-    expect(caseResult.retrieved!.length).toBeGreaterThan(0);
-    expect(caseResult).toHaveRetrieved('refund is issued within 5 days');
-    expect(caseResult).toScoreAtLeast('retrievalRecall', 1);
-    expect(caseResult.scores.find((s) => s.name === 'retrievalMRR')!.score).toBeGreaterThan(0);
-    expect(caseResult).toScoreAtLeast('trajectory', 0.5);
+    expect(result.results[0]!.error).toBe('Timed out after 1000ms');
+    expect(result.stats.errors).toBe(1);
+    await vi.waitFor(() => expect(closed).toBe(true), { timeout: 5_000 });
+    silent.closeAllConnections();
+    await new Promise<void>((resolve) => silent.close(() => resolve()));
   });
 });

@@ -1,11 +1,16 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { Agent, Cogitator, tool } from '@cogitator-ai/core';
+import { startFakeOllama, type FakeOllama } from '../../helpers/fake-ollama';
 
-const describeGoogle = process.env.GOOGLE_API_KEY ? describe : describe.skip;
+const MODEL = 'qwen2.5:0.5b';
 
-describeGoogle('Core: approvals', () => {
-  let cogitator: Cogitator;
+describe('Core: approvals that outlive the process', () => {
+  let dir: string;
+  let fake: FakeOllama;
   const refunded: Array<{ order: string; amount: number }> = [];
 
   const refund = tool({
@@ -19,77 +24,102 @@ describeGoogle('Core: approvals', () => {
     },
   });
 
-  const agent = new Agent({
-    name: 'support',
-    model: 'google/gemini-3.5-flash-lite',
-    instructions: 'Refund orders with refund_order when asked. Answer in one short sentence.',
-    tools: [refund],
-    temperature: 0,
-  });
-
-  beforeAll(() => {
-    cogitator = new Cogitator({
-      llm: { providers: { google: { apiKey: process.env.GOOGLE_API_KEY! } } },
-      memory: { adapter: 'memory' },
+  const agent = () =>
+    new Agent({
+      id: 'support',
+      name: 'support',
+      model: `ollama/${MODEL}`,
+      instructions: 'Refund orders.',
+      tools: [refund],
     });
+
+  /** Runs `work` in a runtime of its own on the database file, closed when it is done */
+  async function inProcess<T>(work: (cogitator: Cogitator) => Promise<T>): Promise<T> {
+    const cogitator = new Cogitator({
+      llm: { providers: { ollama: { baseUrl: fake.url } } },
+      memory: { adapter: 'sqlite', sqlite: { path: join(dir, 'memory.db') } },
+    });
+    try {
+      return await work(cogitator);
+    } finally {
+      await cogitator.close();
+    }
+  }
+
+  beforeEach(async () => {
+    refunded.length = 0;
+    dir = mkdtempSync(join(tmpdir(), 'e2e-approvals-'));
+    fake = await startFakeOllama(
+      (messages) => {
+        const answer = messages.filter((message) => message.role === 'tool').at(-1);
+        return answer
+          ? { content: `The refund tool said: ${answer.content}` }
+          : {
+              toolCalls: [
+                { name: 'refund_order', arguments: { order: 'A-0', amount: 20 } },
+                { name: 'refund_order', arguments: { order: 'A-1', amount: 340 } },
+              ],
+            };
+      },
+      [MODEL]
+    );
   });
 
-  afterAll(async () => {
-    await cogitator.close();
+  afterEach(async () => {
+    await fake.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 
-  it(
-    'pauses on a call that needs approval and runs it once approved',
-    { timeout: 120_000 },
-    async () => {
-      refunded.length = 0;
-      const paused = await cogitator.run(agent, {
-        input: 'Refund $340 for order A-1.',
-        threadId: 'approve-thread',
-        userId: 'ann',
-      });
-
-      expect(paused.status).toBe('paused');
-      expect(paused.pendingApprovals?.[0]).toMatchObject({
+  it('runs an approved call once in the process that resumes the thread', async () => {
+    const paused = await inProcess((cogitator) =>
+      cogitator.run(agent(), { input: 'Refund both', threadId: 'refunds', userId: 'ann' })
+    );
+    expect(paused.status).toBe('paused');
+    expect(paused.pendingApprovals).toEqual([
+      expect.objectContaining({
         toolName: 'refund_order',
         arguments: { order: 'A-1', amount: 340 },
-      });
-      expect(refunded).toEqual([]);
-
-      const done = await cogitator.resume(agent, 'approve-thread', {
-        userId: 'ann',
-        defaultDecision: { approved: true },
-      });
-
-      expect(done.status).toBe('completed');
-      expect(refunded).toEqual([{ order: 'A-1', amount: 340 }]);
-      expect(done.output).toMatch(/340|refund/i);
-    }
-  );
-
-  it('lets the model explain a declined call', { timeout: 120_000 }, async () => {
-    refunded.length = 0;
-    await cogitator.run(agent, {
-      input: 'Refund $500 for order B-2.',
-      threadId: 'deny-thread',
-      userId: 'ann',
-    });
-
-    const done = await cogitator.resume(agent, 'deny-thread', {
-      userId: 'ann',
-      defaultDecision: { approved: false, reason: 'a manager must sign off refunds over $100' },
-    });
-
+      }),
+    ]);
     expect(refunded).toEqual([]);
+
+    const approve = { defaultDecision: { approved: true } };
+    await expect(
+      inProcess((cogitator) =>
+        cogitator.resume(agent(), 'refunds', { ...approve, userId: 'mallory' })
+      )
+    ).rejects.toMatchObject({ code: 'THREAD_ACCESS_DENIED' });
+    expect(refunded).toEqual([]);
+
+    const done = await inProcess((cogitator) =>
+      cogitator.resume(agent(), 'refunds', { ...approve, userId: 'ann' })
+    );
     expect(done.status).toBe('completed');
-    expect(done.output).toMatch(/manager|approv|sign/i);
+    expect(done.output).toBe('The refund tool said: {"refunded":340}');
+    expect(refunded).toEqual([
+      { order: 'A-0', amount: 20 },
+      { order: 'A-1', amount: 340 },
+    ]);
+    expect(done.usage).toMatchObject({ inputTokens: 24, outputTokens: 14 });
+
+    await expect(
+      inProcess((cogitator) => cogitator.resume(agent(), 'refunds', { ...approve, userId: 'ann' }))
+    ).rejects.toThrow();
+    expect(refunded).toHaveLength(2);
   });
 
-  it('runs small refunds without asking', { timeout: 120_000 }, async () => {
-    refunded.length = 0;
-    const result = await cogitator.run(agent, { input: 'Refund $20 for order C-3.' });
+  it('tells the model why a call was declined and never runs it', async () => {
+    await inProcess((cogitator) =>
+      cogitator.run(agent(), { input: 'Refund both', threadId: 'refunds' })
+    );
+    const done = await inProcess((cogitator) =>
+      cogitator.resume(agent(), 'refunds', {
+        defaultDecision: { approved: false, reason: 'a manager must sign this off' },
+      })
+    );
 
-    expect(result.status).toBe('completed');
-    expect(refunded).toEqual([{ order: 'C-3', amount: 20 }]);
+    expect(done.status).toBe('completed');
+    expect(done.output).toContain('a manager must sign this off');
+    expect(refunded).toEqual([{ order: 'A-0', amount: 20 }]);
   });
 });

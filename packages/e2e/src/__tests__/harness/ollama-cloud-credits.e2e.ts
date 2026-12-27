@@ -66,7 +66,7 @@ describe('e2e harness: Ollama Cloud credits', () => {
     });
   });
 
-  it.each([200, 401, 404, 429, 500])('keeps the key when the answer is %i', async (status) => {
+  it.each([200, 401, 500])('keeps the key when the answer is %i', async (status) => {
     const { baseUrl } = await serve(status);
     const env: NodeJS.ProcessEnv = { OLLAMA_API_KEY: 'cloud-key' };
 

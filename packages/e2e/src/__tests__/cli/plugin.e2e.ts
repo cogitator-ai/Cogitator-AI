@@ -1,20 +1,10 @@
-import { spawnSync } from 'node:child_process';
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { spawn } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { getOllamaUrl, getTestModel, ollamaSkipReason } from '../../helpers/setup';
-
-const describeOllama = describe.skipIf((await ollamaSkipReason()) !== null);
+import { startFakeOllama } from '../../helpers/fake-ollama';
 
 const CLI = fileURLToPath(new URL('../../../../cli/dist/index.js', import.meta.url));
 const FIXTURE = fileURLToPath(
@@ -23,31 +13,45 @@ const FIXTURE = fileURLToPath(
 
 let base: string;
 
-function cli(args: string[], cwd = join(base, 'project')) {
-  const result = spawnSync(process.execPath, [CLI, ...args], {
-    cwd,
-    env: {
-      ...process.env,
-      FORCE_COLOR: '0',
-      NO_COLOR: '1',
-      HOME: join(base, 'home'),
-      USERPROFILE: join(base, 'home'),
-      CLAUDE_CONFIG_DIR: join(base, 'home', '.claude'),
-      COGITATOR_PLUGINS_DIR: join(base, 'plugins'),
-      OLLAMA_URL: getOllamaUrl(),
-      OLLAMA_HOST: '',
-      OLLAMA_API_KEY: '',
-    },
-    encoding: 'utf-8',
-    timeout: 120_000,
+/** Runs the CLI without blocking, so a server of this process can answer it */
+function cli(
+  args: string[],
+  env: NodeJS.ProcessEnv = {}
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, ...args], {
+      cwd: join(base, 'project'),
+      env: {
+        ...process.env,
+        FORCE_COLOR: '0',
+        NO_COLOR: '1',
+        HOME: join(base, 'home'),
+        USERPROFILE: join(base, 'home'),
+        CLAUDE_CONFIG_DIR: join(base, 'home', '.claude'),
+        COGITATOR_PLUGINS_DIR: join(base, 'plugins'),
+        ...env,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120_000,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
+    child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
   });
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+function write(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
 }
 
 beforeEach(() => {
   base = realpathSync(mkdtempSync(join(tmpdir(), 'e2e-cli-plugin-')));
-  mkdirSync(join(base, 'project'), { recursive: true });
-  mkdirSync(join(base, 'home'), { recursive: true });
+  mkdirSync(join(base, 'project'));
+  mkdirSync(join(base, 'home'));
 });
 
 afterEach(() => {
@@ -55,105 +59,68 @@ afterEach(() => {
 });
 
 describe('CLI: cogitator plugin', () => {
-  it(
-    'validates the Claude Code fixture, installs it from a local marketplace, lists, disables and removes it',
-    { timeout: 120_000 },
-    () => {
-      expect(cli(['plugin', 'validate', FIXTURE]).status).toBe(0);
-      const market = join(base, 'market');
-      cpSync(FIXTURE, join(market, 'plugins', 'deploy-tools'), { recursive: true });
-      mkdirSync(join(market, '.claude-plugin'), { recursive: true });
-      writeFileSync(
-        join(market, '.claude-plugin', 'marketplace.json'),
-        JSON.stringify({
-          name: 'cli-market',
-          owner: { name: 'E2E' },
-          plugins: [{ name: 'deploy-tools', source: './plugins/deploy-tools' }],
-        })
-      );
-      const added = cli(['plugin', 'marketplace', 'add', market, '--json']);
-      expect(added.status).toBe(0);
-      expect(JSON.parse(added.stdout)).toMatchObject({
-        command: 'marketplace-add',
-        outcome: 'ok',
-        marketplace: 'cli-market',
-      });
-      const installed = cli(['plugin', 'install', 'deploy-tools@cli-market', '--json']);
-      expect(installed.status).toBe(0);
-      expect(JSON.parse(installed.stdout)).toMatchObject({
-        outcome: 'ok',
-        pluginId: 'deploy-tools@cli-market',
-        version: '1.2.0',
-      });
-      const listed = JSON.parse(cli(['plugin', 'list', '--json']).stdout) as {
-        id: string;
-        enabled: boolean;
-      }[];
-      expect(listed).toEqual([
-        expect.objectContaining({ id: 'deploy-tools@cli-market', enabled: true }),
-      ]);
-      expect(cli(['plugin', 'disable', 'deploy-tools@cli-market']).status).toBe(0);
-      expect(
-        JSON.parse(readFileSync(join(base, 'home', '.cogitator', 'settings.json'), 'utf8'))
-      ).toEqual({
-        enabledPlugins: { 'deploy-tools@cli-market': false },
-      });
-      const removed = cli(['plugin', 'uninstall', 'deploy-tools@cli-market', '--json']);
-      expect(JSON.parse(removed.stdout)).toMatchObject({
-        outcome: 'ok',
-        removed: ['deploy-tools@cli-market'],
-      });
-      expect(JSON.parse(cli(['plugin', 'list', '--json']).stdout)).toEqual([]);
-    }
-  );
+  it('installs a Claude Code plugin from a local marketplace, and removes it', async () => {
+    const market = join(base, 'market');
+    cpSync(FIXTURE, join(market, 'plugins', 'deploy-tools'), { recursive: true });
+    write(
+      join(market, '.claude-plugin', 'marketplace.json'),
+      JSON.stringify({
+        name: 'cli-market',
+        owner: { name: 'E2E' },
+        plugins: [{ name: 'deploy-tools', source: './plugins/deploy-tools' }],
+      })
+    );
+    const list = async () =>
+      JSON.parse((await cli(['plugin', 'list', '--json'])).stdout) as unknown[];
 
-  it(
-    'exits 1 for a plugin that fails validation and for one it cannot find',
-    { timeout: 60_000 },
-    () => {
-      const broken = join(base, 'broken');
-      mkdirSync(join(broken, '.claude-plugin'), { recursive: true });
-      writeFileSync(
-        join(broken, '.claude-plugin', 'plugin.json'),
-        JSON.stringify({ name: 'has space' })
-      );
-      const validated = cli(['plugin', 'validate', broken]);
-      expect(validated.status).toBe(1);
-      expect(validated.stdout).toContain('Validation failed');
-      expect(cli(['plugin', 'install', 'missing@nowhere']).status).toBe(1);
-    }
-  );
-});
+    const added = await cli(['plugin', 'marketplace', 'add', market, '--json']);
+    expect(added.status, added.stderr).toBe(0);
+    const installed = await cli(['plugin', 'install', 'deploy-tools@cli-market', '--json']);
+    expect(installed.status, installed.stderr).toBe(0);
+    expect(JSON.parse(installed.stdout)).toMatchObject({
+      outcome: 'ok',
+      pluginId: 'deploy-tools@cli-market',
+      version: '1.2.0',
+    });
+    expect(await list()).toEqual([
+      expect.objectContaining({ id: 'deploy-tools@cli-market', enabled: true }),
+    ]);
 
-describeOllama('CLI: cogitator plugin eval on Ollama', () => {
-  it('runs the eval suite of a plugin and exits 0 when it passes', { timeout: 180_000 }, () => {
+    const removed = await cli(['plugin', 'uninstall', 'deploy-tools@cli-market', '--json']);
+    expect(removed.status, removed.stderr).toBe(0);
+    expect(await list()).toEqual([]);
+  });
+
+  it('runs the eval suite of a plugin on a model, and exits 1 when a case fails', async () => {
     const plugin = join(base, 'project', 'echo-plugin');
-    mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
-    writeFileSync(
+    write(
       join(plugin, '.claude-plugin', 'plugin.json'),
       JSON.stringify({ name: 'echo-plugin', version: '1.0.0' })
     );
-    const dir = join(plugin, 'evals', 'echoes');
-    mkdirSync(join(dir, 'graders'), { recursive: true });
-    writeFileSync(
-      join(dir, 'prompt.md'),
-      '---\nruns: 1\nmax_turns: 2\n---\n\nReply with exactly this text and nothing else: ECHO-OK\n'
-    );
-    writeFileSync(join(dir, 'graders', 'replied.md'), '---\ntype: regex\npattern: .\n---\n');
-    const result = cli([
-      'plugin',
-      'eval',
-      plugin,
-      '--model',
-      `ollama/${getTestModel()}`,
-      '--ablation',
-      'none',
-      '--json',
-    ]);
-    expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout)).toMatchObject({
-      schemaVersion: 1,
-      aggregates: { casesPassed: 1, casesTotal: 1 },
-    });
+    for (const [name, pattern] of [
+      ['echoes', 'ECHO-OK'],
+      ['sings', 'LA-LA'],
+    ]) {
+      const dir = join(plugin, 'evals', name);
+      write(join(dir, 'prompt.md'), '---\nruns: 1\nmax_turns: 2\n---\n\nSay ECHO-OK\n');
+      write(join(dir, 'graders', 'replied.md'), `---\ntype: regex\npattern: ${pattern}\n---\n`);
+    }
+    const ollama = await startFakeOllama(() => ({ content: 'ECHO-OK' }), ['scripted']);
+    try {
+      const result = await cli(
+        ['plugin', 'eval', plugin, '--model', 'ollama/scripted', '--ablation', 'none', '--json'],
+        { OLLAMA_URL: ollama.url, OLLAMA_HOST: '', OLLAMA_API_KEY: '' }
+      );
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        schemaVersion: 1,
+        aggregates: { casesPassed: 1, casesTotal: 2 },
+      });
+      expect(ollama.requests).toHaveLength(2);
+      expect(ollama.requests[0].messages.at(-1)?.content).toContain('Say ECHO-OK');
+    } finally {
+      await ollama.close();
+    }
   });
 });

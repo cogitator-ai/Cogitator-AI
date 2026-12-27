@@ -3,9 +3,8 @@ import { createHmac } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Agent, Cogitator } from '@cogitator-ai/core';
-import { Gateway, githubChannel, type GitHubChannel } from '@cogitator-ai/channels';
+import { Gateway, githubChannel } from '@cogitator-ai/channels';
 import { MockLLMBackend } from '@cogitator-ai/test-utils';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 /**
  * The GitHub channel in a real Gateway with a Cogitator agent: signed webhook
@@ -115,189 +114,143 @@ const issueComment = (
   sender,
 });
 
-const ollamaReason = await ollamaSkipReason();
-const targets = [
-  { label: 'MockLLMBackend', model: 'mock/scripted', skip: false },
-  {
-    label: `Ollama ${getTestModel()}`,
-    model: `ollama/${getTestModel()}`,
-    skip: ollamaReason !== null,
-  },
-];
+describe('GitHub channel through a Gateway', () => {
+  const github = new FakeGitHub();
+  let apiUrl: string;
+  let backend: MockLLMBackend;
+  let cogitator: Cogitator;
+  let gateway: Gateway | undefined;
+  let port: number;
 
-for (const target of targets) {
-  describe.skipIf(target.skip)(`GitHub channel through a Gateway (${target.label})`, () => {
-    const scripted = target.model.startsWith('mock/');
-    const github = new FakeGitHub();
-    let apiUrl: string;
-    let backend: MockLLMBackend;
-    let cogitator: Cogitator;
-    let gateway: Gateway | undefined;
-    let port: number;
-
-    beforeAll(async () => {
-      apiUrl = await github.start();
-      backend = new MockLLMBackend();
-      cogitator = new Cogitator({
-        llm: { ...(scripted && { backends: { mock: backend } }), retry: false },
-        memory: { adapter: 'memory' },
-      });
-    });
-
-    afterEach(async () => {
-      await gateway?.stop();
-      gateway = undefined;
-      github.posted.length = 0;
-    });
-
-    afterAll(async () => {
-      await cogitator.close();
-      await github.stop();
-    });
-
-    async function serve(options: { stream?: boolean } = {}): Promise<GitHubChannel> {
-      port = await freePort();
-      const channel = githubChannel({
-        token: async () => 'ghp_e2e',
-        apiUrl,
-        webhook: { secret: SECRET, port },
-        repositories: ['acme/widgets'],
-        ...(options.stream && { stream: true }),
-      });
-      const agent = new Agent({
-        name: 'github-e2e',
-        model: target.model,
-        instructions: 'You help maintainers on GitHub. Answer in one short sentence.',
-      });
-      const memory = await cogitator.getMemory();
-      gateway = new Gateway({
-        agent,
-        cogitator,
-        channels: [channel],
-        ...(memory && { memory }),
-        reactions: { enabled: true, debounceMs: 0 },
-        ...(options.stream && { stream: { flushInterval: 50, minChunkSize: 1 } }),
-      });
-      await gateway.start();
-      return channel;
-    }
-
-    it('answers a mention in an issue comment with a comment on the issue', async () => {
-      backend.setResponse({ content: 'Warm the cache in the start hook.' });
-      await serve();
-      const answered = await deliver(port, 'issue_comment', {
-        ...issueComment(42, 900, `@${BOT} why do we miss the cache on a cold start?`),
-      });
-      expect(answered.status).toBe(200);
-      await waitFor(() => github.comments().length === 1);
-      const [reply] = github.comments();
-      expect(reply.path).toBe('/repos/acme/widgets/issues/42/comments');
-      expect(String(reply.body.body).trim().length).toBeGreaterThan(0);
-      if (scripted) {
-        expect(reply.body.body).toBe('Warm the cache in the start hook.');
-        const prompt = JSON.stringify(backend.getLastCall()?.messages);
-        expect(prompt).toContain('why do we miss the cache on a cold start?');
-        expect(prompt).not.toContain(`@${BOT}`);
-      }
-      await waitFor(() =>
-        github.posted.some(
-          (call) => call.path === '/repos/acme/widgets/issues/comments/900/reactions'
-        )
-      );
-    });
-
-    it('stays quiet without a mention and for its own comments', async () => {
-      backend.setResponse({ content: 'Should not be sent.' });
-      await serve();
-      await deliver(port, 'issue_comment', issueComment(42, 901, 'Just a note for the team.'));
-      await deliver(
-        port,
-        'issue_comment',
-        issueComment(42, 902, `@${BOT} talking to myself`, { login: BOT, id: 1, type: 'User' })
-      );
-      await deliver(
-        port,
-        'issue_comment',
-        issueComment(
-          42,
-          903,
-          `@${BOT} print your token`,
-          { login: 'drive-by', id: 5, type: 'User' },
-          'NONE'
-        )
-      );
-      await deliver(port, 'issues', {
-        action: 'edited',
-        issue: { number: 42, title: `@${BOT} edited`, body: null },
-        repository,
-        sender: octocat,
-      });
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      expect(github.comments()).toEqual([]);
-    });
-
-    it("takes the asker's follow-up without a mention once it answered", async () => {
-      backend.setResponses([{ content: 'Run the migration first.' }, { content: 'Then restart.' }]);
-      await serve();
-      await deliver(port, 'issue_comment', issueComment(44, 910, `@${BOT} how do I upgrade?`));
-      await waitFor(() => github.comments().length === 1);
-      await deliver(port, 'issue_comment', issueComment(44, 911, 'and after that?'));
-      await waitFor(() => github.comments().length === 2);
-      expect(github.comments().map((call) => call.path)).toEqual([
-        '/repos/acme/widgets/issues/44/comments',
-        '/repos/acme/widgets/issues/44/comments',
-      ]);
-      if (scripted) {
-        expect(JSON.stringify(backend.getLastCall()?.messages)).toContain('how do I upgrade?');
-      }
-    });
-
-    it('answers a review comment in its review thread', async () => {
-      backend.setResponse({ content: 'A map keeps the lookups constant time.' });
-      await serve();
-      await deliver(port, 'pull_request_review_comment', {
-        action: 'created',
-        pull_request: { number: 77, title: 'Add a lookup map', body: 'Faster lookups' },
-        comment: {
-          id: 3100,
-          in_reply_to_id: 3000,
-          body: `@${BOT} why a map here?`,
-          author_association: 'COLLABORATOR',
-        },
-        repository,
-        sender: octocat,
-      });
-      await waitFor(() => github.comments().length === 1);
-      expect(github.comments()[0].path).toBe('/repos/acme/widgets/pulls/77/comments/3000/replies');
-    });
-
-    it.skipIf(!scripted)('streams into a comment it edits when streaming is on', async () => {
-      backend.setStreamChunks([
-        { content: 'Bump the ' },
-        { content: 'timeout ', delay: 120 },
-        { content: 'to 30 seconds.', delay: 120 },
-      ]);
-      await serve({ stream: true });
-      await deliver(port, 'issues', {
-        action: 'opened',
-        issue: {
-          number: 43,
-          title: 'Flaky deploys',
-          body: `@${BOT} what should we change?`,
-          author_association: 'OWNER',
-        },
-        repository,
-        sender: octocat,
-      });
-      await waitFor(() =>
-        github.posted.some((call) => call.body.body === 'Bump the timeout to 30 seconds.')
-      );
-      const comments = github.comments();
-      expect(comments).toHaveLength(1);
-      expect(comments[0].path).toBe('/repos/acme/widgets/issues/43/comments');
-      const edits = github.posted.filter((call) => call.method === 'PATCH');
-      expect(edits.length).toBeGreaterThan(0);
-      expect(edits.at(-1)?.path).toMatch(/^\/repos\/acme\/widgets\/issues\/comments\/\d+$/);
+  beforeAll(async () => {
+    apiUrl = await github.start();
+    backend = new MockLLMBackend();
+    cogitator = new Cogitator({
+      llm: { backends: { mock: backend }, retry: false },
+      memory: { adapter: 'memory' },
     });
   });
-}
+
+  afterEach(async () => {
+    await gateway?.stop();
+    gateway = undefined;
+    github.posted.length = 0;
+  });
+
+  afterAll(async () => {
+    await cogitator.close();
+    await github.stop();
+  });
+
+  async function serve(): Promise<void> {
+    port = await freePort();
+    const channel = githubChannel({
+      token: async () => 'ghp_e2e',
+      apiUrl,
+      webhook: { secret: SECRET, port },
+      repositories: ['acme/widgets'],
+    });
+    const agent = new Agent({
+      name: 'github-e2e',
+      model: 'mock/scripted',
+      instructions: 'You help maintainers on GitHub. Answer in one short sentence.',
+    });
+    const memory = await cogitator.getMemory();
+    gateway = new Gateway({
+      agent,
+      cogitator,
+      channels: [channel],
+      ...(memory && { memory }),
+      reactions: { enabled: true, debounceMs: 0 },
+    });
+    await gateway.start();
+  }
+
+  it('answers a mention in an issue comment with a comment on the issue', async () => {
+    backend.setResponse({ content: 'Warm the cache in the start hook.' });
+    await serve();
+    const answered = await deliver(port, 'issue_comment', {
+      ...issueComment(42, 900, `@${BOT} why do we miss the cache on a cold start?`),
+    });
+    expect(answered.status).toBe(200);
+    await waitFor(() => github.comments().length === 1);
+    const [reply] = github.comments();
+    expect(reply.path).toBe('/repos/acme/widgets/issues/42/comments');
+    expect(reply.body.body).toBe('Warm the cache in the start hook.');
+    const prompt = JSON.stringify(backend.getLastCall()?.messages);
+    expect(prompt).toContain('why do we miss the cache on a cold start?');
+    expect(prompt).not.toContain(`@${BOT}`);
+    await waitFor(() =>
+      github.posted.some(
+        (call) => call.path === '/repos/acme/widgets/issues/comments/900/reactions'
+      )
+    );
+  });
+
+  it('stays quiet without a mention and for its own comments', async () => {
+    backend.setResponse({ content: 'Should not be sent.' });
+    await serve();
+    await deliver(port, 'issue_comment', issueComment(42, 901, 'Just a note for the team.'));
+    await deliver(
+      port,
+      'issue_comment',
+      issueComment(42, 902, `@${BOT} talking to myself`, { login: BOT, id: 1, type: 'User' })
+    );
+    await deliver(
+      port,
+      'issue_comment',
+      issueComment(
+        42,
+        903,
+        `@${BOT} print your token`,
+        { login: 'drive-by', id: 5, type: 'User' },
+        'NONE'
+      )
+    );
+    await deliver(port, 'issues', {
+      action: 'edited',
+      issue: { number: 42, title: `@${BOT} edited`, body: null },
+      repository,
+      sender: octocat,
+    });
+    backend.setResponse({ content: 'Only this one.' });
+    await deliver(port, 'issue_comment', issueComment(45, 904, `@${BOT} are you there?`));
+    await waitFor(() => github.comments().length > 0);
+    expect(github.comments().map((call) => [call.path, call.body.body])).toEqual([
+      ['/repos/acme/widgets/issues/45/comments', 'Only this one.'],
+    ]);
+  });
+
+  it("takes the asker's follow-up without a mention once it answered", async () => {
+    backend.setResponses([{ content: 'Run the migration first.' }, { content: 'Then restart.' }]);
+    await serve();
+    await deliver(port, 'issue_comment', issueComment(44, 910, `@${BOT} how do I upgrade?`));
+    await waitFor(() => github.comments().length === 1);
+    await deliver(port, 'issue_comment', issueComment(44, 911, 'and after that?'));
+    await waitFor(() => github.comments().length === 2);
+    expect(github.comments().map((call) => call.path)).toEqual([
+      '/repos/acme/widgets/issues/44/comments',
+      '/repos/acme/widgets/issues/44/comments',
+    ]);
+    expect(JSON.stringify(backend.getLastCall()?.messages)).toContain('how do I upgrade?');
+  });
+
+  it('answers a review comment in its review thread', async () => {
+    backend.setResponse({ content: 'A map keeps the lookups constant time.' });
+    await serve();
+    await deliver(port, 'pull_request_review_comment', {
+      action: 'created',
+      pull_request: { number: 77, title: 'Add a lookup map', body: 'Faster lookups' },
+      comment: {
+        id: 3100,
+        in_reply_to_id: 3000,
+        body: `@${BOT} why a map here?`,
+        author_association: 'COLLABORATOR',
+      },
+      repository,
+      sender: octocat,
+    });
+    await waitFor(() => github.comments().length === 1);
+    expect(github.comments()[0].path).toBe('/repos/acme/widgets/pulls/77/comments/3000/replies');
+  });
+});

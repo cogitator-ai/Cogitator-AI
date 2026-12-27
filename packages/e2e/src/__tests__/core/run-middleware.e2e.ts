@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { Agent, Cogitator, isTripwire, tool, tripwire } from '@cogitator-ai/core';
 import { ErrorCode, type RunMiddleware } from '@cogitator-ai/types';
 import { startFakeOllama, type FakeMessage, type FakeOllama } from '../../helpers/fake-ollama';
-import { createTestCogitator, getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 const MODEL = 'qwen2.5:0.5b';
 
@@ -135,34 +134,5 @@ describe('Core: run middleware over the Ollama API', () => {
     expect(JSON.stringify(fake!.requests)).not.toContain('maria.lopez');
     expect(tokens.join('')).toBe('Noted maria.lopez@northwind-bank.io.');
     expect(result.output).toBe('Noted maria.lopez@northwind-bank.io.');
-  });
-});
-
-const describeOllama = describe.skipIf((await ollamaSkipReason()) !== null);
-
-describeOllama('Core: run middleware on a real model', () => {
-  it('wraps the real model call and rewrites its answer', { timeout: 120_000 }, async () => {
-    cogitator = createTestCogitator();
-    const models: string[] = [];
-    const reviewed: RunMiddleware = {
-      name: 'reviewed',
-      wrapModelCall: (call, next) => {
-        models.push(call.model);
-        return next(call);
-      },
-      afterModel: ({ response }) => ({ content: `[reviewed] ${response.content}` }),
-    };
-    const plain = new Agent({
-      name: 'plain',
-      model: `ollama/${getTestModel()}`,
-      instructions: 'Answer in one short sentence.',
-      middleware: [reviewed],
-    });
-
-    const result = await cogitator.run(plain, { input: 'What color is the sky on a clear day?' });
-
-    expect(models).toEqual([`ollama/${getTestModel()}`]);
-    expect(result.output.startsWith('[reviewed] ')).toBe(true);
-    expect(result.output.length).toBeGreaterThan('[reviewed] '.length);
   });
 });

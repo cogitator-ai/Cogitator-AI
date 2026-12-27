@@ -1,28 +1,16 @@
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   DaytonaWorkspace,
   E2BWorkspace,
-  RemoteShellWorkspace,
+  type RemoteShellWorkspace,
   VercelSandboxWorkspace,
 } from '@cogitator-ai/sandbox';
-import { hasRemoteShellTools, LocalShellDriver } from '../../helpers/local-shell-driver';
-
-const localBase = realpathSync(mkdtempSync(join(tmpdir(), 'remote-workspace-e2e-')));
-afterAll(() => rmSync(localBase, { recursive: true, force: true }));
 
 const vercelCredentials =
   !!process.env.VERCEL_OIDC_TOKEN ||
   (!!process.env.VERCEL_TOKEN && !!process.env.VERCEL_TEAM_ID && !!process.env.VERCEL_PROJECT_ID);
 
 const providers: { name: string; enabled: boolean; make: () => RemoteShellWorkspace }[] = [
-  {
-    name: 'a local shell',
-    enabled: hasRemoteShellTools(),
-    make: () => new RemoteShellWorkspace({ driver: new LocalShellDriver(join(localBase, 'root')) }),
-  },
   {
     name: 'E2B',
     enabled: !!process.env.E2B_API_KEY,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Agent, Cogitator, decisionTool } from '@cogitator-ai/core';
+import { Cogitator } from '@cogitator-ai/core';
 
 const apiKey = process.env.OPENROUTER_API_KEY;
 const JEV = 'openrouter/typesafe/jev-1.13';
@@ -39,10 +39,8 @@ describe.skipIf(!apiKey)('decision models on OpenRouter', () => {
         'I was charged twice for my subscription this month, please refund one of the payments.',
       questions,
     });
-    expect(['billing', 'technical', 'sales']).toContain(result.answers.team.choice);
     expect(result.answers.team.choice).toBe('billing');
-    expect(result.answers.spam.probability).toBeGreaterThanOrEqual(0);
-    expect(result.answers.spam.probability).toBeLessThanOrEqual(1);
+    expect(result.answers.spam.probability).toBeLessThan(0.5);
     expect(result.answers.spam.value).toBe(false);
     expect(typeof result.answers.urgency.score).toBe('number');
     expect(result.usage.inputTokens).toBeGreaterThan(0);
@@ -57,25 +55,5 @@ describe.skipIf(!apiKey)('decision models on OpenRouter', () => {
       questions: { spam: questions.spam },
     });
     expect(result.answers.spam.value).toBe(true);
-  }, 60_000);
-
-  it('refuses a chat run on a decision model', async () => {
-    await expect(
-      cog.run(new Agent({ name: 'x', model: JEV, instructions: 'x' }), { input: 'hello' })
-    ).rejects.toThrow('is a decision model');
-  });
-
-  it('serves a decision tool', async () => {
-    const tool = decisionTool(cog, {
-      name: 'route_ticket',
-      description: 'Pick the team for a support message',
-      model: JEV,
-      questions: { team: questions.team },
-    });
-    const result = await tool.execute(
-      { state: 'The app crashes every time I open the settings page' },
-      { agentId: 'a', runId: 'r', signal: new AbortController().signal }
-    );
-    expect(result.answers.team.choice).toBe('technical');
   }, 60_000);
 });

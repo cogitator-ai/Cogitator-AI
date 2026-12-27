@@ -5,9 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Agent, Cogitator, LocalWorkspace, workspaceTools } from '@cogitator-ai/core';
 import { MockLLMBackend, type MockChatResponse } from '@cogitator-ai/test-utils';
 import type { Message, ToolCall } from '@cogitator-ai/types';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
-
-const describeOllama = describe.skipIf((await ollamaSkipReason()) !== null);
 
 const call = (id: string, name: string, args: Record<string, unknown>): ToolCall => ({
   id,
@@ -138,30 +135,4 @@ describe('Core: hooks and project instructions from a repository on disk', () =>
     expect(() => readFileSync(join(root, 'hooks.log'))).toThrow();
     await cogitator.close();
   });
-});
-
-describeOllama('Core: hooks and project instructions on Ollama', () => {
-  it(
-    'answers from the context a SessionStart hook adds and from AGENTS.md',
-    { timeout: 120_000 },
-    async () => {
-      const cogitator = new Cogitator({
-        llm: { defaultModel: `ollama/${getTestModel()}` },
-        hooks: { settings: { ...settings(), trusted: true } },
-        instructions: { projectFiles: true },
-      });
-      const agent = new Agent({
-        name: 'helper',
-        model: `ollama/${getTestModel()}`,
-        instructions: 'Answer in one short sentence, using what the system messages tell you.',
-        workspace,
-        temperature: 0,
-      });
-      const code = await cogitator.run(agent, { input: 'What is the secret code?' });
-      expect(code.output).toContain('4417');
-      const name = await cogitator.run(agent, { input: 'What is the project codename?' });
-      expect(name.output.toLowerCase()).toContain('zephyr');
-      await cogitator.close();
-    }
-  );
 });

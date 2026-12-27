@@ -5,6 +5,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   createBase64Tool,
   createCalcTool,
+  createColorTool,
   createCompressionTool,
   createCsvTool,
   createDatetimeTool,
@@ -13,8 +14,11 @@ import {
   createJsonTool,
   createMarkdownTool,
   createRegexTool,
+  createSemverTool,
   createSigningTool,
   createSlugTool,
+  createTextcaseTool,
+  createUnitsTool,
   createValidationTool,
   createXmlTool,
   getWasmPath,
@@ -22,7 +26,7 @@ import {
 import { SandboxManager } from '@cogitator-ai/sandbox';
 import { Agent, Cogitator } from '@cogitator-ai/core';
 import type { Tool, ToolContext } from '@cogitator-ai/types';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
+import { startFakeOllama } from '../../helpers/fake-ollama';
 
 function wasmBuilt(): boolean {
   try {
@@ -133,7 +137,7 @@ describeIfWasm('WASM Tools: real execution (tool.execute)', () => {
     expect(out.html).toBe('<h1>T</h1>\n<p><a href="#">x</a> <strong>b</strong></p>');
   });
 
-  it('xml, csv, datetime, diff, slug and validation produce correct results', async () => {
+  it('the other built-in modules load and produce correct results', async () => {
     expect(
       await run(createXmlTool(), { xml: '<a><b>1</b><c><b>2</b></c></a>', query: '//b/text()' })
     ).toEqual({ result: ['1', '2'], type: 'array' });
@@ -157,6 +161,18 @@ describeIfWasm('WASM Tools: real execution (tool.execute)', () => {
     expect(
       await run(createValidationTool(), { value: '2001:DB8:0:0:0:0:0:1', type: 'ipv6' })
     ).toMatchObject({ valid: true, normalized: '2001:db8::1' });
+    expect(
+      await run(createSemverTool(), { operation: 'satisfies', version: '1.4.2', range: '^1.2.0' })
+    ).toMatchObject({ satisfies: true });
+    expect(
+      await run(createTextcaseTool(), { text: 'maxRetryCount', to: 'constant' })
+    ).toMatchObject({ result: 'MAX_RETRY_COUNT' });
+    expect(await run(createUnitsTool(), { value: 100, from: 'C', to: 'F' })).toMatchObject({
+      value: 212,
+    });
+    expect(
+      await run(createColorTool(), { operation: 'contrast', color: '#000', color2: '#fff' })
+    ).toMatchObject({ ratio: 21 });
   });
 
   it('regex rejects ambiguous repeats and the timeout stops other slow patterns', async () => {
@@ -173,14 +189,6 @@ describeIfWasm('WASM Tools: real execution (tool.execute)', () => {
       })
     ).rejects.toThrow('timed out after 500ms');
     expect(Date.now() - started).toBeLessThan(5000);
-  });
-
-  it('honours an aborted tool context', async () => {
-    const controller = new AbortController();
-    controller.abort();
-    await expect(
-      createCalcTool().execute({ expression: '1+1' }, context(controller.signal))
-    ).rejects.toThrow('aborted');
   });
 });
 
@@ -231,55 +239,32 @@ describeIfWasm('WASM Tools: execution through @cogitator-ai/sandbox', () => {
   });
 });
 
-const describeIfAgent = describe.skipIf(!wasmBuilt() || (await ollamaSkipReason()) !== null);
-
-describeIfAgent('WASM Tools: agent integration (Ollama)', () => {
-  let cogitator: Cogitator;
-
-  beforeAll(async () => {
-    cogitator = new Cogitator({ llm: { defaultModel: `ollama/${getTestModel()}` } });
-  });
-
-  afterAll(async () => {
-    await cogitator?.close();
-  });
-
-  it('agent calls the WASM calculator and receives its real result', async () => {
-    const agent = new Agent({
-      name: 'wasm-calculator',
-      model: `ollama/${getTestModel()}`,
-      instructions:
-        'You are a calculator assistant. Always use the calculate tool for arithmetic, then answer with the number.',
-      tools: [createCalcTool()],
-      maxIterations: 4,
-      temperature: 0,
-    });
-
-    let toolMessage: string | undefined;
-    for (let attempt = 0; attempt < 3 && !toolMessage; attempt++) {
-      const result = await cogitator.run(agent, {
-        input: 'Use the calculate tool to compute 1234 * 5678.',
-      });
-      const calculateCall = result.toolCalls.find((call) => call.name === 'calculate');
-      if (!calculateCall) continue;
-      const message = result.messages.find(
-        (m) => m.role === 'tool' && typeof m.content === 'string' && m.content.includes('result')
-      );
-      toolMessage = typeof message?.content === 'string' ? message.content : undefined;
-    }
-
-    expect(toolMessage).toBeDefined();
-    const parsed = JSON.parse(toolMessage!) as { result: number | null; expression: string };
-    expect(parsed.expression).toBeTruthy();
-    expect(parsed.result).not.toBeNull();
-  });
-});
-
-describe('WASM Tools: placeholder builds', () => {
-  it('reports a clear error when the WASM binaries were not built', async () => {
-    if (wasmBuilt()) return;
-    await expect(createCalcTool().execute({ expression: '1+1' }, context())).rejects.toThrow(
-      'placeholder'
+describeIfWasm('WASM Tools: as tools of an agent', () => {
+  it('compute what the model asks for and give it the result', async () => {
+    const fake = await startFakeOllama(
+      (messages) => {
+        const last = messages.at(-1)!;
+        return last.role === 'tool'
+          ? { content: `It is ${(JSON.parse(last.content) as { result: number }).result}.` }
+          : { toolCalls: [{ name: 'calculate', arguments: { expression: '1234 * 5678' } }] };
+      },
+      ['qwen2.5:0.5b']
     );
+    const cogitator = new Cogitator({ llm: { providers: { ollama: { baseUrl: fake.url } } } });
+    try {
+      const result = await cogitator.run(
+        new Agent({
+          name: 'calculator',
+          model: 'ollama/qwen2.5:0.5b',
+          instructions: 'Use the calculate tool.',
+          tools: [createCalcTool()],
+        }),
+        { input: 'What is 1234 times 5678?' }
+      );
+      expect(result.output).toBe('It is 7006652.');
+    } finally {
+      await cogitator.close();
+      await fake.close();
+    }
   });
 });

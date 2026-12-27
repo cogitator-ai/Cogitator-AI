@@ -15,9 +15,6 @@ import {
   type TranscribeResult,
   type VoiceAgentRunner,
 } from '@cogitator-ai/voice';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
-
-const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY;
 
 const SAMPLE_RATE = 16000;
 const CHUNK_SAMPLES = 320;
@@ -176,148 +173,6 @@ describe('Voice: VoiceAgent pipeline over WebSocket (deterministic STT/TTS)', ()
     expect(client.log.audio.trim()).toBe('You said turn on the lights');
     expect(calls).toEqual([{ input: 'turn on the lights', sessionId: sessions[0] }]);
   });
-
-  it('supports text input and interruption via control messages', async () => {
-    let releaseFirst!: () => void;
-    const runner: VoiceAgentRunner = {
-      async run(input, context) {
-        if (input === 'slow') {
-          await new Promise<void>((resolve) => {
-            releaseFirst = resolve;
-            context?.signal?.addEventListener('abort', () => resolve());
-          });
-          return { content: 'stale' };
-        }
-        return { content: `echo ${input}` };
-      },
-    };
-    voice = new VoiceAgent({
-      mode: 'pipeline',
-      agent: runner,
-      stt: scriptedSTT('unused'),
-      tts: textEchoTTS(),
-    });
-    await voice.listen(0);
-    const client = await connectClient(voice.port!);
-    ws = client.ws;
-
-    ws.send(JSON.stringify({ type: 'text', text: 'slow' }));
-    await waitUntil(() => typeof releaseFirst === 'function', 5_000);
-    ws.send(JSON.stringify({ type: 'interrupt' }));
-    ws.send(JSON.stringify({ type: 'text', text: 'fast' }));
-
-    await waitUntil(() => client.log.messages.some((m) => m.type === 'turn_end'), 5_000);
-    expect(client.log.messages.filter((m) => m.type === 'agent_response')).toEqual([
-      { type: 'agent_response', text: 'echo fast' },
-    ]);
-    expect(client.log.audio.trim()).toBe('echo fast');
-  });
-});
-
-const describeLLM = describe.skipIf(!GOOGLE_API_KEY && (await ollamaSkipReason()) !== null);
-
-describeLLM('Voice: VoiceAgent pipeline with a real Cogitator agent', () => {
-  let cogitator: Cogitator;
-  let voice: VoiceAgent | undefined;
-  let ws: WebSocket | undefined;
-  const model = GOOGLE_API_KEY ? 'google/gemini-3.5-flash-lite' : `ollama/${getTestModel()}`;
-
-  beforeAll(() => {
-    cogitator = new Cogitator({
-      llm: {
-        defaultModel: model,
-        ...(GOOGLE_API_KEY && { providers: { google: { apiKey: GOOGLE_API_KEY } } }),
-      },
-      memory: { adapter: 'memory' },
-    });
-  });
-
-  afterAll(async () => {
-    await cogitator.close();
-  });
-
-  afterEach(async () => {
-    ws?.terminate();
-    await voice?.close();
-    ws = undefined;
-    voice = undefined;
-  });
-
-  it('speaks the agent reply for a voice turn', { timeout: 120_000 }, async () => {
-    const agent = new Agent({
-      name: 'voice-e2e-basic',
-      model,
-      instructions: 'You are a voice assistant. Reply with one short sentence.',
-    });
-    voice = new VoiceAgent({
-      mode: 'pipeline',
-      agent: createCogitatorRunner(cogitator, agent),
-      stt: scriptedSTT('Say hello to the user.'),
-      tts: textEchoTTS(),
-    });
-    await voice.listen(0);
-    const client = await connectClient(voice.port!);
-    ws = client.ws;
-
-    for (const chunk of tone(300, 0.4)) ws.send(chunk);
-    await new Promise((r) => setTimeout(r, 50));
-    ws.send(JSON.stringify({ type: 'end_of_speech' }));
-
-    await waitUntil(() => client.log.messages.some((m) => m.type === 'turn_end'), 90_000);
-    const response = client.log.messages.find((m) => m.type === 'agent_response');
-    expect(typeof response?.text).toBe('string');
-    expect(String(response!.text).trim().length).toBeGreaterThan(0);
-    expect(wordsOf(client.log.audio)).toBe(wordsOf(String(response!.text)));
-  });
-
-  const itGoogle = GOOGLE_API_KEY ? it : it.skip;
-
-  itGoogle('keeps per-session conversation memory across turns', { timeout: 120_000 }, async () => {
-    const agent = new Agent({
-      name: 'voice-e2e',
-      model,
-      instructions:
-        'You are a voice assistant. Answer in one short sentence. Remember facts the user tells you.',
-    });
-    let transcript = 'My favorite color is teal. Just say OK.';
-    const stt: STTProvider = {
-      name: 'switchable',
-      transcribe: async () => ({ text: transcript }),
-      createStream: () => new ScriptedSTTStream(transcript),
-    };
-
-    voice = new VoiceAgent({
-      mode: 'pipeline',
-      agent: createCogitatorRunner(cogitator, agent),
-      stt,
-      tts: textEchoTTS(),
-    });
-    await voice.listen(0);
-    const client = await connectClient(voice.port!);
-    ws = client.ws;
-
-    ws.send(JSON.stringify({ type: 'text', text: transcript }));
-    await waitUntil(
-      () => client.log.messages.filter((m) => m.type === 'turn_end').length >= 1,
-      90_000
-    );
-
-    transcript = 'What is my favorite color? Answer with one word.';
-    for (const chunk of tone(300, 0.4)) ws.send(chunk);
-    await new Promise((r) => setTimeout(r, 50));
-    ws.send(JSON.stringify({ type: 'end_of_speech' }));
-
-    await waitUntil(
-      () => client.log.messages.filter((m) => m.type === 'turn_end').length >= 2,
-      90_000
-    );
-    const responses = client.log.messages
-      .filter((m) => m.type === 'agent_response')
-      .map((m) => String(m.text));
-    expect(responses).toHaveLength(2);
-    expect(responses[1]!.toLowerCase()).toContain('teal');
-    expect(client.log.audio.toLowerCase()).toContain('teal');
-  });
 });
 
 /**
@@ -352,163 +207,161 @@ async function threadOf(cogitator: Cogitator, sessionId: string): Promise<Memory
   return path.data;
 }
 
-const ollamaReason = await ollamaSkipReason();
-const streamingTargets = [
-  { label: 'MockLLMBackend', model: 'mock/scripted', skip: false },
-  {
-    label: `Ollama ${getTestModel()}`,
-    model: `ollama/${getTestModel()}`,
-    skip: ollamaReason !== null,
-  },
-];
+describe('Voice: streamed replies of a Cogitator agent', () => {
+  let cogitator: Cogitator;
+  let backend: MockLLMBackend;
+  let voice: VoiceAgent | undefined;
+  let ws: WebSocket | undefined;
+  let release: (() => void) | undefined;
 
-for (const target of streamingTargets) {
-  describe.skipIf(target.skip)(
-    `Voice: streamed replies with a Cogitator agent (${target.label})`,
-    () => {
-      const scripted = target.model.startsWith('mock/');
-      let cogitator: Cogitator;
-      let backend: MockLLMBackend;
-      let voice: VoiceAgent | undefined;
-      let ws: WebSocket | undefined;
-      let release: (() => void) | undefined;
+  beforeAll(() => {
+    backend = new MockLLMBackend();
+    cogitator = new Cogitator({
+      llm: { backends: { mock: backend }, retry: false },
+      memory: { adapter: 'memory' },
+    });
+  });
 
-      beforeAll(() => {
-        backend = new MockLLMBackend();
-        cogitator = new Cogitator({
-          llm: { ...(scripted && { backends: { mock: backend } }), retry: false },
-          memory: { adapter: 'memory' },
-        });
-      });
+  afterAll(async () => {
+    await cogitator.close();
+  });
 
-      afterAll(async () => {
-        await cogitator.close();
-      });
+  afterEach(async () => {
+    release?.();
+    ws?.terminate();
+    await voice?.close();
+    ws = undefined;
+    voice = undefined;
+    release = undefined;
+  });
 
-      afterEach(async () => {
-        release?.();
-        ws?.terminate();
-        await voice?.close();
-        ws = undefined;
-        voice = undefined;
-        release = undefined;
-      });
+  async function serve(tts: TTSProvider): Promise<{ log: ClientLog; sessionId: () => string }> {
+    const agent = new Agent({
+      name: 'voice-stream-e2e',
+      model: 'mock/scripted',
+      instructions: 'You are a voice assistant.',
+    });
+    const sessions: string[] = [];
+    voice = new VoiceAgent({
+      mode: 'pipeline',
+      agent: createCogitatorRunner(cogitator, agent),
+      stt: scriptedSTT('unused'),
+      tts,
+    });
+    voice.on('session_start', (id) => sessions.push(id));
+    await voice.listen(0);
+    const client = await connectClient(voice.port!);
+    ws = client.ws;
+    await waitUntil(() => sessions.length === 1, 5_000);
+    return { log: client.log, sessionId: () => sessions[0]! };
+  }
 
-      async function serve(
-        tts: TTSProvider,
-        instructions: string,
-        maxSentenceLength?: number
-      ): Promise<{ log: ClientLog; sessionId: () => string }> {
-        const agent = new Agent({ name: 'voice-stream-e2e', model: target.model, instructions });
-        const sessions: string[] = [];
-        voice = new VoiceAgent({
-          mode: 'pipeline',
-          agent: createCogitatorRunner(cogitator, agent),
-          stt: scriptedSTT('unused'),
-          tts,
-          ...(maxSentenceLength !== undefined && { maxSentenceLength }),
-        });
-        voice.on('session_start', (id) => sessions.push(id));
-        await voice.listen(0);
-        const client = await connectClient(voice.port!);
-        ws = client.ws;
-        await waitUntil(() => sessions.length === 1, 5_000);
-        return { log: client.log, sessionId: () => sessions[0]! };
-      }
+  it('speaks the first sentence before the answer is generated', { timeout: 120_000 }, async () => {
+    backend.setStreamChunks([
+      { content: 'The ocean is vast. ' },
+      { content: 'It covers most of the planet. ', delay: 300 },
+      { content: 'Its waves never stop.', delay: 300 },
+    ]);
+    const { log, sessionId } = await serve(textEchoTTS());
 
-      it(
-        'speaks the first sentence before the answer is generated',
-        { timeout: 120_000 },
-        async () => {
-          backend.setStreamChunks([
-            { content: 'The ocean is vast. ' },
-            { content: 'It covers most of the planet. ', delay: 300 },
-            { content: 'Its waves never stop.', delay: 300 },
-          ]);
-          const { log, sessionId } = await serve(
-            textEchoTTS(),
-            'You are a voice assistant. Answer in exactly three short sentences.'
-          );
+    ws!.send(JSON.stringify({ type: 'text', text: 'Tell me about the ocean.' }));
+    await waitUntil(() => log.order.includes('turn_end'), 90_000);
 
-          ws!.send(JSON.stringify({ type: 'text', text: 'Tell me about the ocean.' }));
-          await waitUntil(() => log.order.includes('turn_end'), 90_000);
+    const response = String(log.messages.find((m) => m.type === 'agent_response')?.text);
+    expect(response).toBe('The ocean is vast. It covers most of the planet. Its waves never stop.');
+    expect(wordsOf(log.audio)).toBe(wordsOf(response));
+    const deltas = log.messages.filter((m) => m.type === 'agent_response_delta');
+    expect(deltas.map((m) => String(m.text)).join('')).toBe(response);
+    expect(log.order.indexOf('audio')).toBeLessThan(log.order.indexOf('agent_response'));
 
-          const response = String(log.messages.find((m) => m.type === 'agent_response')?.text);
-          expect(response.trim().length).toBeGreaterThan(0);
-          expect(wordsOf(log.audio)).toBe(wordsOf(response));
-          const deltas = log.messages.filter((m) => m.type === 'agent_response_delta');
-          expect(deltas.map((m) => String(m.text)).join('')).toBe(response);
-          if (scripted) {
-            expect(log.order.indexOf('audio')).toBeLessThan(log.order.indexOf('agent_response'));
-          }
+    const thread = await threadOf(cogitator, sessionId());
+    expect(thread.map((e) => [e.message.role, String(e.message.content)])).toEqual([
+      ['user', 'Tell me about the ocean.'],
+      ['assistant', response],
+    ]);
+    expect(thread[1]!.metadata?.interrupted).toBeUndefined();
+  });
 
-          const thread = await threadOf(cogitator, sessionId());
-          expect(thread.map((e) => [e.message.role, String(e.message.content)])).toEqual([
-            ['user', 'Tell me about the ocean.'],
-            ['assistant', response],
-          ]);
-          expect(thread[1]!.metadata?.interrupted).toBeUndefined();
-        }
-      );
+  it('speaks a reply that has no space between its sentences', { timeout: 30_000 }, async () => {
+    backend.setStreamChunks([
+      { content: '海洋覆盖了地球表面的大部分区域。' },
+      { content: '它调节全球气候。', delay: 100 },
+      { content: 'Its waves never stop.', delay: 100 },
+    ]);
+    const { log } = await serve(textEchoTTS());
 
-      it.skipIf(!scripted)(
-        'speaks a reply that has no space between its sentences',
-        { timeout: 30_000 },
-        async () => {
-          backend.setStreamChunks([
-            { content: '海洋覆盖了地球表面的大部分区域。' },
-            { content: '它调节全球气候。', delay: 100 },
-            { content: 'Its waves never stop.', delay: 100 },
-          ]);
-          const { log } = await serve(textEchoTTS(), 'You are a voice assistant.');
+    ws!.send(JSON.stringify({ type: 'text', text: 'Tell me about the ocean.' }));
+    await waitUntil(() => log.order.includes('turn_end'), 20_000);
 
-          ws!.send(JSON.stringify({ type: 'text', text: 'Tell me about the ocean.' }));
-          await waitUntil(() => log.order.includes('turn_end'), 20_000);
+    const response = String(log.messages.find((m) => m.type === 'agent_response')?.text);
+    expect(response).toBe('海洋覆盖了地球表面的大部分区域。它调节全球气候。Its waves never stop.');
+    expect(wordsOf(log.audio)).toBe(wordsOf(response));
+  });
 
-          const response = String(log.messages.find((m) => m.type === 'agent_response')?.text);
-          expect(response).toBe(
-            '海洋覆盖了地球表面的大部分区域。它调节全球气候。Its waves never stop.'
-          );
-          expect(wordsOf(log.audio)).toBe(wordsOf(response));
-        }
-      );
+  it(
+    'keeps only the spoken part of an interrupted reply in memory',
+    { timeout: 120_000 },
+    async () => {
+      backend.setStreamChunks([
+        { content: 'First, the ocean is deep. Second' },
+        { content: ', it is salty. Third', delay: 200 },
+        { content: ', it is cold.', delay: 5_000 },
+      ]);
+      const holding = holdingTTS();
+      release = holding.release;
+      const { log, sessionId } = await serve(holding.tts);
 
-      it(
-        'keeps only the spoken part of an interrupted reply in memory',
-        { timeout: 120_000 },
-        async () => {
-          backend.setStreamChunks([
-            { content: 'First, the ocean is deep. Second' },
-            { content: ', it is salty. Third', delay: 200 },
-            { content: ', it is cold.', delay: 5_000 },
-          ]);
-          const holding = holdingTTS();
-          release = holding.release;
-          const { log, sessionId } = await serve(
-            holding.tts,
-            'You are a voice assistant. Describe the ocean in three long sentences.',
-            scripted ? undefined : 24
-          );
+      ws!.send(JSON.stringify({ type: 'text', text: 'Describe the ocean.' }));
+      await waitUntil(() => holding.spoken.length >= 2, 90_000);
+      expect(log.audio.trim()).toBe(holding.spoken[0]);
+      ws!.send(JSON.stringify({ type: 'interrupt' }));
 
-          ws!.send(JSON.stringify({ type: 'text', text: 'Describe the ocean.' }));
-          await waitUntil(() => holding.spoken.length >= 2, 90_000);
-          expect(log.audio.trim()).toBe(holding.spoken[0]);
-          ws!.send(JSON.stringify({ type: 'interrupt' }));
+      let thread: MemoryEntry[] = [];
+      await waitUntil(async () => {
+        thread = await threadOf(cogitator, sessionId());
+        return thread.some((e) => e.metadata?.interrupted === true);
+      }, 30_000);
 
-          let thread: MemoryEntry[] = [];
-          await waitUntil(async () => {
-            thread = await threadOf(cogitator, sessionId());
-            return thread.some((e) => e.metadata?.interrupted === true);
-          }, 30_000);
-
-          expect(thread.map((e) => [e.message.role, String(e.message.content).trim()])).toEqual([
-            ['user', 'Describe the ocean.'],
-            ['assistant', holding.spoken[0]!.trim()],
-          ]);
-          expect(thread[1]!.metadata).toEqual({ interrupted: true });
-          expect(log.order).not.toContain('turn_end');
-        }
-      );
+      expect(thread.map((e) => [e.message.role, String(e.message.content).trim()])).toEqual([
+        ['user', 'Describe the ocean.'],
+        ['assistant', holding.spoken[0]!.trim()],
+      ]);
+      expect(thread[1]!.metadata).toEqual({ interrupted: true });
+      expect(log.order).not.toContain('turn_end');
     }
   );
-}
+
+  it('remembers the turns of its own call and nothing of another', async () => {
+    backend.setStreamChunks([{ content: 'Noted.' }]);
+    const { log } = await serve(textEchoTTS());
+    const ask = async (client: WebSocket, clientLog: ClientLog, text: string) => {
+      const ended = clientLog.order.filter((type) => type === 'turn_end').length;
+      client.send(JSON.stringify({ type: 'text', text }));
+      await waitUntil(
+        () => clientLog.order.filter((type) => type === 'turn_end').length > ended,
+        10_000
+      );
+      return backend
+        .getCalls()
+        .at(-1)!
+        .messages.filter(({ role }) => role !== 'system')
+        .map(({ content }) => content);
+    };
+
+    await ask(ws!, log, 'My favorite color is teal.');
+    expect(await ask(ws!, log, 'What is my favorite color?')).toEqual([
+      'My favorite color is teal.',
+      'Noted.',
+      'What is my favorite color?',
+    ]);
+
+    const other = await connectClient(voice!.port!);
+    try {
+      expect(await ask(other.ws, other.log, 'What is my favorite color?')).toEqual([
+        'What is my favorite color?',
+      ]);
+    } finally {
+      other.ws.terminate();
+    }
+  });
+});

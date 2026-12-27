@@ -150,7 +150,10 @@ describeIfBrowser('Stealth client hints E2E', () => {
       const { brands } = await readHints(page);
       const headers = seen('/random');
       const product = headers['user-agent']?.includes('Edg/') ? 'Microsoft Edge' : 'Google Chrome';
-      expect(headers['sec-ch-ua']).toContain(product);
+      const major = version.split('.')[0];
+      expect(headers['user-agent']).toContain(`Chrome/${major}.`);
+      expect(headers['sec-ch-ua']).toContain(`"${product}";v="`);
+      expect(headers['sec-ch-ua']).toContain(`"Chromium";v="${major}"`);
       expect(brands.map(({ brand }) => brand)).toContain(product);
       expect(JSON.stringify([headers, brands])).not.toContain('Headless');
     });
@@ -240,6 +243,7 @@ describeIfBrowser('Stealth client hints E2E', () => {
     }
     for (const path of ['/profile', '/tab']) {
       expect(seen(path)['sec-ch-ua'], path).toMatch(/Google Chrome|Microsoft Edge/);
+      expect(seen(path)['user-agent'], path).toContain(`Chrome/${version.split('.')[0]}.`);
     }
   });
 

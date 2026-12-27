@@ -1,222 +1,215 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import {
-  createTestCogitator,
-  createTestAgent,
-  createTestTools,
-  ollamaSkipReason,
-} from '../../helpers/setup';
-import { Cogitator } from '@cogitator-ai/core';
-import type { RunResult } from '@cogitator-ai/core';
+import { randomUUID } from 'node:crypto';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import { z } from 'zod';
+import { Agent, Cogitator, tool, type CogitatorConfig } from '@cogitator-ai/core';
+import { createRedisClient } from '@cogitator-ai/redis';
+import { startFakeOllama, type FakeMessage, type FakeOllama } from '../../helpers/fake-ollama';
 
-const describeE2E = describe.skipIf((await ollamaSkipReason()) !== null);
-const describeHeavy = process.env.OLLAMA_API_KEY ? describe : describe.skip;
+const redisUrl =
+  process.env.TEST_REDIS === 'true'
+    ? (process.env.TEST_REDIS_URL ?? 'redis://localhost:6379')
+    : undefined;
+const postgresUrl = process.env.TEST_POSTGRES_URL;
 
-const HEAVY_MODEL = 'gpt-oss:20b';
-const OLLAMA_CLOUD_URL = process.env.OLLAMA_URL || 'https://ollama.com';
+const MODEL = 'qwen3.5:4b';
+const EXTRACTION = 'You keep the long-term memory';
+const tag = randomUUID().replace(/-/g, '').slice(0, 8);
 
-async function runUntilToolCalled(
-  cogitator: Cogitator,
-  agent: ReturnType<typeof createTestAgent>,
-  input: string,
-  threadId: string,
-  maxAttempts = 5
-): Promise<RunResult> {
-  let result: RunResult | undefined;
-  for (let i = 0; i < maxAttempts; i++) {
-    result = await cogitator.run(agent, { input, threadId });
-    if (result.toolCalls.length > 0) return result;
+const isExtraction = (messages: FakeMessage[]) => messages[0]!.content.startsWith(EXTRACTION);
+
+/** Extracts the city a user names as a fact, looks a parcel up with the tool, answers the rest. */
+function script(messages: FakeMessage[]) {
+  const last = messages.at(-1)!;
+  if (isExtraction(messages)) {
+    const said = /^\[(\d+)\] user(?: \([^)]*\))?: I live in (\w+)/m.exec(last.content);
+    const facts = said && [
+      {
+        kind: 'fact',
+        content: `The user lives in ${said[2]}`,
+        subject: 'user',
+        attribute: 'home city',
+        value: said[2],
+        confidence: 0.9,
+        evidence: [{ message: Number(said[1]), quote: `I live in ${said[2]}` }],
+      },
+    ];
+    return { content: JSON.stringify(facts ?? []) };
   }
-  return result!;
+  if (last.role === 'user' && last.content.includes('Track')) {
+    return { toolCalls: [{ name: 'track', arguments: { parcel: 'P-7' } }] };
+  }
+  return { content: last.role === 'tool' ? 'It is in Riga.' : 'Noted.' };
 }
 
-describeE2E('Memory: Agent Memory Integration', () => {
-  let cogitator: Cogitator;
+/** Points one way for what is about the gym, whatever words say it, the other way for the rest */
+const embed = (text: string) => (/locker|changing room/.test(text) ? [1, 0, 0] : [0, 1, 0]);
 
-  beforeAll(async () => {
-    cogitator = createTestCogitator({ memory: true });
-  });
-
-  afterAll(async () => {
-    await cogitator.close();
-  });
-
-  it('agent remembers specific facts across turns', { retry: 2 }, async () => {
-    const agent = createTestAgent({
-      instructions:
-        'You are a helpful assistant with access to conversation memory. ' +
-        'When the user tells you to remember something, store it. ' +
-        'When asked to recall information, ALWAYS check your conversation history and memory context. ' +
-        "Respond with the exact value from memory. Never say you don't know if the information was previously shared.",
-    });
-    const threadId = `memory-fact-${Date.now()}`;
-
-    await cogitator.run(agent, {
-      input: 'Remember this exact code: XRAY-9943. Store it in your memory.',
-      threadId,
-    });
-
-    const r2 = await cogitator.run(agent, {
-      input: 'What is the exact code I told you to remember? Reply with just the code.',
-      threadId,
-    });
-
-    expect(r2.output.toUpperCase()).toContain('XRAY-9943');
-  });
-
-  it('different threads are isolated', async () => {
-    const agent = createTestAgent({
-      instructions:
-        'You are a helpful assistant. Remember what the user tells you. When asked about the animal, respond with ONLY the animal name in uppercase.',
-    });
-    const threadA = `thread-a-${Date.now()}`;
-    const threadB = `thread-b-${Date.now()}`;
-
-    await cogitator.run(agent, {
-      input: 'The animal is DOG. Remember this.',
-      threadId: threadA,
-    });
-
-    await cogitator.run(agent, {
-      input: 'The animal is CAT. Remember this.',
-      threadId: threadB,
-    });
-
-    const rA = await cogitator.run(agent, {
-      input: 'What is the animal?',
-      threadId: threadA,
-    });
-
-    const rB = await cogitator.run(agent, {
-      input: 'What is the animal?',
-      threadId: threadB,
-    });
-
-    const outputA = rA.output.toUpperCase();
-    const outputB = rB.output.toUpperCase();
-
-    expect(outputA).toContain('DOG');
-    expect(outputA).not.toContain('CAT');
-    expect(outputB).toContain('CAT');
-    expect(outputB).not.toContain('DOG');
-  });
-
-  it('memory adapter operations work correctly', async () => {
-    const { InMemoryAdapter } = await import('@cogitator-ai/memory');
-    const adapter = new InMemoryAdapter({ provider: 'memory' });
-    await adapter.connect();
-
-    const threadResult = await adapter.createThread('test-agent');
-    expect(threadResult.success).toBe(true);
-    if (!threadResult.success) return;
-
-    const threadId = threadResult.data.id;
-
-    for (let i = 0; i < 5; i++) {
-      const res = await adapter.addEntry({
-        threadId,
-        message: { role: 'user', content: `message-${i}` },
-        tokenCount: 10,
-      });
-      expect(res.success).toBe(true);
-    }
-
-    const all = await adapter.getEntries({ threadId });
-    expect(all.success).toBe(true);
-    if (!all.success) return;
-    expect(all.data).toHaveLength(5);
-    expect(all.data[0].message.content).toBe('message-0');
-    expect(all.data[4].message.content).toBe('message-4');
-
-    const deleteResult = await adapter.deleteThread(threadId);
-    expect(deleteResult.success).toBe(true);
-
-    const gone = await adapter.getThread(threadId);
-    expect(gone.success).toBe(true);
-    if (gone.success) {
-      expect(gone.data).toBeNull();
-    }
-
-    await adapter.disconnect();
-  });
+const track = tool({
+  name: 'track',
+  description: 'Finds a parcel',
+  parameters: z.object({ parcel: z.string() }),
+  execute: async ({ parcel }) => ({ parcel, city: 'Riga' }),
 });
 
-describeHeavy('Memory: Agent Memory Integration (heavy model)', () => {
-  let cogitator: Cogitator;
+describe('Memory: agents that come back after a restart', () => {
+  let fake: FakeOllama;
+  const embedded: string[] = [];
+  const running: Cogitator[] = [];
 
   beforeAll(async () => {
-    cogitator = new Cogitator({
-      llm: {
-        defaultModel: `ollama/${HEAVY_MODEL}`,
-        providers: {
-          ollama: {
-            baseUrl: OLLAMA_CLOUD_URL,
-            apiKey: process.env.OLLAMA_API_KEY,
-          },
-        },
-      },
-      memory: {
-        adapter: 'memory' as const,
-      },
+    fake = await startFakeOllama(script, [MODEL], (text) => {
+      embedded.push(text);
+      return embed(text);
     });
+  });
+
+  afterEach(async () => {
+    for (const cogitator of running.splice(0)) await cogitator.close();
+    fake.requests.length = 0;
   });
 
   afterAll(async () => {
-    await cogitator.close();
+    await fake.close();
   });
 
-  it('agent uses tool results from previous turns', async () => {
-    const tools = createTestTools();
-    const agent = createTestAgent({
-      instructions:
-        'You are a math assistant. You MUST use the multiply tool for calculations. Never calculate manually. When asked about previous results, state the number.',
-      tools: [tools.multiply],
-      model: `ollama/${HEAVY_MODEL}`,
+  /** A process of the application: a runtime and an agent of its own on the shared storage */
+  function boot(memory: CogitatorConfig['memory']) {
+    const cogitator = new Cogitator({
+      llm: { providers: { ollama: { baseUrl: fake.url } } },
+      memory,
     });
-    const threadId = `memory-tool-${Date.now()}`;
+    running.push(cogitator);
+    const agent = new Agent({
+      name: 'concierge',
+      model: `ollama/${MODEL}`,
+      instructions: 'Help the guest.',
+      tools: [track],
+    });
+    return { cogitator, agent };
+  }
 
-    const r1 = await runUntilToolCalled(
-      cogitator,
-      agent,
-      'What is 8 times 9? You MUST use the multiply tool.',
-      threadId
-    );
+  const answered = () => fake.requests.filter((request) => !isExtraction(request.messages));
 
-    const multiplyCalls = r1.toolCalls.filter((tc) => tc.name === 'multiply');
-    expect(multiplyCalls.length).toBeGreaterThanOrEqual(1);
+  (redisUrl ? describe : describe.skip)('on Redis', () => {
+    const keyPrefix = `agent-memory-e2e:${tag}:`;
+    const memory: CogitatorConfig['memory'] = {
+      adapter: 'redis',
+      redis: { url: redisUrl, keyPrefix, ttl: 600 },
+    };
 
-    const r2 = await cogitator.run(agent, {
-      input: 'What was the result of the multiplication?',
-      threadId,
+    afterAll(async () => {
+      const raw = await createRedisClient({ mode: 'standalone', url: redisUrl! });
+      const keys = await raw.keys(`${keyPrefix}*`);
+      if (keys.length > 0) await raw.del(...keys);
+      await raw.quit();
     });
 
-    expect(r2.output).toContain('72');
+    it('send the model the turns and tool results the last process saved, of their thread only', async () => {
+      const first = boot(memory);
+      await first.cogitator.run(first.agent, { input: 'Track P-7', threadId: 'ada' });
+      await first.cogitator.run(first.agent, { input: 'I am Bo', threadId: 'bo' });
+      await first.cogitator.close();
+      fake.requests.length = 0;
+
+      const second = boot(memory);
+      await second.cogitator.run(second.agent, { input: 'Where was it?', threadId: 'ada' });
+
+      const [request] = fake.requests;
+      expect(request!.messages.map(({ role, content }) => [role, content])).toEqual([
+        ['system', 'Help the guest.'],
+        ['user', 'Track P-7'],
+        ['assistant', ''],
+        ['tool', '{"parcel":"P-7","city":"Riga"}'],
+        ['assistant', 'It is in Riga.'],
+        ['user', 'Where was it?'],
+      ]);
+    });
   });
 
-  it('memory persists across multiple conversation turns', async () => {
-    const agent = createTestAgent({
-      instructions:
-        'You have perfect memory. When told a fact, confirm it. When asked to recall facts, list them exactly as told.',
-      model: `ollama/${HEAVY_MODEL}`,
-    });
-    const threadId = `memory-multi-${Date.now()}`;
+  (postgresUrl ? describe : describe.skip)('on Postgres', () => {
+    const schemas: string[] = [];
 
-    await cogitator.run(agent, {
-      input: 'Remember this: the secret code is ALPHA7.',
-      threadId,
-    });
+    function schema(name: string): string {
+      const created = `agent_memory_${name}_${tag}`;
+      schemas.push(created);
+      return created;
+    }
 
-    await cogitator.run(agent, {
-      input: 'Remember this too: the city is TOKYO.',
-      threadId,
+    afterAll(async () => {
+      const client = new pg.Client({ connectionString: postgresUrl });
+      await client.connect();
+      for (const name of schemas) await client.query(`DROP SCHEMA IF EXISTS ${name} CASCADE`);
+      await client.end();
     });
 
-    const r3 = await cogitator.run(agent, {
-      input: 'What are the two facts I told you? The code and the city?',
-      threadId,
+    it('know what a user said in another thread, and tell it to no other user', async () => {
+      const memory: CogitatorConfig['memory'] = {
+        adapter: 'postgres',
+        postgres: { connectionString: postgresUrl!, schema: schema('facts') },
+        extraction: {},
+        contextBuilder: { strategy: 'recent', includeFacts: true, maxTokens: 4000 },
+      };
+      const first = boot(memory);
+      await first.cogitator.run(first.agent, {
+        input: 'I live in Porto',
+        threadId: 'monday',
+        userId: 'ana',
+      });
+      await first.cogitator.close();
+      fake.requests.length = 0;
+
+      const second = boot(memory);
+      const ask = (threadId: string, userId: string) =>
+        second.cogitator.run(second.agent, { input: 'Which city?', threadId, userId });
+      await ask('friday', 'ana');
+      await ask('saturday', 'bo');
+
+      const [toAna, toBo] = answered().map((request) => JSON.stringify(request.messages));
+      expect(toAna).toContain('The user lives in Porto');
+      expect(toBo).not.toContain('Porto');
     });
 
-    const output = r3.output.toUpperCase();
-    expect(output).toContain('ALPHA7');
-    expect(output).toContain('TOKYO');
+    it('recall an old turn the recent history has no room for, by its embedding', async () => {
+      const memory: CogitatorConfig['memory'] = {
+        adapter: 'postgres',
+        postgres: { connectionString: postgresUrl!, schema: schema('recall') },
+        embedding: {
+          provider: 'ollama',
+          model: 'embedder',
+          dimensions: 3,
+          baseUrl: fake.url,
+        },
+        contextBuilder: { strategy: 'hybrid', maxTokens: 700 },
+      };
+      const secret = 'The locker at the climbing gym opens with 4471.';
+      const first = boot(memory);
+      const store = (await first.cogitator.getMemory())!;
+      await store.createThread(first.agent.id, {}, 'gym');
+      const notes = Array.from({ length: 30 }, (_, i) => `Note ${i}: ${'rain again. '.repeat(8)}`);
+      for (const [i, content] of [secret, ...notes].entries()) {
+        await store.addEntry({
+          threadId: 'gym',
+          message: { role: i % 2 === 0 ? 'user' : 'assistant', content },
+          tokenCount: 0,
+          createdAt: new Date(Date.UTC(2026, 0, 5, 9, i)),
+        });
+      }
+      await first.cogitator.indexMemory('gym');
+      await first.cogitator.close();
+      embedded.length = 0;
+
+      const second = boot(memory);
+      await second.cogitator.run(second.agent, {
+        input: 'Which number in the changing room?',
+        threadId: 'gym',
+        threadAccess: 'shared',
+      });
+
+      const { messages } = answered()[0]!;
+      expect(messages.map((message) => message.content)).not.toContain(secret);
+      expect(messages.at(-1)!.content).toContain(`[2026-01-05] user: ${secret}`);
+      expect(embedded.filter((text) => text.includes('Note '))).toEqual([]);
+    });
   });
 });

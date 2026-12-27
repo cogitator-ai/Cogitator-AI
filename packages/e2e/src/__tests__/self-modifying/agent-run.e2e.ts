@@ -1,143 +1,132 @@
-import { describe, it, expect, beforeAll } from 'vitest';
-import { Agent, OllamaBackend, tool } from '@cogitator-ai/core';
+import { describe, expect, it } from 'vitest';
+import { Agent, OllamaBackend } from '@cogitator-ai/core';
 import { SelfModifyingAgent } from '@cogitator-ai/self-modifying';
-import { z } from 'zod';
-import { getOllamaUrl, getTestModel, ollamaSkipReason } from '../../helpers/setup';
+import { startFakeOllama } from '../../helpers/fake-ollama';
 
-const hasOllamaCloud = !!process.env.OLLAMA_API_KEY;
-const describeLocal = describe.skipIf((await ollamaSkipReason()) !== null);
-const describeCloud = hasOllamaCloud ? describe : describe.skip;
+const toolGeneration = {
+  enabled: true,
+  autoGenerate: true,
+  minConfidenceForGeneration: 0.5,
+  maxIterationsPerTool: 4,
+  requireLLMValidation: false,
+  maxComplexity: 'moderate' as const,
+};
 
-const LOCAL_URL = getOllamaUrl();
-const LOCAL_MODEL = getTestModel();
-const CLOUD_URL = process.env.OLLAMA_URL || 'https://ollama.com';
-const CLOUD_MODEL = process.env.TOOL_GEN_MODEL || 'gpt-oss:20b';
+const QUESTION =
+  'Convert 100 degrees Celsius to Fahrenheit (F = C * 9/5 + 32). A dedicated celsius_to_fahrenheit tool taking {celsius: number} is required; create it if it does not exist and use it.';
 
-describeLocal('self-modifying: agent run pipeline (Ollama)', () => {
-  let llm: OllamaBackend;
-
-  beforeAll(async () => {
-    llm = new OllamaBackend({ baseUrl: LOCAL_URL, apiKey: process.env.OLLAMA_API_KEY });
+const generatedTool = (implementation: string) =>
+  JSON.stringify({
+    name: 'celsius_to_fahrenheit',
+    description: 'Convert Celsius to Fahrenheit',
+    implementation,
+    parameters: {
+      type: 'object',
+      properties: { celsius: { type: 'number' } },
+      required: ['celsius'],
+    },
   });
 
-  it('answers through meta-reasoning and architecture evolution without breaking the model config', async () => {
-    const agent = new Agent({
-      name: 'self-mod-e2e',
-      model: LOCAL_MODEL,
-      instructions: 'You are a concise assistant. Answer with a single word when possible.',
-      temperature: 0.2,
-      maxTokens: 512,
-    });
+const UNSAFE = `async function execute(params) { return process.env.HOME; }`;
+const WORKING = `async function execute(params) {
+  if (typeof params.celsius !== 'number') throw new Error('celsius must be a number');
+  return params.celsius * 9 / 5 + 32;
+}`;
 
-    const selfMod = new SelfModifyingAgent({
-      agent,
-      llm,
+describe('Self-Modifying: a run that needs a tool nobody wrote', () => {
+  it('refuses unsafe code, runs the corrected tool in its sandbox and answers with its result', async () => {
+    let written = 0;
+    const fake = await startFakeOllama(
+      (messages) => {
+        const system = messages[0]!.content;
+        const last = messages.at(-1)!;
+        if (system.includes('capability analyzer')) {
+          return {
+            content: JSON.stringify({
+              canProceed: false,
+              gaps: [
+                {
+                  id: 'gap',
+                  description: 'No tool converts temperatures',
+                  requiredCapability: 'Celsius to Fahrenheit',
+                  suggestedToolName: 'celsius_to_fahrenheit',
+                  complexity: 'simple',
+                  confidence: 0.95,
+                },
+              ],
+            }),
+          };
+        }
+        if (system.includes('You generate JavaScript tools')) {
+          written++;
+          return { content: generatedTool(written === 1 ? UNSAFE : WORKING) };
+        }
+        return last.role === 'tool'
+          ? { content: `It is ${last.content} F.` }
+          : { toolCalls: [{ name: 'celsius_to_fahrenheit', arguments: { celsius: 100 } }] };
+      },
+      ['qwen2.5:0.5b']
+    );
+    const agent = new SelfModifyingAgent({
+      agent: new Agent({ name: 'converter', model: 'qwen2.5:0.5b', instructions: 'Use tools.' }),
+      llm: new OllamaBackend({ baseUrl: fake.url }),
       config: {
-        toolGeneration: { enabled: false },
-        metaReasoning: { enabled: true, metaAssessmentCooldown: 0, adaptationCooldown: 0 },
-        architectureEvolution: { enabled: true, strategy: { type: 'ucb' } },
+        toolGeneration,
+        metaReasoning: { enabled: false },
+        architectureEvolution: { enabled: false },
       },
     });
 
-    const events: string[] = [];
-    selfMod.on('run_completed', (e) => events.push(`completed:${e.data.success}`));
+    try {
+      const result = await agent.run(QUESTION);
 
-    const result = await selfMod.run('What is the capital of France? Answer with one word.');
-
-    expect(result.output).toMatch(/paris/i);
-    expect(result.finalConfig.model).toBe(LOCAL_MODEL);
-    expect(result.finalConfig.temperature).toBeGreaterThanOrEqual(0);
-    expect(result.finalConfig.temperature).toBeLessThanOrEqual(2);
-    expect(events).toEqual(['completed:true']);
+      expect(written).toBe(2);
+      expect(result.output).toBe('It is 212 F.');
+      expect(await agent.getGeneratedTools()).toEqual([
+        expect.objectContaining({ name: 'celsius_to_fahrenheit', status: 'active' }),
+      ]);
+      expect(fake.requests.at(-1)!.tools).toEqual(['celsius_to_fahrenheit']);
+    } finally {
+      await agent.close();
+      await fake.close();
+    }
   });
+});
 
-  it('executes agent tools with schema-validated arguments', async () => {
-    let calls = 0;
-    const secretNumber = tool({
-      name: 'get_secret_number',
-      description: 'Returns the secret number. Always call this to learn the secret number.',
-      parameters: z.object({}),
-      execute: async () => {
-        calls++;
-        return { secret: 7 };
-      },
-    });
+const cloudKey = process.env.OLLAMA_API_KEY;
 
-    const agent = new Agent({
-      name: 'self-mod-tools-e2e',
-      model: LOCAL_MODEL,
-      instructions:
-        'You MUST call the get_secret_number tool to learn the secret number, then reply with the number only.',
-      tools: [secretNumber],
-      temperature: 0,
-      maxTokens: 512,
-    });
-
-    const selfMod = new SelfModifyingAgent({
-      agent,
-      llm,
+describe.skipIf(!cloudKey)('Self-Modifying: tools a real model writes (Ollama Cloud)', () => {
+  it('generates, activates and uses a tool for a missing capability', async () => {
+    const agent = new SelfModifyingAgent({
+      agent: new Agent({
+        name: 'converter',
+        model: process.env.TOOL_GEN_MODEL ?? 'gpt-oss:20b',
+        instructions:
+          'You are a precise assistant. When a tool exists for the task you MUST call it and report its exact result.',
+        temperature: 0,
+        maxTokens: 2048,
+      }),
+      llm: new OllamaBackend({
+        baseUrl: process.env.OLLAMA_URL ?? 'https://ollama.com',
+        apiKey: cloudKey,
+      }),
       config: {
-        toolGeneration: { enabled: false },
+        toolGeneration,
         metaReasoning: { enabled: false },
         architectureEvolution: { enabled: false },
       },
     });
 
     let output = '';
-    for (let attempt = 0; attempt < 5 && calls === 0; attempt++) {
-      output = (await selfMod.run('What is the secret number? Call the tool.')).output;
-    }
-
-    expect(calls).toBeGreaterThan(0);
-    expect(output).toContain('7');
-  });
-});
-
-describeCloud('self-modifying: autonomous tool generation (Ollama Cloud)', () => {
-  let llm: OllamaBackend;
-
-  beforeAll(() => {
-    llm = new OllamaBackend({ baseUrl: CLOUD_URL, apiKey: process.env.OLLAMA_API_KEY });
-  });
-
-  it('generates, activates and uses a tool for a missing capability', async () => {
-    const agent = new Agent({
-      name: 'self-mod-toolgen-e2e',
-      model: CLOUD_MODEL,
-      instructions:
-        'You are a precise assistant. When a tool exists for the task you MUST call it and report its exact result.',
-      temperature: 0,
-      maxTokens: 2048,
-    });
-
-    const selfMod = new SelfModifyingAgent({
-      agent,
-      llm,
-      config: {
-        toolGeneration: {
-          enabled: true,
-          autoGenerate: true,
-          minConfidenceForGeneration: 0.5,
-          maxIterationsPerTool: 4,
-          requireLLMValidation: false,
-          maxComplexity: 'moderate',
-        },
-        metaReasoning: { enabled: false },
-        architectureEvolution: { enabled: false },
-      },
-    });
-
-    let result: Awaited<ReturnType<SelfModifyingAgent['run']>> | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
-      result = await selfMod.run(
-        'Convert 100 degrees Celsius to Fahrenheit (F = C * 9/5 + 32). A dedicated celsius_to_fahrenheit tool taking {celsius: number} is required; create it if it does not exist and use it.'
-      );
-      if ((await selfMod.getGeneratedTools()).length > 0) break;
+      output = (await agent.run(QUESTION)).output;
+      if ((await agent.getGeneratedTools()).length > 0) break;
     }
 
-    const active = await selfMod.getGeneratedTools();
+    const active = await agent.getGeneratedTools();
+    await agent.close();
     expect(active.length).toBeGreaterThan(0);
-    expect(active.every((t) => t.status === 'active')).toBe(true);
-    expect(result?.output).toMatch(/212/);
+    expect(active.every((entry) => entry.status === 'active')).toBe(true);
+    expect(output).toContain('212');
   }, 300_000);
 });

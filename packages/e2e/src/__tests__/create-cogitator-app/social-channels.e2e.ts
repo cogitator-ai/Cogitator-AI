@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatProject, scaffold, type ChannelKind } from 'create-cogitator-app';
@@ -27,7 +27,8 @@ let scripts: Record<string, string> = {};
 
 /**
  * Smaller bots that serve webhooks without WebChat: GitHub's on the Teams port, and Teams
- * alone on its own port. Each is generated and typechecked.
+ * alone on its own port. Each is generated and typechecked against the packages installed for
+ * the large bot, which has every package they need.
  */
 const webhookBots = [
   { name: 'github-teams-bot', channels: ['github', 'teams'] as const },
@@ -50,27 +51,34 @@ async function generate(name: string, channels: readonly ChannelKind[]): Promise
     },
     { directory, install: false, git: false }
   );
-  useTarballs(directory, 'pnpm', await packWorkspace(cogitatorDependencies(directory)));
-  await mustExec('pnpm', installArgs('pnpm'), {
-    cwd: directory,
-    timeoutMs: 900_000,
-    env: { CI: '1' },
-  });
-  const formatted = await formatProject(directory);
-  if (formatted.status === 'failed') throw formatted.error;
   return directory;
+}
+
+function packagesOf(directory: string): string[] {
+  const manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf-8')) as {
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+  };
+  return Object.keys({ ...manifest.dependencies, ...manifest.devDependencies });
 }
 
 beforeAll(async () => {
   available = await hasBinary('pnpm');
   if (!available) return;
   await generate('social-bot', ['bluesky', 'threads', 'github', 'email', 'teams', 'webchat']);
+  useTarballs(dir, 'pnpm', await packWorkspace(cogitatorDependencies(dir)));
+  await mustExec('pnpm', installArgs('pnpm'), {
+    cwd: dir,
+    timeoutMs: 900_000,
+    env: { CI: '1' },
+  });
+  const formatted = await formatProject(dir);
+  if (formatted.status === 'failed') throw formatted.error;
   scripts = (
     JSON.parse(readFileSync(join(dir, 'package.json'), 'utf-8')) as {
       scripts: Record<string, string>;
     }
   ).scripts;
-  for (const bot of webhookBots) await generate(bot.name, bot.channels);
 }, 2_000_000);
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -91,10 +99,12 @@ describe('generated bots that serve webhooks without WebChat', () => {
   for (const bot of webhookBots) {
     it(`typechecks ${bot.channels.join(' and ')}`, async (context) => {
       if (!available) return context.skip('pnpm is not installed');
-      const [command, args] = runArgs('pnpm', 'typecheck');
-      const result = await exec(command, args, {
-        cwd: join(root, bot.name),
-        env: { CI: '1' },
+      const directory = await generate(bot.name, bot.channels);
+      expect(packagesOf(dir)).toEqual(expect.arrayContaining(packagesOf(directory)));
+      symlinkSync(join(dir, 'node_modules'), join(directory, 'node_modules'), 'junction');
+      const tsc = join(directory, 'node_modules', 'typescript', 'bin', 'tsc');
+      const result = await exec(process.execPath, [tsc, '--noEmit'], {
+        cwd: directory,
         timeoutMs: 600_000,
       });
       expect(result.code, result.output.split('\n').slice(-40).join('\n')).toBe(0);
