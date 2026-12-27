@@ -51,15 +51,15 @@ export function experimental_createTriggerEvent(input: TriggerEventInput): Trigg
 
 /** A value as JSON keeps it: functions, undefined and cycles left out, big integers as text */
 function jsonSafe(value: unknown): unknown {
-  const seen = new WeakSet<object>();
+  const above: unknown[] = [];
   try {
     return JSON.parse(
-      JSON.stringify(value, (_key, item: unknown) => {
+      JSON.stringify(value, function (this: unknown, _key, item: unknown) {
         if (typeof item === 'bigint') return item.toString();
-        if (typeof item === 'object' && item !== null) {
-          if (seen.has(item)) return undefined;
-          seen.add(item);
-        }
+        if (typeof item !== 'object' || item === null) return item;
+        while (above.length > 0 && above.at(-1) !== this) above.pop();
+        if (above.includes(item)) return undefined;
+        above.push(item);
         return item;
       }) ?? 'null'
     ) as unknown;

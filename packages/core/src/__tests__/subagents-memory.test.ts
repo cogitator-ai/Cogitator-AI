@@ -65,6 +65,13 @@ describe('agentMemorySection', () => {
     expect(section).not.toContain('- note 201');
   });
 
+  it('holds nothing of a file a link leads to', async () => {
+    writeFileSync(join(base, 'secret'), 'TOKEN=abc');
+    mkdirSync(dir, { recursive: true });
+    symlinkSync(join(base, 'secret'), join(dir, 'MEMORY.md'));
+    expect(await agentMemorySection(dir)).toContain('MEMORY.md is empty so far.');
+  });
+
   it('holds at most 25 KB of MEMORY.md', async () => {
     index(`${'a'.repeat(25 * 1024 - 1)}bc`);
     const section = await agentMemorySection(dir);
@@ -135,6 +142,29 @@ describe('agentMemoryTool', () => {
     for (const action of ['list', 'read', 'append'] as const) {
       await expect(memory({ action, content: 'x' })).rejects.toThrow('outside the memory folder');
     }
+  });
+
+  it('refuses a folder above it that leads out of the project, not one that stays inside', async () => {
+    const project = join(base, 'project');
+    const outside = join(base, 'outside');
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    mkdirSync(join(project, 'notes'));
+    mkdirSync(join(outside, 'scribe'), { recursive: true });
+    writeFileSync(join(outside, 'scribe', 'MEMORY.md'), 'private');
+    symlinkSync(outside, join(project, '.claude', 'agent-memory'));
+    symlinkSync(join(project, 'notes'), join(project, '.claude', 'agent-memory-local'));
+    const led = agentMemoryDir('project', 'scribe', project);
+    const notes = agentMemoryTool(led, project);
+    for (const action of ['list', 'read', 'write', 'append'] as const) {
+      await expect(notes.execute({ action, content: 'x' }, context)).rejects.toThrow(
+        'outside the memory folder'
+      );
+    }
+    expect(await agentMemorySection(led, project)).toContain('MEMORY.md is empty so far.');
+    expect(readFileSync(join(outside, 'scribe', 'MEMORY.md'), 'utf8')).toBe('private');
+    const local = agentMemoryTool(agentMemoryDir('local', 'scribe', project), project);
+    await local.execute({ action: 'write', content: 'kept' }, context);
+    expect(readFileSync(join(project, 'notes', 'scribe', 'MEMORY.md'), 'utf8')).toBe('kept');
   });
 
   it('refuses to write or read a note past 256 KB', async () => {

@@ -133,7 +133,7 @@ const history = await triggers.history({ routineId: 'digest', limit: 20 });
 
 ## Trigger kinds
 
-Every kind takes `id`, `enabled` and `maxPerHour`: past that many events in an hour the route answers `429 RATE_LIMITED` with `Retry-After`. A secret is a string in code or `{ env: 'NAME' }`, read from the environment when a request comes in. A trigger whose secret is not set answers `503 CONFIGURATION_ERROR`, a bad signature or token `401 UNAUTHORIZED`, a body that cannot be read `400 VALIDATION_ERROR`.
+Every kind takes `id`, `enabled` and `maxPerHour`: past that many events in an hour the route answers `429 RATE_LIMITED` with `Retry-After`. A secret is a string in code or `{ env: 'NAME' }`, read from the environment when a request comes in. A trigger whose secret is not set or empty answers `503 CONFIGURATION_ERROR`, a bad signature or token `401 UNAUTHORIZED`, a body that cannot be read `400 VALIDATION_ERROR`.
 
 ### Cron
 
@@ -273,12 +273,12 @@ Several processes start each event once only when they share a routine store who
 
 What a firing does while runs of its routine go on:
 
-| `overlap`        | At `maxConcurrent` runs (default 1)                                                                                                                                                                      |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skip` (default) | The firing is skipped and recorded in the history with the reason                                                                                                                                        |
-| `queue`          | It waits for a run to end, up to `maxQueued` (default 10) per routine, past that it is skipped. On a routine with `session: { threadId }` it is given to the run going on as a follow-up message instead |
-| `parallel`       | It starts next to them. `maxConcurrent` is unlimited by default, past a limit you set the firing is skipped                                                                                              |
-| `replace`        | The oldest run going on is aborted (recorded `replaced`) and the new one starts                                                                                                                          |
+| `overlap`        | At `maxConcurrent` runs (default 1)                                                                                                                                                                                                                                                                             |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skip` (default) | The firing is skipped and recorded in the history with the reason                                                                                                                                                                                                                                               |
+| `queue`          | It waits for a run to end, up to `maxQueued` (default 10) per routine, past that it is skipped. One that cannot start is recorded `failed`, the next one goes on and the same delivery may come again. On a routine with `session: { threadId }` it is given to the run going on as a follow-up message instead |
+| `parallel`       | It starts next to them. `maxConcurrent` is unlimited by default, past a limit you set the firing is skipped                                                                                                                                                                                                     |
+| `replace`        | The oldest run going on is aborted (recorded `replaced`) and the new one starts                                                                                                                                                                                                                                 |
 
 Runs are counted, and firings queued, in the process that runs them: with several processes `maxConcurrent` holds per process. `stop()` drops the firings still queued: their claims are given back, so a provider's redelivery starts them, and the history records them `skipped`. A run of a workflow that waits for an approval goes on until it is answered, so it counts too, and so does a run `respond()` resumed: `replace` aborts it like any other, and when it ends the queue moves on. A replaced run stays `replaced` in the history whatever it ended with, and puts no failure in the inbox.
 

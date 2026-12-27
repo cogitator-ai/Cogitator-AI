@@ -111,10 +111,8 @@ export function generateTriggerToken(): string {
   return `cgt_${randomBytes(32).toString('base64url')}`;
 }
 
-/** The value of a secret given in code or by its environment variable, undefined when unset */
+/** The value of a secret given in code or by its environment variable, undefined when unset or empty */
 export function resolveTriggerSecret(secret: TriggerSecret | undefined): string | undefined {
-  if (secret === undefined) return undefined;
-  if (typeof secret === 'string') return secret;
-  const value = process.env[secret.env];
-  return value === undefined || value === '' ? undefined : value;
+  const value = typeof secret === 'object' ? process.env[secret.env] : secret;
+  return value === '' ? undefined : value;
 }

@@ -792,9 +792,12 @@ export class SubagentService {
       tasks = new Map();
       this.threads.set(threadId, tasks);
       while (this.threads.size > MAX_THREADS) {
-        const oldest = this.threads.keys().next();
-        if (oldest.done) break;
-        this.threads.delete(oldest.value);
+        const idle = [...this.threads].find(
+          ([id, held]) =>
+            id !== threadId && ![...held.values()].some((task) => task.status === 'running')
+        );
+        if (!idle) break;
+        this.threads.delete(idle[0]);
       }
     }
     tasks.set(entry.id, entry);
@@ -1045,8 +1048,15 @@ export class SubagentService {
       finished = true;
       const notes: string[] = [];
       for (const done of finishers.reverse()) {
-        const note = await done(paused);
-        if (note !== undefined) notes.push(note);
+        try {
+          const note = await done(paused);
+          if (note !== undefined) notes.push(note);
+        } catch (error) {
+          getLogger().warn('Could not clean up after a subagent', {
+            agent: definition.name,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
       return notes.length > 0 ? notes.join('\n') : undefined;
     };
@@ -1086,7 +1096,7 @@ export class SubagentService {
             { path: definition.path }
           );
         }
-        ownTools.push(...shared);
+        ownTools.push(...shared.filter((candidate) => narrower?.allows(candidate) ?? true));
       }
       if (inline.length > 0) {
         const connect = this.options.config.mcp;
@@ -1116,9 +1126,11 @@ export class SubagentService {
         );
       }
       if (definition.memory) {
-        const dir = agentMemoryDir(definition.memory, definition.name, this.rootOf(workspace));
-        sections.push(await agentMemorySection(dir));
-        ownTools.push(agentMemoryTool(dir));
+        const root = this.rootOf(workspace);
+        const dir = agentMemoryDir(definition.memory, definition.name, root);
+        const within = definition.memory === 'user' ? undefined : root;
+        sections.push(await agentMemorySection(dir, within));
+        ownTools.push(agentMemoryTool(dir, within));
       }
       const own = new Set<Tool>(ownTools);
       const keep = (candidate: Tool): boolean =>
@@ -1197,6 +1209,7 @@ export class SubagentService {
       if (isolated && swapFrom.length > 0) setWorkspaceSwap(agent, swapFrom, isolated);
       else if (swapAbove) setWorkspaceSwap(agent, swapAbove.from, swapAbove.to);
       const mode = narrowMode(context.permissions?.mode, definition.permissionMode);
+      context.signal.throwIfAborted();
       return {
         agent,
         ...(mode !== undefined && { mode }),

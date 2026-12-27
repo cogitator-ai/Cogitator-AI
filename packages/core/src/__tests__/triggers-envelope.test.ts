@@ -109,6 +109,19 @@ describe('trigger envelope', () => {
     ).toBeUndefined();
   });
 
+  it('keeps an object a payload holds in several places', () => {
+    const home = { city: 'Porto' };
+    const payload = { billing: home, orders: [{ to: home }, { to: home }] };
+    expect(
+      experimental_createTriggerEvent({
+        source: 'api',
+        triggerId: 't',
+        verified: { method: 'bearer', ok: true },
+        payload,
+      }).payload
+    ).toEqual(payload);
+  });
+
   it('leaves out what JSON cannot keep, a cycle too', () => {
     const cyclic: Record<string, unknown> = { a: 1 };
     cyclic.self = cyclic;

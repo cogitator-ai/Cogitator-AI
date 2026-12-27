@@ -436,7 +436,11 @@ export async function readEmail(
     replay = { key: `mailgun:${(signature ?? '').toLowerCase()}`, ttlMs: maxAge * 2 * 1000 };
     method = 'mailgun';
   } else {
-    if (!emailSecretMatches(spec, request)) return refused(401, 'UNAUTHORIZED', 'Unauthorized');
+    const matches = emailSecretMatches(spec, request);
+    if (matches === undefined) {
+      return refused(503, 'CONFIGURATION_ERROR', 'The secret of this trigger is not set');
+    }
+    if (!matches) return refused(401, 'UNAUTHORIZED', 'Unauthorized');
     method = 'secret';
   }
   let mail: EmailTriggerMail;
@@ -478,7 +482,11 @@ export async function readEmail(
   };
 }
 
-function emailSecretMatches(spec: EmailTriggerSpec, request: TriggerHttpRequest): boolean {
+/** Whether a request brings the token or the password of `spec`, undefined when neither is set */
+function emailSecretMatches(
+  spec: EmailTriggerSpec,
+  request: TriggerHttpRequest
+): boolean | undefined {
   const token = resolveTriggerSecret(spec.token);
   if (token !== undefined) {
     const given = request.query?.token ?? headerValue(request.headers, 'x-webhook-token');
@@ -486,6 +494,7 @@ function emailSecretMatches(spec: EmailTriggerSpec, request: TriggerHttpRequest)
   }
   const basic = spec.basicAuth;
   const password = basic ? resolveTriggerSecret(basic.password) : undefined;
+  if (token === undefined && password === undefined) return undefined;
   const authorization = headerValue(request.headers, 'authorization');
   if (basic && password !== undefined && authorization?.toLowerCase().startsWith('basic ')) {
     const decoded = Buffer.from(authorization.slice(6).trim(), 'base64').toString('utf-8');

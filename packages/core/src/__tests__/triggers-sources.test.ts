@@ -380,8 +380,9 @@ describe('inbound mail', () => {
       'event',
     ],
     ['a wrong token', { token: SECRET }, { ...post('{}'), query: { token: 'x' } }, 401],
-    ['nothing set to check', {}, { ...post('{}'), query: { token: '' } }, 401],
-    ['a token whose variable is not set', { token: UNSET }, { ...post('{}'), query: {} }, 401],
+    ['nothing set to check', {}, { ...post('{}'), query: { token: '' } }, 503],
+    ['a token whose variable is not set', { token: UNSET }, { ...post('{}'), query: {} }, 503],
+    ['an empty token', { token: '' }, { ...post('{}'), query: { token: '' } }, 503],
     [
       'basic auth',
       { basicAuth: { username: 'u', password: 'p:q' } },
@@ -392,7 +393,7 @@ describe('inbound mail', () => {
       'a basic password whose variable is not set',
       { basicAuth: { username: 'u', password: UNSET } },
       post('{}', basic('u:undefined')),
-      401,
+      503,
     ],
     [
       'basic auth after a wrong token',
@@ -549,13 +550,16 @@ describe('a Slack callback', () => {
   });
 });
 
-describe('a trigger whose secret variable is not set', () => {
+describe.each([
+  ['whose variable is not set', UNSET],
+  ['that is empty in code', ''],
+])('a trigger with a secret %s', (_kind, unset) => {
   it.each<[string, () => SourceOutcome | Promise<SourceOutcome>]>([
     [
       'webhook',
       () =>
         readWebhook(
-          { kind: 'webhook', secret: UNSET },
+          { kind: 'webhook', secret: unset },
           post('{}', { 'x-signature': hmac('sha256', '', '{}') }),
           target
         ),
@@ -564,17 +568,17 @@ describe('a trigger whose secret variable is not set', () => {
       'GitHub',
       () =>
         readGitHub(
-          { kind: 'github', secret: UNSET },
+          { kind: 'github', secret: unset },
           post('{}', { 'x-hub-signature-256': `sha256=${hmac('sha256', '', '{}')}` }),
           target
         ),
     ],
-    ['Slack', () => readSlack({ kind: 'slack', signingSecret: UNSET }, post('{}'), target)],
+    ['Slack', () => readSlack({ kind: 'slack', signingSecret: unset }, post('{}'), target)],
     [
       'Mailgun',
       () =>
         readEmail(
-          { kind: 'email', provider: 'mailgun', signingKey: UNSET } as EmailTriggerSpec,
+          { kind: 'email', provider: 'mailgun', signingKey: unset } as EmailTriggerSpec,
           form({}),
           target
         ),

@@ -106,6 +106,48 @@ describe('piiMiddleware in mask mode', () => {
     expect(thoughts.join('')).toBe('Ask bob@corp.io or [me');
     expect(response.content).toBe('See bob@corp.io in [draft');
   });
+
+  it('streams the input of tool calls with the values back in place, as valid JSON', async () => {
+    const input = { who: 'the "O\\Neil" desk', cc: ['bob@corp.io'] };
+    const events: string[] = [];
+    let json = '';
+    await piiMiddleware({ custom: [{ type: 'desk', pattern: /the ".*" desk/ }] }).wrapModelCall!(
+      {
+        request: {
+          model: 'm',
+          messages: [{ role: 'user', content: `Mail bob@corp.io and ${input.who}` }],
+        },
+        model: 'mock/m',
+        stream: {
+          onToken: () => undefined,
+          onToolInputStart: ({ toolName }) => events.push(`start ${toolName}`),
+          onToolInputDelta: ({ delta }) => (json += delta),
+          onToolInputAvailable: (event) => events.push(JSON.stringify(event.input)),
+        },
+      },
+      async ({ stream, request }) => {
+        const asked = String(request.messages[0]?.content);
+        const [mail, desk] = asked.replace('Mail ', '').split(' and ') as [string, string];
+        expect(asked).not.toMatch(/corp\.io|Neil/);
+        const call = { toolCallId: 'c', toolName: 'send' };
+        const text = JSON.stringify({ who: desk, cc: [mail] });
+        stream?.onToolInputStart?.(call);
+        for (const delta of [text.slice(0, 12), text.slice(12, -4), text.slice(-4)]) {
+          stream?.onToolInputDelta?.({ ...call, delta });
+        }
+        stream?.onToolInputAvailable?.({ ...call, input: { who: desk, cc: [mail] } });
+        return {
+          id: 'r',
+          content: '',
+          finishReason: 'tool_calls',
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        };
+      },
+      context
+    );
+    expect(JSON.parse(json)).toEqual(input);
+    expect(events).toEqual(['start send', JSON.stringify(input)]);
+  });
 });
 
 describe('guardrailsMiddleware', () => {

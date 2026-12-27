@@ -161,12 +161,12 @@ export class PiiVault {
     return this.byValue.size;
   }
 
-  restore(text: string): string {
+  restore(text: string, write: (value: string) => string = (value) => value): string {
     if (this.byPlaceholder.size === 0) return text;
-    return text.replace(
-      /\[[A-Z0-9_]+_\d+\]/g,
-      (placeholder) => this.byPlaceholder.get(placeholder) ?? placeholder
-    );
+    return text.replace(/\[[A-Z0-9_]+_\d+\]/g, (placeholder) => {
+      const value = this.byPlaceholder.get(placeholder);
+      return value === undefined ? placeholder : write(value);
+    });
   }
 
   restoreValue(value: unknown): unknown {
@@ -395,23 +395,27 @@ function restoreCall(call: ToolCall, vault: PiiVault): ToolCall {
 
 /**
  * Restores placeholders in streamed text, holding back a trailing `[...`
- * that could be the start of a placeholder until the next piece completes it.
+ * that could be the start of a placeholder until the next piece completes it. `write` makes the
+ * text of a value put back, for text that has to escape it.
  */
 export class StreamRestorer {
   private pending = '';
 
-  constructor(private readonly vault: PiiVault) {}
+  constructor(
+    private readonly vault: PiiVault,
+    private readonly write?: (value: string) => string
+  ) {}
 
   push(text: string): string {
     const combined = this.pending + text;
     const open = combined.lastIndexOf('[');
     const holdBack = open !== -1 && !combined.includes(']', open) && combined.length - open <= 40;
     this.pending = holdBack ? combined.slice(open) : '';
-    return this.vault.restore(holdBack ? combined.slice(0, open) : combined);
+    return this.vault.restore(holdBack ? combined.slice(0, open) : combined, this.write);
   }
 
   flush(): string {
-    const rest = this.vault.restore(this.pending);
+    const rest = this.vault.restore(this.pending, this.write);
     this.pending = '';
     return rest;
   }

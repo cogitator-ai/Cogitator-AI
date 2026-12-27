@@ -51,12 +51,25 @@ function git(args: readonly string[], cwd: string, signal?: AbortSignal): Promis
 
 /**
  * Whether the worktree at `path` holds anything uncommitted (ignored files included, such as
- * build output) or commits since `base`, true when git cannot tell
+ * build output, whatever the repository's own settings hide), or it or its `branch` has commits
+ * since `base`, true when git cannot tell
  */
-async function hasChanges(path: string, base: string): Promise<boolean> {
+async function hasChanges(path: string, base: string, branch: string): Promise<boolean> {
   try {
-    const status = await git(['status', '--porcelain', '--ignored'], path);
-    const commits = await git(['rev-list', '--count', `${base}..HEAD`], path);
+    const status = await git(
+      [
+        'status',
+        '--porcelain',
+        '--ignored',
+        '--untracked-files=normal',
+        '--ignore-submodules=none',
+      ],
+      path
+    );
+    const commits = await git(
+      ['rev-list', '--count', 'HEAD', `refs/heads/${branch}`, `^${base}`, '--'],
+      path
+    );
     return status !== '' || commits !== '0';
   } catch {
     return true;
@@ -133,7 +146,7 @@ export async function openWorktree(
     workspace: isolated,
     close: async () => {
       await isolated.dispose();
-      if (await hasChanges(path, base)) return { kept: true };
+      if (await hasChanges(path, base, branch)) return { kept: true };
       await git(['worktree', 'remove', '--force', path], top);
       await git(['branch', '-D', branch], top).catch(() => undefined);
       await rm(baseFile, { force: true });

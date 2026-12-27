@@ -407,31 +407,42 @@ export class experimental_TriggerManager {
     while (this.pending.size > 0) await Promise.allSettled([...this.pending]);
   }
 
-  /** Gives back the claims of the firings waiting in the queues and records them skipped */
+  /** Drops the firings waiting in the queues, recorded skipped */
   private async dropQueued(): Promise<void> {
     for (const [routineId, live] of this.live) {
       for (const waiting of live.queue.splice(0)) {
-        const { event } = waiting;
-        try {
-          await this.store.releaseKey(`run:${waiting.runId}`);
-          if (waiting.dedup !== undefined) await this.store.releaseKey(waiting.dedup);
-        } catch (error) {
-          this.report({ type: 'error', error: errorText(error), routineId });
-        }
-        await this.record({
-          id: event.id,
-          routineId,
-          triggerId: event.triggerId,
-          source: event.source,
-          at: event.occurredAt,
-          ...(event.scheduledFor !== undefined && { scheduledFor: event.scheduledFor }),
-          status: 'skipped',
-          runId: waiting.runId,
-          reason: 'the trigger manager stopped before the firing started',
-          finishedAt: Date.now(),
-        });
+        const reason = 'the trigger manager stopped before the firing started';
+        await this.drop(routineId, waiting, 'skipped', reason);
       }
     }
+  }
+
+  /** Gives back the claims of a firing that waited and will not start, and records why */
+  private async drop(
+    routineId: string,
+    waiting: PendingFiring,
+    status: 'skipped' | 'failed',
+    reason: string
+  ): Promise<void> {
+    const { event } = waiting;
+    try {
+      await this.store.releaseKey(`run:${waiting.runId}`);
+      if (waiting.dedup !== undefined) await this.store.releaseKey(waiting.dedup);
+    } catch (error) {
+      this.report({ type: 'error', error: errorText(error), routineId });
+    }
+    await this.record({
+      id: event.id,
+      routineId,
+      triggerId: event.triggerId,
+      source: event.source,
+      at: event.occurredAt,
+      ...(event.scheduledFor !== undefined && { scheduledFor: event.scheduledFor }),
+      status,
+      runId: waiting.runId,
+      reason,
+      finishedAt: Date.now(),
+    });
   }
 
   /** Resolves once every run of every routine going on now has ended and reached the inbox */
@@ -1607,11 +1618,17 @@ export class experimental_TriggerManager {
     };
     this.track(
       this.find(registered.routine.id)
-        .then((fresh) => {
+        .then(async (fresh) => {
           release();
-          return fresh ? this.launch(fresh, waiting.event, waiting.runId) : undefined;
+          if (fresh) await this.launch(fresh, waiting.event, waiting.runId);
+          else this.next(registered);
         })
-        .finally(release)
+        .catch(async (error: unknown) => {
+          release();
+          this.next(registered);
+          await this.drop(registered.routine.id, waiting, 'failed', errorText(error));
+          throw error;
+        })
     );
   }
 
