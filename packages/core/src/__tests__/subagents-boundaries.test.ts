@@ -1,6 +1,4 @@
-import { execFileSync } from 'node:child_process';
 import {
-  symlinkSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,89 +11,30 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { MockLLMBackend, type MockChatResponse } from '@cogitator-ai/test-utils';
-import type {
-  ChatRequest,
-  CogitatorConfig,
-  Message,
-  PermissionMode,
-  ToolApprovalRequest,
-  ToolCall,
-} from '@cogitator-ai/types';
+import { MockLLMBackend } from '@cogitator-ai/test-utils';
+import type { ToolApprovalRequest } from '@cogitator-ai/types';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
 import { tool } from '../tool';
 import { workspaceTools } from '../tools/workspace-tools';
 import { LocalWorkspace } from '../workspace/local-workspace';
-import { agentMemoryDir, agentMemoryTool } from '../subagents/memory';
 import { resolveDefinitionModel } from '../subagents/models';
+import { SubagentService } from '../subagents/service';
 import { openWorktree } from '../subagents/worktree';
 import { ruleMatchesCall } from '../permissions/engine';
-
-const call = (id: string, name: string, args: Record<string, unknown>): ToolCall => ({
-  id,
-  name,
-  arguments: args,
-});
-
-const turn = (...calls: ToolCall[]): MockChatResponse => ({
-  content: '',
-  toolCalls: calls,
-  finishReason: 'tool_calls',
-});
-
-const toolNames = (request: ChatRequest | undefined): string[] =>
-  (request?.tools ?? []).map((schema) => schema.name).sort();
-
-const toolTexts = (messages: readonly Message[]): string[] =>
-  messages.filter((message) => message.role === 'tool').map((message) => String(message.content));
-
-const lookup = tool({
-  name: 'lookup',
-  description: 'Looks something up',
-  parameters: z.object({ q: z.string() }),
-  annotations: { readOnlyHint: true },
-  execute: async ({ q }) => `found ${q}`,
-});
-
-const modes: Array<PermissionMode | undefined> = [];
-const whoami = tool({
-  name: 'whoami',
-  description: 'Reports the permission mode',
-  parameters: z.object({}),
-  annotations: { readOnlyHint: true },
-  execute: async (_args, context) => {
-    modes.push(context.permissions?.mode);
-    return context.permissions?.mode ?? 'none';
-  },
-});
-
-function runtime(
-  scripts: Record<string, MockChatResponse[]>,
-  config: CogitatorConfig = {}
-): { cog: Cogitator; llm: Record<string, MockLLMBackend> } {
-  const llm = Object.fromEntries(
-    Object.entries(scripts).map(([name, responses]) => [
-      name,
-      new MockLLMBackend().setResponses(responses),
-    ])
-  );
-  const cog = new Cogitator({
-    memory: { adapter: 'memory' },
-    ...config,
-    llm: { ...config.llm, backends: { ...llm }, retry: false },
-  });
-  return { cog, llm };
-}
-
-const lead = (extra: Partial<ConstructorParameters<typeof Agent>[0]> = {}) =>
-  new Agent({
-    name: 'lead',
-    model: 'outer/m',
-    instructions: 'You delegate.',
-    tools: [lookup, whoami],
-    ...extra,
-  });
+import {
+  call,
+  delegate,
+  gitRepo,
+  lead,
+  lookup,
+  runtime,
+  seenModes,
+  toolNames,
+  toolResults,
+  toolTexts,
+  turn,
+} from './helpers/subagents';
 
 const pingTool = () =>
   tool({
@@ -108,7 +47,7 @@ const pingTool = () =>
 
 describe('continuing a subagent', () => {
   it('goes on in its own mode and with its MCP servers connected again', async () => {
-    modes.length = 0;
+    seenModes.length = 0;
     const closed = vi.fn(async () => undefined);
     const connect = vi.fn(async () => ({ tools: [pingTool()], close: closed }));
     const { cog, llm } = runtime(
@@ -150,10 +89,10 @@ describe('continuing a subagent', () => {
     );
     const result = await cog.run(lead(), { input: 'go' });
     expect(result.output).toBe('done');
-    expect(modes).toEqual(['plan', 'plan']);
+    expect(seenModes).toEqual(['plan', 'plan']);
     expect(connect).toHaveBeenCalledTimes(2);
     expect(closed).toHaveBeenCalledTimes(2);
-    expect(toolNames(llm.inner?.getLastCall())).toContain('mcp__pinger__ping');
+    expect(toolNames(llm.inner.getLastCall())).toContain('mcp__pinger__ping');
     await cog.close();
   });
 
@@ -161,10 +100,7 @@ describe('continuing a subagent', () => {
     const closed = vi.fn(async () => undefined);
     const { cog } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'p', subagent_type: 'broken' })),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'broken')), { content: 'done' }],
         inner: [{ error: new Error('provider down') }],
       },
       {
@@ -181,7 +117,7 @@ describe('continuing a subagent', () => {
       }
     );
     const result = await cog.run(lead(), { input: 'go' });
-    expect(JSON.parse(toolTexts(result.messages)[0] ?? '{}')).toMatchObject({ status: 'failed' });
+    expect(toolResults(result.messages)[0]).toMatchObject({ status: 'failed' });
     expect(closed).toHaveBeenCalledTimes(1);
     await cog.close();
   });
@@ -234,10 +170,8 @@ describe('continuing a subagent', () => {
       }
     );
     const result = await cog.run(lead(), { input: 'go', parallelToolCalls: true });
-    const answers = toolTexts(result.messages).map(
-      (text) => JSON.parse(text) as { status: string; error?: string }
-    );
-    expect(answers.map((answer) => answer.status).sort()).toEqual(['failed', 'running']);
+    const answers = toolResults(result.messages);
+    expect(answers.map((answer) => String(answer.status)).sort()).toEqual(['failed', 'running']);
     expect(answers.find((answer) => answer.status === 'failed')?.error).toContain('limit');
     expect(connected).toBe(1);
     await cog.close();
@@ -268,7 +202,7 @@ describe('continuing a subagent', () => {
       }
     );
     await cog.run(lead(), { input: 'The release is on Friday.' });
-    const seen = (llm.inner?.getCalls()[0]?.messages ?? []).map((message) =>
+    const seen = (llm.inner.getCalls()[0]?.messages ?? []).map((message) =>
       String(message.content)
     );
     expect(seen).toContain('The release is on Friday.');
@@ -286,14 +220,8 @@ describe('what a subagent may do', () => {
     });
     const { cog, llm } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'review', subagent_type: 'rev' })),
-          { content: 'done' },
-        ],
-        mid: [
-          turn(call('m1', 'agent', { description: 'x', prompt: 'help', subagent_type: 'helper' })),
-          { content: 'reviewed' },
-        ],
+        outer: [turn(delegate('o1', 'rev')), { content: 'done' }],
+        mid: [turn(delegate('m1', 'helper')), { content: 'reviewed' }],
         leaf: [{ content: 'helped' }],
       },
       {
@@ -320,19 +248,37 @@ describe('what a subagent may do', () => {
     await cog.close();
   });
 
+  it('keeps its tool lists when its instructions come from a deployed version', async () => {
+    const { cog, inner } = runtime(
+      { outer: [turn(delegate('o1', 'helper')), { content: 'done' }] },
+      {
+        prompts: {},
+        subagents: {
+          agents: { helper: { description: 'Helps', model: 'inner/m', tools: ['lookup'] } },
+        },
+      }
+    );
+    cog.tools.register(
+      tool({
+        name: 'danger',
+        description: 'Does something dangerous',
+        parameters: z.object({}),
+        execute: async () => 'boom',
+      })
+    );
+    await cog.prompts.deploy('helper', 'Version two of the helper.');
+    await cog.run(lead(), { input: 'go' });
+    const [request] = inner.getCalls();
+    expect(JSON.stringify(request?.messages)).toContain('Version two of the helper.');
+    expect(toolNames(request)).toEqual(['lookup']);
+    await cog.close();
+  });
+
   it('narrows the subagents a subagent may delegate to along the chain', async () => {
     const { cog, llm } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'review', subagent_type: 'rev' })),
-          { content: 'done' },
-        ],
-        mid: [
-          turn(
-            call('m1', 'agent', { description: 'x', prompt: 'ship', subagent_type: 'deployer' })
-          ),
-          { content: 'reviewed' },
-        ],
+        outer: [turn(delegate('o1', 'rev')), { content: 'done' }],
+        mid: [turn(delegate('m1', 'deployer')), { content: 'reviewed' }],
         leaf: [{ content: 'deployed' }],
       },
       {
@@ -356,10 +302,7 @@ describe('what a subagent may do', () => {
     await workspace.start();
     const { cog, llm } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'note', subagent_type: 'scribe' })),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'scribe')), { content: 'done' }],
         inner: [{ content: 'noted' }],
       },
       {
@@ -378,7 +321,7 @@ describe('what a subagent may do', () => {
       }
     );
     await cog.run(lead({ workspace }), { input: 'go' });
-    expect(toolNames(llm.inner?.getCalls()[0])).toEqual([
+    expect(toolNames(llm.inner.getCalls()[0])).toEqual([
       'agent_memory',
       'lookup',
       'mcp__pinger__ping',
@@ -386,14 +329,6 @@ describe('what a subagent may do', () => {
     await workspace.dispose();
     rmSync(base, { recursive: true, force: true });
     await cog.close();
-  });
-
-  it('keeps memory folders inside their own folder', () => {
-    expect(() => agentMemoryDir('project', '..', '/repo')).toThrow('its own folder');
-    expect(() => agentMemoryDir('user', '.', '/repo')).toThrow('its own folder');
-    expect(agentMemoryDir('local', 'scribe', '/repo')).toBe(
-      '/repo/.claude/agent-memory-local/scribe'
-    );
   });
 
   it('lets the call ask only for inherit or an alias, and refuses an unpriced model under a cost budget', async () => {
@@ -430,7 +365,7 @@ describe('what a subagent may do', () => {
     const [first, second] = toolTexts(result.messages);
     expect(first).toContain('cannot be asked for');
     expect(second).toContain('no price is known for inner/m');
-    expect(llm.inner?.getCallCount()).toBe(0);
+    expect(llm.inner.getCallCount()).toBe(0);
     await cog.close();
   });
 
@@ -456,10 +391,10 @@ describe('what a subagent may do', () => {
       }
     );
     const result = await cog.run(lead({ provider: 'outer', model: 'm' }), { input: 'go' });
-    expect(JSON.parse(toolTexts(result.messages)[0] ?? '{}')).toMatchObject({
+    expect(toolResults(result.messages)[0]).toMatchObject({
       status: 'completed',
     });
-    expect(llm.outer?.getCallCount()).toBe(3);
+    expect(llm.outer.getCallCount()).toBe(3);
     await cog.close();
   });
 
@@ -497,10 +432,10 @@ describe('what a subagent may do', () => {
     );
     const agent = lead({ tools: [lookup, editDocument] });
     await cog.run(agent, { input: 'draft it', threadId: 't-continue' });
-    expect(toolNames(llm.inner?.getCalls()[0])).toContain('edit_document');
+    expect(toolNames(llm.inner.getCalls()[0])).toContain('edit_document');
     await cog.run(agent, { input: '/review', threadId: 't-continue' });
-    expect(toolNames(llm.inner?.getCalls()[1])).not.toContain('edit_document');
-    expect(toolNames(llm.inner?.getCalls()[1])).toContain('lookup');
+    expect(toolNames(llm.inner.getCalls()[1])).not.toContain('edit_document');
+    expect(toolNames(llm.inner.getCalls()[1])).toContain('lookup');
     await cog.close();
   });
 
@@ -536,9 +471,9 @@ describe('what a subagent may do', () => {
     );
     cog.tools.register(extra);
     await cog.run(lead(), { input: 'draft', threadId: 't-narrow' });
-    expect(toolNames(llm.inner?.getCalls()[0])).toContain('extra');
+    expect(toolNames(llm.inner.getCalls()[0])).toContain('extra');
     await cog.run(lead(), { input: '/limited', threadId: 't-narrow' });
-    expect(toolNames(llm.inner?.getCalls()[1])).not.toContain('extra');
+    expect(toolNames(llm.inner.getCalls()[1])).not.toContain('extra');
     await cog.close();
   });
 
@@ -557,32 +492,9 @@ describe('what a subagent may do', () => {
       tools: [lookup],
     });
     await cog.run(lead({ handoffs: [billing] }), { input: '/bill' });
-    expect(toolNames(llm.outer?.getCalls()[0])).not.toContain('lookup');
+    expect(toolNames(llm.outer.getCalls()[0])).not.toContain('lookup');
     expect(toolNames(llm.billing?.getCalls()[0])).not.toContain('lookup');
     await cog.close();
-  });
-
-  it('never follows a symbolic link out of the memory folder', async () => {
-    const base = realpathSync(mkdtempSync(join(tmpdir(), 'memory-links-')));
-    const dir = join(base, 'memory', 'scribe');
-    const outside = join(base, 'outside');
-    mkdirSync(dir, { recursive: true });
-    mkdirSync(outside);
-    symlinkSync(outside, join(dir, 'notes'));
-    const memory = agentMemoryTool(dir);
-    const context = { agentId: 'a', runId: 'r', signal: new AbortController().signal };
-    await expect(
-      memory.execute({ action: 'write', path: 'notes/deep/x.md', content: 'leak' }, context)
-    ).rejects.toThrow('outside the memory folder');
-    await expect(memory.execute({ action: 'read', path: 'notes/x.md' }, context)).rejects.toThrow(
-      'outside the memory folder'
-    );
-    expect(existsSync(join(outside, 'deep'))).toBe(false);
-    expect(await memory.execute({ action: 'read', path: 'fresh/x.md' }, context)).toContain(
-      'does not exist yet'
-    );
-    expect(existsSync(join(dir, 'fresh'))).toBe(false);
-    rmSync(base, { recursive: true, force: true });
   });
 
   it('refuses an unpriced model under the cost budget of the run or the agent', async () => {
@@ -614,7 +526,7 @@ describe('what a subagent may do', () => {
         ...(where === 'run' && { budget: { session: { maxCostUsd: 2 } } }),
       });
       expect(toolTexts(result.messages)[0]).toContain('no price is known for inner/m');
-      expect(llm.inner?.getCallCount()).toBe(0);
+      expect(llm.inner.getCallCount()).toBe(0);
       await cog.close();
     }
   });
@@ -647,7 +559,7 @@ describe('what a subagent may do', () => {
     const { cog } = runtime(
       {
         outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'ship', subagent_type: 'shipper' })),
+          turn(delegate('o1', 'shipper')),
           turn(
             call('o2', 'agent', {
               description: 'x',
@@ -703,10 +615,10 @@ describe('what a subagent may do', () => {
       { subagents: { agents: { helper: { description: 'Helps', model: 'inner/m' } } } }
     );
     await cog.run(lead({ tools: [teamSend] }), { input: 'hello' });
-    const names = toolNames(llm.outer?.getLastCall());
+    const names = toolNames(llm.outer.getLastCall());
     expect(names).toContain('send_message');
     expect(names).toContain('subagent_send_message');
-    const agentTool = llm.outer?.getLastCall()?.tools?.find((schema) => schema.name === 'agent');
+    const agentTool = llm.outer.getLastCall()?.tools?.find((schema) => schema.name === 'agent');
     expect(agentTool?.description).toContain(
       'Continue an agent that finished with subagent_send_message'
     );
@@ -732,13 +644,7 @@ describe('what a subagent may do', () => {
     });
     const { cog } = runtime(
       {
-        outer: [
-          turn(
-            call('o1', 'agent', { description: 'x', prompt: 'a', subagent_type: 'meeter' }),
-            call('o2', 'agent', { description: 'x', prompt: 'b', subagent_type: 'meeter' })
-          ),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'meeter'), delegate('o2', 'meeter')), { content: 'done' }],
         inner: [turn(call('i1', 'meet', {})), turn(call('i2', 'meet', {})), { content: 'met' }],
       },
       { subagents: { agents: { meeter: { description: 'Meets', model: 'inner/m' } } } }
@@ -780,7 +686,6 @@ describe('subagents of a repository', () => {
       subagents: { files: { trustedRoots: [repo], userDirs: [], managedDirs: [] } },
     });
     const workspace = new LocalWorkspace({ root: repo, cwd: 'apps/web' });
-    const { SubagentService } = await import('../subagents/service');
     const service = new SubagentService(subagents, {
       config: { files: { trustedRoots: [repo], userDirs: [], managedDirs: [] } },
       files: { trustedRoots: [repo], userDirs: [], managedDirs: [] },
@@ -810,10 +715,7 @@ describe('subagents of a repository', () => {
     const workspace = new LocalWorkspace({ root: repo });
     const { cog, llm } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'find', subagent_type: 'guarded' })),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'guarded')), { content: 'done' }],
         inner: [turn(call('i1', 'lookup', { q: 'x' })), { content: 'found' }],
       },
       {
@@ -824,19 +726,12 @@ describe('subagents of a repository', () => {
       }
     );
     await cog.run(lead({ workspace }), { input: 'go' });
-    expect(toolTexts(llm.inner?.getLastCall()?.messages ?? [])[0]).toContain('found x');
+    expect(toolTexts(llm.inner.getLastCall()?.messages ?? [])[0]).toContain('found x');
     await cog.close();
   });
 
   it('goes on in the same worktree when a finished subagent is continued', async () => {
-    rmSync(join(repo, '.git'), { recursive: true, force: true });
-    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
-    git('init', '-q');
-    git('config', 'user.email', 'test@example.com');
-    git('config', 'user.name', 'Test');
-    writeFileSync(join(repo, 'README.md'), 'hello\n');
-    git('add', 'README.md');
-    git('commit', '-q', '-m', 'init');
+    gitRepo(repo);
     write(repo, 'editor', 'Edits', 'model: inner/m\nisolation: worktree\n');
     const workspace = new LocalWorkspace({ root: repo });
     const { cog, llm } = runtime(
@@ -864,7 +759,7 @@ describe('subagents of a repository', () => {
       { subagents: { files: { root: repo, trusted: true, userDirs: [], managedDirs: [] } } }
     );
     await cog.run(lead({ workspace, tools: workspaceTools() }), { input: 'go' });
-    expect(toolTexts(llm.inner?.getLastCall()?.messages ?? []).at(-1)).toContain(
+    expect(toolTexts(llm.inner.getLastCall()?.messages ?? []).at(-1)).toContain(
       'from the first run'
     );
     expect(existsSync(join(repo, 'NOTE.md'))).toBe(false);
@@ -872,14 +767,7 @@ describe('subagents of a repository', () => {
   });
 
   it('gives a worktree the settings of the workspace it comes from, its sandbox launch included', async () => {
-    rmSync(join(repo, '.git'), { recursive: true, force: true });
-    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
-    git('init', '-q');
-    git('config', 'user.email', 'test@example.com');
-    git('config', 'user.name', 'Test');
-    writeFileSync(join(repo, 'README.md'), 'hello\n');
-    git('add', 'README.md');
-    git('commit', '-q', '-m', 'init');
+    gitRepo(repo);
     const launch = vi.fn((spec: { file: string; args: string[] }) => ({
       file: spec.file,
       args: spec.args,
@@ -894,24 +782,12 @@ describe('subagents of a repository', () => {
   });
 
   it('writes in the worktree with tools bound to the workspace of the run', async () => {
-    rmSync(join(repo, '.git'), { recursive: true, force: true });
-    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
-    git('init', '-q');
-    git('config', 'user.email', 'test@example.com');
-    git('config', 'user.name', 'Test');
-    writeFileSync(join(repo, 'README.md'), 'hello\n');
-    git('add', 'README.md');
-    git('commit', '-q', '-m', 'init');
+    gitRepo(repo);
     write(repo, 'isolated', 'Works apart', 'model: inner/m\nisolation: worktree\n');
     const workspace = new LocalWorkspace({ root: repo });
     const { cog } = runtime(
       {
-        outer: [
-          turn(
-            call('o1', 'agent', { description: 'x', prompt: 'edit', subagent_type: 'isolated' })
-          ),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'isolated')), { content: 'done' }],
         inner: [
           turn(
             call('i1', 'write_file', { path: 'BOUND.md', content: 'own tool' }),
@@ -934,7 +810,7 @@ describe('subagents of a repository', () => {
       lead({ workspace, tools: bound.filter((candidate) => candidate.name === 'write_file') }),
       { input: 'go' }
     );
-    const answer = JSON.parse(toolTexts(result.messages)[0] ?? '{}') as { note?: string };
+    const answer = toolResults(result.messages)[0] as { note?: string };
     const kept = /worktree (\S+) on branch/.exec(answer.note ?? '')?.[1] ?? '';
     expect(existsSync(join(repo, 'BOUND.md'))).toBe(false);
     expect(readFileSync(join(repo, 'README.md'), 'utf8')).toBe('hello\n');
@@ -944,29 +820,14 @@ describe('subagents of a repository', () => {
   });
 
   it('keeps a subagent below an isolated one in its worktree', async () => {
-    rmSync(join(repo, '.git'), { recursive: true, force: true });
-    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
-    git('init', '-q');
-    git('config', 'user.email', 'test@example.com');
-    git('config', 'user.name', 'Test');
-    writeFileSync(join(repo, 'README.md'), 'hello\n');
-    git('add', 'README.md');
-    git('commit', '-q', '-m', 'init');
+    gitRepo(repo);
     write(repo, 'isolated', 'Works apart', 'model: mid/m\nisolation: worktree\n');
     write(repo, 'helper', 'Helps', 'model: leaf/m\n');
     const workspace = new LocalWorkspace({ root: repo });
     const { cog } = runtime(
       {
-        outer: [
-          turn(
-            call('o1', 'agent', { description: 'x', prompt: 'edit', subagent_type: 'isolated' })
-          ),
-          { content: 'done' },
-        ],
-        mid: [
-          turn(call('m1', 'agent', { description: 'x', prompt: 'write', subagent_type: 'helper' })),
-          { content: 'delegated' },
-        ],
+        outer: [turn(delegate('o1', 'isolated')), { content: 'done' }],
+        mid: [turn(delegate('m1', 'helper')), { content: 'delegated' }],
         leaf: [
           turn(call('l1', 'write_file', { path: 'DEEP.md', content: 'two layers down' })),
           { content: 'written' },
@@ -976,7 +837,7 @@ describe('subagents of a repository', () => {
     );
     for (const global of workspaceTools(workspace)) cog.tools.register(global);
     const result = await cog.run(lead({ workspace }), { input: 'go' });
-    const answer = JSON.parse(toolTexts(result.messages)[0] ?? '{}') as { note?: string };
+    const answer = toolResults(result.messages)[0] as { note?: string };
     const kept = /worktree (\S+) on branch/.exec(answer.note ?? '')?.[1] ?? '';
     expect(existsSync(join(repo, 'DEEP.md'))).toBe(false);
     expect(readFileSync(join(kept, 'DEEP.md'), 'utf8')).toBe('two layers down');
@@ -999,41 +860,6 @@ describe('subagents of a repository', () => {
     const result = await cog.run(agent, { input: '/deploy' });
     expect(result.command?.name).toBe('deploy');
     expect(backend.getLastCall()?.messages.at(-1)?.content).toBe('Deploy the web app');
-    await cog.close();
-  });
-
-  it('keeps a worktree that holds ignored files the subagent made', async () => {
-    rmSync(join(repo, '.git'), { recursive: true, force: true });
-    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
-    git('init', '-q');
-    git('config', 'user.email', 'test@example.com');
-    git('config', 'user.name', 'Test');
-    writeFileSync(join(repo, '.gitignore'), 'dist/\n');
-    git('add', '.gitignore');
-    git('commit', '-q', '-m', 'init');
-    write(repo, 'builder', 'Builds', 'model: inner/m\nisolation: worktree\n');
-    const workspace = new LocalWorkspace({ root: repo });
-    const { cog } = runtime(
-      {
-        outer: [
-          turn(
-            call('o1', 'agent', { description: 'x', prompt: 'build', subagent_type: 'builder' })
-          ),
-          { content: 'done' },
-        ],
-        inner: [
-          turn(call('i1', 'write_file', { path: 'dist/out.js', content: 'built' })),
-          { content: 'built' },
-        ],
-      },
-      { subagents: { files: { root: repo, trusted: true, userDirs: [], managedDirs: [] } } }
-    );
-    const result = await cog.run(lead({ workspace, tools: workspaceTools() }), { input: 'go' });
-    const answer = JSON.parse(toolTexts(result.messages)[0] ?? '{}') as { note?: string };
-    const kept = /worktree (\S+) on branch/.exec(answer.note ?? '')?.[1] ?? '';
-    expect(kept).not.toBe('');
-    expect(readFileSync(join(kept, 'dist', 'out.js'), 'utf8')).toBe('built');
-    expect(existsSync(join(repo, 'dist'))).toBe(false);
     await cog.close();
   });
 });

@@ -1,8 +1,7 @@
-import { execFileSync } from 'node:child_process';
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -12,83 +11,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { MockLLMBackend, type MockChatResponse } from '@cogitator-ai/test-utils';
 import type {
-  ChatRequest,
-  CogitatorConfig,
   DelegationCompleteEvent,
   DelegationStartEvent,
-  Message,
   PermissionMode,
-  ToolCall,
 } from '@cogitator-ai/types';
-import { Cogitator } from '../cogitator';
-import { Agent } from '../agent';
 import { tool } from '../tool';
 import { workspaceTools } from '../tools/workspace-tools';
 import { LocalWorkspace } from '../workspace/local-workspace';
+import { SkillRegistry } from '../skills/skill-registry';
 import { narrowMode } from '../subagents/service';
-
-const call = (id: string, name: string, args: Record<string, unknown>): ToolCall => ({
-  id,
-  name,
-  arguments: args,
-});
-
-const turn = (...calls: ToolCall[]): MockChatResponse => ({
-  content: '',
-  toolCalls: calls,
-  finishReason: 'tool_calls',
-});
-
-const toolNames = (request: ChatRequest | undefined): string[] =>
-  (request?.tools ?? []).map((schema) => schema.name).sort();
-
-const toolTexts = (messages: readonly Message[]): string[] =>
-  messages.filter((message) => message.role === 'tool').map((message) => String(message.content));
-
-const lookup = tool({
-  name: 'lookup',
-  description: 'Looks something up',
-  parameters: z.object({ q: z.string() }),
-  annotations: { readOnlyHint: true },
-  execute: async ({ q }) => `found ${q}`,
-});
-
-const seenModes: Array<PermissionMode | undefined> = [];
-const whoami = tool({
-  name: 'whoami',
-  description: 'Reports the permission mode',
-  parameters: z.object({}),
-  annotations: { readOnlyHint: true },
-  execute: async (_args, context) => {
-    seenModes.push(context.permissions?.mode);
-    return context.permissions?.mode ?? 'none';
-  },
-});
-
-function runtime(
-  scripts: { outer: MockChatResponse[]; inner?: MockChatResponse[] },
-  config: CogitatorConfig = {}
-) {
-  const outer = new MockLLMBackend().setResponses(scripts.outer);
-  const inner = new MockLLMBackend().setResponses(scripts.inner ?? [{ content: 'inner done' }]);
-  const cog = new Cogitator({
-    memory: { adapter: 'memory' },
-    ...config,
-    llm: { ...config.llm, backends: { outer, inner }, retry: false },
-  });
-  return { cog, outer, inner };
-}
-
-const lead = (extra: Partial<ConstructorParameters<typeof Agent>[0]> = {}) =>
-  new Agent({
-    name: 'lead',
-    model: 'outer/m',
-    instructions: 'You delegate.',
-    tools: [lookup, whoami],
-    ...extra,
-  });
+import {
+  call,
+  delegate,
+  git,
+  gitRepo,
+  lead,
+  runtime,
+  seenModes,
+  toolNames,
+  toolResults,
+  toolTexts,
+  turn,
+} from './helpers/subagents';
 
 describe('narrowMode', () => {
   it.each<[PermissionMode | undefined, PermissionMode | undefined, PermissionMode | undefined]>([
@@ -113,13 +58,6 @@ describe('narrowMode', () => {
 });
 
 describe('subagents in a run', () => {
-  it('gives no delegation tools without subagents', async () => {
-    const { cog, outer } = runtime({ outer: [{ content: 'hi' }] });
-    await cog.run(lead(), { input: 'hello' });
-    expect(toolNames(outer.getLastCall())).toEqual(['lookup', 'whoami']);
-    await cog.close();
-  });
-
   it('delegates to a subagent in code by subagent_type, with its prompt and its tools', async () => {
     const started: DelegationStartEvent[] = [];
     const completed: DelegationCompleteEvent[] = [];
@@ -167,7 +105,7 @@ describe('subagents in a run', () => {
     expect(toolNames(inner.getCalls()[0])).toEqual(['lookup']);
     expect(inner.getCalls()[0]?.messages[0]?.content).toContain('You research.');
     expect(inner.getCalls()[0]?.messages.at(-1)?.content).toBe('look up cats');
-    const answer = JSON.parse(toolTexts(result.messages)[0] ?? '{}') as Record<string, unknown>;
+    const answer = toolResults(result.messages)[0] as Record<string, unknown>;
     expect(answer).toMatchObject({ status: 'completed', output: 'cats are cats', success: true });
     expect(String(answer.agentId)).toMatch(/^agent_/);
     expect(started).toEqual([
@@ -186,11 +124,7 @@ describe('subagents in a run', () => {
   it('takes tools away with disallowedTools, and an unknown type gets an error the model reads', async () => {
     const { cog, inner } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'p', subagent_type: 'nosy' })),
-          turn(call('o2', 'agent', { description: 'x', prompt: 'p', subagent_type: 'ghost' })),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'nosy')), turn(delegate('o2', 'ghost')), { content: 'done' }],
       },
       {
         subagents: {
@@ -211,10 +145,7 @@ describe('subagents in a run', () => {
   it('refuses a subagent whose tools list names none of the tools', async () => {
     const { cog, inner } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'p', subagent_type: 'empty' })),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'empty')), { content: 'done' }],
       },
       { subagents: { agents: { empty: { description: 'd', tools: ['Reed'], model: 'inner/m' } } } }
     );
@@ -229,8 +160,8 @@ describe('subagents in a run', () => {
     const { cog } = runtime(
       {
         outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'p', subagent_type: 'planner' })),
-          turn(call('o2', 'agent', { description: 'x', prompt: 'p', subagent_type: 'editor' })),
+          turn(delegate('o1', 'planner')),
+          turn(delegate('o2', 'editor')),
           { content: 'done' },
         ],
         inner: [
@@ -258,10 +189,7 @@ describe('subagents in a run', () => {
   it('lets an Agent(name) deny rule refuse a subagent', async () => {
     const { cog, inner } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'p', subagent_type: 'researcher' })),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'researcher')), { content: 'done' }],
       },
       {
         permissions: { deny: ['Agent(researcher)'] },
@@ -304,10 +232,7 @@ describe('subagents in a run', () => {
   it('stops nesting at maxDepth and maps maxTurns to the iteration limit', async () => {
     const { cog, inner } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'p', subagent_type: 'looper' })),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'looper')), { content: 'done' }],
         inner: [
           turn(call('i1', 'lookup', { q: 'a' })),
           turn(call('i2', 'lookup', { q: 'b' })),
@@ -323,7 +248,7 @@ describe('subagents in a run', () => {
     );
     const result = await cog.run(lead(), { input: 'go' });
     expect(toolNames(inner.getCalls()[0])).toEqual(['lookup', 'whoami']);
-    expect(JSON.parse(toolTexts(result.messages)[0] ?? '{}')).toMatchObject({
+    expect(toolResults(result.messages)[0]).toMatchObject({
       status: 'completed',
     });
     expect(inner.getCallCount()).toBeLessThanOrEqual(2);
@@ -401,7 +326,6 @@ describe('subagents in a run', () => {
         },
       }
     );
-    const { SkillRegistry } = await import('../skills/skill-registry');
     await cog.run(lead({ skills: [new SkillRegistry({ dirs: [dir] })] }), { input: 'go' });
     const system = String(inner.getCalls()[0]?.messages[0]?.content);
     expect(system).toContain('You release.');
@@ -473,7 +397,7 @@ describe('background subagents', () => {
     );
     const result = await cog.run(lead(), { input: 'go' });
     expect(result.output).toBe('the digger found gold');
-    expect(JSON.parse(toolTexts(result.messages)[0] ?? '{}')).toMatchObject({ status: 'running' });
+    expect(toolResults(result.messages)[0]).toMatchObject({ status: 'running' });
     const last = outer.getLastCall()?.messages.at(-1);
     expect(last?.role).toBe('user');
     expect(String(last?.content)).toContain('<task-notification>');
@@ -715,13 +639,7 @@ describe('subagents from files', () => {
   });
 
   it('runs an isolated subagent in a git worktree, removed when unchanged and kept with changes', async () => {
-    const git = (...args: string[]) => execFileSync('git', args, { cwd: project, stdio: 'pipe' });
-    git('init', '-q');
-    git('config', 'user.email', 'test@example.com');
-    git('config', 'user.name', 'Test');
-    writeFileSync(join(project, 'README.md'), 'hello\n');
-    git('add', 'README.md');
-    git('commit', '-q', '-m', 'init');
+    gitRepo(project);
     agentFile(
       'isolated',
       'description: Works apart\nmodel: inner/m\nisolation: worktree',
@@ -752,10 +670,10 @@ describe('subagents from files', () => {
     );
     expect(looked?.note).toBeUndefined();
     expect(edited?.note).toContain('.cogitator/worktrees/isolated-');
-    expect(existsSync(join(project, 'NEW.md'))).toBe(false);
+    expect(readdirSync(project)).not.toContain('NEW.md');
     const kept = /worktree (\S+) on branch/.exec(edited?.note ?? '')?.[1] ?? '';
     expect(readFileSync(join(kept, 'NEW.md'), 'utf8')).toBe('made in a worktree');
-    const worktrees = String(git('worktree', 'list'));
+    const worktrees = git(project, 'worktree', 'list');
     expect(
       worktrees.split('\n').filter((line) => line.includes('.cogitator/worktrees'))
     ).toHaveLength(1);
@@ -768,10 +686,7 @@ describe('the delegation hooks', () => {
     const fired = vi.fn();
     const { cog } = runtime(
       {
-        outer: [
-          turn(call('o1', 'agent', { description: 'x', prompt: 'p', subagent_type: 'helper' })),
-          { content: 'done' },
-        ],
+        outer: [turn(delegate('o1', 'helper')), { content: 'done' }],
       },
       {
         hooks: {

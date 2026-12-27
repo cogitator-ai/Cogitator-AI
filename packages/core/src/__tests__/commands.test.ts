@@ -13,9 +13,13 @@ import { tool } from '../tool';
 describe('commandInvocation', () => {
   it.each<[string, { name: string; arguments: string } | undefined]>([
     ['/review', { name: 'review', arguments: '' }],
-    ['/fix 123 high', { name: 'fix', arguments: '123 high' }],
-    ['/frontend:component Button', { name: 'frontend:component', arguments: 'Button' }],
+    [
+      '/frontend:component Button  blue ',
+      { name: 'frontend:component', arguments: 'Button  blue' },
+    ],
     ['/fix\nwith details\n', { name: 'fix', arguments: 'with details' }],
+    ['/fix\tnow', { name: 'fix', arguments: 'now' }],
+    ['/fix\r\nnow', { name: 'fix', arguments: 'now' }],
     ['review this', undefined],
     ['/', undefined],
     ['/usr/bin/env', undefined],
@@ -27,11 +31,15 @@ describe('commandInvocation', () => {
 
 describe('splitArguments', () => {
   it.each<[string, string[]]>([
-    ['a b  c', ['a', 'b', 'c']],
-    ['"hello world" second', ['hello world', 'second']],
+    [' a b \t c ', ['a', 'b', 'c']],
     ["'single quoted' x", ['single quoted', 'x']],
-    ['escaped\\ space', ['escaped space']],
-    ['""', ['']],
+    ['escaped\\ space \\"', ['escaped space', '"']],
+    [String.raw`"say \"hi\" \\ now" b`, [String.raw`say "hi" \ now`, 'b']],
+    [String.raw`'C:\dir' "it's"`, [String.raw`C:\dir`, "it's"]],
+    [`--name="a b"'c d'`, ['--name=a bc d']],
+    ['"" x', ['', 'x']],
+    ['"never closed', ['never closed']],
+    ['ends with \\', ['ends', 'with', '\\']],
     ['', []],
   ])('splits %j', (text, expected) => {
     expect(splitArguments(text)).toEqual(expected);
@@ -43,29 +51,38 @@ describe('expandCommand', () => {
     expandCommand({ template, ...(names && { arguments: names }) }, args);
 
   it.each<[string, string, string, string[]?]>([
-    ['Fix issue $ARGUMENTS now', '123 high', 'Fix issue 123 high now'],
-    ['Migrate $0 from $1 to $2', 'SearchBar JS TS', 'Migrate SearchBar from JS to TS'],
+    ['Fix issue $ARGUMENTS now', ' 1  "a b"', 'Fix issue  1  "a b" now'],
+    ['Fix$ARGUMENTS.', '', 'Fix.'],
     ['Migrate $ARGUMENTS[0] from $ARGUMENTS[1]', 'A B', 'Migrate A from B'],
     ['Quoted $0 and $1', '"hello world" second', 'Quoted hello world and second'],
-    ['Issue $issue on $branch', '7 main', 'Issue 7 on main', ['issue', 'branch']],
-    ['Issue $issue on $branch.', '7', 'Issue 7 on .', ['issue', 'branch']],
+    ['Last $10, first $0', 'a b c d e f g h i j k', 'Last k, first a'],
+    [
+      'Issue $issue_2 on $Branch: $note',
+      '7 main',
+      'Issue 7 on main: ',
+      ['issue_2', 'Branch', 'note'],
+    ],
+    ['Only $note.', 'x', 'Only .', ['issue', 'note']],
     ['Missing $3 stays', 'a', 'Missing $3 stays\n\nARGUMENTS: a'],
+    ['Not one: $ARGUMENTS[x] $ARGUMENTS[] $ARGUMENTS[0', 'a', 'Not one: a[x] a[] a[0'],
     ['Costs \\$1.00 for $0', 'tea', 'Costs $1.00 for tea'],
-    ['Keeps \\\\$0', 'x', 'Keeps \\\\x'],
-    ['Unknown $thing stays', 'x', 'Unknown $thing stays\n\nARGUMENTS: x'],
-    ['No placeholder', 'some args', 'No placeholder\n\nARGUMENTS: some args'],
+    ['Keeps \\\\$0 C:\\dir\\', 'x', 'Keeps \\\\x C:\\dir\\'],
+    ['Only \\$ARGUMENTS', 'x', 'Only $ARGUMENTS\n\nARGUMENTS: x'],
+    ['Unknown $thing and $ stay', 'x', 'Unknown $thing and $ stay\n\nARGUMENTS: x'],
     ['No args', '', 'No args'],
-    ['Summarize $0', '"$ARGUMENTS from yesterday"', 'Summarize $ARGUMENTS from yesterday'],
+    ['Summarize $0', '"$ARGUMENTS and $0"', 'Summarize $ARGUMENTS and $0'],
   ])('expands %j with %j', (template, args, expected, names) => {
     expect(expand(template, args, names)).toBe(expected);
   });
 
-  it('replaces variables', () => {
+  it('replaces the variables it is given, never one an argument names', () => {
     expect(
-      expandCommand({ template: 'Run ${CLAUDE_PROJECT_DIR}/x.sh ${OTHER}' }, '', {
-        CLAUDE_PROJECT_DIR: '/repo',
-      })
-    ).toBe('Run /repo/x.sh ${OTHER}');
+      expandCommand(
+        { template: 'Run ${CLAUDE_PROJECT_DIR}/x.sh ${OTHER} ${toString} $0' },
+        '${CLAUDE_PROJECT_DIR}',
+        { CLAUDE_PROJECT_DIR: '/repo' }
+      )
+    ).toBe('Run /repo/x.sh ${OTHER} ${toString} ${CLAUDE_PROJECT_DIR}');
   });
 });
 

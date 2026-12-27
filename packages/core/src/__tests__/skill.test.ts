@@ -1,256 +1,92 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SkillConfig } from '@cogitator-ai/types';
 import { defineSkill, validateSkill, mergeSkillsIntoAgent } from '../skill';
 import { Agent } from '../agent';
 import { tool } from '../tool';
 import { z } from 'zod';
 
-const searchTool = tool({
-  name: 'web_search',
-  description: 'Search the web',
-  parameters: z.object({ query: z.string() }),
-  execute: async ({ query }) => ({ results: [`Result for: ${query}`] }),
-});
+const namedTool = (name: string, description = name) =>
+  tool({ name, description, parameters: z.object({}), execute: async () => name });
 
-const calcTool = tool({
-  name: 'calculator',
-  description: 'Calculate math',
-  parameters: z.object({ expression: z.string() }),
-  execute: async ({ expression }) => ({ result: expression }),
-});
+const searchTool = namedTool('web_search');
+const calcTool = namedTool('calculator');
 
-const emailTool = tool({
-  name: 'send_email',
-  description: 'Send an email',
-  parameters: z.object({ to: z.string(), body: z.string() }),
-  execute: async () => ({ sent: true }),
-});
-
-describe('defineSkill', () => {
-  it('creates a skill from config', () => {
-    const skill = defineSkill({
-      name: 'web-search',
-      version: '1.0.0',
-      description: 'Search the web',
-      tools: [searchTool],
-      instructions: 'Use web_search to find information.',
-    });
-
-    expect(skill.name).toBe('web-search');
-    expect(skill.version).toBe('1.0.0');
-    expect(skill.tools).toHaveLength(1);
-    expect(skill.tools[0].name).toBe('web_search');
-    expect(skill.instructions).toBe('Use web_search to find information.');
+const skill = (extra: Partial<SkillConfig> = {}) =>
+  defineSkill({
+    name: 'search',
+    version: '1.0.0',
+    description: 'Search',
+    tools: [searchTool],
+    ...extra,
   });
-
-  it('creates skill without optional fields', () => {
-    const skill = defineSkill({
-      name: 'calc',
-      version: '0.1.0',
-      description: 'Calculator',
-      tools: [calcTool],
-    });
-
-    expect(skill.instructions).toBeUndefined();
-    expect(skill.env).toBeUndefined();
-    expect(skill.dependencies).toBeUndefined();
-  });
-});
 
 describe('validateSkill', () => {
-  it('validates a correct skill', () => {
-    const skill = defineSkill({
-      name: 'test',
-      version: '1.0.0',
-      description: 'Test skill',
-      tools: [searchTool],
-    });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
-    const result = validateSkill(skill);
+  it('accepts a skill whose variables are set and whose dependencies resolve', () => {
+    vi.stubEnv('COGITATOR_TEST_SKILL_KEY', 'set');
+    expect(
+      validateSkill(skill({ env: ['COGITATOR_TEST_SKILL_KEY'], dependencies: ['zod'] }))
+    ).toEqual({ valid: true, errors: [], warnings: [], missingEnv: [], missingDependencies: [] });
+  });
+
+  it.each([
+    ['name', ''],
+    ['name', '  '],
+    ['version', ''],
+    ['version', '  '],
+  ])('refuses the %s %j', (field, value) => {
+    const result = validateSkill(skill({ [field]: value }));
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([`Skill ${field} is required`]);
+  });
+
+  it('only warns about a skill without tools', () => {
+    const result = validateSkill(skill({ tools: [] }));
     expect(result.valid).toBe(true);
-    expect(result.errors).toHaveLength(0);
+    expect(result.warnings).toEqual(['Skill has no tools']);
   });
 
-  it('fails on empty name', () => {
-    const skill = defineSkill({
-      name: '',
-      version: '1.0.0',
-      description: 'Test',
-      tools: [searchTool],
-    });
-
-    const result = validateSkill(skill);
-    expect(result.valid).toBe(false);
-    expect(result.errors).toContain('Skill name is required');
+  it('refuses a skill whose variables are missing, and names them', () => {
+    vi.stubEnv('COGITATOR_TEST_SKILL_KEY', '');
+    const result = validateSkill(skill({ env: ['COGITATOR_TEST_SKILL_KEY'] }));
+    expect(result).toMatchObject({ valid: false, missingEnv: ['COGITATOR_TEST_SKILL_KEY'] });
   });
 
-  it('warns on no tools', () => {
-    const skill = defineSkill({
-      name: 'empty',
-      version: '1.0.0',
-      description: 'Empty skill',
-      tools: [],
+  it('refuses a skill whose dependencies are missing, and names them', () => {
+    const result = validateSkill(
+      skill({ dependencies: ['zod', 'definitely-missing-cogitator-dep'] })
+    );
+    expect(result).toMatchObject({
+      valid: false,
+      missingDependencies: ['definitely-missing-cogitator-dep'],
     });
-
-    const result = validateSkill(skill);
-    expect(result.valid).toBe(true);
-    expect(result.warnings).toContain('Skill has no tools');
-  });
-
-  it('detects missing env vars', () => {
-    const skill = defineSkill({
-      name: 'test',
-      version: '1.0.0',
-      description: 'Test',
-      tools: [searchTool],
-      env: ['NONEXISTENT_VAR_12345'],
-    });
-
-    const result = validateSkill(skill);
-    expect(result.valid).toBe(false);
-    expect(result.missingEnv).toContain('NONEXISTENT_VAR_12345');
-  });
-
-  it('fails on missing dependencies', () => {
-    const skill = defineSkill({
-      name: 'test',
-      version: '1.0.0',
-      description: 'Test',
-      tools: [searchTool],
-      dependencies: ['definitely-missing-cogitator-dep'],
-    });
-
-    const result = validateSkill(skill);
-    expect(result.valid).toBe(false);
-    expect(result.missingDependencies).toContain('definitely-missing-cogitator-dep');
-    expect(result.errors).toContain('Missing dependencies: definitely-missing-cogitator-dep');
   });
 });
 
 describe('mergeSkillsIntoAgent', () => {
-  it('merges tools from multiple skills', () => {
-    const result = mergeSkillsIntoAgent([calcTool], 'Base instructions.', [
-      defineSkill({
-        name: 'search',
-        version: '1.0.0',
-        description: 'Search',
-        tools: [searchTool],
-        instructions: 'Search instructions.',
-      }),
-      defineSkill({
-        name: 'email',
-        version: '1.0.0',
-        description: 'Email',
-        tools: [emailTool],
-        instructions: 'Email instructions.',
-      }),
+  it('adds the tools and instructions of each skill in order, the first tool of a name staying', () => {
+    const own = namedTool('web_search', 'The one of the agent');
+    const email = namedTool('send_email');
+    const result = mergeSkillsIntoAgent([own], 'Base.', [
+      skill({ instructions: 'Search well.' }),
+      skill({ name: 'silent', tools: [calcTool] }),
+      skill({ name: 'email', tools: [email], instructions: 'Write politely.' }),
     ]);
 
-    expect(result.tools).toHaveLength(3);
-    expect(result.tools.map((t) => t.name)).toEqual(['calculator', 'web_search', 'send_email']);
-    expect(result.instructions).toContain('Base instructions.');
-    expect(result.instructions).toContain('Search instructions.');
-    expect(result.instructions).toContain('Email instructions.');
+    expect(result.tools).toEqual([own, calcTool, email]);
+    expect(result.instructions).toBe('Base.\n\nSearch well.\n\nWrite politely.');
   });
 
-  it('deduplicates tools by name', () => {
-    const result = mergeSkillsIntoAgent([searchTool], 'Instructions', [
-      defineSkill({
-        name: 'search',
-        version: '1.0.0',
-        description: 'Search',
-        tools: [searchTool],
-      }),
-    ]);
-
-    expect(result.tools).toHaveLength(1);
-  });
-
-  it('handles skills without instructions', () => {
-    const result = mergeSkillsIntoAgent([], 'Base', [
-      defineSkill({
-        name: 'calc',
-        version: '1.0.0',
-        description: 'Calc',
-        tools: [calcTool],
-      }),
-    ]);
-
-    expect(result.instructions).toBe('Base');
-  });
-});
-
-describe('Agent + Skills integration', () => {
-  it('agent accepts skills and merges tools', () => {
-    const skill = defineSkill({
-      name: 'web-search',
-      version: '1.0.0',
-      description: 'Web search skill',
-      tools: [searchTool],
-      instructions: 'Always cite sources.',
-    });
-
-    const agent = new Agent({
-      name: 'assistant',
-      model: 'test/model',
-      instructions: 'You are helpful.',
-      tools: [calcTool],
-      skills: [skill],
-    });
-
-    expect(agent.tools).toHaveLength(2);
-    expect(agent.tools.map((t) => t.name)).toContain('web_search');
-    expect(agent.tools.map((t) => t.name)).toContain('calculator');
-    expect(agent.instructions).toContain('You are helpful.');
-    expect(agent.instructions).toContain('Always cite sources.');
-  });
-
-  it('agent works without skills', () => {
-    const agent = new Agent({
-      name: 'basic',
-      model: 'test/model',
-      instructions: 'Hello',
-      tools: [calcTool],
-    });
-
-    expect(agent.tools).toHaveLength(1);
-    expect(agent.instructions).toBe('Hello');
-  });
-
-  it('clone preserves skills', () => {
-    const skill = defineSkill({
-      name: 'search',
-      version: '1.0.0',
-      description: 'Search',
-      tools: [searchTool],
-      instructions: 'Search stuff.',
-    });
-
-    const agent = new Agent({
-      name: 'original',
-      model: 'test/model',
-      instructions: 'Base.',
-      skills: [skill],
-    });
-
-    const cloned = agent.clone({ temperature: 0.5 });
-    expect(cloned.tools).toHaveLength(1);
-    expect(cloned.tools[0].name).toBe('web_search');
-  });
-
-  it('clone merges the skill instructions once, clone after clone', () => {
-    const skill = defineSkill({
-      name: 'search',
-      version: '1.0.0',
-      description: 'Search',
-      tools: [searchTool],
-      instructions: 'Search stuff.',
-    });
+  it('merges the instructions of the skills of an agent once, clone after clone', () => {
     const agent = new Agent({
       name: 'original',
       model: 'test/model',
       instructions: 'Base.',
       tools: [calcTool],
-      skills: [skill],
+      skills: [skill({ instructions: 'Search stuff.' })],
     });
 
     const twice = agent.clone({ temperature: 0.5 }).clone({ maxTokens: 100 });

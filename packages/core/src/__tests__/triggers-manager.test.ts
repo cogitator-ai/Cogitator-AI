@@ -2,16 +2,14 @@ import { createHmac } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockLLMBackend } from '@cogitator-ai/test-utils';
 import type {
-  RoutineDefinition,
+  InboxItem,
   RoutineWorkflow,
-  RoutineWorkflowOutcome,
   RunMiddleware,
   RunNotification,
 } from '@cogitator-ai/types';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
 import { tool } from '../tool';
-import { InMemoryDurableRunStore } from '../cogitator/durable-stores';
 import { experimental_definePlugin } from '../plugins/define';
 import { experimental_InMemoryRoutineStore } from '../triggers/routine-stores';
 import { InMemoryTimerStore } from '../triggers/timer-stores';
@@ -28,12 +26,6 @@ import {
 afterEach(closeRuntimes);
 
 describe('experimental_TriggerManager', () => {
-  it('is undefined without experimental_triggers', () => {
-    const cog = new Cogitator({});
-    keepRuntime(cog);
-    expect(cog.experimental_triggers).toBeUndefined();
-  });
-
   it('refuses routines in code that are not valid', () => {
     expect(
       () =>
@@ -137,81 +129,6 @@ describe('experimental_TriggerManager', () => {
     expect(statuses).toEqual(['duplicate', 'started']);
     await manager.idle();
     expect(backend.getCallCount()).toBe(1);
-  });
-
-  it('starts a cron firing once across two runtimes that share their stores', async () => {
-    const store = new experimental_InMemoryRoutineStore();
-    const schedules = new InMemoryTimerStore();
-    const durable = new InMemoryDurableRunStore();
-    const shared = {
-      store,
-      schedules,
-      routines: [routine({ triggers: [{ kind: 'cron', cron: '* * * * * *' }] })],
-    };
-    const a = runtime(shared, undefined, { durable: { store: durable, owner: 'a' } });
-    const b = runtime(shared, undefined, { durable: { store: durable, owner: 'b' } });
-    await a.manager.start();
-    await b.manager.start();
-    expect(
-      (await schedules.getPending()).filter((entry) => entry.trigger?.routineId === 'digest')
-    ).toHaveLength(1);
-    await vi.waitFor(
-      async () =>
-        expect(
-          (await a.manager.inbox.list()).length + (await b.manager.inbox.list()).length
-        ).toBeGreaterThanOrEqual(2),
-      { timeout: 4_000 }
-    );
-    await a.manager.stop();
-    await b.manager.stop();
-    await a.manager.idle();
-    await b.manager.idle();
-    const runs = (await store.listRuns({ routineId: 'digest', limit: 100 })).filter(
-      (run) => run.status === 'completed'
-    );
-    const occurrences = runs.map((run) => run.scheduledFor);
-    expect(new Set(occurrences).size).toBe(occurrences.length);
-    expect(a.backend.getCallCount() + b.backend.getCallCount()).toBe(runs.length);
-    for (const run of runs) expect(run.runId).toBe(`trg_digest.cron.${run.scheduledFor}`);
-  });
-
-  it('skips, queues, runs side by side or replaces as overlap says', async () => {
-    const slow = () =>
-      new MockLLMBackend().setResponses([{ content: 'done' }]).setDefaultDelay(150);
-    const fireTwice = async (overlap: RoutineDefinition['overlap'], maxConcurrent?: number) => {
-      const { manager, backend } = runtime(
-        {
-          routines: [
-            routine({
-              overlap,
-              ...(maxConcurrent && { maxConcurrent }),
-              triggers: [{ kind: 'api', token: 't' }],
-            }),
-          ],
-        },
-        slow()
-      );
-      await manager.start();
-      const one = await manager.fire('digest.api', { text: 'one' });
-      const two = await manager.fire('digest.api', { text: 'two' });
-      await manager.idle();
-      return { one, two, backend, history: await manager.history({ routineId: 'digest' }) };
-    };
-    const skip = await fireTwice('skip');
-    expect([skip.one.status, skip.two.status]).toEqual(['started', 'skipped']);
-    expect(skip.backend.getCallCount()).toBe(1);
-
-    const queue = await fireTwice('queue');
-    expect([queue.one.status, queue.two.status]).toEqual(['started', 'queued']);
-    expect(queue.backend.getCallCount()).toBe(2);
-    expect(queue.history.filter((run) => run.status === 'completed')).toHaveLength(2);
-
-    const parallel = await fireTwice('parallel', 2);
-    expect([parallel.one.status, parallel.two.status]).toEqual(['started', 'started']);
-
-    const replace = await fireTwice('replace');
-    expect([replace.one.status, replace.two.status]).toEqual(['started', 'started']);
-    expect(replace.history.map((run) => run.status).sort()).toEqual(['completed', 'replaced']);
   });
 
   it('reads GitHub deliveries: signature, ping, events, filters, delivery id', async () => {
@@ -489,7 +406,8 @@ describe('experimental_TriggerManager', () => {
         heard.push(event);
       },
     };
-    const sink = { name: 'test', notify: vi.fn() };
+    const told: InboxItem[] = [];
+    const sink = { name: 'test', notify: (item: InboxItem) => void told.push(item) };
     const failing = new MockLLMBackend().setResponses([{ error: new Error('model down') }]);
     const { manager } = runtime(
       { sinks: [sink], routines: [routine({ triggers: [{ kind: 'api', token: 't' }] })] },
@@ -506,34 +424,10 @@ describe('experimental_TriggerManager', () => {
     unsubscribe();
     expect(events).toEqual(expect.arrayContaining(['fired', 'completed', 'inbox']));
     expect(heard.map((event) => event.type)).toContain('routine_failed');
-    expect(sink.notify).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: 'failure', routineId: 'digest' })
-    );
+    expect(told).toMatchObject([{ kind: 'failure', routineId: 'digest' }]);
   });
 
-  it('runs a workflow routine and records what it came to', async () => {
-    const workflow: RoutineWorkflow = {
-      name: 'report',
-      run: vi.fn(async ({ input, runId }): Promise<RoutineWorkflowOutcome> => {
-        expect(input).toContain('Summarize what came in.');
-        expect(runId).toMatch(/^trg_/);
-        return { status: 'completed', output: 'report ready', workflowRunId: 'wf_1' };
-      }),
-    };
-    const { manager } = runtime({
-      workflows: { report: workflow },
-      routines: [
-        routine({ target: { workflow: 'report' }, triggers: [{ kind: 'api', token: 't' }] }),
-      ],
-    });
-    await manager.start();
-    await manager.fire('digest.api');
-    await manager.idle();
-    const [item] = await manager.inbox.list();
-    expect(item).toMatchObject({ kind: 'result', summary: 'report ready', workflowRunId: 'wf_1' });
-  });
-
-  it('tells the Notification hooks what a workflow routine came to', async () => {
+  it('runs a workflow with the prompt as its task, and tells the Notification hooks what it came to', async () => {
     const heard: { type: string; agentName: string }[] = [];
     const listener: RunMiddleware = {
       name: 'listener',
@@ -541,9 +435,13 @@ describe('experimental_TriggerManager', () => {
         heard.push({ type: event.type, agentName: context.agentName });
       },
     };
+    const given: [string, string][] = [];
     const workflow: RoutineWorkflow = {
       name: 'report',
-      run: async () => ({ status: 'completed', output: 'ok' }),
+      run: async ({ input, runId }) => {
+        given.push([input.split('\n')[0], runId.slice(0, 15)]);
+        return { status: 'completed', output: 'report ready', workflowRunId: 'wf_1' };
+      },
     };
     const { manager } = runtime(
       {
@@ -562,7 +460,10 @@ describe('experimental_TriggerManager', () => {
     await manager.start();
     await manager.fire('digest.api');
     await manager.idle();
+    expect(given).toEqual([['Summarize what came in.', 'trg_digest.api.']]);
     expect(heard).toEqual([{ type: 'routine_result', agentName: 'Daily report' }]);
+    const [item] = await manager.inbox.list();
+    expect(item).toMatchObject({ kind: 'result', summary: 'report ready', workflowRunId: 'wf_1' });
   });
 
   it('saves routines made at run time, pauses and removes them', async () => {

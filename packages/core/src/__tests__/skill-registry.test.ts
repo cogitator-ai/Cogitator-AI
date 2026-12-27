@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LocalWorkspace } from '../workspace/local-workspace';
-import { SkillRegistry, mergeSkillCatalogs } from '../skills/skill-registry';
+import {
+  MAX_SKILL_FILE_BYTES,
+  MAX_SKILL_RESOURCE_BYTES,
+  SkillRegistry,
+  mergeSkillCatalogs,
+} from '../skills/skill-registry';
 import { getLogger } from '../logger';
 
 let base: string;
@@ -153,8 +158,84 @@ describe('SkillRegistry discovery', () => {
     expect((await registry.discover()).skills.map((s) => s.name)).toEqual(['first', 'second']);
   });
 
-  it('refuses an invalid config', () => {
-    expect(() => new SkillRegistry({ dirs: [''] })).toThrow('Invalid SkillRegistry config');
+  it('takes folders in the order of their names and passes over hidden ones', async () => {
+    const root = join(base, 'skills');
+    const workspace = new LocalWorkspace({ root: join(base, 'workspace') });
+    for (const name of ['beta', 'alpha', '.draft']) {
+      addSkill(root, name, 'On the host.');
+      addSkill(join(workspace.root, '.agents/skills'), `ws-${name}`, 'In the workspace.');
+    }
+    addSkill(join(workspace.root, '.agents/skills'), '.hidden', 'Hidden.');
+    write(join(workspace.root, '.agents/skills/notes.md'), 'a file');
+
+    const catalog = await new SkillRegistry({ dirs: [root] }).discover({ workspace });
+
+    expect(catalog.skills.map((skill) => skill.name)).toEqual([
+      'alpha',
+      'beta',
+      'ws-.draft',
+      'ws-alpha',
+      'ws-beta',
+    ]);
+    await workspace.dispose();
+  });
+
+  it('skips a SKILL.md past the size limit, on the host and in the workspace, and keeps the others', async () => {
+    const root = join(base, 'skills');
+    const workspace = new LocalWorkspace({ root: join(base, 'workspace') });
+    const spaceSkills = join(workspace.root, '.agents/skills');
+    const huge = 'x'.repeat(MAX_SKILL_FILE_BYTES);
+    addSkill(root, 'huge', 'Huge.', huge);
+    addSkill(root, 'fine', 'Fine.');
+    addSkill(spaceSkills, 'ws-huge', 'Huge.', huge);
+    addSkill(spaceSkills, 'ws-fine', 'Fine.');
+
+    const catalog = await new SkillRegistry({ dirs: [root] }).discover({ workspace });
+
+    expect(catalog.skills.map((skill) => skill.name)).toEqual(['fine', 'ws-fine']);
+    expect(catalog.diagnostics.map((d) => [d.level, d.path])).toEqual([
+      ['error', join(root, 'huge/SKILL.md')],
+      ['error', '.agents/skills/ws-huge/SKILL.md'],
+    ]);
+    await workspace.dispose();
+  });
+
+  it('reports a skills folder and a SKILL.md that cannot be read, and goes on', async () => {
+    const root = join(base, 'skills');
+    addSkill(root, 'fine', 'Fine.');
+    mkdirSync(join(root, 'loop'));
+    symlinkSync('SKILL.md', join(root, 'loop/SKILL.md'));
+    mkdirSync(join(root, 'folder/SKILL.md'), { recursive: true });
+    symlinkSync('circle', join(base, 'circle'));
+
+    const catalog = await new SkillRegistry({ dirs: [join(base, 'circle'), root] }).discover();
+
+    expect(catalog.skills.map((skill) => skill.name)).toEqual(['fine']);
+    expect(catalog.diagnostics.map((d) => [d.level, d.path])).toEqual([
+      ['error', join(base, 'circle')],
+      ['error', join(root, 'loop/SKILL.md')],
+    ]);
+  });
+
+  it('reports a link in the workspace where a SKILL.md should be, and is quiet about folders without one', async () => {
+    const workspace = new LocalWorkspace({ root: join(base, 'workspace') });
+    const skills = join(workspace.root, '.agents/skills');
+    write(join(base, 'outside.md'), skillFile('linked', 'Linked.'));
+    mkdirSync(join(skills, 'linked'), { recursive: true });
+    symlinkSync(join(base, 'outside.md'), join(skills, 'linked/SKILL.md'));
+    write(join(skills, 'empty/README.md'), 'nothing');
+    mkdirSync(join(skills, 'folder/SKILL.md'), { recursive: true });
+    write(join(skills, 'broken/SKILL.md'), '---\nname: broken\n---\nNo description.');
+    write(join(workspace.root, '.claude/skills'), 'a file, not a folder');
+
+    const catalog = await new SkillRegistry().discover({ workspace });
+
+    expect(catalog.skills).toEqual([]);
+    expect(catalog.diagnostics.map((d) => [d.level, d.path])).toEqual([
+      ['error', '.agents/skills/broken/SKILL.md'],
+      ['error', '.agents/skills/linked/SKILL.md'],
+    ]);
+    await workspace.dispose();
   });
 });
 
@@ -197,24 +278,59 @@ describe('SkillRegistry catalog', () => {
       'outside the folder'
     );
     await expect(catalog.readFile('pdf', 'link.txt')).rejects.toThrow('outside the folder');
+    await expect(catalog.readFile('pdf', '.')).rejects.toThrow('outside the folder');
     await expect(catalog.readFile('missing', 'x')).rejects.toThrow('There is no skill "missing"');
   });
 
-  it('cuts long instructions at maxInstructionChars with a note where the rest is', async () => {
+  it('refuses a folder and a file past the size limit', async () => {
+    const root = join(base, 'skills');
+    const workspace = new LocalWorkspace({ root: join(base, 'workspace') });
+    for (const skills of [root, join(workspace.root, '.agents/skills')]) {
+      const folder = addSkill(skills, skills === root ? 'host' : 'space', 'Data.');
+      write(join(folder, 'data/fits.txt'), 'x'.repeat(MAX_SKILL_RESOURCE_BYTES));
+      write(join(folder, 'data/huge.txt'), 'x'.repeat(MAX_SKILL_RESOURCE_BYTES + 1));
+    }
+    const catalog = await new SkillRegistry({ dirs: [root] }).discover({ workspace });
+
+    for (const name of ['host', 'space']) {
+      expect(await catalog.readFile(name, 'data/fits.txt')).toHaveLength(MAX_SKILL_RESOURCE_BYTES);
+      await expect(catalog.readFile(name, 'data/huge.txt')).rejects.toThrow();
+      await expect(catalog.readFile(name, 'data')).rejects.toThrow('is not a file');
+    }
+    await workspace.dispose();
+  });
+
+  it('lists the first 100 files by name of a skill with more', async () => {
+    const root = join(base, 'skills');
+    const workspace = new LocalWorkspace({ root: join(base, 'workspace') });
+    const names = Array.from({ length: 105 }, (_, i) => `f${String(i).padStart(3, '0')}.md`);
+    for (const skills of [root, join(workspace.root, '.agents/skills')]) {
+      const folder = addSkill(skills, skills === root ? 'host' : 'space', 'Many files.');
+      for (const name of [...names].reverse()) writeFileSync(join(folder, name), 'x');
+    }
+    const catalog = await new SkillRegistry({ dirs: [root] }).discover({ workspace });
+
+    expect(await catalog.files('host')).toEqual(names.slice(0, 100));
+    expect(await catalog.files('space')).toEqual(names.slice(0, 100));
+    await workspace.dispose();
+  });
+
+  it('cuts long instructions at a line end, with a note where the rest is', async () => {
     const root = join(base, 'skills');
     const body = Array.from({ length: 200 }, (_, i) => `Step ${i}: do the thing carefully.`).join(
       '\n'
     );
     addSkill(root, 'long', 'Long.', body);
+    addSkill(root, 'one-line', 'One line.', `short\n${'x'.repeat(2000)}`);
     const catalog = await new SkillRegistry({ dirs: [root], maxInstructionChars: 1000 }).discover();
 
-    const cut = await catalog.body('long');
-    expect(cut.length).toBeLessThan(1200);
-    expect(cut).toContain('Step 0: do the thing carefully.');
-    expect(cut).not.toContain('Step 199');
-    expect(cut).toMatch(
-      /The instructions are cut here, \d+ of \d+ characters are left out\. Read the rest of SKILL\.md/
-    );
+    const [kept = '', note = ''] = (await catalog.body('long')).split('\n\n[');
+    const lines = kept.split('\n');
+    expect(kept.length).toBeLessThanOrEqual(1000);
+    expect(lines).toEqual(body.split('\n').slice(0, lines.length));
+    expect(note).toContain(`${body.length - kept.length} of ${body.length} characters`);
+    expect(note).toContain(`line ${lines.length + 1} of its body`);
+    expect((await catalog.body('one-line')).split('\n\n[')[0]).toHaveLength(1000);
     expect(await (await new SkillRegistry({ dirs: [root] }).discover()).body('long')).toBe(body);
   });
 
@@ -238,6 +354,7 @@ describe('SkillRegistry catalog', () => {
     write(join(workspace.root, '.env'), 'WS_SECRET=1');
     write(join(workspace.root, 'docs/notes.md'), 'notes');
     write(join(folder, 'real.md'), 'real');
+    write(join(folder, 'scripts/run.sh'), 'echo hi');
     symlinkSync('../../../.env', join(folder, 'env.txt'));
     symlinkSync('../../../docs', join(folder, 'docs'));
     addSkill(join(base, 'elsewhere'), 'linked', 'Linked.');
@@ -248,31 +365,17 @@ describe('SkillRegistry catalog', () => {
     const catalog = await new SkillRegistry().discover({ workspace });
 
     expect(catalog.skills.map((skill) => skill.name)).toEqual(['bar']);
-    expect(await catalog.files('bar')).toEqual(['real.md']);
+    expect(await catalog.files('bar')).toEqual(['real.md', 'scripts/run.sh']);
     expect(await catalog.readFile('bar', 'real.md')).toBe('real');
+    expect(await catalog.readFile('bar', './scripts/run.sh')).toBe('echo hi');
     await expect(catalog.readFile('bar', 'env.txt')).rejects.toThrow('symbolic link');
     await expect(catalog.readFile('bar', 'docs/notes.md')).rejects.toThrow('symbolic link');
-    await expect(catalog.readFile('bar', '../../../.env')).rejects.toThrow('outside the folder');
-    await workspace.dispose();
-  });
-
-  it('reads the body and files of a workspace skill through the workspace, inside its folder', async () => {
-    const workspace = new LocalWorkspace({ root: join(base, 'workspace') });
-    const folder = addSkill(
-      join(workspace.root, '.agents/skills'),
-      'deploy',
-      'Deploys.',
-      'Run it.'
-    );
-    write(join(folder, 'scripts/run.sh'), 'echo hi');
-    const catalog = await new SkillRegistry().discover({ workspace });
-
-    expect(await catalog.body('deploy')).toBe('Run it.');
-    expect(await catalog.files('deploy')).toEqual(['scripts/run.sh']);
-    expect(await catalog.readFile('deploy', 'scripts/run.sh')).toBe('echo hi');
-    await expect(catalog.readFile('deploy', '../../../README.md')).rejects.toThrow(
-      'outside the folder'
-    );
+    for (const path of ['../../../.env', '..\\..\\..\\.env', join(folder, 'real.md'), '.']) {
+      await expect(catalog.readFile('bar', path)).rejects.toThrow('outside the folder');
+    }
+    await expect(catalog.readFile('bar', 'gone.md')).rejects.toThrow('does not exist');
+    await expect(catalog.readFile('bar', 'scripts')).rejects.toThrow('is not a file');
+    await expect(catalog.readFile('bar', 'real.md/x')).rejects.toThrow('is not a folder');
     await workspace.dispose();
   });
 
@@ -324,5 +427,7 @@ describe('SkillRegistry catalog', () => {
     ]);
     expect(await merged.body('shared')).toBe('First body.');
     expect(await merged.body('only')).toBe('Second body.');
+    expect(merged.get('gone')).toBeUndefined();
+    expect(() => merged.body('gone')).toThrow('There is no skill "gone"');
   });
 });

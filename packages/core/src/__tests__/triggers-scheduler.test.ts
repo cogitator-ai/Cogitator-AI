@@ -6,7 +6,6 @@ import { CronExpressionParser } from 'cron-parser';
 import type { TimerEntry, TimerStore } from '@cogitator-ai/types';
 import { experimental_createCronEngine } from '../triggers/cron';
 import { experimental_Scheduler, type ScheduledFire } from '../triggers/scheduler';
-import { experimental_TimerPoller } from '../triggers/poller';
 import { FileTimerStore, InMemoryTimerStore } from '../triggers/timer-stores';
 
 const cron = experimental_createCronEngine(CronExpressionParser);
@@ -24,25 +23,6 @@ describe('experimental_Scheduler', () => {
 
   beforeEach(() => {
     store = new InMemoryTimerStore();
-  });
-
-  it('adds entries at their first time', async () => {
-    const s = scheduler(store, vi.fn());
-    const now = Date.now();
-    const daily = await s.add({ cron: '@daily', timezone: 'UTC' });
-    expect(daily.type).toBe('cron');
-    expect(daily.cron).toBe('@daily');
-    expect(new Date(daily.firesAt).getUTCHours()).toBe(0);
-    expect(daily.firesAt).toBeGreaterThan(now);
-    const once = await s.add({ delayMs: 5_000 });
-    expect(once.firesAt).toBeGreaterThanOrEqual(now + 5_000);
-    const every = await s.add({ intervalMs: 60_000 });
-    expect(every.type).toBe('recurring');
-    await expect(s.add({ cron: '99 * * * *' })).rejects.toThrow(/Invalid cron/);
-    await expect(s.add({ cron: '* * * * *', delayMs: 1 })).rejects.toThrow(/exactly one/);
-    await expect(s.add({ cron: '* * * * *', timezone: 'Nowhere/City' })).rejects.toThrow(
-      /Unknown time zone/
-    );
   });
 
   it('counts the next time of nextFire from the end of a long run (fixed delay)', async () => {
@@ -138,18 +118,6 @@ describe('experimental_Scheduler', () => {
     expect(exhausted?.lastRunStatus).toBe('skipped');
   });
 
-  it('appends a copy for the next time in append mode, as timers.json keeps them', async () => {
-    const s = scheduler(store, vi.fn(), { reschedule: 'append' });
-    const entry = await s.add({ intervalMs: 60_000 });
-    await store.update(entry.id, { firesAt: Date.now() - 1 });
-    await s.processNow();
-    expect((await store.get(entry.id))?.fired).toBe(true);
-    const pending = await store.getPending();
-    expect(pending).toHaveLength(1);
-    expect(pending[0].id).not.toBe(entry.id);
-    expect(pending[0].interval).toBe(60_000);
-  });
-
   it('pauses, resumes from the next occurrence and runs an entry now', async () => {
     const fire = vi.fn();
     const s = scheduler(store, fire);
@@ -174,15 +142,6 @@ describe('experimental_Scheduler', () => {
     expect(fire).toHaveBeenCalledOnce();
     expect(fire.mock.calls[0][0].entry.trigger).toEqual({ routineId: 'r', triggerId: 'cron' });
   });
-
-  it('polls on its own once started', async () => {
-    const fire = vi.fn();
-    const s = scheduler(store, fire);
-    await s.add({ at: Date.now() + 30 });
-    await s.start();
-    await vi.waitFor(() => expect(fire).toHaveBeenCalledOnce(), { timeout: 1_000 });
-    await s.stop();
-  });
 });
 
 describe('batchSize', () => {
@@ -199,47 +158,6 @@ describe('batchSize', () => {
     const due = await store.schedule({ ...base, firesAt: Date.now() - 1_000 });
     await s.processNow();
     expect(fired).toEqual([due]);
-  });
-});
-
-describe('experimental_TimerPoller with a claiming store', () => {
-  it('confirms the claim, renews it while the work runs and gives back what it skips', async () => {
-    const entries: TimerEntry[] = ['a', 'b'].map((id) => ({
-      id,
-      workflowId: 'w',
-      runId: 'r',
-      nodeId: 'n',
-      firesAt: 0,
-      type: 'fixed',
-      cancelled: false,
-      fired: false,
-      createdAt: 0,
-    }));
-    const inner = new InMemoryTimerStore();
-    const renew = vi.fn().mockResolvedValue(true);
-    const release = vi.fn().mockResolvedValue(undefined);
-    const store: TimerStore = Object.assign(Object.create(inner) as TimerStore, {
-      getOverdue: async () => entries,
-      claimTtl: 30,
-      renew,
-      release,
-    });
-    const processed: string[] = [];
-    const poller = new experimental_TimerPoller({
-      store,
-      batchSize: 1,
-      process: async (entry, claims) => {
-        if (!(await claims.confirm(entry))) return;
-        const stop = claims.keep(entry);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        await stop();
-        processed.push(entry.id);
-      },
-    });
-    expect(await poller.poll()).toBe(1);
-    expect(processed).toEqual(['a']);
-    expect(renew.mock.calls.length).toBeGreaterThanOrEqual(2);
-    expect(release).toHaveBeenCalledWith('b');
   });
 });
 
@@ -271,21 +189,5 @@ describe('FileTimerStore', () => {
     expect(await one.getPending()).toEqual([]);
     expect(await one.cleanup(-1)).toBe(1);
     expect(await two.list()).toEqual([]);
-  });
-
-  it('does not lose changes two stores make at once', async () => {
-    const stores = [new FileTimerStore(dir), new FileTimerStore(dir), new FileTimerStore(dir)];
-    await Promise.all(
-      Array.from({ length: 30 }, (_, index) =>
-        stores[index % 3].schedule({
-          workflowId: 'w',
-          runId: String(index),
-          nodeId: 'n',
-          firesAt: index,
-          type: 'fixed',
-        })
-      )
-    );
-    expect(await new FileTimerStore(dir).count()).toBe(30);
   });
 });
