@@ -935,6 +935,43 @@ describe.skipIf(!host)('RemoteShellWorkspace on a real shell', realShell, () => 
     });
   });
 
+  it('stops such a command also when all its output is read before its process group', async () => {
+    const driver = localDriver();
+    const connect = driver.connect.bind(driver);
+    driver.connect = async () => {
+      const connection = await connect();
+      const spawn = connection.spawn.bind(connection);
+      connection.spawn = (argv, options) => {
+        let flooded = false;
+        const held: Array<string | Uint8Array> = [];
+        return spawn(argv, {
+          ...options,
+          onStdout: (chunk) => {
+            options.onStdout(chunk);
+            if (flooded) return;
+            flooded = true;
+            setTimeout(() => held.splice(0).forEach((late) => options.onStderr(late)), 50);
+          },
+          onStderr: (chunk) => {
+            if (flooded && held.length === 0) options.onStderr(chunk);
+            else held.push(chunk);
+          },
+        });
+      };
+      return connection;
+    };
+    const { workspace } = fresh({ maxStreamBytes: 1_000 }, driver);
+
+    const result = await workspace.exec('echo $$ > yes.pid; exec yes');
+
+    expect(result).toMatchObject({ truncated: true, exitCode: 143 });
+    expect(result.stderr).toBe('Command stopped: its output passed 1000 bytes');
+    await vi.waitFor(async () => expect(await alive(workspace, 'yes.pid')).toBe('dead'), {
+      timeout: 5_000,
+      interval: 100,
+    });
+  });
+
   it('cuts a listing at the limit in the sandbox, in tree order', async () => {
     const { workspace } = fresh();
     await workspace.exec('mkdir -p a/b a-c && touch a/b/x a/y a-c/z top');
