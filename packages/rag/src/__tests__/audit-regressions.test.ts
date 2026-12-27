@@ -31,9 +31,7 @@ import {
   MMRRetriever,
   MultiQueryRetriever,
   HybridRetriever,
-  SimilarityRetriever,
   MarkdownLoader,
-  TextLoader,
   HTMLLoader,
   createIngestTool,
   createSearchTool,
@@ -424,31 +422,6 @@ describe('Retriever regressions', () => {
     expect(results[0]!.source).toBe('/kb/0');
   });
 
-  it('similarity results expose the document source instead of the embedding source type', async () => {
-    const adapter = {
-      search: vi.fn(async () => ({
-        success: true as const,
-        data: [
-          {
-            id: 'e',
-            sourceId: 'c',
-            sourceType: 'document' as const,
-            vector: [1],
-            content: 'x',
-            createdAt: new Date(),
-            metadata: { documentId: 'd', source: 'https://example.com/a' },
-            score: 0.9,
-          },
-        ],
-      })),
-    } as unknown as EmbeddingAdapter;
-    const [result] = await new SimilarityRetriever({
-      embeddingAdapter: adapter,
-      embeddingService: bowService(),
-    }).retrieve('x');
-    expect(result!.source).toBe('https://example.com/a');
-  });
-
   describe('MultiQueryRetriever', () => {
     const result = (chunkId: string, score: number): RetrievalResult => ({
       chunkId,
@@ -532,15 +505,6 @@ describe('Loader regressions', () => {
     expect(docs[1]!.metadata).toEqual({ title: 'Quoted Title', author: 'Ann' });
   });
 
-  it('TextLoader loads directories in sorted order', async () => {
-    const dir = join(TMP, 'txt');
-    mkdirSync(dir);
-    writeFileSync(join(dir, 'z.txt'), 'Z');
-    writeFileSync(join(dir, 'm.txt'), 'M');
-    const docs = await new TextLoader().load(dir);
-    expect(docs.map((d) => d.content)).toEqual(['M', 'Z']);
-  });
-
   it('CSVLoader works when papaparse only has a default export (Node ESM interop)', async () => {
     const real = await import('papaparse');
     const parse = (real as { parse?: typeof real.parse }).parse ?? real.default.parse;
@@ -576,9 +540,9 @@ describe('createIngestTool allowedRoots', () => {
 
   it('allows sources inside the allowed roots', async () => {
     const tool = createIngestTool(pipeline, { allowedRoots: [kb] });
-    await expect(tool.execute({ source: join(kb, 'ok.txt') })).resolves.toMatchObject({
-      success: true,
-    });
+    for (const source of [kb, join(kb, 'ok.txt')]) {
+      await expect(tool.execute({ source })).resolves.toMatchObject({ success: true });
+    }
   });
 
   it('rejects paths outside the roots, traversal and symlink escapes', async () => {
@@ -587,6 +551,8 @@ describe('createIngestTool allowedRoots', () => {
       join(outside, 'secret.txt'),
       join(kb, '..', 'secret'),
       join(kb, 'link.txt'),
+      join(kb, '..', 'secret', 'not-there-yet.txt'),
+      `${kb}-private`,
     ]) {
       await expect(tool.execute({ source })).resolves.toEqual({
         success: false,

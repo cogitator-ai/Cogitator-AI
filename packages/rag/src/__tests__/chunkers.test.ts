@@ -1,89 +1,85 @@
 import { describe, it, expect } from 'vitest';
+import type { DocumentChunk } from '@cogitator-ai/types';
 import { FixedSizeChunker } from '../chunkers/fixed-chunker';
+import { RecursiveChunker } from '../chunkers/recursive-chunker';
+import { SemanticChunker, type SemanticChunkerOptions } from '../chunkers/semantic-chunker';
+
+const spans = (chunks: DocumentChunk[]) =>
+  chunks.map((chunk) => [chunk.content, chunk.startOffset, chunk.endOffset]);
 
 describe('FixedSizeChunker', () => {
-  it('splits text into fixed-size chunks', () => {
-    const chunker = new FixedSizeChunker({ chunkSize: 10, chunkOverlap: 0 });
-    const chunks = chunker.chunk('abcdefghijklmnopqrstuvwxyz', 'doc-1');
-    expect(chunks.length).toBe(3);
-    expect(chunks[0].content).toBe('abcdefghij');
-    expect(chunks[1].content).toBe('klmnopqrst');
-    expect(chunks[2].content).toBe('uvwxyz');
-  });
-
-  it('handles overlap correctly', () => {
+  it('cuts text into overlapping chunks with their ids, order and offsets', () => {
     const chunker = new FixedSizeChunker({ chunkSize: 10, chunkOverlap: 3 });
+
     const chunks = chunker.chunk('abcdefghijklmnopqrstuvwxyz', 'doc-1');
-    expect(chunks[0].content).toBe('abcdefghij');
-    expect(chunks[1].content.startsWith('hij')).toBe(true);
-    expect(chunks[1].content.length).toBe(10);
+
+    expect(spans(chunks)).toEqual([
+      ['abcdefghij', 0, 10],
+      ['hijklmnopq', 7, 17],
+      ['opqrstuvwx', 14, 24],
+      ['vwxyz', 21, 26],
+    ]);
+    expect(chunks.map((chunk) => [chunk.id, chunk.documentId, chunk.order])).toEqual([
+      ['doc-1:0', 'doc-1', 0],
+      ['doc-1:1', 'doc-1', 1],
+      ['doc-1:2', 'doc-1', 2],
+      ['doc-1:3', 'doc-1', 3],
+    ]);
   });
 
-  it('assigns sequential order', () => {
-    const chunker = new FixedSizeChunker({ chunkSize: 5, chunkOverlap: 0 });
-    const chunks = chunker.chunk('abcdefghijklmno', 'doc-1');
-    for (let i = 0; i < chunks.length; i++) {
-      expect(chunks[i].order).toBe(i);
-    }
+  it('adds no chunk that only repeats the overlap of the last one', () => {
+    const chunker = new FixedSizeChunker({ chunkSize: 10, chunkOverlap: 3 });
+    expect(spans(chunker.chunk('abcdefghij', 'doc-1'))).toEqual([['abcdefghij', 0, 10]]);
   });
 
-  it('returns single chunk for short text', () => {
-    const chunker = new FixedSizeChunker({ chunkSize: 100, chunkOverlap: 0 });
-    const chunks = chunker.chunk('Short', 'doc-1');
-    expect(chunks).toHaveLength(1);
-    expect(chunks[0].content).toBe('Short');
+  it('returns no chunks for an empty text', () => {
+    expect(new FixedSizeChunker({ chunkSize: 10, chunkOverlap: 0 }).chunk('', 'doc-1')).toEqual([]);
   });
+});
 
-  it('preserves character offsets', () => {
-    const text = 'Hello World this is a test string';
-    const chunker = new FixedSizeChunker({ chunkSize: 11, chunkOverlap: 0 });
-    const chunks = chunker.chunk(text, 'doc-1');
-    for (const chunk of chunks) {
-      expect(text.slice(chunk.startOffset, chunk.endOffset)).toBe(chunk.content);
-    }
+describe.each([
+  ['FixedSizeChunker', FixedSizeChunker],
+  ['RecursiveChunker', RecursiveChunker],
+])('%s options', (_name, Chunker) => {
+  it.each([
+    [{ chunkSize: 0, chunkOverlap: 0 }, 'chunkSize must be a positive number'],
+    [{ chunkSize: 10, chunkOverlap: -1 }, 'chunkOverlap must be non-negative'],
+    [{ chunkSize: 10, chunkOverlap: 10 }, 'chunkOverlap must be less than chunkSize'],
+  ])('refuses %j', (options, message) => {
+    expect(() => new Chunker(options)).toThrow(message);
   });
+});
 
-  it('sets documentId on all chunks', () => {
-    const chunker = new FixedSizeChunker({ chunkSize: 5, chunkOverlap: 0 });
-    const chunks = chunker.chunk('abcdefghij', 'my-doc');
-    for (const chunk of chunks) {
-      expect(chunk.documentId).toBe('my-doc');
-    }
+describe('fingerprints, which tell an ingest that the same text would give other chunks', () => {
+  const service = (model: string, dimensions = 2) => ({
+    model,
+    dimensions,
+    embed: async () => [1, 0],
+    embedBatch: async (texts: string[]) => texts.map(() => [1, 0]),
   });
+  const semantic = (options: Partial<SemanticChunkerOptions> = {}) =>
+    new SemanticChunker({ embeddingService: service('small'), ...options });
 
-  it('generates unique ids for each chunk', () => {
-    const chunker = new FixedSizeChunker({ chunkSize: 5, chunkOverlap: 0 });
-    const chunks = chunker.chunk('abcdefghij', 'doc-1');
-    const ids = chunks.map((c) => c.id);
-    expect(new Set(ids).size).toBe(ids.length);
-  });
+  it('differ with every setting that changes the chunks', () => {
+    const chunkers = () => [
+      new FixedSizeChunker({ chunkSize: 100, chunkOverlap: 0 }),
+      new FixedSizeChunker({ chunkSize: 200, chunkOverlap: 0 }),
+      new FixedSizeChunker({ chunkSize: 100, chunkOverlap: 10 }),
+      new RecursiveChunker({ chunkSize: 100, chunkOverlap: 0 }),
+      new RecursiveChunker({ chunkSize: 200, chunkOverlap: 0 }),
+      new RecursiveChunker({ chunkSize: 100, chunkOverlap: 10 }),
+      new RecursiveChunker({ chunkSize: 100, chunkOverlap: 0, separators: ['---'] }),
+      semantic(),
+      semantic({ breakpointThreshold: 0.7 }),
+      semantic({ minChunkSize: 10 }),
+      semantic({ maxChunkSize: 500 }),
+      semantic({ embeddingService: service('large') }),
+      semantic({ embeddingService: service('small', 3) }),
+    ];
 
-  it('returns empty array for empty string', () => {
-    const chunker = new FixedSizeChunker({ chunkSize: 10, chunkOverlap: 0 });
-    expect(chunker.chunk('', 'doc-1')).toEqual([]);
-  });
+    const fingerprints = chunkers().map((chunker) => chunker.fingerprint);
 
-  it('throws when chunkOverlap >= chunkSize', () => {
-    expect(() => new FixedSizeChunker({ chunkSize: 10, chunkOverlap: 10 })).toThrow(
-      'chunkOverlap must be less than chunkSize'
-    );
-    expect(() => new FixedSizeChunker({ chunkSize: 5, chunkOverlap: 8 })).toThrow(
-      'chunkOverlap must be less than chunkSize'
-    );
-  });
-
-  it('throws when chunkSize is zero or negative', () => {
-    expect(() => new FixedSizeChunker({ chunkSize: 0, chunkOverlap: 0 })).toThrow(
-      'chunkSize must be a positive number'
-    );
-    expect(() => new FixedSizeChunker({ chunkSize: -1, chunkOverlap: 0 })).toThrow(
-      'chunkSize must be a positive number'
-    );
-  });
-
-  it('throws when chunkOverlap is negative', () => {
-    expect(() => new FixedSizeChunker({ chunkSize: 10, chunkOverlap: -1 })).toThrow(
-      'chunkOverlap must be non-negative'
-    );
+    expect(new Set(fingerprints).size).toBe(fingerprints.length);
+    expect(chunkers().map((chunker) => chunker.fingerprint)).toEqual(fingerprints);
   });
 });

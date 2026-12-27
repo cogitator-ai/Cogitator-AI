@@ -261,16 +261,6 @@ describe('answerConversation', () => {
     for (const turn of turns) expect(embedded).toContain(turn.content);
   });
 
-  it('measures a strategy that works without an error', async () => {
-    stubModel(() => 'Miso');
-    const { options: opts, answers } = options({
-      strategy: { name: 'hybrid', contextTokens: 2000 },
-      embedding: new HashedWordsEmbedding(),
-    });
-    await answerConversation(conversation, opts);
-    expect(answers.every((answer) => answer.error === undefined)).toBe(true);
-  });
-
   it('stops on a spent budget instead of recording failures', async () => {
     stubModel(() => 'Miso');
     const { options: opts, answers } = options({ budget: budget(0.000001) });

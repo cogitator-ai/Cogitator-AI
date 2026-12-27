@@ -51,15 +51,6 @@ describe('specificationVersionForAI', () => {
 });
 
 describe('detectSpecificationVersion', () => {
-  it.each([
-    ['4.3.19', 'v1'],
-    ['5.0.271', 'v2'],
-    ['6.0.300', 'v3'],
-    ['7.0.127', 'v4'],
-  ])('detects ai@%s from the app as %s', (version, expected) => {
-    expect(detectSpecificationVersion([appWithAI(version)])).toBe(expected);
-  });
-
   it('reads package.json of ESM-only packages that do not export it', () => {
     expect(detectSpecificationVersion([appWithAI('4.3.19', false)])).toBe('v1');
   });

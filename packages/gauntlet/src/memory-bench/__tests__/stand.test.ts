@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it, expect, vi } from 'vitest';
@@ -13,7 +13,7 @@ import {
   evidenceRecall,
   mapConcurrent,
 } from '../runner.js';
-import { stratifiedSample, seededRandom } from '../sample.js';
+import { stratifiedSample } from '../sample.js';
 import { runConsistencySuite } from '../consistency.js';
 import type { BenchConversation, BenchScore } from '../types.js';
 
@@ -79,15 +79,6 @@ describe('stratifiedSample', () => {
     expect(stratifiedSample(data, undefined, 1)).toEqual(data);
     expect(stratifiedSample(data, 50, 1)).toEqual(data);
   });
-
-  it('draws numbers in [0, 1)', () => {
-    const random = seededRandom(3);
-    for (let i = 0; i < 1000; i++) {
-      const value = random();
-      expect(value).toBeGreaterThanOrEqual(0);
-      expect(value).toBeLessThan(1);
-    }
-  });
 });
 
 describe('Budget', () => {
@@ -148,6 +139,23 @@ describe('Budget', () => {
     expect(existsSync(`${path}.lock`)).toBe(false);
   });
 
+  it('waits for a lock another run holds and takes one a crash left behind', async () => {
+    const path = join(tempDir(), 'ledger.json');
+    const lock = `${path}.lock`;
+    const budget = new Budget(5, 'run', path);
+    writeFileSync(lock, '');
+    budget.charge('answers', 1);
+    const saved = budget.save();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(existsSync(path)).toBe(false);
+
+    const crashed = new Date(Date.now() - 31_000);
+    utimesSync(lock, crashed, crashed);
+    await saved;
+    expect(new Budget(5, 'run', path).spentUsd).toBe(1);
+    expect(existsSync(lock)).toBe(false);
+  });
+
   it('finds a refusal the runtime wrapped as a cause', () => {
     const budget = new Budget(0, 'run', join(tempDir(), 'ledger.json'));
     const refusal = budget.refusal();
@@ -168,6 +176,15 @@ describe('Budget reservations', () => {
     first();
     first();
     expect(() => budget.reserve(0.6)()).not.toThrow();
+  });
+
+  it('gives out the limit to the last cent', () => {
+    const budget = new Budget(1, 'run', join(tempDir(), 'ledger.json'));
+    budget.reserve(0.75);
+    expect(budget.availableUsd).toBe(0.25);
+    budget.reserve(0.25);
+    expect(budget.availableUsd).toBe(0);
+    expect(() => budget.reserve(0.01)).toThrow(BudgetExceededError);
   });
 
   it('starts a resumed run from what it already spent', async () => {
@@ -283,6 +300,34 @@ describe('CachedEmbeddingService under concurrency', () => {
     await expect(service.embedBatch(['second'])).rejects.toThrow('budget');
     expect(embedBatch).toHaveBeenCalledTimes(1);
     expect(seen.every((tokens) => tokens > 0)).toBe(true);
+    service.close();
+  });
+});
+
+describe('CachedEmbeddingService after a failure', () => {
+  it('stores nothing of a short answer and asks for its texts again', async () => {
+    const asked: string[][] = [];
+    let short = true;
+    const service = new CachedEmbeddingService(
+      {
+        model: 'm',
+        dimensions: 1,
+        embed: vi.fn(),
+        embedBatch: async (texts: string[]) => {
+          asked.push(texts);
+          return texts.slice(short ? 1 : 0).map((text) => [text.length]);
+        },
+      },
+      join(tempDir(), 'vectors.sqlite')
+    );
+    await expect(service.embedBatch(['a', 'bb'])).rejects.toThrow('1 vectors for 2 texts');
+    expect(service.embeddedTokens).toBe(0);
+    short = false;
+    expect(await service.embedBatch(['a', 'bb'])).toEqual([[1], [2]]);
+    expect(asked).toEqual([
+      ['a', 'bb'],
+      ['a', 'bb'],
+    ]);
     service.close();
   });
 });

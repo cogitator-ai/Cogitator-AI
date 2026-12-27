@@ -9,12 +9,14 @@ import type {
   ToolCall,
   ToolContext,
 } from '@cogitator-ai/types';
+import type { LanguageModelV4CallOptions } from '@ai-sdk/provider';
 import * as ai5 from 'ai-v5';
 import * as ai6 from 'ai-v6';
 import * as ai7 from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 import { cogitatorModel, fromAISDKTool, toAISDKTool } from '../index';
 import { approvalIdFor, parseApprovalId } from '../agent-runner';
+import { collect } from './helpers';
 
 const refundImpl = vi.fn(async ({ order }: { order: string }) => ({ refunded: order }));
 const refund = tool({
@@ -162,6 +164,21 @@ describe('tool approval flags across the conversion', () => {
     );
   });
 
+  it('asks when the check of a tool fails, either way', async () => {
+    const failing = () => {
+      throw new Error('no rates');
+    };
+    const { needsApproval } = toAISDKTool(tool({ ...refund, requiresApproval: failing }));
+    expect((needsApproval as (input: unknown) => boolean)({ order: 'A-1' })).toBe(true);
+
+    const { requiresApproval } = fromAISDKTool({
+      inputSchema: z.object({}),
+      needsApproval: async () => failing(),
+    });
+    expect((requiresApproval as (args: Record<string, unknown>) => boolean)({})).toBe(true);
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
   it('ai@7 asks for approval before running a converted Cogitator tool', async () => {
     const model = new MockLanguageModelV4({
       doGenerate: async () => ({
@@ -227,6 +244,85 @@ describe('agent models whose run pauses for approval', () => {
     expect(refundImpl).toHaveBeenCalledTimes(1);
     expect(done.finishReason).toBe('stop');
     expect(done.text).toContain('refunded');
+  });
+
+  const user = {
+    role: 'user' as const,
+    content: [{ type: 'text' as const, text: 'Refund A-1' }],
+  };
+
+  async function pausedPrompt(answers: { approved: boolean }[]) {
+    const model = cogitatorModel(cogitator, clerk, { specificationVersion: 'v4' });
+    const responses = [];
+    for (const { approved } of answers) {
+      const { content } = await model.doGenerate({ prompt: [user] });
+      const request = content.find((part) => part.type === 'tool-approval-request');
+      if (request?.type !== 'tool-approval-request') throw new Error('no approval request');
+      responses.push({
+        type: 'tool-approval-response' as const,
+        approvalId: request.approvalId,
+        approved,
+      });
+    }
+    const call = { type: 'tool-call' as const, toolCallId: 'c1', toolName: 'refund' };
+    const prompt: LanguageModelV4CallOptions['prompt'] = [
+      user,
+      { role: 'assistant', content: [{ ...call, input: refundCall.arguments }] },
+      { role: 'tool', content: responses },
+    ];
+    return { model, prompt };
+  }
+
+  it('give an approved call with its result, generated or streamed', async () => {
+    const call = {
+      type: 'tool-call',
+      toolCallId: 'c1',
+      toolName: 'refund',
+      input: '{"order":"A-1"}',
+      providerExecuted: true,
+      dynamic: true,
+    };
+    const result = { type: 'tool-result', toolCallId: 'c1', result: { refunded: 'A-1' } };
+
+    const generated = await pausedPrompt([{ approved: true }]);
+    const { content } = await generated.model.doGenerate({ prompt: generated.prompt });
+    expect(content).toEqual([
+      call,
+      expect.objectContaining(result),
+      { type: 'text', text: 'Result: {"refunded":"A-1"}' },
+    ]);
+
+    const streamed = await pausedPrompt([{ approved: true }]);
+    const { stream } = await streamed.model.doStream({ prompt: streamed.prompt });
+    const parts = await collect(stream);
+    expect(
+      parts.filter((part) => part.type === 'tool-call' || part.type === 'tool-result')
+    ).toEqual([call, expect.objectContaining(result)]);
+  });
+
+  it('give no result for a declined call, which the AI SDK records itself', async () => {
+    const { model, prompt } = await pausedPrompt([{ approved: false }]);
+    const { content } = await model.doGenerate({ prompt });
+    expect(content.map((part) => part.type)).toEqual(['text']);
+  });
+
+  it('refuse a prompt that answers two runs at once, running neither', async () => {
+    const { model, prompt } = await pausedPrompt([{ approved: true }, { approved: true }]);
+    await expect(model.doGenerate({ prompt })).rejects.toThrow('answer 2 paused Cogitator runs');
+    expect(refundImpl).not.toHaveBeenCalled();
+  });
+
+  it('warn that a resumed run keeps its tools for toolChoice none', async () => {
+    const { model, prompt } = await pausedPrompt([{ approved: true }]);
+    const { warnings } = await model.doGenerate({ prompt, toolChoice: { type: 'none' } });
+    expect(warnings).toEqual([
+      {
+        type: 'unsupported',
+        feature: 'toolChoice',
+        details: expect.stringContaining('continues with its tools'),
+      },
+    ]);
+    expect(refundImpl).toHaveBeenCalledTimes(1);
   });
 
   it('resumes with the saveHistory the call asked for, saving nothing without a thread', async () => {
@@ -443,7 +539,12 @@ describe('approval ids', () => {
   it('round-trip thread and call ids with separators in them', () => {
     const id = approvalIdFor('thread:a/b', 'call:1');
     expect(parseApprovalId(id)).toEqual({ threadId: 'thread:a/b', toolCallId: 'call:1' });
-    expect(parseApprovalId('other-provider-id')).toBeUndefined();
-    expect(parseApprovalId('cogitator:only')).toBeUndefined();
   });
+
+  it.each(['other:thread:call', 'cogitator::c1', 'cogitator:t:'])(
+    'does not take %s for one of its own',
+    (id) => {
+      expect(parseApprovalId(id)).toBeUndefined();
+    }
+  );
 });

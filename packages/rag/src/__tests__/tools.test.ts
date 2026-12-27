@@ -1,140 +1,75 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { RetrievalResult } from '@cogitator-ai/types';
 import { createSearchTool, createIngestTool, ragTools } from '../tools';
 import type { RAGPipeline } from '../rag-pipeline';
 
-function mockPipeline() {
-  return {
-    ingest: vi.fn(),
-    query: vi.fn(),
-    getStats: vi.fn(),
-  } as unknown as RAGPipeline;
-}
+const ingest = vi.fn<RAGPipeline['ingest']>();
+const query = vi.fn<RAGPipeline['query']>();
+const pipeline = { ingest, query } as unknown as RAGPipeline;
+
+beforeEach(() => {
+  ingest.mockReset();
+  query.mockReset();
+});
 
 describe('createSearchTool', () => {
-  let pipeline: RAGPipeline;
+  it('searches with the limit and threshold of the model and reports what it found', async () => {
+    const results: RetrievalResult[] = [
+      { chunkId: 'c1', documentId: 'd1', content: 'hello', score: 0.9 },
+    ];
+    query.mockResolvedValue(results);
 
-  beforeEach(() => {
-    pipeline = mockPipeline();
-  });
-
-  it('has correct name and description', () => {
-    const tool = createSearchTool(pipeline);
-    expect(tool.name).toBe('rag_search');
-    expect(tool.description).toContain('Search');
-  });
-
-  it('has valid parameter schema', () => {
-    const tool = createSearchTool(pipeline);
-    const parsed = tool.parameters.parse({ query: 'test' });
-    expect(parsed).toEqual({ query: 'test' });
-  });
-
-  it('accepts optional limit and threshold', () => {
-    const tool = createSearchTool(pipeline);
-    const parsed = tool.parameters.parse({ query: 'test', limit: 5, threshold: 0.7 });
-    expect(parsed).toEqual({ query: 'test', limit: 5, threshold: 0.7 });
-  });
-
-  it('rejects missing query', () => {
-    const tool = createSearchTool(pipeline);
-    expect(() => tool.parameters.parse({})).toThrow();
-  });
-
-  it('calls pipeline.query with correct args', async () => {
-    const results = [{ chunkId: 'c1', documentId: 'd1', content: 'hello', score: 0.9 }];
-    vi.mocked(pipeline.query).mockResolvedValue(results);
-
-    const tool = createSearchTool(pipeline);
-    const response = await tool.execute({ query: 'hello', limit: 5, threshold: 0.7 });
-
-    expect(pipeline.query).toHaveBeenCalledWith('hello', { topK: 5, threshold: 0.7 });
-    expect(response).toEqual({
-      success: true,
+    const response = await createSearchTool(pipeline).execute({
       query: 'hello',
-      results,
-      count: 1,
+      limit: 5,
+      threshold: 0.7,
+    });
+
+    expect(query).toHaveBeenCalledWith('hello', { topK: 5, threshold: 0.7 });
+    expect(response).toEqual({ success: true, query: 'hello', results, count: 1 });
+  });
+
+  it('answers a failed search with its error', async () => {
+    query.mockRejectedValue(new Error('connection lost'));
+    expect(await createSearchTool(pipeline).execute({ query: 'test' })).toEqual({
+      success: false,
+      error: 'connection lost',
     });
   });
 
-  it('uses defaults when limit/threshold omitted', async () => {
-    vi.mocked(pipeline.query).mockResolvedValue([]);
-
-    const tool = createSearchTool(pipeline);
-    await tool.execute({ query: 'test' });
-
-    expect(pipeline.query).toHaveBeenCalledWith('test', {
-      topK: undefined,
-      threshold: undefined,
+  it('refuses arguments that do not fit its schema without searching', async () => {
+    expect(await createSearchTool(pipeline).execute({ query: '', limit: -1 })).toMatchObject({
+      success: false,
     });
-  });
-
-  it('returns error on pipeline failure', async () => {
-    vi.mocked(pipeline.query).mockRejectedValue(new Error('connection lost'));
-
-    const tool = createSearchTool(pipeline);
-    const response = await tool.execute({ query: 'test' });
-
-    expect(response).toEqual({ success: false, error: 'connection lost' });
+    expect(query).not.toHaveBeenCalled();
   });
 });
 
 describe('createIngestTool', () => {
-  let pipeline: RAGPipeline;
+  it('ingests the source and reports what changed', async () => {
+    ingest.mockResolvedValue({ documents: 3, chunks: 15, unchanged: 1 });
 
-  beforeEach(() => {
-    pipeline = mockPipeline();
-  });
+    const response = await createIngestTool(pipeline).execute({ source: '/data/docs' });
 
-  it('has correct name and description', () => {
-    const tool = createIngestTool(pipeline);
-    expect(tool.name).toBe('rag_ingest');
-    expect(tool.description).toContain('Ingest');
-  });
-
-  it('has valid parameter schema', () => {
-    const tool = createIngestTool(pipeline);
-    const parsed = tool.parameters.parse({ source: '/data/file.txt' });
-    expect(parsed).toEqual({ source: '/data/file.txt' });
-  });
-
-  it('rejects missing source', () => {
-    const tool = createIngestTool(pipeline);
-    expect(() => tool.parameters.parse({})).toThrow();
-  });
-
-  it('calls pipeline.ingest with correct args', async () => {
-    vi.mocked(pipeline.ingest).mockResolvedValue({ documents: 3, chunks: 15, unchanged: 0 });
-
-    const tool = createIngestTool(pipeline);
-    const response = await tool.execute({ source: '/data/docs' });
-
-    expect(pipeline.ingest).toHaveBeenCalledWith('/data/docs');
+    expect(ingest).toHaveBeenCalledWith('/data/docs');
     expect(response).toEqual({
       success: true,
       source: '/data/docs',
       documents: 3,
       chunks: 15,
-      unchanged: 0,
+      unchanged: 1,
     });
-  });
-
-  it('returns error on pipeline failure', async () => {
-    vi.mocked(pipeline.ingest).mockRejectedValue(new Error('file not found'));
-
-    const tool = createIngestTool(pipeline);
-    const response = await tool.execute({ source: '/nope' });
-
-    expect(response).toEqual({ success: false, error: 'file not found' });
   });
 });
 
 describe('ragTools', () => {
-  it('returns both tools', () => {
-    const pipeline = mockPipeline();
-    const tools = ragTools(pipeline);
+  it('gives the search tool and an ingest tool with the restrictions passed in', async () => {
+    const [search, restricted] = ragTools(pipeline, { allowUrls: false });
 
-    expect(tools).toHaveLength(2);
-    expect(tools[0].name).toBe('rag_search');
-    expect(tools[1].name).toBe('rag_ingest');
+    expect([search.name, restricted.name]).toEqual(['rag_search', 'rag_ingest']);
+    expect(await restricted.execute({ source: 'https://example.com' })).toMatchObject({
+      success: false,
+    });
+    expect(ingest).not.toHaveBeenCalled();
   });
 });

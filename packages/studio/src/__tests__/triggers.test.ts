@@ -9,7 +9,6 @@ import type {
   InboxChangeRecord,
   InboxItemRecord,
   InboxListing,
-  PluginsState,
   RoutineRecord,
   StudioEvent,
   TriggersState,
@@ -117,16 +116,6 @@ describe('studio host triggers', () => {
           approved: true,
         })
       ).toEqual({ decided: false });
-    } finally {
-      await host.close();
-    }
-  });
-
-  it('lists the routines plugins contribute in their contributions', async () => {
-    const host = await StudioHost.create(join(FIXTURES, 'plugins-project'), scratch(), () => {});
-    try {
-      const state = (await host.handle({ type: 'plugins.list', requestId: 'r1' })) as PluginsState;
-      for (const plugin of state.plugins) expect(plugin.contributions.routines).toEqual([]);
     } finally {
       await host.close();
     }

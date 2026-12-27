@@ -226,6 +226,22 @@ describe('threads and runs scoped to the API key', () => {
     }
   });
 
+  it('keeps the messages of a thread from another owner of the adapter', async () => {
+    const adapter = server.getAdapter();
+    const thread = await adapter.createThread({}, 'ada');
+    const mine = await adapter.addMessage(thread.id, { role: 'user', content: 'mine' }, 'ada');
+
+    expect(
+      await adapter.addMessage(thread.id, { role: 'user', content: 'theirs' }, 'bob')
+    ).toBeUndefined();
+    expect(await adapter.listMessages(thread.id, {}, 'bob')).toEqual([]);
+    expect(await adapter.getMessage(thread.id, mine!.id, 'bob')).toBeUndefined();
+    await expect(
+      adapter.createRun(thread.id, { assistant_id: assistantId }, 'bob')
+    ).rejects.toThrow(`Thread ${thread.id} not found`);
+    expect(await adapter.listMessages(thread.id, {}, 'ada')).toEqual([mine]);
+  });
+
   it('lists the threads of one key from storage for operators', async () => {
     const page = await server
       .getAdapter()

@@ -84,6 +84,18 @@ describe('LongMemEval-V2 evaluators', () => {
     });
   });
 
+  it.each([
+    ['norm_phrase_set_match|lower=true', 'a, b', 'b then a', 1],
+    ['norm_phrase_set_match_ordered|lower=true', 'a, b', 'b then a', 0],
+    ['mc_choice_match', 'B', 'Option B', 1],
+    ['mc_choice_match', 'A, B', 'A and B', 0],
+    ['mc_choice_set_match', 'A, B', 'B and A', 1],
+    ['no_such_check', 'B', 'B', 0],
+  ])('scores by %s: %s against %s', (evalFunction, answer, output, score) => {
+    const asked = question({ kind: 'lme-v2', evalFunction }, answer);
+    expect(scoringFor(asked, `\\boxed{${output}}`)).toEqual({ kind: 'score', score });
+  });
+
   it('asks the judge for abstention questions', () => {
     const scoring = scoringFor(
       question({ kind: 'lme-v2', evalFunction: 'llm_abstention_checker|require_non_empty=true' }),

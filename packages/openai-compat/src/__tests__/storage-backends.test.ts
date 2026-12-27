@@ -63,7 +63,7 @@ vi.mock('pg', () => {
   return { Pool, default: { Pool } };
 });
 
-const { RedisThreadStorage, PostgresThreadStorage, InMemoryThreadStorage } =
+const { RedisThreadStorage, PostgresThreadStorage, InMemoryThreadStorage, createThreadStorage } =
   await import('../client/storage');
 const { ThreadManager } = await import('../client/thread-manager');
 type StoredThread = import('../client/thread-manager').StoredThread;
@@ -139,17 +139,58 @@ function storedThread(id: string, createdAt: number, owner?: string): StoredThre
   };
 }
 
-describe.each([
-  ['InMemoryThreadStorage', async (): Promise<ThreadStorage> => new InMemoryThreadStorage()],
+const backends: [name: string, create: () => Promise<ThreadStorage>][] = [
+  ['InMemoryThreadStorage', async () => new InMemoryThreadStorage()],
   [
     'RedisThreadStorage',
-    async (): Promise<ThreadStorage> => {
+    async () => {
       const storage = new RedisThreadStorage();
       await storage.connect();
       return storage;
     },
   ],
-])('%s.listThreads', (_name, create) => {
+];
+
+const pdf = { id: 'f1', content: Buffer.from([0, 255, 10]), filename: 'a.pdf', created_at: 1 };
+
+describe.each(backends)('%s', (_name, create) => {
+  it('keeps threads, assistants and files until each is deleted', async () => {
+    const storage = await create();
+    const thread = storedThread('t1', 1, 'key-a');
+    const assistant = {
+      id: 'a1',
+      name: null,
+      model: 'm',
+      instructions: null,
+      tools: [],
+      metadata: {},
+      created_at: 1,
+    };
+    await storage.saveThread('t1', thread);
+    await storage.saveAssistant('a1', assistant);
+    await storage.saveFile('f1', pdf);
+
+    expect(await storage.loadThread('t1')).toEqual(thread);
+    expect(await storage.loadAssistant('a1')).toEqual(assistant);
+    expect(await storage.loadFile('f1')).toEqual(pdf);
+    expect(await storage.listAssistants()).toEqual([assistant]);
+    expect(await storage.listFiles()).toEqual([pdf]);
+
+    expect(await storage.deleteThread('t1')).toBe(true);
+    expect(await storage.deleteThread('t1')).toBe(false);
+    expect(await storage.loadThread('t1')).toBeNull();
+    expect(await storage.loadFile('f1')).toEqual(pdf);
+    expect(await storage.deleteAssistant('a1')).toBe(true);
+    expect(await storage.deleteAssistant('a1')).toBe(false);
+    expect(await storage.loadAssistant('a1')).toBeNull();
+    expect(await storage.deleteFile('f1')).toBe(true);
+    expect(await storage.deleteFile('f1')).toBe(false);
+    expect(await storage.loadFile('f1')).toBeNull();
+    expect(await storage.listFiles()).toEqual([]);
+  });
+});
+
+describe.each(backends)('%s.listThreads', (_name, create) => {
   async function seeded() {
     const storage = await create();
     const threads = [
@@ -277,6 +318,44 @@ describe('PostgresThreadStorage.listThreads', () => {
   });
 });
 
+describe('PostgresThreadStorage files', () => {
+  it('come back with the bytes they were stored with', async () => {
+    const storage = new PostgresThreadStorage({ connectionString: 'postgres://x' });
+    await storage.connect();
+    await storage.saveFile('f1', pdf);
+
+    const [id, data] = pgState.values.at(-1) as [string, string];
+    pgState.selectRows = [{ data: JSON.parse(data) }];
+    expect(id).toBe('f1');
+    expect(await storage.loadFile('f1')).toEqual(pdf);
+    expect(await storage.listFiles()).toEqual([pdf]);
+  });
+});
+
+describe('PostgresThreadStorage identifiers', () => {
+  it.each([{ schema: 'my schema' }, { tableName: 'data; SELECT 1' }, { schema: '1st' }])(
+    'refuses %j before it reaches SQL',
+    (names) => {
+      expect(() => new PostgresThreadStorage({ connectionString: 'x', ...names })).toThrow(
+        'to prevent SQL injection'
+      );
+    }
+  );
+});
+
+describe('createThreadStorage', () => {
+  it('makes the storage asked for, which refuses work before it is connected', async () => {
+    const redis = createThreadStorage({ type: 'redis' });
+    const postgres = createThreadStorage({ type: 'postgres', connectionString: 'x' });
+
+    await expect(redis.loadThread('t')).rejects.toThrow('RedisThreadStorage not connected');
+    await expect(postgres.loadThread('t')).rejects.toThrow('PostgresThreadStorage not connected');
+    for (const memory of [createThreadStorage(), createThreadStorage({ type: 'memory' })]) {
+      expect(await memory.loadThread('t')).toBeNull();
+    }
+  });
+});
+
 describe('PostgresThreadStorage (ESM loading)', () => {
   it('connects through a dynamic import of pg and creates the table', async () => {
     const storage = new PostgresThreadStorage({ connectionString: 'postgres://x' });
@@ -305,13 +384,49 @@ class CloningStorage extends InMemoryThreadStorage {
 }
 
 describe('ThreadManager with shared remote-like storage', () => {
+  it('answers nothing for a thread that is not there', async () => {
+    const manager = new ThreadManager();
+    expect(await manager.addAssistantMessage('nope', 'hi', 'asst', 'run')).toBeUndefined();
+    expect(await manager.addMessage('nope', { role: 'user', content: 'hi' })).toBeUndefined();
+    expect(await manager.listMessages('nope')).toEqual([]);
+    expect(await manager.getMessage('nope', 'msg')).toBeUndefined();
+    expect(await manager.updateThread('nope', { metadata: { a: 'b' } })).toBeUndefined();
+    expect(await manager.updateAssistant('nope', { name: 'x' })).toBeUndefined();
+    expect(await manager.listAssistants()).toEqual([]);
+  });
+
+  it('takes a limit from the start of the list, or right before a message', async () => {
+    const manager = new ThreadManager();
+    const { id } = await manager.createThread();
+    const ids: string[] = [];
+    for (const content of ['a', 'b', 'c', 'd']) {
+      ids.push((await manager.addMessage(id, { role: 'user', content }))!.id);
+    }
+    const page = async (options: Parameters<typeof manager.listMessages>[1]) =>
+      (await manager.listMessages(id, options)).map((message) => ids.indexOf(message.id));
+    expect(await page({ limit: 2 })).toEqual([3, 2]);
+    expect(await page({ limit: 2, order: 'asc' })).toEqual([0, 1]);
+    expect(await page({ limit: 2, order: 'asc', after: ids[0] })).toEqual([1, 2]);
+    expect(await page({ limit: 2, order: 'asc', before: ids[3] })).toEqual([1, 2]);
+  });
+
+  it('lists the messages of one run', async () => {
+    const manager = new ThreadManager();
+    const { id } = await manager.createThread();
+    await manager.addMessage(id, { role: 'user', content: 'ask' });
+    const first = await manager.addAssistantMessage(id, 'one', 'asst', 'run_1');
+    await manager.addAssistantMessage(id, 'two', 'asst', 'run_2');
+    expect(await manager.listMessages(id, { run_id: 'run_1' })).toEqual([first]);
+    expect(await manager.getMessage(id, first!.id)).toEqual(first);
+  });
+
   it('does not serve stale threads to another instance', async () => {
     const storage: ThreadStorage = new CloningStorage();
     const instanceA = new ThreadManager(storage);
     const instanceB = new ThreadManager(storage);
 
     const thread = await instanceA.createThread();
-    await instanceB.getThread(thread.id);
+    expect(await instanceB.getThread(thread.id)).toEqual(thread);
     await instanceA.addMessage(thread.id, { role: 'user', content: 'from A' });
 
     const seenByB = await instanceB.listMessages(thread.id);
@@ -369,23 +484,44 @@ describe('ThreadManager with shared remote-like storage', () => {
       ],
     });
 
-    const [message] = await manager.getMessagesForLLM(thread.id);
-    expect(message.images).toEqual([
-      { data: Buffer.from('png-bytes').toString('base64'), mimeType: 'image/png' },
+    await manager.addMessage(thread.id, { role: 'user', content: 'And now?' });
+
+    expect(await manager.getMessagesForLLM(thread.id)).toEqual([
+      {
+        role: 'user',
+        content: 'What is this?',
+        images: [{ data: Buffer.from('png-bytes').toString('base64'), mimeType: 'image/png' }],
+      },
+      { role: 'user', content: 'And now?' },
     ]);
   });
 });
 
-describe('OpenAIAdapter storage option', () => {
-  it('persists threads in the provided storage', async () => {
-    const { OpenAIAdapter } = await import('../client/openai-adapter');
+describe('a server started again on the same storage', () => {
+  it('still has the assistants, threads and messages', async () => {
+    const { OpenAIServer } = await import('../server/api-server');
     const storage = new CloningStorage();
-    const adapter = new OpenAIAdapter({} as ConstructorParameters<typeof OpenAIAdapter>[0], {
-      storage,
+    const start = async () => {
+      const server = new OpenAIServer({} as ConstructorParameters<typeof OpenAIServer>[0], {
+        storage,
+      });
+      await server.waitUntilReady();
+      return server.getFastify();
+    };
+    const first = await start();
+    const post = async (url: string, payload: object) =>
+      (await first.inject({ method: 'POST', url, payload })).json<{ id: string }>();
+    const assistant = await post('/v1/assistants', { model: 'm' });
+    const thread = await post('/v1/threads', { messages: [{ role: 'user', content: 'Hi' }] });
+    await first.close();
+
+    const second = await start();
+    const get = async (url: string) => (await second.inject({ method: 'GET', url })).json();
+    expect(await get(`/v1/assistants/${assistant.id}`)).toEqual(assistant);
+    expect(await get(`/v1/threads/${thread.id}`)).toEqual(thread);
+    expect(await get(`/v1/threads/${thread.id}/messages`)).toMatchObject({
+      data: [{ role: 'user', content: [{ text: { value: 'Hi' } }] }],
     });
-
-    const thread = await adapter.createThread({ team: 'core' });
-
-    expect((await storage.loadThread(thread.id))?.thread.metadata).toEqual({ team: 'core' });
+    await second.close();
   });
 });

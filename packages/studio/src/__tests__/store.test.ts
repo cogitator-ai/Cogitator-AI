@@ -1,8 +1,8 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { HostEvent, RawSpan, RunRecord } from '../protocol.js';
+import type { HostEvent, RawSpan, ReplayEntry, RunRecord } from '../protocol.js';
 import { reloadsProject } from '../server/host-manager.js';
 import { StudioStore } from '../server/store.js';
 
@@ -243,6 +243,115 @@ describe('StudioStore', () => {
     });
   });
 
+  it('goes on waiting until the last of several approvals is answered', () => {
+    const { store: s } = store();
+    s.apply(started('r', 'r', 0));
+    for (const callId of ['a', 'b']) {
+      s.apply({
+        type: 'run.approval',
+        runId: 'r',
+        approvalId: `r:${callId}`,
+        callId,
+        toolName: 'publish',
+        arguments: {},
+        description: '',
+      });
+    }
+    const decide = (approvalId: string, approved: boolean, reason?: string) =>
+      s.apply({ type: 'run.approval.decided', runId: 'r', approvalId, approved, reason });
+    decide('r:b', false, 'not today');
+    expect(s.getRun('r')?.status).toBe('waiting');
+    decide('r:unknown', true);
+    expect(s.getRun('r')?.status).toBe('waiting');
+    decide('r:a', true);
+    expect(s.getRun('r')?.status).toBe('running');
+    expect(s.getRun('r')?.toolCalls.map((call) => call.approval)).toEqual([
+      { id: 'r:a', status: 'approved' },
+      { id: 'r:b', status: 'rejected', reason: 'not today' },
+    ]);
+  });
+
+  it('keeps the result of a tool call from what comes in late', () => {
+    const { store: s } = store();
+    const update = (content: string) =>
+      s.apply({ type: 'run.tool.update', runId: 'r', callId: 'c', content }).runs.length;
+    const call = () => s.getRun('r')?.toolCalls;
+    s.apply(started('r', 'r', 0));
+    for (let i = 0; i < 2; i++) {
+      s.apply({
+        type: 'run.tool.call',
+        runId: 'r',
+        call: { id: 'c', name: 'build', arguments: {} },
+      });
+    }
+    expect(update('10%')).toBe(1);
+    expect(call()).toEqual([{ id: 'c', name: 'build', arguments: {}, progress: '10%' }]);
+    s.apply({ type: 'run.tool.result', runId: 'r', callId: 'c', result: 'built' });
+    expect(update('90%')).toBe(0);
+    s.apply({
+      ...done('r', 5),
+      toolCalls: [
+        { id: 'c', name: 'build', arguments: {}, result: 'other' },
+        { id: 'd', name: 'late', arguments: {}, result: 1 },
+      ],
+    } as HostEvent);
+    expect(call()).toEqual([
+      { id: 'c', name: 'build', arguments: {}, result: 'built' },
+      { id: 'd', name: 'late', arguments: {}, result: 1 },
+    ]);
+  });
+
+  it('loads what it can read when a file is damaged', () => {
+    const { store: first, dir } = store();
+    first.touchThread('t', 'assistant', 'hi');
+    first.apply(started('good', 'good', 0));
+    first.apply(done('good', 1));
+    writeFileSync(join(dir, 'runs', 'cut.json'), '{"id":"cut","sta');
+    writeFileSync(join(dir, 'runs', 'notes.txt'), '{"id":"notes"}');
+    const again = new StudioStore(dir, () => null);
+    expect(again.listRuns().map((run) => run.id)).toEqual(['good']);
+    expect(again.listThreads().map((thread) => thread.id)).toEqual(['t']);
+
+    writeFileSync(join(dir, 'threads.json'), '[{"id":"t"');
+    const without = new StudioStore(dir, () => null);
+    expect(without.listThreads()).toEqual([]);
+    expect(without.getRun('good')?.status).toBe('completed');
+  });
+
+  it('writes a run into its own directory whatever its id says', () => {
+    const { store: s, dir } = store();
+    const id = '../../outside/run';
+    s.apply(started(id, id, 0));
+    expect(readdirSync(join(dir, 'runs'))).toEqual(['______outside_run.json']);
+    expect(readdirSync(dir)).toEqual(['runs']);
+    expect(new StudioStore(dir, () => null).getRun(id)?.input).toBe('go');
+  });
+
+  it('finds runs by every word of a search, their nested runs left out', () => {
+    const { store: s } = store();
+    s.apply(started('old', 'old', 1, 'writer'));
+    s.apply(started('new', 'new', 2, 'writer'));
+    s.apply(started('nested', 'new', 3, 'writer'));
+    s.apply({ ...done('new', 4), output: 'Rome in SPRING' } as HostEvent);
+    s.apply({
+      type: 'run.failed',
+      runId: 'old',
+      error: 'No route to Rome',
+      stopped: false,
+      endedAt: 5,
+    });
+    const found = (query: Parameters<StudioStore['listRuns']>[0]) =>
+      s.listRuns(query).map((run) => run.id);
+
+    expect(found({})).toEqual(['new', 'old']);
+    expect(found({ limit: 1 })).toEqual(['new']);
+    expect(found({ q: '  rome ' })).toEqual(['new', 'old']);
+    expect(found({ q: 'spring rome writer' })).toEqual(['new']);
+    expect(found({ q: 'route spring' })).toEqual([]);
+    expect(found({ kind: 'workflow' })).toEqual([]);
+    expect(found({ target: 'assistant' })).toEqual([]);
+  });
+
   it('replays only finished turns of a thread', () => {
     const { store: s } = store();
     s.touchThread('t', 'assistant', 'hi');
@@ -256,6 +365,68 @@ describe('StudioStore', () => {
       { role: 'assistant', content: 'ok' },
     ]);
     expect(() => s.touchThread('t', 'writer', 'x')).toThrow('belongs to the agent "assistant"');
+  });
+});
+
+describe('a forked thread', () => {
+  const entry = (
+    id: string,
+    parentId: string | null,
+    message: ReplayEntry['message'],
+    rest: Partial<ReplayEntry> = {}
+  ): ReplayEntry => ({ id, parentId, message, metadata: { forkOf: id }, ...rest });
+
+  it('starts from the messages its branch copied, once more after a rewind inside them', () => {
+    const { store: s } = store();
+    const origin = s.touchThread('origin', 'assistant', 'hi');
+    s.addForkedThread(origin, { threadId: 'fork', entryId: 'e5', base: [] });
+    const entries = [
+      entry('e1', null, {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Look' },
+          { type: 'image_url', image_url: { url: 'https://example.com/a.png' } },
+          { type: 'text', text: 'here' },
+        ],
+      }),
+      entry('e2', 'e1', { role: 'assistant', content: '' }),
+      entry('e3', 'e2', { role: 'tool', content: 'raw' }),
+      entry('e4', 'e3', { role: 'user', content: 'summary' }, { type: 'compaction' }),
+      entry('e5', 'e4', { role: 'assistant', content: 'A cat' }),
+      entry('side', 'e1', { role: 'assistant', content: 'Not on the branch' }),
+      entry('own', 'e5', { role: 'user', content: 'My own' }, { metadata: {} }),
+    ];
+    s.keepReplay('fork', { metadata: {}, entries, activeLeafId: 'own' });
+    expect(s.history('fork')).toEqual([
+      { role: 'user', content: 'Look\nhere' },
+      { role: 'assistant', content: 'A cat' },
+    ]);
+    s.keepReplay('fork', { metadata: {}, entries, activeLeafId: 'e1' });
+    expect(s.history('fork')).toEqual([{ role: 'user', content: 'Look\nhere' }]);
+    expect(() => s.addForkedThread(origin, { threadId: 'fork', entryId: 'e1', base: [] })).toThrow(
+      'exists already'
+    );
+  });
+
+  it('ends its lineage at a thread that is gone or comes back to itself', () => {
+    const { store: s, dir } = store();
+    const thread = (id: string, from: string) => ({
+      id,
+      agent: 'assistant',
+      title: id,
+      createdAt: 0,
+      updatedAt: 0,
+      runs: [],
+      forkOf: { threadId: from, entryId: 'e' },
+    });
+    s.touchThread('t', 'assistant', 'hi');
+    writeFileSync(
+      join(dir, 'threads.json'),
+      JSON.stringify([thread('a', 'b'), thread('b', 'a'), thread('c', 'a'), thread('d', 'gone')])
+    );
+    const again = new StudioStore(dir, () => null);
+    expect(again.lineage('c').map((item) => item.threadId)).toEqual(['b', 'a']);
+    expect(again.lineage('d')).toEqual([]);
   });
 });
 

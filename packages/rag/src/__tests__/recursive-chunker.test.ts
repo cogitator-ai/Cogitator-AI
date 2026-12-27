@@ -1,84 +1,91 @@
 import { describe, it, expect } from 'vitest';
-import { RecursiveChunker } from '../chunkers/recursive-chunker';
+import { RecursiveChunker, type RecursiveChunkerOptions } from '../chunkers/recursive-chunker';
+
+function split(text: string, options: Partial<RecursiveChunkerOptions>) {
+  const chunker = new RecursiveChunker({ chunkSize: 100, chunkOverlap: 0, ...options });
+  return chunker.chunk(text, 'doc-1');
+}
+
+const contents = (text: string, options: Partial<RecursiveChunkerOptions>) =>
+  split(text, options).map((chunk) => chunk.content);
 
 describe('RecursiveChunker', () => {
-  it('splits by paragraphs first', () => {
-    const text = 'Paragraph one.\n\nParagraph two.\n\nParagraph three.';
-    const chunker = new RecursiveChunker({ chunkSize: 20, chunkOverlap: 0 });
-    const chunks = chunker.chunk(text, 'doc-1');
-    expect(chunks.length).toBe(3);
-    expect(chunks[0].content).toBe('Paragraph one.');
-    expect(chunks[1].content).toBe('Paragraph two.');
+  it('splits by paragraphs first, numbering the chunks', () => {
+    const chunks = split('Paragraph one.\n\nParagraph two.\n\nParagraph three.', { chunkSize: 20 });
+
+    expect(chunks).toEqual([
+      {
+        id: 'doc-1:0',
+        documentId: 'doc-1',
+        content: 'Paragraph one.',
+        startOffset: 0,
+        endOffset: 14,
+        order: 0,
+      },
+      {
+        id: 'doc-1:1',
+        documentId: 'doc-1',
+        content: 'Paragraph two.',
+        startOffset: 16,
+        endOffset: 30,
+        order: 1,
+      },
+      {
+        id: 'doc-1:2',
+        documentId: 'doc-1',
+        content: 'Paragraph three.',
+        startOffset: 32,
+        endOffset: 48,
+        order: 2,
+      },
+    ]);
   });
 
-  it('merges small pieces into a single chunk', () => {
+  it('keeps paragraphs that fit together in one chunk, up to exactly chunkSize', () => {
     const text = 'Short.\n\nAlso short.\n\nTiny.';
-    const chunker = new RecursiveChunker({ chunkSize: 100, chunkOverlap: 0 });
-    const chunks = chunker.chunk(text, 'doc-1');
-    expect(chunks).toHaveLength(1);
-    expect(chunks[0].content).toBe(text);
+    expect(contents(text, { chunkSize: text.length })).toEqual([text]);
+    expect(contents(text, { chunkSize: text.length - 1 })).toEqual([
+      'Short.\n\nAlso short.',
+      'Tiny.',
+    ]);
   });
 
-  it('falls back to sentence splitting for long paragraphs', () => {
-    const text = 'First sentence. Second sentence. Third sentence. Fourth sentence.';
-    const chunker = new RecursiveChunker({ chunkSize: 35, chunkOverlap: 0 });
-    const chunks = chunker.chunk(text, 'doc-1');
-    expect(chunks.length).toBeGreaterThan(1);
-    for (const chunk of chunks) {
-      expect(chunk.content.length).toBeLessThanOrEqual(35);
-    }
+  it('goes down to words, filling each chunk with as many as fit', () => {
+    expect(contents('alpha beta gamma delta epsilon', { chunkSize: 11 })).toEqual([
+      'alpha beta',
+      'gamma delta',
+      'epsilon',
+    ]);
+    expect(contents('alpha beta gamma\n\ndelta', { chunkSize: 11 })).toEqual([
+      'alpha beta',
+      'gamma',
+      'delta',
+    ]);
   });
 
-  it('preserves overlap between chunks', () => {
-    const text = 'Paragraph one is here.\n\nParagraph two is here.\n\nParagraph three is here.';
-    const chunker = new RecursiveChunker({ chunkSize: 30, chunkOverlap: 10 });
-    const chunks = chunker.chunk(text, 'doc-1');
-    expect(chunks.length).toBeGreaterThan(1);
+  it('cuts a word longer than a chunk and joins its end with the next words', () => {
+    expect(contents('ab abcdefghijkl cd', { chunkSize: 5 })).toEqual([
+      'ab',
+      'abcde',
+      'fghij',
+      'kl cd',
+    ]);
   });
 
-  it('uses custom separators', () => {
-    const text = 'section1---section2---section3';
-    const chunker = new RecursiveChunker({
-      chunkSize: 15,
-      chunkOverlap: 0,
-      separators: ['---'],
-    });
-    const chunks = chunker.chunk(text, 'doc-1');
-    expect(chunks.length).toBe(3);
+  it('splits on custom separators only, then by characters', () => {
+    expect(contents('one two---three---four', { chunkSize: 10, separators: ['---'] })).toEqual([
+      'one two---',
+      'three---',
+      'four',
+    ]);
+    expect(contents('one two three', { chunkSize: 9, separators: ['---'] })).toEqual([
+      'one two t',
+      'hree',
+    ]);
+    expect(contents('abc---def', { chunkSize: 5, separators: ['---'] })).toEqual(['abc--', '-def']);
   });
 
-  it('assigns sequential order and unique ids', () => {
-    const text = 'A.\n\nB.\n\nC.\n\nD.';
-    const chunker = new RecursiveChunker({ chunkSize: 5, chunkOverlap: 0 });
-    const chunks = chunker.chunk(text, 'doc-1');
-    for (let i = 0; i < chunks.length; i++) {
-      expect(chunks[i].order).toBe(i);
-      expect(chunks[i].documentId).toBe('doc-1');
-    }
-    const ids = new Set(chunks.map((c) => c.id));
-    expect(ids.size).toBe(chunks.length);
-  });
-
-  it('handles text shorter than chunkSize', () => {
-    const chunker = new RecursiveChunker({ chunkSize: 1000, chunkOverlap: 0 });
-    const chunks = chunker.chunk('Short text', 'doc-1');
-    expect(chunks).toHaveLength(1);
-  });
-
-  it('returns empty array for empty string', () => {
-    const chunker = new RecursiveChunker({ chunkSize: 100, chunkOverlap: 0 });
-    expect(chunker.chunk('', 'doc-1')).toEqual([]);
-  });
-
-  it('throws when chunkOverlap >= chunkSize', () => {
-    expect(() => new RecursiveChunker({ chunkSize: 10, chunkOverlap: 10 })).toThrow(
-      'chunkOverlap must be less than chunkSize'
-    );
-  });
-
-  it('throws when chunkSize is zero or negative', () => {
-    expect(() => new RecursiveChunker({ chunkSize: 0, chunkOverlap: 0 })).toThrow(
-      'chunkSize must be a positive number'
-    );
+  it.each(['', '  \n\n \t'])('returns no chunks for %j', (text) => {
+    expect(split(text, { chunkSize: 2 })).toEqual([]);
   });
 });
