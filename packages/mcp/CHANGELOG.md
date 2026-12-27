@@ -1,5 +1,13 @@
 # @cogitator-ai/mcp
 
+## 19.12.18
+
+### Patch Changes
+
+- Updated dependencies [[`ccde838`](https://github.com/cogitator-ai/Cogitator-AI/commit/ccde838088861599aa4a0bd2989df499dc71a6fe)]:
+  - @cogitator-ai/core@0.86.6
+  - @cogitator-ai/types@0.94.1
+
 ## 19.12.17
 
 ### Patch Changes

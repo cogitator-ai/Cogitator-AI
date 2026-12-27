@@ -1,5 +1,14 @@
 # @cogitator-ai/express
 
+## 0.16.24
+
+### Patch Changes
+
+- Updated dependencies [[`ccde838`](https://github.com/cogitator-ai/Cogitator-AI/commit/ccde838088861599aa4a0bd2989df499dc71a6fe)]:
+  - @cogitator-ai/core@0.86.6
+  - @cogitator-ai/types@0.94.1
+  - @cogitator-ai/server-shared@0.17.10
+
 ## 0.16.23
 
 ### Patch Changes

@@ -1,5 +1,12 @@
 # @cogitator-ai/test-utils
 
+## 0.15.9
+
+### Patch Changes
+
+- Updated dependencies [[`ccde838`](https://github.com/cogitator-ai/Cogitator-AI/commit/ccde838088861599aa4a0bd2989df499dc71a6fe)]:
+  - @cogitator-ai/types@0.94.1
+
 ## 0.15.8
 
 ### Patch Changes
