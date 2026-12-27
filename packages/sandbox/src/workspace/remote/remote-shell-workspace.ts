@@ -912,6 +912,7 @@ export class RemoteShellWorkspace implements Workspace {
         if (kind === 'pgid') {
           group = value > 1 ? value : undefined;
           if (group !== undefined) this.state.groups.add(group);
+          if (stopReason === 'overflow') child?.detach?.();
           if (stopReason) stopGroup();
           return;
         }
@@ -924,17 +925,23 @@ export class RemoteShellWorkspace implements Workspace {
         setTimeout(releaseRead, STDIO_GRACE).unref();
       }
     );
+    /**
+     * The process group comes on stderr, and a flood on stdout may be read before it: until then
+     * stderr stays open, for without the group nothing could stop the command
+     */
     const stop = (reason: 'timeout' | 'abort' | 'overflow') => {
       if (stopReason) return;
       stopReason = reason;
-      if (reason === 'overflow') child?.detach?.();
-      if (group === undefined) void child?.kill().catch(() => undefined);
+      if (group === undefined) {
+        if (reason !== 'overflow') void child?.kill().catch(() => undefined);
+      } else if (reason === 'overflow') child?.detach?.();
       stopGroup();
       setTimeout(() => void child?.kill().catch(() => undefined), this.killGrace).unref();
       setTimeout(releaseRead, this.killGrace + 1_000).unref();
     };
+    const keepStdout = (data: Buffer) => stdout.push(data);
     const take = (chunk: string | Uint8Array, into: (data: Buffer) => void) => {
-      if (stopReason === 'overflow') return;
+      if (stopReason === 'overflow' && (group !== undefined || into === keepStdout)) return;
       const data = toBuffer(chunk);
       streamed += data.length;
       into(data);
@@ -965,7 +972,7 @@ export class RemoteShellWorkspace implements Workspace {
             stdin: `${token}\n`,
             timeout: options.timeout + this.killGrace + PROVIDER_TIMEOUT_MARGIN,
             background: options.background,
-            onStdout: (chunk) => take(chunk, (data) => stdout.push(data)),
+            onStdout: (chunk) => take(chunk, keepStdout),
             onStderr: (chunk) => take(chunk, (data) => markers.push(data)),
           }
         )
@@ -982,8 +989,9 @@ export class RemoteShellWorkspace implements Workspace {
           () => undefined
         );
       } else {
-        if (stopReason === 'overflow') child.detach?.();
-        if (stopReason && group === undefined) void child.kill().catch(() => undefined);
+        if (stopReason === 'overflow') {
+          if (group !== undefined) child.detach?.();
+        } else if (stopReason && group === undefined) void child.kill().catch(() => undefined);
         const active = child;
         const finished = active.wait().then(
           (code) => {
