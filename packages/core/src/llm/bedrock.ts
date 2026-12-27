@@ -25,20 +25,23 @@ import {
   abortReason,
   createLLMError,
   retryAfterFromHeaders,
+  llmStreamCutOff,
   llmUnavailable,
   llmConfigError,
   type LLMErrorContext,
 } from './errors';
-import { finishRunsTools, normalizeTurn, toolCallArguments } from './turn';
+import { finishRunsTools, isBlankAnswer, normalizeTurn, toolCallArguments } from './turn';
 import { ToolInputStream } from './tool-input';
 import {
   createWarnOnce,
   forcedToolChoiceInstruction,
   jsonOutputInstruction,
   mapClaudeStopReason,
+  NO_TOOLS_INSTRUCTION,
   resolveClaudeSampling,
   supportsBedrockStructuredOutput,
   supportsForcedToolChoice,
+  takesCachePoints,
 } from './claude-models';
 import { toClaudeStrictJsonSchema } from './claude-json-schema';
 import {
@@ -259,11 +262,14 @@ export class BedrockBackend extends BaseLLMBackend {
           }
 
           return new BedrockRuntimeClient(clientConfig);
-        } catch {
+        } catch (error) {
           this.clientPromise = null;
+          const { code, message } = error as NodeJS.ErrnoException;
           throw llmConfigError(
             ctx,
-            'AWS SDK not installed. Run: pnpm add @aws-sdk/client-bedrock-runtime'
+            code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND'
+              ? 'AWS SDK not installed. Run: pnpm add @aws-sdk/client-bedrock-runtime'
+              : `Could not set up the Bedrock client: ${message}`
           );
         }
       })();
@@ -320,11 +326,10 @@ export class BedrockBackend extends BaseLLMBackend {
       reasoning: new Map(),
       texts: new Map(),
       recorder,
+      complete: false,
     };
 
-    if (!response.stream) {
-      return;
-    }
+    if (!response.stream) throw llmStreamCutOff(ctx);
 
     try {
       for await (const event of response.stream) {
@@ -335,6 +340,7 @@ export class BedrockBackend extends BaseLLMBackend {
     }
     const aborted = abortReason(request.signal);
     if (aborted) throw aborted;
+    if (!state.complete) throw llmStreamCutOff(ctx);
   }
 
   /**
@@ -442,6 +448,7 @@ export class BedrockBackend extends BaseLLMBackend {
     }
 
     if (event.messageStop) {
+      state.complete = true;
       const finishReason = mapClaudeStopReason(event.messageStop.stopReason);
       const toolCalls = finishRunsTools(finishReason)
         ? toolUses.map((use) => ({
@@ -488,6 +495,7 @@ export class BedrockBackend extends BaseLLMBackend {
           break;
 
         case 'assistant': {
+          if (isBlankAnswer(msg)) break;
           const text = await this.convertContentToBlocks(msg.content, signal);
           const toolCalls = (msg as Message & { toolCalls?: ToolCall[] }).toolCalls ?? [];
           const calls = toolCalls.map((tc) => ({
@@ -632,13 +640,15 @@ export class BedrockBackend extends BaseLLMBackend {
    * Map a provider-neutral tool choice to Converse `toolChoice`. Claude models that
    * reject forced tool use (Opus 5.5, Sonnet 5.5, Fable 5.1, Mythos 5.1 and later)
    * get `auto` plus a system-prompt instruction naming the required tool, and a
-   * one-time warning is logged per model and choice kind.
+   * one-time warning is logged per model and choice kind. Converse has no `none`, so the
+   * instruction says it.
    */
   private convertToolChoice(
     choice: ToolChoice | undefined,
     model: string
   ): { toolChoice: ToolChoiceConfig | undefined; instruction: string } {
-    if (!choice || choice === 'none') return { toolChoice: undefined, instruction: '' };
+    if (!choice) return { toolChoice: undefined, instruction: '' };
+    if (choice === 'none') return { toolChoice: undefined, instruction: NO_TOOLS_INSTRUCTION };
     if (choice === 'auto') return { toolChoice: { auto: {} }, instruction: '' };
 
     const toolName = choice === 'required' ? undefined : choice.function.name;
@@ -691,20 +701,31 @@ export class BedrockBackend extends BaseLLMBackend {
     };
   }
 
+  /**
+   * The tools to send. A request that must not call any leaves them out, unless the conversation
+   * holds tool calls: Converse refuses those without a `toolConfig`.
+   */
+  private toolsOf(request: ChatRequest): ToolSchema[] {
+    const tools = request.tools ?? [];
+    if (request.toolChoice !== 'none') return tools;
+    return request.messages.some((message) => message.role === 'tool') ? tools : [];
+  }
+
   private async buildConverseInput(
     request: ChatRequest,
     replayThinking: boolean
   ): Promise<{ input: ConverseCommandInput; thinking: ThinkingReplay }> {
     const input: ConverseCommandInput = { modelId: request.model, messages: [] };
 
-    const hasTools = request.tools !== undefined && request.tools.length > 0;
+    const tools = this.toolsOf(request);
+    const hasTools = tools.length > 0;
     const { toolChoice, instruction: toolInstruction } = hasTools
       ? this.convertToolChoice(request.toolChoice, request.model)
       : { toolChoice: undefined, instruction: '' };
 
     if (hasTools) {
       input.toolConfig = {
-        tools: (request.tools ?? []).map((t) => this.convertTool(t)),
+        tools: tools.map((t) => this.convertTool(t)),
         ...(toolChoice && { toolChoice }),
       };
     }
@@ -758,7 +779,7 @@ export class BedrockBackend extends BaseLLMBackend {
       input.inferenceConfig = inferenceConfig;
     }
 
-    if (request.cache) {
+    if (request.cache && takesCachePoints(request.model)) {
       input.system = [...(input.system ?? []), { cachePoint: { type: 'default' } }];
       const last = input.messages.at(-1);
       if (last) last.content = [...last.content, { cachePoint: { type: 'default' } }];
@@ -887,6 +908,8 @@ interface StreamState {
   reasoning: Map<number, ReasoningContentBlock>;
   texts: Map<number, string>;
   recorder: ThinkingRecorder;
+  /** Whether the message ended, so the stream was not cut off */
+  complete: boolean;
 }
 
 /**

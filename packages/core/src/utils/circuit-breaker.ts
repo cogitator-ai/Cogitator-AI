@@ -76,7 +76,11 @@ export class CircuitBreaker {
   private readonly onStateChange?: (from: CircuitState, to: CircuitState) => void;
 
   constructor(options: CircuitBreakerOptions = {}) {
-    this.options = { ...DEFAULT_OPTIONS, ...options };
+    this.options = {
+      failureThreshold: options.failureThreshold ?? DEFAULT_OPTIONS.failureThreshold,
+      resetTimeout: options.resetTimeout ?? DEFAULT_OPTIONS.resetTimeout,
+      halfOpenRequests: options.halfOpenRequests ?? DEFAULT_OPTIONS.halfOpenRequests,
+    };
     this.isFailure = options.isFailure ?? isRetryableError;
     this.onStateChange = options.onStateChange;
   }

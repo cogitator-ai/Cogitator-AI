@@ -214,9 +214,31 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
       ],
       [
         'a call of one tool',
-        { toolChoice: { type: 'function', function: { name: 'get_weather' } } },
-        { tool_choice: { type: 'function', function: { name: 'get_weather' } } },
+        {
+          tools: [
+            {
+              name: 'get_weather',
+              description: 'W',
+              parameters: { type: 'object', properties: {} },
+            },
+          ],
+          toolChoice: { type: 'function', function: { name: 'get_weather' } },
+        },
+        {
+          tools: [
+            {
+              type: 'function',
+              function: {
+                name: 'get_weather',
+                description: 'W',
+                parameters: { type: 'object', properties: {} },
+              },
+            },
+          ],
+          tool_choice: { type: 'function', function: { name: 'get_weather' } },
+        },
       ],
+      ['nothing of tools when there are none', { tools: [], toolChoice: 'required' }, {}],
     ])('asks for %s', async (_, request, expected) => {
       mockCreate.mockResolvedValueOnce(completion());
 

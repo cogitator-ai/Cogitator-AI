@@ -17,8 +17,15 @@ import type {
   ContentPart,
 } from '@cogitator-ai/types';
 import { BaseLLMBackend } from './base';
-import { LLMError, abortReason, wrapSDKError, type LLMErrorContext } from './errors';
 import {
+  llmStreamCutOff,
+  LLMError,
+  abortReason,
+  wrapSDKError,
+  type LLMErrorContext,
+} from './errors';
+import {
+  isBlankAnswer,
   finishRunsTools,
   normalizeTurn,
   parseToolCallArguments,
@@ -185,6 +192,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     let startUsage: Anthropic.Usage | null = null;
     let outputTokens = 0;
     let streamStopReason: string | null = null;
+    let complete = false;
 
     try {
       for await (const event of this.streamEvents(open, model)) {
@@ -257,6 +265,7 @@ export class AnthropicBackend extends BaseLLMBackend {
             streamStopReason = stopReason;
           }
         } else if (event.type === 'message_stop') {
+          complete = true;
           const finishReason = mapClaudeStopReason(streamStopReason);
           const runsTools = finishRunsTools(finishReason);
           const jsonResponse = toolUses.find((use) => use.name === JSON_RESPONSE_TOOL);
@@ -290,6 +299,7 @@ export class AnthropicBackend extends BaseLLMBackend {
     }
     const aborted = abortReason(request.signal);
     if (aborted) throw aborted;
+    if (!complete) throw llmStreamCutOff(ctx);
   }
 
   /**
@@ -444,6 +454,7 @@ export class AnthropicBackend extends BaseLLMBackend {
           });
           break;
         case 'assistant':
+          if (isBlankAnswer(m)) break;
           anthropicMessages.push({
             role: 'assistant',
             content: this.convertAssistantContent(m, thinking),

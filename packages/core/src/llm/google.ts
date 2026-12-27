@@ -28,6 +28,8 @@ import { ErrorCode } from '@cogitator-ai/types';
 import { nanoid } from 'nanoid';
 import { BaseLLMBackend } from './base';
 import {
+  llmStreamCutOff,
+  readJsonBody,
   LLMError,
   abortReason,
   createLLMError,
@@ -40,7 +42,7 @@ import {
 import { getLogger } from '../logger';
 import { trimTrailingSlashes } from '../utils/url';
 import { jsonInstruction } from './json-instruction';
-import { normalizeTurn } from './turn';
+import { isBlankAnswer, normalizeTurn } from './turn';
 
 interface GoogleConfig {
   apiKey: string;
@@ -185,7 +187,7 @@ export class GoogleBackend extends BaseLLMBackend {
     };
 
     const response = await this.post(endpoint, geminiRequest, ctx, request.signal);
-    const data = (await response.json()) as GeminiResponse;
+    const data = await readJsonBody<GeminiResponse>(response, ctx, request.signal);
     return this.parseResponse(data, ctx);
   }
 
@@ -207,6 +209,7 @@ export class GoogleBackend extends BaseLLMBackend {
     const decoder = new TextDecoder();
     const id = this.generateId();
     let buffer = '';
+    let complete = false;
     const accumulatedToolCalls: ToolCall[] = [];
     const mapFinish = this.mapFinishReason.bind(this);
     const promptBlockedError = (feedback: GeminiPromptFeedback) =>
@@ -270,6 +273,7 @@ export class GoogleBackend extends BaseLLMBackend {
         }
 
         if (candidate.finishReason) {
+          complete = true;
           const end = normalizeTurn({
             finishReason: mapFinish(candidate.finishReason),
             toolCalls: accumulatedToolCalls,
@@ -320,6 +324,7 @@ export class GoogleBackend extends BaseLLMBackend {
     }
     const aborted = abortReason(request.signal);
     if (aborted) throw aborted;
+    if (!complete) throw llmStreamCutOff(ctx);
   }
 
   /** POSTs `body` to the Gemini API, a failed response or connection made an `LLMError`. */
@@ -476,6 +481,7 @@ export class GoogleBackend extends BaseLLMBackend {
           break;
 
         case 'assistant': {
+          if (isBlankAnswer(msg)) break;
           const parts = this.convertContentToParts(msg.content);
           const toolCalls = (msg as Message & { toolCalls?: ToolCall[] }).toolCalls;
           if (toolCalls && toolCalls.length > 0) {
@@ -491,7 +497,7 @@ export class GoogleBackend extends BaseLLMBackend {
           }
           contents.push({
             role: 'model',
-            parts: parts.length > 0 ? parts : [{ text: '' }],
+            parts,
           });
           break;
         }

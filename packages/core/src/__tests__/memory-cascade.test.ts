@@ -8,6 +8,7 @@ import type {
   MemoryItemScope,
   NewMemoryItem,
 } from '@cogitator-ai/types';
+import { ErrorCode } from '@cogitator-ai/types';
 import { InMemoryAdapter, MemoryItems } from '@cogitator-ai/memory';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
@@ -120,6 +121,32 @@ describe('forget, redactEntries and rewind', () => {
     expect(kept.success && kept.data?.id).toBe('c');
     expect(await items.query({ scope })).toEqual([]);
   });
+
+  it.each([
+    ['listThreads', { userId: 'ana' }],
+    ['getThread', { userId: 'ana' }],
+    ['getThread', { threadId: 'a' }],
+    ['getEntry', { entryIds: ['e1'] }],
+  ] as const)(
+    'removes nothing and says so when %s fails while it looks for the agents of %j',
+    async (method, target) => {
+      const { llm } = backend();
+      const { cog, store, items } = await runtime(llm);
+      await cog.run(agent, { input: 'My card is 4111.', threadId: 'a', userId: 'ana' });
+      await items.write([item('Ana has card 4111.', [])]);
+      vi.spyOn(store, method).mockResolvedValueOnce({ success: false, error: 'connection reset' });
+
+      await expect(cog.forget(target)).rejects.toMatchObject({
+        code: ErrorCode.MEMORY_READ_FAILED,
+        retryable: true,
+        message: expect.stringContaining('connection reset'),
+      });
+
+      expect(await items.query({ scope })).toHaveLength(1);
+      const kept = await store.getThread('a');
+      expect(kept.success && kept.data?.id).toBe('a');
+    }
+  );
 
   it('forgets a user through the agents of threads of others they wrote in', async () => {
     const { llm } = backend();

@@ -70,23 +70,27 @@ export const GEN_AI_DOUBLE_ATTRIBUTES: ReadonlySet<string> = new Set([
  * `value` as JSON that never throws: big integers become their digits and a reference back to an
  * enclosing object becomes `"[Circular]"`, so recording content never fails a run.
  */
-export function safeJson(value: unknown): string {
+export function safeJson(value: unknown, indent?: number): string {
   const bigints = (_key: string, item: unknown) =>
     typeof item === 'bigint' ? item.toString() : item;
   try {
-    return JSON.stringify(value, bigints) ?? 'null';
+    return JSON.stringify(value, bigints, indent) ?? 'null';
   } catch {
     const ancestors: object[] = [];
     try {
       return (
-        JSON.stringify(value, function (this: unknown, key: string, item: unknown) {
-          const plain = bigints(key, item);
-          if (typeof plain !== 'object' || plain === null) return plain;
-          while (ancestors.length > 0 && ancestors.at(-1) !== this) ancestors.pop();
-          if (ancestors.includes(plain)) return '[Circular]';
-          ancestors.push(plain);
-          return plain;
-        }) ?? 'null'
+        JSON.stringify(
+          value,
+          function (this: unknown, key: string, item: unknown) {
+            const plain = bigints(key, item);
+            if (typeof plain !== 'object' || plain === null) return plain;
+            while (ancestors.length > 0 && ancestors.at(-1) !== this) ancestors.pop();
+            if (ancestors.includes(plain)) return '[Circular]';
+            ancestors.push(plain);
+            return plain;
+          },
+          indent
+        ) ?? 'null'
       );
     } catch {
       try {

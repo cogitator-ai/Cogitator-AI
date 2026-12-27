@@ -158,6 +158,14 @@ export function llmUnavailable(context: LLMErrorContext, reason: string, cause?:
   });
 }
 
+/**
+ * A stream that ended before the provider said the answer was complete: a proxy or a server that
+ * went away closed it, so what arrived is only a part and its tool calls are not all there.
+ */
+export function llmStreamCutOff(context: LLMErrorContext): LLMError {
+  return llmUnavailable(context, 'The stream ended before the answer was complete');
+}
+
 export function llmInvalidResponse(
   context: LLMErrorContext,
   reason: string,
@@ -200,6 +208,22 @@ export function abortReason(signal: AbortSignal | undefined): Error | undefined 
   const error = new Error(reason === undefined ? 'The call was aborted' : String(reason));
   error.name = 'AbortError';
   return error;
+}
+
+/** The JSON body of a successful `response`, one cut off on the way failing as a broken connection. */
+export async function readJsonBody<T>(
+  response: Response,
+  context: LLMErrorContext,
+  signal: AbortSignal | undefined
+): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch (e) {
+    throw (
+      abortReason(signal) ??
+      llmUnavailable(context, 'The answer could not be read', e instanceof Error ? e : undefined)
+    );
+  }
 }
 
 /**

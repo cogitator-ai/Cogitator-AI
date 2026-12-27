@@ -361,6 +361,11 @@ export interface OpenAICompatibleProfile {
    * the values the server takes, an effort it does not take sent as the nearest one it does.
    */
   reasoningEffort?: boolean | readonly ReasoningEffort[];
+  /**
+   * Whether the reasoning a model wrote before its tool calls goes back with them as
+   * `reasoning_content`, as DeepSeek requires of a conversation with tools
+   */
+  replayReasoning?: boolean;
 }
 
 export interface AnthropicProviderConfig {

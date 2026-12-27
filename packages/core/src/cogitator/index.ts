@@ -25,9 +25,4 @@ export {
   toolResultPath,
   TOOL_RESULTS_DIR,
 } from './tool-executor';
-export {
-  streamChat,
-  streamChatRequest,
-  type StreamChatOptions,
-  type StreamChatResult,
-} from './streaming';
+export { streamChatRequest, type StreamChatOptions, type StreamChatResult } from './streaming';

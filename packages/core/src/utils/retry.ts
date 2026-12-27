@@ -108,7 +108,14 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  * ```
  */
 export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
-  const opts = { ...DEFAULT_OPTIONS, ...options };
+  const opts = {
+    ...options,
+    maxRetries: options.maxRetries ?? DEFAULT_OPTIONS.maxRetries,
+    baseDelay: options.baseDelay ?? DEFAULT_OPTIONS.baseDelay,
+    maxDelay: options.maxDelay ?? DEFAULT_OPTIONS.maxDelay,
+    backoff: options.backoff ?? DEFAULT_OPTIONS.backoff,
+    jitter: options.jitter ?? DEFAULT_OPTIONS.jitter,
+  };
   let lastError: Error | undefined;
 
   for (let attempt = 1; attempt <= opts.maxRetries + 1; attempt++) {

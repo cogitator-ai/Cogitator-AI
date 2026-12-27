@@ -136,7 +136,7 @@ describe('ContextManager', () => {
     it('keeps the room the caller asks to reserve free', async () => {
       const result = await manage(truncate).compress(turns(10, 1000), MODEL, 3000);
 
-      expect(names(result.messages)).toEqual(['m7', 'm8', 'm9']);
+      expect(names(result.messages)).toEqual(['m8', 'm9']);
     });
 
     it('cuts the last message when it alone is too long', async () => {
@@ -191,20 +191,28 @@ describe('ContextManager', () => {
       );
 
       const [system, summary, ...recent] = result.messages;
-      expect(names([system, ...recent])).toEqual(['system', 'm15', 'm16', 'm17', 'm18', 'm19']);
+      expect(names([system, ...recent])).toEqual([
+        'system',
+        'm14',
+        'm15',
+        'm16',
+        'm17',
+        'm18',
+        'm19',
+      ]);
       expect(summary.role).toBe('system');
       expect(text(summary)).toContain('[Previous conversation summary]');
-      expect(text(summary)).toContain('(15 messages)');
+      expect(text(summary)).toContain('(14 messages)');
       expect(text(summary).match(/User asked: m\d+/g)).toEqual([
+        'User asked: m8',
         'User asked: m10',
         'User asked: m12',
-        'User asked: m14',
       ]);
       expect(text(summary).match(/Assistant responded: m\d+/g)).toEqual([
         'Assistant responded: m11',
         'Assistant responded: m13',
       ]);
-      expect(result.summarized).toBe(15);
+      expect(result.summarized).toBe(14);
       expect(result.compressedTokens).toBeLessThan(3000);
     });
 
@@ -224,7 +232,7 @@ describe('ContextManager', () => {
       expect(asked[0].request.model).toBe('routed mock/small');
       const prompt = text(asked[0].request.messages[0]);
       expect(prompt).toContain('assistant: m13');
-      expect(prompt).not.toContain('m15');
+      expect(prompt).not.toMatch(/m1[4-9]/);
     });
 
     it('sums it up itself when the summary model fails', async () => {
@@ -235,7 +243,7 @@ describe('ContextManager', () => {
         MODEL
       );
 
-      expect(text(result.messages[0])).toContain('User asked: m14');
+      expect(text(result.messages[0])).toContain('User asked: m12');
     });
 
     it('cuts a summary longer than the room left', async () => {
@@ -246,14 +254,14 @@ describe('ContextManager', () => {
         MODEL
       );
 
-      expect(text(result.messages[0])).toHaveLength((WINDOW - 5000) * 4 + 35);
+      expect(text(result.messages[0])).toHaveLength((WINDOW - 6000) * 4 + 35);
     });
 
     it('drops what is older when the window leaves no room for a summary', async () => {
-      const result = await manage(config).compress(turns(20, 1390), MODEL);
+      const result = await manage(config).compress(turns(20, 1735), MODEL);
 
-      expect(names(result.messages)).toEqual(['m15', 'm16', 'm17', 'm18', 'm19']);
-      expect(result).toMatchObject({ compressedTokens: 6950, summarized: 15 });
+      expect(names(result.messages)).toEqual(['m16', 'm17', 'm18', 'm19']);
+      expect(result).toMatchObject({ compressedTokens: 6940, summarized: 16 });
     });
   });
 
@@ -314,7 +322,7 @@ describe('ContextManager', () => {
       ['slides the window for a conversation a little too long', 14, 700, true, '[Previous'],
       ['asks for a summary of a much longer one', 25, 500, true, '[Conversation'],
       ['slides the window without a summary model', 25, 500, false, '[Previous'],
-      ['truncates what is over twice the window without one', 30, 500, false, 'm17'],
+      ['truncates what is over twice the window without one', 30, 500, false, 'm18'],
     ])('%s', async (_name, count, tokens, withModel, first) => {
       const { route } = summarizer('Summed up.');
 
@@ -343,8 +351,84 @@ describe('ContextManager', () => {
       MODEL
     );
 
-    expect(result.messages.map((m) => m.role)).toEqual(['system', 'assistant', 'user']);
+    expect(names(result.messages.slice(1, 2))).toEqual(['m28']);
+    expect(result.messages.slice(2).map((m) => m.role)).toEqual([
+      'assistant',
+      'tool',
+      'tool',
+      'assistant',
+      'user',
+    ]);
     expect(result.compressedTokens).toBeLessThan(WINDOW);
+  });
+
+  describe.each(['truncate', 'sliding-window', 'summarize', 'hybrid'] as const)(
+    'a turn with many tool calls (%s)',
+    (strategy) => {
+      const calls = Array.from({ length: 12 }, (_, i) => ({
+        id: `c${i}`,
+        name: 'w',
+        arguments: {},
+      }));
+      const work = (size: number): Message[] => [
+        ...turns(10, 600),
+        { role: 'user', content: 'Compare the weather everywhere.' },
+        { role: 'assistant', content: '', toolCalls: calls } as Message,
+        ...calls.map(({ id }, i): Message => ({
+          ...message(size, `r${i} `),
+          role: 'tool',
+          toolCallId: id,
+          name: 'w',
+        })),
+      ];
+
+      it.each([200, 2000])(
+        'keeps the question and every result within the window (%i tokens each)',
+        async (size) => {
+          const result = await manage({ strategy }).compress(work(size), MODEL);
+
+          const at = result.messages.findIndex((m) => m.role === 'assistant' && 'toolCalls' in m);
+          expect(result.messages[at - 1].content).toBe('Compare the weather everywhere.');
+          const results = result.messages.slice(at + 1);
+          expect(names(results)).toEqual(calls.map((_, i) => `r${i}`));
+          expect(new Set(results.map((m) => text(m).length)).size).toBeLessThanOrEqual(2);
+          expect(result.compressedTokens).toBeLessThanOrEqual(WINDOW);
+        }
+      );
+    }
+  );
+
+  it('gives up the oldest turns of the window when they are too long for it', async () => {
+    const result = await manage({}).compress(turns(11, 940), MODEL);
+
+    expect(names(result.messages)).toEqual([
+      '[Previous',
+      'm4',
+      'm5',
+      'm6',
+      'm7',
+      'm8',
+      'm9',
+      'm10',
+    ]);
+    expect(result.compressedTokens).toBeLessThanOrEqual(WINDOW);
+  });
+
+  it('keeps the question of a turn longer than the window', async () => {
+    const steps = Array.from({ length: 12 }, (_, i): Message[] => [
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: `s${i}`, name: 'w', arguments: {} }],
+      } as Message,
+      { ...message(500, `r${i} `), role: 'tool', toolCallId: `s${i}`, name: 'w' },
+    ]).flat();
+    const result = await manage({ windowSize: 4 }).compress(
+      [...turns(4, 400), message(100, 'question'), ...steps],
+      MODEL
+    );
+
+    expect(names(result.messages)).toEqual(['[Previous', 'question', '', 'r10', '', 'r11']);
   });
 
   it('drops a tool call at the end that never got its result', async () => {

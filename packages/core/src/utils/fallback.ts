@@ -2,7 +2,7 @@
  * Fallback utilities for graceful degradation
  */
 
-import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
+import { CogitatorError, ErrorCode, isRetryableError } from '@cogitator-ai/types';
 import { type CircuitBreakerRegistry } from './circuit-breaker';
 import { withRetry, type RetryOptions } from './retry';
 
@@ -12,6 +12,8 @@ import { withRetry, type RetryOptions } from './retry';
 export interface FallbackConfig<T> {
   /** Primary operation */
   primary: () => Promise<T>;
+  /** What the primary operation is called in `onFallback` and among the breakers (default: `primary`) */
+  primaryName?: string;
   /** Fallback operations in order of preference */
   fallbacks: {
     name: string;
@@ -44,9 +46,16 @@ export interface FallbackConfig<T> {
  * ```
  */
 export async function withFallback<T>(config: FallbackConfig<T>): Promise<T> {
-  const { primary, fallbacks, retry, circuitBreakers, onFallback } = config;
+  const {
+    primary,
+    primaryName = 'primary',
+    fallbacks,
+    retry,
+    circuitBreakers,
+    onFallback,
+  } = config;
 
-  const operations = [{ name: 'primary', fn: primary }, ...fallbacks];
+  const operations = [{ name: primaryName, fn: primary }, ...fallbacks];
 
   let lastError: Error | undefined;
 
@@ -63,7 +72,7 @@ export async function withFallback<T>(config: FallbackConfig<T>): Promise<T> {
       };
 
       if (retry) {
-        return await withRetry(execute, retry);
+        return await withRetry(execute, unlessBreakerOpen(retry));
       }
       return await execute();
     } catch (error) {
@@ -86,6 +95,17 @@ export async function withFallback<T>(config: FallbackConfig<T>): Promise<T> {
   });
 }
 
+/** `retry` that does not wait for an open breaker: the next operation is there to be tried at once */
+function unlessBreakerOpen(retry: RetryOptions): RetryOptions {
+  const retryIf = retry.retryIf ?? isRetryableError;
+  return {
+    ...retry,
+    retryIf: (error, attempt) =>
+      !(error instanceof CogitatorError && error.code === ErrorCode.CIRCUIT_OPEN) &&
+      retryIf(error, attempt),
+  };
+}
+
 /**
  * LLM fallback chain configuration
  */
@@ -96,8 +116,14 @@ export interface LLMFallbackConfig {
   }[];
 }
 
+function nameOf({ provider, model }: LLMFallbackConfig['providers'][number]): string {
+  return `${provider}:${model}`;
+}
+
 /**
- * Create an LLM request executor with automatic fallback
+ * Create an LLM request executor with automatic fallback. Each model has a breaker of
+ * `circuitBreakers` named `provider:model`, so executors sharing the registry share what they
+ * learn of a model.
  */
 export function createLLMFallbackExecutor(
   config: LLMFallbackConfig,
@@ -114,8 +140,9 @@ export function createLLMFallbackExecutor(
 
     return withFallback({
       primary: () => request(primary.provider, primary.model),
+      primaryName: nameOf(primary),
       fallbacks: fallbacks.map((fb) => ({
-        name: `${fb.provider}:${fb.model}`,
+        name: nameOf(fb),
         fn: () => request(fb.provider, fb.model),
       })),
       retry: { maxRetries: 2, baseDelay: 1000, backoff: 'exponential' },

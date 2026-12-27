@@ -18,6 +18,8 @@ import type {
 import { nanoid } from 'nanoid';
 import { BaseLLMBackend } from './base';
 import {
+  llmStreamCutOff,
+  readJsonBody,
   LLMError,
   abortReason,
   createLLMError,
@@ -142,7 +144,7 @@ export class OllamaBackend extends BaseLLMBackend {
       });
     }
 
-    const data = (await response.json()) as OllamaChatResponse;
+    const data = await readJsonBody<OllamaChatResponse>(response, ctx, request.signal);
     if (data.error) {
       throw ollamaError(data.error, ctx);
     }
@@ -207,13 +209,12 @@ export class OllamaBackend extends BaseLLMBackend {
     let validChunks = 0;
     let parseErrors = 0;
     let sawToolCalls = false;
+    let complete = false;
 
     try {
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
+        buffer += done ? '\n' : decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
 
@@ -233,6 +234,7 @@ export class OllamaBackend extends BaseLLMBackend {
             throw ollamaError(data.error, ctx);
           }
           validChunks++;
+          if (data.done) complete = true;
 
           const toolCalls = data.message?.tool_calls;
           if (toolCalls?.length) {
@@ -267,6 +269,7 @@ export class OllamaBackend extends BaseLLMBackend {
 
           yield chunk;
         }
+        if (done) break;
       }
     } catch (e) {
       throw (
@@ -287,6 +290,7 @@ export class OllamaBackend extends BaseLLMBackend {
         `Ollama stream contained ${parseErrors} malformed JSON line(s) and 0 valid chunks`
       );
     }
+    if (!complete) throw llmStreamCutOff(ctx);
   }
 
   private async convertMessages(

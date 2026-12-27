@@ -493,9 +493,47 @@ describe('BedrockBackend', () => {
       });
     });
 
+    it.each([
+      ['anthropic.claude-sonnet-4-5-20250929-v1:0', true],
+      ['us.anthropic.claude-3-5-sonnet-20241022-v2:0', true],
+      ['amazon.nova-pro-v1:0', true],
+      ['arn:aws:bedrock:us-east-1:1:application-inference-profile/abc', true],
+      ['anthropic.claude-3-haiku-20240307-v1:0', false],
+      ['anthropic.claude-3-5-sonnet-20240620-v1:0', false],
+      [LLAMA, false],
+      ['mistral.mistral-large-2407-v1:0', false],
+    ])('marks the prompt cache for %s: %s', async (model, marked) => {
+      answers();
+      await backend.chat(ask({ model, cache: {} }));
+
+      expect(JSON.stringify(sent()).includes('cachePoint')).toBe(marked);
+    });
+
+    it('leaves the tools out of a turn that may not call any', async () => {
+      answers();
+      await backend.chat(ask({ tools: [tool1], toolChoice: 'none' }));
+
+      expect(sent()).not.toHaveProperty('toolConfig');
+    });
+
+    it('says so instead when the conversation holds tool calls, which need the tools', async () => {
+      answers();
+      const messages: ChatRequest['messages'] = [
+        { role: 'user', content: 'Look it up' },
+        toolCallMessage([{ id: 'c1', name: 'tool1', arguments: {} }]),
+        { role: 'tool', content: 'found', toolCallId: 'c1', name: 'tool1' },
+      ];
+      await backend.chat(ask({ messages, tools: [tool1], toolChoice: 'none' }));
+
+      expect(sent().toolConfig).toEqual({ tools: [expect.anything()] });
+      expect(sent().system).toEqual([{ text: expect.stringContaining('must not call any tool') }]);
+    });
+
     it('tries to load the SDK again after it failed to', async () => {
       sdkBroken = true;
-      await expect(backend.chat(ask())).rejects.toThrow(/AWS SDK not installed/);
+      await expect(backend.chat(ask())).rejects.toThrow(
+        /Could not set up the Bedrock client: SDK init failed/
+      );
 
       sdkBroken = false;
       answers();

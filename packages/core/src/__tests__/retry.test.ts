@@ -46,6 +46,13 @@ describe('withRetry', () => {
     expect(calls).toEqual(expected);
   });
 
+  it('takes a setting given as undefined for one left out', async () => {
+    const { fn, calls } = flaky(0);
+    await withRetry(fn, { maxRetries: undefined, baseDelay: undefined, backoff: undefined });
+
+    expect(calls).toHaveLength(1);
+  });
+
   it('spreads the delay by the jitter', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(1);
     const { fn, calls } = flaky(1);

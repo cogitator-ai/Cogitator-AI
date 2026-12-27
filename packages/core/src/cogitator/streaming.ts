@@ -6,19 +6,12 @@ import type {
   ChatUsage,
   FinishReason,
   LLMBackend,
-  LLMResponseFormat,
-  Message,
   ModelStreamSink,
-  PromptCacheConfig,
-  ReasoningConfig,
   ToolCall,
-  ToolChoice,
 } from '@cogitator-ai/types';
 import { countMessagesTokens } from '@cogitator-ai/memory';
-import { ToolRegistry } from '../registry';
 import { normalizeTurn, toolCallArguments } from '../llm/turn';
 import { getLogger } from '../logger';
-import type { Agent } from '../agent';
 
 export interface StreamChatResult {
   id: string;
@@ -28,50 +21,6 @@ export interface StreamChatResult {
   finishMessage?: string;
   usage: ChatUsage;
   reasoning?: string;
-}
-
-export interface StreamChatExtras {
-  reasoning?: ReasoningConfig;
-  toolChoice?: ToolChoice;
-  cache?: PromptCacheConfig | false;
-  cachePrefix?: string;
-  onReasoning?: (delta: string) => void;
-}
-
-/**
- * Runs one streamed model turn: text and reasoning reach `onToken` and `onReasoning` as they
- * arrive, and the turn comes back assembled and settled by `normalizeTurn`.
- */
-export async function streamChat(
-  backend: LLMBackend,
-  model: string,
-  messages: Message[],
-  registry: ToolRegistry,
-  agent: Agent,
-  onToken: (token: string) => void,
-  signal?: AbortSignal,
-  responseFormat?: LLMResponseFormat,
-  extras: StreamChatExtras = {}
-): Promise<StreamChatResult> {
-  return streamChatRequest(
-    backend,
-    {
-      model,
-      messages,
-      tools: registry.getSchemas(),
-      ...(extras.toolChoice && { toolChoice: extras.toolChoice }),
-      temperature: agent.config.temperature,
-      topP: agent.config.topP,
-      maxTokens: agent.config.maxTokens,
-      stop: agent.config.stopSequences,
-      responseFormat,
-      reasoning: extras.reasoning,
-      cache: extras.cache,
-      ...(extras.cachePrefix !== undefined && { cachePrefix: extras.cachePrefix }),
-      signal,
-    },
-    { onToken, ...(extras.onReasoning && { onReasoning: extras.onReasoning }) }
-  );
 }
 
 /** When a streamed answer began to arrive, filled in by `streamChatRequest`. */
