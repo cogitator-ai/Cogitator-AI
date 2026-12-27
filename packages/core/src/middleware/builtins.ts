@@ -8,6 +8,9 @@ import {
   type PiiConfig,
   type RunMiddleware,
   type ToolContext,
+  type ToolInputAvailable,
+  type ToolInputDelta,
+  type ToolInputStart,
 } from '@cogitator-ai/types';
 import type { ConstitutionalAI } from '../constitutional/index';
 import type { ContextManager } from '../context/index';
@@ -65,13 +68,17 @@ export function piiMiddleware(config: PiiConfig): RunMiddleware {
   };
 }
 
-/** `sink` behind restorers that put the values of `vault` back into streamed text. */
+/** A value as it stands inside a JSON string */
+const inJson = (value: string): string => JSON.stringify(value).slice(1, -1);
+
+/** `sink` behind restorers that put the values of `vault` back into streamed text and tool input. */
 function restoringStream(
   sink: ModelStreamSink,
   vault: PiiVault
 ): { sink: ModelStreamSink; flush: () => void } {
   const content = new StreamRestorer(vault);
   const reasoning = new StreamRestorer(vault);
+  const inputs = new Map<string, StreamRestorer>();
   const emit = (text: string, to: (text: string) => void) => {
     if (text) to(text);
   };
@@ -81,6 +88,28 @@ function restoringStream(
       ...(sink.onReasoning && {
         onReasoning: (delta: string) =>
           emit(reasoning.push(delta), (text) => sink.onReasoning?.(text)),
+      }),
+      ...(sink.onToolInputStart && {
+        onToolInputStart: (event: ToolInputStart) => sink.onToolInputStart?.(event),
+      }),
+      ...(sink.onToolInputDelta && {
+        onToolInputDelta: (event: ToolInputDelta) => {
+          const input = inputs.get(event.toolCallId) ?? new StreamRestorer(vault, inJson);
+          inputs.set(event.toolCallId, input);
+          emit(input.push(event.delta), (delta) => sink.onToolInputDelta?.({ ...event, delta }));
+        },
+      }),
+      ...(sink.onToolInputAvailable && {
+        onToolInputAvailable: (event: ToolInputAvailable) => {
+          const { toolCallId, toolName } = event;
+          emit(inputs.get(toolCallId)?.flush() ?? '', (delta) =>
+            sink.onToolInputDelta?.({ toolCallId, toolName, delta })
+          );
+          sink.onToolInputAvailable?.({
+            ...event,
+            input: vault.restoreValue(event.input) as ToolInputAvailable['input'],
+          });
+        },
       }),
     },
     flush: () => {

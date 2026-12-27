@@ -411,9 +411,10 @@ export class experimental_Scheduler {
       return;
     }
 
+    const now = next === null ? null : await store.get(entry.id);
     if (!retry) await store.markFired(entry.id);
     this.options.onRunComplete?.(entry, status, errorMessage, durationMs);
-    if (next !== null) {
+    if (next !== null && now && !now.cancelled) {
       await store.schedule({
         workflowId: entry.workflowId ?? 'heartbeat',
         runId: entry.runId ?? 'scheduler',
@@ -426,6 +427,7 @@ export class experimental_Scheduler {
         ...(entry.catchUp ? { catchUp: entry.catchUp } : {}),
         ...(entry.catchUpWindowMs !== undefined && { catchUpWindowMs: entry.catchUpWindowMs }),
         ...(entry.trigger ? { trigger: entry.trigger } : {}),
+        ...(now.enabled !== undefined && { enabled: now.enabled }),
         metadata: meta,
         name: entry.name,
         lastRunAt: patch.lastRunAt,

@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type { SubagentMemoryScope, Tool } from '@cogitator-ai/types';
 import { tool } from '../tool';
+import { isPathAllowed } from '../tools/path-guard';
 
 /** The tool a subagent with `memory` keeps its notes with */
 export const AGENT_MEMORY = 'agent_memory';
@@ -47,10 +48,58 @@ export function agentMemoryDir(scope: SubagentMemoryScope, name: string, root: s
   return dir;
 }
 
-/** The first {@link MEMORY_INDEX_LINES} lines of `path`, at most {@link MEMORY_INDEX_BYTES}, empty when it cannot be read */
-async function readIndex(path: string): Promise<string> {
+/** That `path` is outside the memory folder, or led out of it by a link */
+function outside(path: string | undefined): Error {
+  return new Error(`${path ?? MEMORY_INDEX} is outside the memory folder`);
+}
+
+/** Refuses `path` when one of `steps` is a symbolic link, or `dir` is really outside `root` */
+async function checkSteps(
+  steps: readonly string[],
+  path: string | undefined,
+  dir: string,
+  root: string | undefined
+): Promise<void> {
+  if (root !== undefined && !(await isPathAllowed(dir, [root]))) throw outside(path);
+  for (const step of steps) {
+    const info = await lstat(step).catch(() => undefined);
+    if (!info) return;
+    if (info.isSymbolicLink()) throw outside(path);
+  }
+}
+
+/**
+ * The note `path` inside `dir`, every step from `dir` down to it a real folder or file, never a
+ * symbolic link: checked before anything is created and again after, so no step can lead out
+ */
+async function noteIn(
+  dir: string,
+  path: string | undefined,
+  root: string | undefined,
+  create = false
+): Promise<string> {
+  const target = resolve(dir, path ?? MEMORY_INDEX);
+  const under = relative(dir, target);
+  if (under === '' || under.startsWith('..') || isAbsolute(under)) throw outside(path);
+  const steps = [
+    dir,
+    ...under.split(sep).map((_, index, all) => join(dir, ...all.slice(0, index + 1))),
+  ];
+  await checkSteps(steps, path, dir, root);
+  if (create) {
+    await mkdir(dirname(target), { recursive: true });
+    await checkSteps(steps, path, dir, root);
+  }
+  return target;
+}
+
+/**
+ * The first {@link MEMORY_INDEX_LINES} lines of the index in `dir`, at most
+ * {@link MEMORY_INDEX_BYTES}, empty when it cannot be read or a link leads to it
+ */
+async function readIndex(dir: string, root: string | undefined): Promise<string> {
   try {
-    const lines = (await readFile(path, 'utf8'))
+    const lines = (await readFile(await noteIn(dir, MEMORY_INDEX, root), 'utf8'))
       .split('\n')
       .slice(0, MEMORY_INDEX_LINES)
       .join('\n');
@@ -64,10 +113,10 @@ async function readIndex(path: string): Promise<string> {
 
 /**
  * What a subagent's prompt says about its memory: where it is, how to keep it, and the start of
- * `MEMORY.md` (its first 200 lines or 25 KB)
+ * `MEMORY.md` (its first 200 lines or 25 KB). `root` is the folder `dir` may not lead out of
  */
-export async function agentMemorySection(dir: string): Promise<string> {
-  const index = await readIndex(join(dir, MEMORY_INDEX));
+export async function agentMemorySection(dir: string, root?: string): Promise<string> {
+  const index = await readIndex(dir, root);
   return [
     '<agent_memory>',
     `You have a persistent memory folder at ${dir}. It outlives this task: read it for what you learned before, and save what you learn (codepaths, patterns, decisions) with the ${AGENT_MEMORY} tool.`,
@@ -90,40 +139,11 @@ const MemoryArgs = z.object({
   content: z.string().optional().describe('What to write or append'),
 });
 
-/** The tool that reads and writes the notes in `dir`, never outside it */
-export function agentMemoryTool(dir: string): Tool {
-  const outside = (path: string | undefined) =>
-    new Error(`${path ?? MEMORY_INDEX} is outside the memory folder`);
-  /**
-   * `path` inside `dir`, every step from `dir` down to it a real folder or file, never a symbolic
-   * link: checked before anything is created and again after, so no step can lead out
-   */
-  const inside = async (path: string | undefined, create: boolean): Promise<string> => {
-    const target = resolve(dir, path ?? MEMORY_INDEX);
-    const under = relative(dir, target);
-    if (under === '' || under.startsWith('..') || isAbsolute(under)) throw outside(path);
-    const steps = [
-      dir,
-      ...under.split(sep).map((_, index, all) => join(dir, ...all.slice(0, index + 1))),
-    ];
-    const check = async () => {
-      for (const step of steps) {
-        let info;
-        try {
-          info = await lstat(step);
-        } catch {
-          return;
-        }
-        if (info.isSymbolicLink()) throw outside(path);
-      }
-    };
-    await check();
-    if (create) {
-      await mkdir(dirname(target), { recursive: true });
-      await check();
-    }
-    return target;
-  };
+/**
+ * The tool that reads and writes the notes in `dir`, never outside it, nor outside `root` when
+ * a link above `dir` leads there
+ */
+export function agentMemoryTool(dir: string, root?: string): Tool {
   return tool({
     name: AGENT_MEMORY,
     description: `Lists, reads, writes or appends to the notes of your persistent memory folder (${dir})`,
@@ -131,9 +151,8 @@ export function agentMemoryTool(dir: string): Tool {
     sideEffects: ['filesystem'],
     execute: async ({ action, path, content }) => {
       if (action === 'list') {
-        const info = await lstat(dir).catch(() => undefined);
-        if (!info) return 'The memory folder is empty';
-        if (info.isSymbolicLink()) throw outside(undefined);
+        await checkSteps([dir], undefined, dir, root);
+        if (!(await lstat(dir).catch(() => undefined))) return 'The memory folder is empty';
         const files: string[] = [];
         const walk = async (folder: string) => {
           for (const entry of await readdir(folder, { withFileTypes: true })) {
@@ -145,7 +164,7 @@ export function agentMemoryTool(dir: string): Tool {
         await walk(dir);
         return files.length > 0 ? files.sort().join('\n') : 'The memory folder is empty';
       }
-      const target = await inside(path, action !== 'read');
+      const target = await noteIn(dir, path, root, action !== 'read');
       if (action === 'read') {
         try {
           const info = await stat(target);

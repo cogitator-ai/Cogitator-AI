@@ -81,6 +81,23 @@ describe('the worktree of an isolated subagent', () => {
         git(path, 'commit', '-q', '-m', 'work');
       },
     ],
+    [
+      'a new file the settings of the repository hide',
+      (path) => {
+        git(path, 'config', 'status.showUntrackedFiles', 'no');
+        writeFileSync(join(path, 'NEW.md'), 'new');
+      },
+    ],
+    [
+      'a commit on its branch, with the first commit checked out again',
+      (path) => {
+        const start = git(path, 'rev-parse', 'HEAD');
+        writeFileSync(join(path, 'NEW.md'), 'new');
+        git(path, 'add', 'NEW.md');
+        git(path, 'commit', '-q', '-m', 'work');
+        git(path, 'checkout', '-q', '--detach', start);
+      },
+    ],
   ])('stays with its branch when the subagent left %s', async (_label, change) => {
     const opened = await open();
     change(opened.path);

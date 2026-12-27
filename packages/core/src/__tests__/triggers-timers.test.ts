@@ -597,6 +597,15 @@ describe('entries of the scheduler', () => {
     });
   });
 
+  it.each<[string, (id: string) => Promise<void>, Array<boolean | undefined>]>([
+    ['cancelled', (id) => store.cancel(id), []],
+    ['paused', (id) => store.update(id, { enabled: false }), [false]],
+  ])('%s while they run stay so in append mode', async (_label, act, expected) => {
+    const id = await store.schedule({ ...base, type: 'recurring', interval: MINUTE });
+    await scheduler({ reschedule: 'append', fire: async () => act(id) }).processNow();
+    expect((await store.getPending()).map((entry) => entry.enabled)).toEqual(expected);
+  });
+
   it('that fire once and failed stay due in append mode, best effort ones do not', async () => {
     const once = await store.schedule(base);
     const effort = await store.schedule({ ...base, metadata: { bestEffort: true } });

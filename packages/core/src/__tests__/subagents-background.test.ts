@@ -52,6 +52,37 @@ describe('subagents when the run that delegates ends early', () => {
     await cog.close();
   });
 
+  it('does not start a subagent the run was aborted before, and closes what was set up for it', async () => {
+    let connecting: () => void = () => undefined;
+    const asked = new Promise<void>((resolve) => (connecting = resolve));
+    let connect: () => void = () => undefined;
+    const connected = new Promise<void>((resolve) => (connect = resolve));
+    let closed: () => void = () => undefined;
+    const done = new Promise<void>((resolve) => (closed = resolve));
+    const { cog, inner } = runtime(
+      { outer: [turn(inBackground('o1', 'helper')), { content: 'never' }] },
+      {
+        subagents: {
+          mcp: async () => {
+            connecting();
+            await connected;
+            return { tools: [], close: async () => closed() };
+          },
+          agents: { helper: { ...helper, mcpServers: [{ name: 'docs', config: {} }] } },
+        },
+      }
+    );
+    const stop = new AbortController();
+    const running = cog.run(lead(), { input: 'go', signal: stop.signal });
+    await asked;
+    stop.abort(new Error('The user closed the tab'));
+    await expect(running).rejects.toThrow();
+    connect();
+    await done;
+    expect(inner.getCallCount()).toBe(0);
+    await cog.close();
+  });
+
   it('stops the background subagents of a run that fails and of one that pauses', async () => {
     const { slow, started, aborted } = hangingTool();
     const wait = tool({
@@ -351,6 +382,59 @@ describe('what a subagent inherits', () => {
     );
     await cog.run(lead({ tools }), { input: 'go' });
     expect(toolNames(inner.getCalls()[0])).toEqual(['mcp__github__get']);
+    await cog.close();
+  });
+
+  it('loses the tools of a server it names when the run that continues it may not use them', async () => {
+    const get = tool({
+      name: 'mcp__github__get',
+      description: 'Gets',
+      parameters: z.object({}),
+      mcp: { server: 'github', tool: 'get' },
+      execute: async () => 'got',
+    });
+    const { cog, inner } = runtime(
+      {
+        outer: [
+          turn(delegate('o1', 'helper', { name: 'h' })),
+          { content: 'first' },
+          turn(call('o2', 'send_message', { to: 'h', message: 'again' })),
+          { content: 'second' },
+        ],
+      },
+      {
+        commands: { commands: { safe: { template: 'Go on', disallowedTools: [get.name] } } },
+        subagents: { agents: { helper: { ...helper, mcpServers: ['github'] } } },
+      }
+    );
+    await cog.run(lead({ tools: [get] }), { input: 'go', threadId: 't' });
+    await cog.run(lead({ tools: [get] }), { input: '/safe', threadId: 't' });
+    expect(inner.getCalls().map((request) => toolNames(request).includes(get.name))).toEqual([
+      true,
+      false,
+    ]);
+    await cog.close();
+  });
+
+  it('keeps its answer when its MCP servers fail to close', async () => {
+    const { cog } = runtime(
+      { outer: [turn(delegate('o1', 'helper')), { content: 'done' }] },
+      {
+        subagents: {
+          mcp: async () => ({
+            tools: [],
+            close: async () => {
+              throw new Error('the socket is closed already');
+            },
+          }),
+          agents: { helper: { ...helper, mcpServers: [{ name: 'docs', config: {} }] } },
+        },
+      }
+    );
+    const result = await cog.run(lead(), { input: 'go' });
+    expect(toolResults(result.messages)).toMatchObject([
+      { status: 'completed', output: 'inner done' },
+    ]);
     await cog.close();
   });
 

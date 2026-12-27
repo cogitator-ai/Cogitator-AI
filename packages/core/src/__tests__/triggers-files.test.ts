@@ -106,6 +106,30 @@ describe('SharedJsonFile', () => {
     expect(await waiting).toBe(2);
   });
 
+  it('makes a change again when its lock was taken over meanwhile, and leaves the other lock', async () => {
+    const path = join(dir, 'state.json');
+    const lock = `${path}.lock`;
+    let turns = 0;
+    const slow = counter(path).update(async (value) => {
+      if (++turns === 1) {
+        const old = Date.now() / 1000 - 31;
+        utimesSync(lock, old, old);
+        await counter(path).update((other) => {
+          other.count = 10;
+        });
+        writeFileSync(lock, 'a third process');
+        setTimeout(() => {
+          expect(readFileSync(lock, 'utf8')).toBe('a third process');
+          rmSync(lock);
+        }, 20);
+      }
+      return ++value.count;
+    });
+    expect(await slow).toBe(11);
+    expect(turns).toBe(2);
+    expect(existsSync(lock)).toBe(false);
+  });
+
   it('gives up on a lock that stays held after 10 seconds, without breaking it', async () => {
     const path = join(dir, 'state.json');
     const lock = `${path}.lock`;

@@ -38,6 +38,8 @@ These callbacks need `stream: true`, and a run with them streams also without `o
 
 ## Calls That Never Run
 
+With `security.pii` in `mask` mode the pieces and the input hold the real values, put back as the tool gets them.
+
 Every call `onToolInputStart` reported ends in `onToolCall` or in `onToolInputAbandoned`, so a UI never keeps a call that went nowhere. `reason` says why:
 
 - `incomplete`: its arguments never came complete, because the turn was cut at the token limit, failed or was aborted

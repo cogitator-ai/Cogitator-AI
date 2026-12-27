@@ -94,6 +94,46 @@ describe('firings while a run goes on', () => {
     expect((await manager.history()).filter((run) => run.status === 'completed')).toHaveLength(3);
   });
 
+  it('that waited and cannot start are kept as failed, and those behind them go on', async () => {
+    const seen: string[] = [];
+    const flow: RoutineWorkflow = {
+      name: 'flow',
+      run: ({ event }) => {
+        seen.push(event.text ?? '');
+        if (event.text === 'two' && seen.length === 2) throw new Error('cannot start');
+        return new Promise((resolve) =>
+          setImmediate(() => resolve({ status: 'completed', output: 'ok' }))
+        );
+      },
+    };
+    const { manager, errors } = setup({
+      workflows: { flow },
+      routines: [api({ overlap: 'queue', target: { workflow: 'flow' } })],
+    });
+    const send = (text: string) =>
+      manager.handle(
+        'digest.api',
+        'fire',
+        request({ text }, { authorization: 'Bearer t', 'idempotency-key': text })
+      );
+    for (const text of ['one', 'two', 'three']) await send(text);
+    await vi.waitFor(() => expect(seen).toEqual(['one', 'two', 'three']));
+    await manager.idle();
+    expect((await manager.history()).map((run) => run.status).sort()).toEqual([
+      'completed',
+      'completed',
+      'failed',
+    ]);
+    expect((await manager.history()).find((run) => run.status === 'failed')?.reason).toBe(
+      'cannot start'
+    );
+    expect(errors()).toEqual(['cannot start']);
+    expect(await manager.get('digest')).toMatchObject({ active: 0, queued: 0 });
+    await send('two');
+    await manager.idle();
+    expect(seen).toEqual(['one', 'two', 'three', 'two']);
+  });
+
   it('run side by side without a limit, or up to maxConcurrent', async () => {
     const free = setup({ routines: [api({ overlap: 'parallel' })] });
     const limited = setup({ routines: [api({ overlap: 'parallel', maxConcurrent: 2 })] });

@@ -55,7 +55,8 @@ export class SharedJsonFile<T> {
 
   /**
    * Changes the file under its lock: `change` gets the contents as they are now and changes them
-   * in place, its result is returned once the file is written
+   * in place, its result is returned once the file is written. When another process took the lock
+   * over meanwhile (this one slept past its time), nothing is written and `change` runs again
    */
   update<R>(change: (value: T) => R | Promise<R>): Promise<R> {
     const run = this.queue.then(() => this.locked(change));
@@ -65,14 +66,17 @@ export class SharedJsonFile<T> {
 
   private async locked<R>(change: (value: T) => R | Promise<R>): Promise<R> {
     await fs.mkdir(dirname(this.path), { recursive: true });
-    const release = await this.lock();
-    try {
-      const value = (await this.signature()) === null ? this.options.empty() : await this.load();
-      const result = await change(value);
-      await this.write(value);
-      return result;
-    } finally {
-      await release();
+    for (;;) {
+      const lock = await this.lock();
+      try {
+        const value = (await this.signature()) === null ? this.options.empty() : await this.load();
+        const result = await change(value);
+        if (!(await lock.held())) continue;
+        await this.write(value);
+        return result;
+      } finally {
+        await lock.release();
+      }
     }
   }
 
@@ -113,15 +117,22 @@ export class SharedJsonFile<T> {
     if (signature !== null) this.cached = { signature, value };
   }
 
-  private async lock(): Promise<() => Promise<void>> {
+  private async lock(): Promise<{ held(): Promise<boolean>; release(): Promise<void> }> {
     const lockPath = `${this.path}.lock`;
+    const owner = `${process.pid} ${randomUUID()}`;
+    const held = async () => (await fs.readFile(lockPath, 'utf8').catch(() => '')) === owner;
     const deadline = Date.now() + LOCK_TIMEOUT_MS;
     for (;;) {
       try {
         const handle = await fs.open(lockPath, 'wx');
-        await handle.writeFile(String(process.pid));
+        await handle.writeFile(owner);
         await handle.close();
-        return () => fs.rm(lockPath, { force: true });
+        return {
+          held,
+          release: async () => {
+            if (await held()) await fs.rm(lockPath, { force: true });
+          },
+        };
       } catch (error) {
         if (!isCode(error, 'EEXIST')) throw error;
       }
