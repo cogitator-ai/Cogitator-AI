@@ -195,18 +195,4 @@ describe('Integration Tests', async () => {
       }
     });
   });
-
-  describe.skipIf(ollamaAvailable)('Skipped (Ollama not available)', () => {
-    it('placeholder test when Ollama is not running', () => {
-      console.log(`
-        Integration tests skipped: Ollama not available at ${OLLAMA_URL}
-
-        To run integration tests:
-        1. Install Ollama: https://ollama.ai
-        2. Pull test model: ollama pull ${TEST_MODEL}
-        3. Run tests: pnpm test
-      `);
-      expect(true).toBe(true);
-    });
-  });
 });

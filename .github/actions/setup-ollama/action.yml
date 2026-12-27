@@ -1,0 +1,12 @@
+name: Set up Ollama
+description: Installs Ollama, starts it and pulls the small model the tests run on.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        curl -fsSL https://ollama.com/install.sh | sh
+        ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+        timeout 30 sh -c 'until curl -sf http://localhost:11434/api/tags > /dev/null; do sleep 1; done'
+        ollama pull qwen2.5:0.5b
