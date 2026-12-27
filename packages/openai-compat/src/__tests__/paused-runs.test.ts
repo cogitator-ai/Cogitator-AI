@@ -158,6 +158,22 @@ describe('runs whose tools need approval', () => {
     });
   });
 
+  it('stream the answer in pieces when the client asks for it only with the outputs', async () => {
+    const { thread, paused } = await pausedRefund();
+    let streamed = '';
+
+    const done = await ctx.client.beta.threads.runs
+      .submitToolOutputsStream(paused.id, {
+        thread_id: thread.id,
+        tool_outputs: [{ tool_call_id: 'c1', output: '{"approved":true}' }],
+      })
+      .on('textDelta', (delta) => (streamed += delta.value ?? ''))
+      .finalRun();
+
+    expect(done.status).toBe('completed');
+    expect(streamed).toContain('refunded');
+  });
+
   it('decline the tool with the reason the client gives', async () => {
     const { thread, paused } = await pausedRefund();
 
