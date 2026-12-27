@@ -1,292 +1,309 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createServer, type AddressInfo, type Server } from 'node:net';
 import { sendEmail } from '../tools/email';
+import { createToolContext } from './helpers/tool-context';
 
-const mockFetch = vi.fn();
+type Args = Parameters<typeof sendEmail.execute>[0];
 
-describe('send_email tool', () => {
+const mail: Args = { to: 'ann@example.com', subject: 'Hello', body: 'World' };
+const send = (args: Partial<Args> = {}, signal?: AbortSignal) =>
+  sendEmail.execute({ ...mail, ...args }, createToolContext(signal && { signal }));
+
+beforeEach(() => {
+  for (const name of [
+    'RESEND_API_KEY',
+    'RESEND_FROM_EMAIL',
+    'SMTP_HOST',
+    'SMTP_PORT',
+    'SMTP_USER',
+    'SMTP_PASS',
+    'SMTP_FROM',
+  ]) {
+    vi.stubEnv(name, undefined);
+  }
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+describe('send_email arguments', () => {
+  it.each([
+    ['a header smuggled into an address', { to: 'ann@example.com\r\nBcc: eve@example.com' }],
+    ['two addresses in one', { to: 'ann@example.com, eve@example.com' }],
+    ['a header smuggled into the sender', { from: 'me@example.com\nBcc: eve@example.com' }],
+    ['a copy to what is no address', { cc: ['bo@example.com', 'eve'] }],
+  ])('refuse %s', (_name, args) => {
+    expect(sendEmail.parameters.safeParse(mail).success).toBe(true);
+    expect(sendEmail.parameters.safeParse({ ...mail, ...args }).success).toBe(false);
+  });
+
+  it('need a recipient', async () => {
+    vi.stubEnv('RESEND_API_KEY', 'key');
+    expect(await send({ to: [] })).toEqual({ error: 'At least one recipient required' });
+  });
+});
+
+describe('send_email without a provider', () => {
+  it.each([
+    [undefined, 'No email provider configured'],
+    ['resend', 'RESEND_API_KEY not set'],
+    ['smtp', 'SMTP credentials not configured'],
+  ] as const)('says what to set for provider %s', async (provider, message) => {
+    expect(await send({ provider })).toMatchObject({ error: expect.stringContaining(message) });
+  });
+
+  it('does not take an SMTP host without a user for a provider', async () => {
+    vi.stubEnv('SMTP_HOST', '127.0.0.1');
+    expect(await send()).toMatchObject({
+      error: expect.stringContaining('No email provider configured'),
+    });
+  });
+});
+
+describe('send_email through Resend', () => {
+  let requests: { url: string; headers: unknown; body: unknown }[];
+
   beforeEach(() => {
-    vi.stubGlobal('fetch', mockFetch);
-    mockFetch.mockReset();
-    vi.stubEnv('RESEND_API_KEY', '');
-    vi.stubEnv('SMTP_HOST', '');
-    vi.stubEnv('SMTP_USER', '');
-    vi.stubEnv('SMTP_PASS', '');
+    vi.stubEnv('RESEND_API_KEY', 'resend-key');
+    vi.stubEnv('SMTP_HOST', '127.0.0.1');
+    vi.stubEnv('SMTP_USER', 'me@example.com');
+    requests = [];
+    answer(() => Response.json({ id: 'msg_1' }));
+  });
+
+  function answer(respond: (init: RequestInit) => Response) {
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      requests.push({ url, headers: init.headers, body: JSON.parse(String(init.body)) });
+      return respond(init);
+    });
+  }
+
+  it('sends a plain mail with nothing in it nobody asked for', async () => {
+    expect(await send()).toEqual({
+      success: true,
+      messageId: 'msg_1',
+      provider: 'resend',
+      to: ['ann@example.com'],
+    });
+    expect(requests).toEqual([
+      {
+        url: 'https://api.resend.com/emails',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer resend-key' },
+        body: {
+          from: 'onboarding@resend.dev',
+          to: ['ann@example.com'],
+          subject: 'Hello',
+          text: 'World',
+        },
+      },
+    ]);
+  });
+
+  it('sends HTML, copies, the reply address and the configured sender', async () => {
+    vi.stubEnv('RESEND_FROM_EMAIL', 'team@example.com');
+    const args = {
+      to: ['ann@example.com', 'bo@example.com'],
+      html: true,
+      cc: 'cy@example.com',
+      bcc: ['di@example.com', 'ed@example.com'],
+      replyTo: 'reply@example.com',
+    };
+    expect(await send(args)).toMatchObject({ to: ['ann@example.com', 'bo@example.com'] });
+    expect(requests[0]?.body).toEqual({
+      from: 'team@example.com',
+      to: ['ann@example.com', 'bo@example.com'],
+      subject: 'Hello',
+      html: 'World',
+      reply_to: 'reply@example.com',
+      cc: ['cy@example.com'],
+      bcc: ['di@example.com', 'ed@example.com'],
+    });
+
+    await send({ from: 'me@example.com' });
+    expect(requests[1]?.body).toMatchObject({ from: 'me@example.com' });
+  });
+
+  it('hands the refusal of the API to the model', async () => {
+    answer(() => new Response('The domain is not verified', { status: 403 }));
+    expect(await send()).toEqual({
+      error: 'Resend API error: 403 The domain is not verified',
+      provider: 'resend',
+    });
+  });
+
+  it('tells a stopped run from a network failure', async () => {
+    const controller = new AbortController();
+    answer((init) => {
+      controller.abort();
+      init.signal?.throwIfAborted();
+      return Response.json({ id: 'sent anyway' });
+    });
+    expect(await send({}, controller.signal)).toEqual({
+      error: 'Resend email request aborted',
+      provider: 'resend',
+    });
+
+    answer(() => {
+      throw new TypeError('fetch failed');
+    });
+    expect(await send()).toEqual({ error: 'fetch failed', provider: 'resend' });
+  });
+});
+
+describe('send_email through SMTP', () => {
+  interface Received {
+    auth?: string;
+    from?: string;
+    to: string[];
+    headers: string[];
+    body: string;
+  }
+  let server: Server;
+  let received: Received[];
+  let refuse: string | undefined;
+
+  beforeEach(async () => {
+    received = [];
+    refuse = undefined;
+    server = createServer((socket) => {
+      const mail: Received = { to: [], headers: [], body: '' };
+      let content: string[] | undefined;
+      let rest = '';
+      const reply = (line: string) => socket.write(`${line}\r\n`);
+      const command = (line: string) => {
+        if (line.startsWith('EHLO')) return reply('250-test\r\n250 AUTH PLAIN');
+        if (line.startsWith('AUTH PLAIN ')) {
+          mail.auth = Buffer.from(line.slice(11), 'base64').toString();
+          return reply('235 ok');
+        }
+        if (line.startsWith('MAIL FROM:')) mail.from = /<(.*?)>/.exec(line)?.[1];
+        if (line.startsWith('RCPT TO:')) {
+          if (refuse) return reply(refuse);
+          mail.to.push(/<(.*?)>/.exec(line)?.[1] ?? '');
+        }
+        if (line === 'DATA') {
+          content = [];
+          return reply('354 go on');
+        }
+        return reply('250 ok');
+      };
+      socket.on('error', () => undefined);
+      reply('220 test');
+      socket.on('data', (chunk) => {
+        const lines = (rest + chunk.toString()).split('\r\n');
+        rest = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!content) {
+            command(line);
+          } else if (line === '.') {
+            const end = content.indexOf('');
+            mail.headers = content.slice(0, end);
+            mail.body = content.slice(end + 1).join('\n');
+            received.push(mail);
+            content = undefined;
+            reply('250 queued');
+          } else {
+            content.push(line);
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    vi.stubEnv('SMTP_HOST', '127.0.0.1');
+    vi.stubEnv('SMTP_PORT', String((server.address() as AddressInfo).port));
+    vi.stubEnv('SMTP_USER', 'me@example.com');
+    vi.stubEnv('SMTP_PASS', 'secret');
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
+    server.close();
   });
 
-  const ctx = { agentId: 'test', runId: 'run1', signal: new AbortController().signal };
+  it('signs in and sends a plain mail from the user of the server', async () => {
+    const result = await send();
 
-  describe('provider detection', () => {
-    it('returns error when no provider configured', async () => {
-      const result = await sendEmail.execute(
-        { to: 'test@example.com', subject: 'Test', body: 'Hello' },
-        ctx
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('No email provider configured');
+    expect(result).toEqual({
+      success: true,
+      messageId: expect.stringMatching(/^<.+@.+>$/),
+      provider: 'smtp',
+      to: ['ann@example.com'],
     });
-
-    it('auto-detects Resend when API key is set', async () => {
-      vi.stubEnv('RESEND_API_KEY', 'test-resend-key');
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'msg_123' }),
-      });
-
-      const result = await sendEmail.execute(
-        { to: 'test@example.com', subject: 'Test', body: 'Hello' },
-        ctx
-      );
-
-      expect(mockFetch).toHaveBeenCalledWith('https://api.resend.com/emails', expect.any(Object));
-      expect((result as { provider: string }).provider).toBe('resend');
-    });
+    expect(received).toMatchObject([
+      {
+        auth: '\0me@example.com\0secret',
+        from: 'me@example.com',
+        to: ['ann@example.com'],
+        headers: expect.arrayContaining([
+          'From: me@example.com',
+          'To: ann@example.com',
+          'Subject: Hello',
+          expect.stringContaining('text/plain'),
+        ]),
+        body: 'World',
+      },
+    ]);
   });
 
-  describe('Resend provider', () => {
-    beforeEach(() => {
-      vi.stubEnv('RESEND_API_KEY', 'test-resend-key');
+  it('delivers to hidden copies without naming them', async () => {
+    vi.stubEnv('SMTP_FROM', 'team@example.com');
+    await send({
+      to: ['ann@example.com', 'bo@example.com'],
+      html: true,
+      cc: 'cy@example.com',
+      bcc: ['di@example.com'],
+      replyTo: 'reply@example.com',
     });
 
-    it('sends basic email', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'msg_abc123' }),
-      });
+    const [mail] = received;
+    expect(mail?.from).toBe('team@example.com');
+    expect(mail?.to).toEqual([
+      'ann@example.com',
+      'bo@example.com',
+      'cy@example.com',
+      'di@example.com',
+    ]);
+    expect(mail?.headers).toEqual(
+      expect.arrayContaining([
+        'To: ann@example.com, bo@example.com',
+        'Cc: cy@example.com',
+        'Reply-To: reply@example.com',
+        expect.stringContaining('text/html'),
+      ])
+    );
+    expect(mail?.headers.join('\n')).not.toContain('di@example.com');
+  });
 
-      const result = await sendEmail.execute(
-        { to: 'recipient@example.com', subject: 'Hello', body: 'World' },
-        ctx
-      );
+  it('lets no header in through the subject', async () => {
+    await send({ subject: 'Hi\r\nBcc: eve@example.com\r\n\r\nInjected' });
 
-      expect(result).toMatchObject({
-        success: true,
-        messageId: 'msg_abc123',
-        provider: 'resend',
-        to: ['recipient@example.com'],
-      });
+    expect(received[0]?.to).toEqual(['ann@example.com']);
+    expect(received[0]?.headers.filter((line) => /^(bcc|injected)/i.test(line))).toEqual([]);
+    expect(received[0]?.body).toBe('World');
+  });
 
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(body).toMatchObject({
-        to: ['recipient@example.com'],
-        subject: 'Hello',
-        text: 'World',
-      });
+  it('hands the refusal of the server to the model', async () => {
+    refuse = '550 no such user';
+    expect(await send()).toEqual({
+      error: expect.stringContaining('550 no such user'),
+      provider: 'smtp',
     });
+    expect(received).toEqual([]);
+  });
 
-    it('sends HTML email', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'msg_html' }),
-      });
-
-      await sendEmail.execute(
-        { to: 'test@example.com', subject: 'HTML', body: '<h1>Hello</h1>', html: true },
-        ctx
-      );
-
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(body).toHaveProperty('html', '<h1>Hello</h1>');
-      expect(body).not.toHaveProperty('text');
-    });
-
-    it('handles multiple recipients', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'msg_multi' }),
-      });
-
-      const result = await sendEmail.execute(
-        {
-          to: ['user1@example.com', 'user2@example.com'],
-          subject: 'Bulk',
-          body: 'Message',
-        },
-        ctx
-      );
-
-      expect((result as { to: string[] }).to).toEqual(['user1@example.com', 'user2@example.com']);
-    });
-
-    it('includes CC and BCC', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'msg_cc' }),
-      });
-
-      await sendEmail.execute(
-        {
-          to: 'main@example.com',
-          subject: 'Test',
-          body: 'Body',
-          cc: 'cc@example.com',
-          bcc: ['bcc1@example.com', 'bcc2@example.com'],
-        },
-        ctx
-      );
-
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(body.cc).toEqual(['cc@example.com']);
-      expect(body.bcc).toEqual(['bcc1@example.com', 'bcc2@example.com']);
-    });
-
-    it('includes reply-to', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'msg_reply' }),
-      });
-
-      await sendEmail.execute(
-        {
-          to: 'test@example.com',
-          subject: 'Test',
-          body: 'Body',
-          replyTo: 'reply@example.com',
-        },
-        ctx
-      );
-
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(body.reply_to).toBe('reply@example.com');
-    });
-
-    it('uses custom from address', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'msg_from' }),
-      });
-
-      await sendEmail.execute(
-        {
-          to: 'test@example.com',
-          subject: 'Test',
-          body: 'Body',
-          from: 'sender@company.com',
-        },
-        ctx
-      );
-
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(body.from).toBe('sender@company.com');
-    });
-
-    it('uses RESEND_FROM_EMAIL env var as default', async () => {
-      vi.stubEnv('RESEND_FROM_EMAIL', 'default@company.com');
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'msg_env' }),
-      });
-
-      await sendEmail.execute({ to: 'test@example.com', subject: 'Test', body: 'Body' }, ctx);
-
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(body.from).toBe('default@company.com');
-    });
-
-    it('includes auth header', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'msg_auth' }),
-      });
-
-      await sendEmail.execute({ to: 'test@example.com', subject: 'Test', body: 'Body' }, ctx);
-
-      expect(mockFetch).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.objectContaining({
-          headers: expect.objectContaining({
-            Authorization: 'Bearer test-resend-key',
-          }),
-        })
-      );
-    });
-
-    it('handles API errors', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 401,
-        text: async () => 'Unauthorized',
-      });
-
-      const result = await sendEmail.execute(
-        { to: 'test@example.com', subject: 'Test', body: 'Body' },
-        ctx
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Resend API error');
-    });
-
-    it('honors the tool context abort signal', async () => {
-      const controller = new AbortController();
-      controller.abort();
-      mockFetch.mockImplementationOnce((_url: string, init?: RequestInit) => {
-        expect(init?.signal?.aborted).toBe(true);
-        const error = new Error('Aborted');
-        error.name = 'AbortError';
-        return Promise.reject(error);
-      });
-
-      const result = await sendEmail.execute(
-        { to: 'test@example.com', subject: 'Test', body: 'Body' },
-        { ...ctx, signal: controller.signal }
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('aborted');
+  it.each(['SMTP_HOST', 'SMTP_USER', 'SMTP_PASS'])('needs %s', async (name) => {
+    vi.stubEnv(name, undefined);
+    expect(await send({ provider: 'smtp' })).toMatchObject({
+      error: expect.stringContaining('SMTP credentials not configured'),
     });
   });
 
-  describe('explicit provider selection', () => {
-    it('returns error when selected provider not configured', async () => {
-      const result = await sendEmail.execute(
-        { to: 'test@example.com', subject: 'Test', body: 'Body', provider: 'resend' },
-        ctx
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('RESEND_API_KEY not set');
+  it('sends nothing for a run that was stopped', async () => {
+    expect(await send({}, AbortSignal.abort())).toEqual({
+      error: 'SMTP email request aborted',
+      provider: 'smtp',
     });
-
-    it('returns error when SMTP selected but not configured', async () => {
-      const result = await sendEmail.execute(
-        { to: 'test@example.com', subject: 'Test', body: 'Body', provider: 'smtp' },
-        ctx
-      );
-
-      expect(result).toHaveProperty('error');
-    });
-  });
-
-  describe('validation', () => {
-    it('returns error for empty recipients', async () => {
-      vi.stubEnv('RESEND_API_KEY', 'key');
-
-      const result = await sendEmail.execute({ to: [], subject: 'Test', body: 'Body' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('At least one recipient required');
-    });
-  });
-
-  describe('tool metadata', () => {
-    it('has correct name and description', () => {
-      expect(sendEmail.name).toBe('send_email');
-      expect(sendEmail.description).toContain('Send an email');
-    });
-
-    it('generates valid JSON schema', () => {
-      const schema = sendEmail.toJSON();
-      expect(schema.name).toBe('send_email');
-      expect(schema.parameters.properties).toHaveProperty('to');
-      expect(schema.parameters.properties).toHaveProperty('subject');
-      expect(schema.parameters.properties).toHaveProperty('body');
-      expect(schema.parameters.properties).toHaveProperty('provider');
-    });
+    expect(received).toEqual([]);
   });
 });

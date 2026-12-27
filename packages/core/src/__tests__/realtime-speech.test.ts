@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   RealtimeSpeech,
@@ -100,7 +101,13 @@ describe('createGenerateSpeechTool over the Realtime API', () => {
 
   it('offers the agent only what the API of the default model takes', () => {
     const { parameters } = createGenerateSpeechTool({ apiKey: 'key' });
-    for (const choice of [{ format: 'mp3' }, { voice: 'nova' }, { speed: 2 }, { model: 'tts-1' }]) {
+    for (const choice of [
+      { format: 'mp3' },
+      { voice: 'nova' },
+      { speed: 2 },
+      { speed: 0.2 },
+      { model: 'tts-1' },
+    ]) {
       expect(parameters.safeParse({ text: 'Hello', ...choice }).success).toBe(false);
     }
     const legacy = createGenerateSpeechTool({ apiKey: 'key', defaultModel: 'tts-1' }).parameters;
@@ -110,7 +117,12 @@ describe('createGenerateSpeechTool over the Realtime API', () => {
   it('refuses defaults the model does not have when the tool is created', () => {
     expect(() => createGenerateSpeechTool({ defaultFormat: 'mp3' })).toThrow('returns wav or pcm');
     expect(() => createGenerateSpeechTool({ defaultVoice: 'onyx' })).toThrow('no voice "onyx"');
-    expect(() => createGenerateSpeechTool({ defaultSpeed: 3 })).toThrow('0.25 to 1.5');
+    for (const defaultSpeed of [0.2, 1.6]) {
+      expect(() => createGenerateSpeechTool({ defaultSpeed })).toThrow('0.25 to 1.5');
+    }
+    for (const defaultSpeed of [0.25, 1.5]) {
+      expect(() => createGenerateSpeechTool({ defaultSpeed })).not.toThrow();
+    }
   });
 
   it('reports the error of the server', async () => {
@@ -131,14 +143,60 @@ describe('createGenerateSpeechTool over the Realtime API', () => {
     expect(sockets[0]!.closed).toBe(true);
   });
 
-  it('gives up on a server that went silent', async () => {
+  it('does not connect for a run that has ended', async () => {
+    await expect(
+      createGenerateSpeechTool({ apiKey: 'key' }).execute(
+        { text: 'Hello' },
+        context(AbortSignal.abort())
+      )
+    ).rejects.toThrow('Speech generation request aborted');
+    expect(sockets).toEqual([]);
+  });
+
+  it.each([
+    [
+      'cannot be made',
+      Object.assign(new Event('error'), { message: 'Unexpected server response: 401' }),
+      'the connection failed: Unexpected server response: 401',
+    ],
+    ['fails without a reason', new Event('error'), /the connection failed$/],
+    [
+      'closes in the middle',
+      Object.assign(new Event('close'), { code: 1011, reason: 'keepalive timeout' }),
+      'the connection closed early (1011 keepalive timeout)',
+    ],
+  ])('fails when the connection %s', async (_what, event, message) => {
+    answer = (socket) => {
+      socket.say({ type: 'response.output_audio.delta', delta: PCM.toString('base64') });
+      socket.dispatchEvent(event);
+    };
+    await expect(
+      createGenerateSpeechTool({ apiKey: 'key' }).execute({ text: 'Hello' }, context())
+    ).rejects.toThrow(message);
+  });
+
+  it('gives up on a server that went silent for 30 seconds, not on a slow one', async () => {
     vi.useFakeTimers();
     answer = () => undefined;
     const spoken = createGenerateSpeechTool({ apiKey: 'key' }).execute({ text: 'Hi' }, context());
     const failed = expect(spoken).rejects.toThrow('no answer for 30000 ms');
-    await vi.advanceTimersByTimeAsync(30_000);
+    for (let part = 0; part < 3; part++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sockets[0]!.say({ type: 'response.output_audio.delta', delta: PCM.toString('base64') });
+    }
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(sockets[0]!.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
     await failed;
     expect(sockets[0]!.closed).toBe(true);
+  });
+
+  it('leaves no timer and no listener behind', async () => {
+    vi.useFakeTimers();
+    const { signal } = new AbortController();
+    await createGenerateSpeechTool({ apiKey: 'key' }).execute({ text: 'Hi' }, context(signal));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(getEventListeners(signal, 'abort')).toEqual([]);
   });
 });
 

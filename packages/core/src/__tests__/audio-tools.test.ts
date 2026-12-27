@@ -1,524 +1,302 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createTranscribeAudioTool } from '../tools/audio-transcribe';
-import type { FetchFunction } from '../utils/public-network';
+import { createTranscribeAudioTool, type TranscribeAudioConfig } from '../tools/audio-transcribe';
 import { createGenerateSpeechTool } from '../tools/audio-generate';
-import type { ToolContext } from '@cogitator-ai/types';
-/** Sends the tool's requests through the global `fetch`, which these tests stub. */
-const viaGlobalFetch: FetchFunction = (input, init) => fetch(input, init);
+import { createToolContext } from './helpers/tool-context';
 
-describe('audio tools', () => {
-  const mockContext: ToolContext = {
-    runId: 'test-run',
-    agentId: 'test-agent',
-    threadId: 'test-thread',
-    signal: new AbortController().signal,
-  };
+let requests: { url: string; headers: unknown; body: unknown }[];
 
-  beforeEach(() => {
-    vi.clearAllMocks();
+function answer(respond: (init: RequestInit) => Response) {
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    requests.push({ url, headers: init.headers, body: init.body });
+    return respond(init);
+  });
+}
+
+beforeEach(() => {
+  requests = [];
+  vi.stubEnv('OPENAI_API_KEY', undefined);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+describe('transcribeAudio', () => {
+  type Args = Parameters<ReturnType<typeof createTranscribeAudioTool>['execute']>[0];
+  const audio = { data: Buffer.from('recording').toString('base64'), format: 'mp3' as const };
+  const words = [{ word: 'Hello', start: 0, end: 0.4 }];
+
+  const transcribe = (
+    args: Partial<Args> = {},
+    config: TranscribeAudioConfig = { apiKey: 'key' },
+    signal?: AbortSignal
+  ) =>
+    createTranscribeAudioTool(config).execute(
+      { audio, ...args },
+      createToolContext(signal && { signal })
+    );
+
+  /** The fields of the last request, a file by its name and text */
+  async function sentForm() {
+    const fields: Record<string, string> = {};
+    for (const [name, value] of requests.at(-1)?.body as FormData) {
+      fields[name] = typeof value === 'string' ? value : `${value.name}: ${await value.text()}`;
+    }
+    return fields;
+  }
+
+  it('sends the recording to gpt-transcribe, which takes a list of languages', async () => {
+    answer(() => Response.json({ text: 'Bonjour', languages: [{ code: 'fr' }] }));
+
+    expect(await transcribe({ language: 'fr' })).toEqual({
+      text: 'Bonjour',
+      language: 'fr',
+      duration: undefined,
+      words: undefined,
+    });
+    expect(requests).toMatchObject([
+      {
+        url: 'https://api.openai.com/v1/audio/transcriptions',
+        headers: { Authorization: 'Bearer key' },
+      },
+    ]);
+    expect(await sentForm()).toEqual({
+      file: 'audio.mp3: recording',
+      model: 'gpt-transcribe',
+      'languages[]': 'fr',
+    });
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  it('asks whisper-1 for word timestamps when no model is named', async () => {
+    answer(() => Response.json({ text: 'Hello', language: 'english', duration: 0.5, words }));
+
+    expect(await transcribe({ timestamps: true, language: 'en' })).toEqual({
+      text: 'Hello',
+      language: 'english',
+      duration: 0.5,
+      words,
+    });
+    expect(await sentForm()).toEqual({
+      file: 'audio.mp3: recording',
+      model: 'whisper-1',
+      language: 'en',
+      response_format: 'verbose_json',
+      'timestamp_granularities[]': 'word',
+    });
   });
 
-  describe('createTranscribeAudioTool', () => {
-    it('should create a tool with correct metadata', () => {
-      const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch, apiKey: 'test-key' });
+  it('takes the model and the language of the config, the key of the environment', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'env-key');
+    answer(() => Response.json({ text: 'Hallo' }));
 
-      expect(tool.name).toBe('transcribeAudio');
-      expect(tool.description).toContain('Transcribe audio');
-      expect(tool.parameters).toBeDefined();
-    });
+    const config = { defaultModel: 'gpt-4o-transcribe', defaultLanguage: 'de' };
+    expect(await transcribe({}, config)).toMatchObject({ text: 'Hallo', language: undefined });
+    expect(requests[0]?.headers).toEqual({ Authorization: 'Bearer env-key' });
+    expect(await sentForm()).toMatchObject({ model: 'gpt-4o-transcribe', language: 'de' });
+  });
 
-    it('should transcribe audio from base64 input', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              text: 'Hello, world!',
-              language: 'english',
-              duration: 2.5,
-            }),
-        })
-      );
-
-      const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch, apiKey: 'test-key' });
-      const audioData = Buffer.from('fake audio').toString('base64');
-
-      const result = await tool.execute(
-        {
-          audio: { data: audioData, format: 'mp3' },
-        },
-        mockContext
-      );
-
-      expect(result.text).toBe('Hello, world!');
-      expect(result.language).toBe('english');
-      expect(result.duration).toBe(2.5);
-
-      expect(fetch).toHaveBeenCalledWith(
-        'https://api.openai.com/v1/audio/transcriptions',
-        expect.objectContaining({
-          method: 'POST',
-          headers: { Authorization: 'Bearer test-key' },
-        })
-      );
-    });
-
-    it('should include timestamps when requested with whisper-1', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              text: 'Hello world',
-              words: [
-                { word: 'Hello', start: 0.0, end: 0.5 },
-                { word: 'world', start: 0.5, end: 1.0 },
-              ],
-            }),
-        })
-      );
-
-      const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch, apiKey: 'test-key' });
-      const audioData = Buffer.from('fake audio').toString('base64');
-
-      const result = await tool.execute(
-        {
-          audio: { data: audioData, format: 'mp3' },
-          timestamps: true,
-          model: 'whisper-1',
-        },
-        mockContext
-      );
-
-      expect(result.words).toHaveLength(2);
-      expect(result.words![0].word).toBe('Hello');
-    });
-
-    it('should default to gpt-transcribe and send languages[] for it', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: () => Promise.resolve({ text: 'Bonjour', languages: [{ code: 'fr' }] }),
-        })
-      );
-
-      const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch, apiKey: 'test-key' });
-      const audioData = Buffer.from('fake audio').toString('base64');
-
-      const result = await tool.execute(
-        { audio: { data: audioData, format: 'mp3' }, language: 'fr' },
-        mockContext
-      );
-
-      const formData = vi.mocked(fetch).mock.calls[0][1]?.body as FormData;
-      expect(formData.get('model')).toBe('gpt-transcribe');
-      expect(formData.getAll('languages[]')).toEqual(['fr']);
-      expect(formData.get('language')).toBeNull();
-      expect(formData.get('response_format')).toBeNull();
-      expect(result).toEqual({
-        text: 'Bonjour',
-        language: 'fr',
-        duration: undefined,
-        words: undefined,
-      });
-    });
-
-    it('should use whisper-1 with word granularity when timestamps are requested without a model', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: () =>
-            Promise.resolve({
-              text: 'Hello',
-              language: 'english',
-              words: [{ word: 'Hello', start: 0, end: 0.4 }],
-            }),
-        })
-      );
-
-      const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch, apiKey: 'test-key' });
-      const audioData = Buffer.from('fake audio').toString('base64');
-
-      const result = await tool.execute(
-        { audio: { data: audioData, format: 'mp3' }, timestamps: true, language: 'en' },
-        mockContext
-      );
-
-      const formData = vi.mocked(fetch).mock.calls[0][1]?.body as FormData;
-      expect(formData.get('model')).toBe('whisper-1');
-      expect(formData.get('language')).toBe('en');
-      expect(formData.get('response_format')).toBe('verbose_json');
-      expect(formData.get('timestamp_granularities[]')).toBe('word');
-      expect(result.words).toEqual([{ word: 'Hello', start: 0, end: 0.4 }]);
-    });
-
-    it('should use default model from config', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: () => Promise.resolve({ text: 'test' }),
-        })
-      );
-
-      const tool = createTranscribeAudioTool({
-        fetch: viaGlobalFetch,
-        apiKey: 'test-key',
-        defaultModel: 'gpt-4o-transcribe',
-      });
-      const audioData = Buffer.from('fake audio').toString('base64');
-
-      await tool.execute({ audio: { data: audioData, format: 'mp3' } }, mockContext);
-
-      const fetchCall = vi.mocked(fetch).mock.calls[0];
-      const formData = fetchCall[1]?.body as FormData;
-      expect(formData.get('model')).toBe('gpt-4o-transcribe');
-    });
-
-    describe('word timestamps', () => {
-      const audio = { data: Buffer.from('fake audio').toString('base64'), format: 'mp3' as const };
-      const requestBody = () => vi.mocked(fetch).mock.calls[0][1]?.body as FormData;
-
-      afterEach(() => {
-        vi.useRealTimers();
-        vi.unstubAllEnvs();
-      });
-
-      function answer(body: unknown, ok = true) {
-        vi.stubGlobal(
-          'fetch',
-          vi.fn().mockResolvedValue({
-            ok,
-            statusText: 'Not Found',
-            json: () => Promise.resolve(body),
-          })
-        );
-      }
-
-      it.each([
-        ['the agent', {}, { model: 'gpt-transcribe' as const }],
-        ['the config', { defaultModel: 'gpt-4o-transcribe' as const }, {}],
-      ])('refuses a model without them set by %s before any request', async (_by, config, args) => {
-        answer({ text: 'Hello' });
-        const tool = createTranscribeAudioTool({
-          fetch: viaGlobalFetch,
-          apiKey: 'test-key',
-          ...config,
-        });
-
-        await expect(
-          tool.execute(
-            { audio: 'https://example.com/a.mp3', timestamps: true, ...args },
-            mockContext
-          )
-        ).rejects.toThrow(/transcribe returns no word timestamps.*baseUrl.*DeepgramSTT/);
-        expect(fetch).not.toHaveBeenCalled();
-      });
-
-      it('takes them from another server with the same API', async () => {
-        vi.stubEnv('OPENAI_API_KEY', 'openai-key');
-        const words = [{ word: 'Hello', start: 0, end: 0.4 }];
-        answer({ text: 'Hello', language: 'English', duration: 0.5, words });
-        const tool = createTranscribeAudioTool({
-          fetch: viaGlobalFetch,
-          apiKey: 'groq-key',
-          baseUrl: 'https://api.groq.com/openai/v1/',
-          defaultModel: 'whisper-large-v3',
-        });
-
-        const result = await tool.execute({ audio, timestamps: true, language: 'en' }, mockContext);
-
-        expect(fetch).toHaveBeenCalledWith(
-          'https://api.groq.com/openai/v1/audio/transcriptions',
-          expect.objectContaining({ headers: { Authorization: 'Bearer groq-key' } })
-        );
-        expect(requestBody().get('model')).toBe('whisper-large-v3');
-        expect(requestBody().get('language')).toBe('en');
-        expect(requestBody().get('response_format')).toBe('verbose_json');
-        expect(requestBody().get('timestamp_granularities[]')).toBe('word');
-        expect(result).toEqual({ text: 'Hello', language: 'English', duration: 0.5, words });
-      });
-
-      it('does not offer the models of OpenAI for another server', () => {
-        const offered = (baseUrl?: string) =>
-          createTranscribeAudioTool({ baseUrl }).toJSON().parameters.properties;
-
-        expect(offered()).toHaveProperty('model');
-        expect(offered('http://localhost:8000/v1')).not.toHaveProperty('model');
-      });
-
-      it('does not send the key of OpenAI to another server', async () => {
-        vi.stubEnv('OPENAI_API_KEY', 'openai-key');
-        answer({ text: 'Hello' });
-        const tool = createTranscribeAudioTool({
-          fetch: viaGlobalFetch,
-          baseUrl: 'http://localhost:8000/v1',
-          defaultModel: 'whisper-large-v3',
-        });
-
-        await tool.execute({ audio }, mockContext);
-
-        expect(vi.mocked(fetch).mock.calls[0][1]?.headers).toEqual({});
-      });
-
-      it.each([
-        ['2027-02-25', {}, /^Transcription failed: The model does not exist$/],
-        ['2027-02-26', {}, /does not exist\. OpenAI set 2027-02-26.*whisper-1.*DeepgramSTT/],
-        [
-          '2027-02-26',
-          { model: 'gpt-4o-transcribe' as const, timestamps: false },
-          /does not exist\. OpenAI set 2027-02-26.*gpt-4o-transcribe.*Use gpt-transcribe/,
-        ],
-      ])('explains on %s why a model that was turned off fails', async (day, args, message) => {
-        vi.useFakeTimers({ now: new Date(`${day}T12:00:00Z`), toFake: ['Date'] });
-        answer({ error: { message: 'The model does not exist' } }, false);
-        const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch, apiKey: 'test-key' });
-
-        await expect(
-          tool.execute({ audio, timestamps: true, ...args }, mockContext)
-        ).rejects.toThrow(message);
-      });
-    });
-
-    it('should throw error when API key is missing', async () => {
-      const originalEnv = process.env.OPENAI_API_KEY;
-      delete process.env.OPENAI_API_KEY;
-
-      const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch });
-      const audioData = Buffer.from('fake audio').toString('base64');
-
+  it.each([
+    ['the agent', {}, { model: 'gpt-transcribe' as const }],
+    ['the config', { defaultModel: 'gpt-4o-transcribe' as const }, {}],
+  ])(
+    'refuses timestamps of a model without them set by %s before any request',
+    async (_by, config, args) => {
+      answer(() => Response.json({ text: 'Hello' }));
       await expect(
-        tool.execute({ audio: { data: audioData, format: 'mp3' } }, mockContext)
-      ).rejects.toThrow('OpenAI API key required');
-
-      process.env.OPENAI_API_KEY = originalEnv;
-    });
-
-    it('should throw error on API failure', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: false,
-          statusText: 'Bad Request',
-          json: () => Promise.resolve({ error: { message: 'Invalid audio' } }),
-        })
-      );
-
-      const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch, apiKey: 'test-key' });
-      const audioData = Buffer.from('fake audio').toString('base64');
-
-      await expect(
-        tool.execute({ audio: { data: audioData, format: 'mp3' } }, mockContext)
-      ).rejects.toThrow('Transcription failed: Invalid audio');
-    });
-
-    it('should honor the tool context abort signal', async () => {
-      const controller = new AbortController();
-      controller.abort();
-      vi.stubGlobal(
-        'fetch',
-        vi.fn((_url: string, init?: RequestInit) => {
-          expect(init?.signal?.aborted).toBe(true);
-          const error = new Error('Aborted');
-          error.name = 'AbortError';
-          return Promise.reject(error);
-        })
-      );
-
-      const tool = createTranscribeAudioTool({ fetch: viaGlobalFetch, apiKey: 'test-key' });
-      const audioData = Buffer.from('fake audio').toString('base64');
-
-      await expect(
-        tool.execute(
-          { audio: { data: audioData, format: 'mp3' } },
-          { ...mockContext, signal: controller.signal }
+        transcribe(
+          { audio: 'https://example.com/a.mp3', timestamps: true, ...args },
+          { apiKey: 'key', ...config }
         )
-      ).rejects.toThrow('Transcription request aborted');
-    });
+      ).rejects.toThrow(/transcribe returns no word timestamps.*baseUrl.*DeepgramSTT/);
+      expect(requests).toEqual([]);
+    }
+  );
+
+  it('uses another server with the same API, and never sends it the key of OpenAI', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'openai-key');
+    answer(() => Response.json({ text: 'Hello', words }));
+    const config = {
+      baseUrl: 'https://api.groq.com/openai/v1//',
+      defaultModel: 'whisper-large-v3',
+    };
+
+    expect(await transcribe({ timestamps: true }, config)).toMatchObject({ words });
+    expect(await sentForm()).toMatchObject({ model: 'whisper-large-v3' });
+    await transcribe({}, { ...config, apiKey: 'groq-key' });
+    expect(requests).toMatchObject([
+      { url: 'https://api.groq.com/openai/v1/audio/transcriptions', headers: {} },
+      { headers: { Authorization: 'Bearer groq-key' } },
+    ]);
+    expect(requests[0]?.headers).toEqual({});
   });
 
-  describe('createGenerateSpeechTool over the Speech API', () => {
-    it('should create a tool with correct metadata', () => {
-      const tool = createGenerateSpeechTool({
-        apiKey: 'test-key',
-        defaultModel: 'gpt-4o-mini-tts',
-      });
+  it('does not offer the models of OpenAI for another server', () => {
+    const offered = (baseUrl?: string) =>
+      createTranscribeAudioTool({ baseUrl }).toJSON().parameters.properties;
 
-      expect(tool.name).toBe('generateSpeech');
-      expect(tool.description).toContain('Convert text to');
-      expect(tool.sideEffects).toContain('network');
+    expect(offered()).toHaveProperty('model');
+    expect(offered('http://localhost:8000/v1')).not.toHaveProperty('model');
+  });
+
+  it('fetches a recording from a private address only when told to', async () => {
+    const hits: string[] = [];
+    const server = createServer((req, res) => {
+      hits.push(req.url ?? '');
+      res.setHeader('content-type', 'audio/wav').end('internal');
     });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/a`;
+    answer(() => Response.json({ text: 'Hello' }));
+    try {
+      await expect(transcribe({ audio: url })).rejects.toThrow('Refused to reach');
+      expect(hits).toEqual([]);
+      expect(requests).toEqual([]);
 
-    it('should generate speech with default settings', async () => {
-      const mockAudioData = new Uint8Array([0x66, 0x61, 0x6b, 0x65]).buffer;
+      await transcribe({ audio: url }, { apiKey: 'key', allowPrivateNetwork: true });
+      expect(await sentForm()).toMatchObject({ file: 'audio.wav: internal' });
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
 
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          arrayBuffer: () => Promise.resolve(mockAudioData),
-        })
-      );
+  it('fetches a recording with the fetch of the config, not with the one of the API', async () => {
+    answer(() => Response.json({ text: 'Hello' }));
+    const fetched: string[] = [];
+    const fetch = async (url: string | URL | Request) => {
+      fetched.push(String(url));
+      return new Response('mine', { headers: { 'content-type': 'audio/flac' } });
+    };
+    await transcribe({ audio: 'https://a.test/a' }, { apiKey: 'key', fetch });
+    expect(fetched).toEqual(['https://a.test/a']);
+    expect(requests).toHaveLength(1);
+    expect(await sentForm()).toMatchObject({ file: 'audio.flac: mine' });
+  });
 
-      const tool = createGenerateSpeechTool({
-        apiKey: 'test-key',
-        defaultModel: 'gpt-4o-mini-tts',
-      });
+  it.each([
+    ['2027-02-25T23:59:59.999Z', { timestamps: true }, /^Transcription failed: No such model$/],
+    ['2027-02-26T00:00:00Z', { timestamps: true }, /model\. OpenAI set 2027.*whisper-1.*Deepgram/],
+    [
+      '2027-02-26T00:00:00Z',
+      { model: 'gpt-4o-transcribe' as const },
+      /model\. OpenAI set 2027-02-26.*gpt-4o-transcribe.*Use gpt-transcribe/,
+    ],
+    ['2027-02-26T00:00:00Z', {}, /^Transcription failed: No such model$/],
+  ])('explains on %s why the model of %j fails', async (now, args, message) => {
+    vi.useFakeTimers({ now: new Date(now), toFake: ['Date'] });
+    answer(() => Response.json({ error: { message: 'No such model' } }, { status: 404 }));
+    await expect(transcribe(args)).rejects.toThrow(message);
+  });
 
-      const result = await tool.execute({ text: 'Hello, world!' }, mockContext);
+  it('needs a key', async () => {
+    await expect(transcribe({}, {})).rejects.toThrow('OpenAI API key required');
+  });
 
-      expect(result.audioBase64).toBe(Buffer.from(mockAudioData).toString('base64'));
-      expect(result.format).toBe('mp3');
-      expect(result.voice).toBe('alloy');
-      expect(result.model).toBe('gpt-4o-mini-tts');
-      expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]?.body as string).model).toBe(
-        'gpt-4o-mini-tts'
-      );
-      expect(result.textLength).toBe(13);
-
-      expect(fetch).toHaveBeenCalledWith(
-        'https://api.openai.com/v1/audio/speech',
-        expect.objectContaining({
-          method: 'POST',
-          headers: {
-            Authorization: 'Bearer test-key',
-            'Content-Type': 'application/json',
-          },
-        })
-      );
+  it('fails with what the server or the network said, or because the run stopped', async () => {
+    answer(() => new Response('<html>', { status: 502, statusText: 'Bad Gateway' }));
+    await expect(transcribe()).rejects.toThrow('Transcription failed: Bad Gateway');
+    answer(() => Response.json({}, { status: 500 }));
+    await expect(transcribe()).rejects.toThrow('Transcription failed: Unknown error');
+    answer(() => {
+      throw new TypeError('fetch failed');
     });
+    await expect(transcribe()).rejects.toThrow('fetch failed');
 
-    it('should use custom voice and model', async () => {
-      const mockAudioBuffer = Buffer.from('fake audio');
-
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          arrayBuffer: () => Promise.resolve(mockAudioBuffer.buffer),
-        })
-      );
-
-      const tool = createGenerateSpeechTool({
-        apiKey: 'test-key',
-        defaultModel: 'gpt-4o-mini-tts',
-      });
-
-      const result = await tool.execute(
-        {
-          text: 'Hello',
-          voice: 'nova',
-          model: 'tts-1-hd',
-          speed: 1.5,
-          format: 'wav',
-        },
-        mockContext
-      );
-
-      expect(result.voice).toBe('nova');
-      expect(result.model).toBe('tts-1-hd');
-      expect(result.format).toBe('wav');
-
-      const fetchCall = vi.mocked(fetch).mock.calls[0];
-      const body = JSON.parse(fetchCall[1]?.body as string);
-      expect(body.voice).toBe('nova');
-      expect(body.model).toBe('tts-1-hd');
-      expect(body.speed).toBe(1.5);
-      expect(body.response_format).toBe('wav');
-    });
-
-    it('should use config defaults', async () => {
-      const mockAudioBuffer = Buffer.from('fake audio');
-
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          arrayBuffer: () => Promise.resolve(mockAudioBuffer.buffer),
-        })
-      );
-
-      const tool = createGenerateSpeechTool({
-        apiKey: 'test-key',
-        defaultVoice: 'marin',
-        defaultModel: 'tts-1-hd',
-        defaultFormat: 'opus',
-        defaultSpeed: 0.8,
-      });
-
-      const result = await tool.execute({ text: 'Hello' }, mockContext);
-
-      expect(result.voice).toBe('marin');
-      expect(result.model).toBe('tts-1-hd');
-      expect(result.format).toBe('opus');
-
-      const fetchCall = vi.mocked(fetch).mock.calls[0];
-      const body = JSON.parse(fetchCall[1]?.body as string);
-      expect(body.speed).toBe(0.8);
-    });
-
-    it('should throw error when API key is missing', async () => {
-      const originalEnv = process.env.OPENAI_API_KEY;
-      delete process.env.OPENAI_API_KEY;
-
-      const tool = createGenerateSpeechTool({});
-
-      await expect(tool.execute({ text: 'Hello' }, mockContext)).rejects.toThrow(
-        'OpenAI API key required'
-      );
-
-      process.env.OPENAI_API_KEY = originalEnv;
-    });
-
-    it('should throw error on API failure', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: false,
-          statusText: 'Bad Request',
-          json: () => Promise.resolve({ error: { message: 'Text too long' } }),
-        })
-      );
-
-      const tool = createGenerateSpeechTool({
-        apiKey: 'test-key',
-        defaultModel: 'gpt-4o-mini-tts',
-      });
-
-      await expect(tool.execute({ text: 'Hello' }, mockContext)).rejects.toThrow(
-        'Speech generation failed: Text too long'
-      );
-    });
-
-    it('should honor the tool context abort signal', async () => {
-      const controller = new AbortController();
+    const controller = new AbortController();
+    answer((init) => {
       controller.abort();
-      vi.stubGlobal(
-        'fetch',
-        vi.fn((_url: string, init?: RequestInit) => {
-          expect(init?.signal?.aborted).toBe(true);
-          const error = new Error('Aborted');
-          error.name = 'AbortError';
-          return Promise.reject(error);
-        })
-      );
-
-      const tool = createGenerateSpeechTool({
-        apiKey: 'test-key',
-        defaultModel: 'gpt-4o-mini-tts',
-      });
-
-      await expect(
-        tool.execute({ text: 'Hello' }, { ...mockContext, signal: controller.signal })
-      ).rejects.toThrow('Speech generation request aborted');
+      init.signal?.throwIfAborted();
+      return Response.json({ text: 'too late' });
     });
+    await expect(transcribe({}, undefined, controller.signal)).rejects.toThrow(
+      'Transcription request aborted'
+    );
+  });
+});
+
+describe('generateSpeech over the Speech API', () => {
+  const config = { apiKey: 'key', defaultModel: 'gpt-4o-mini-tts' as const };
+  const sound = () => new Response('sound');
+
+  it('returns the audio in base64, MP3 by default', async () => {
+    answer(sound);
+    const result = await createGenerateSpeechTool(config).execute(
+      { text: 'Hello, world!' },
+      createToolContext()
+    );
+    expect(result).toEqual({
+      audioBase64: Buffer.from('sound').toString('base64'),
+      format: 'mp3',
+      voice: 'alloy',
+      model: 'gpt-4o-mini-tts',
+      textLength: 13,
+    });
+    expect(requests).toEqual([
+      {
+        url: 'https://api.openai.com/v1/audio/speech',
+        headers: { Authorization: 'Bearer key', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini-tts',
+          input: 'Hello, world!',
+          voice: 'alloy',
+          speed: 1,
+          response_format: 'mp3',
+        }),
+      },
+    ]);
+  });
+
+  it('takes what the agent chose before the defaults of the config', async () => {
+    answer(sound);
+    const tool = createGenerateSpeechTool({
+      ...config,
+      defaultVoice: 'marin',
+      defaultFormat: 'opus',
+      defaultSpeed: 0.8,
+    });
+    const chosen = { voice: 'nova', model: 'tts-1-hd', speed: 1.5, format: 'wav' } as const;
+    const byDefault = await tool.execute({ text: 'Hello' }, createToolContext());
+    const byChoice = await tool.execute({ text: 'Hello', ...chosen }, createToolContext());
+
+    expect(byDefault).toMatchObject({ voice: 'marin', format: 'opus', model: 'gpt-4o-mini-tts' });
+    expect(byChoice).toMatchObject({ voice: 'nova', format: 'wav', model: 'tts-1-hd' });
+    expect(requests.map(({ body }) => JSON.parse(String(body)))).toMatchObject([
+      { voice: 'marin', response_format: 'opus', speed: 0.8 },
+      { voice: 'nova', response_format: 'wav', speed: 1.5, model: 'tts-1-hd' },
+    ]);
+  });
+
+  it('needs a key', async () => {
+    await expect(
+      createGenerateSpeechTool().execute({ text: 'Hello' }, createToolContext())
+    ).rejects.toThrow('OpenAI API key required');
+  });
+
+  it('fails with what the server or the network said, or because the run stopped', async () => {
+    const speak = (signal?: AbortSignal) =>
+      createGenerateSpeechTool(config).execute(
+        { text: 'Hello' },
+        createToolContext(signal && { signal })
+      );
+    answer(() => Response.json({ error: { message: 'Text too long' } }, { status: 400 }));
+    await expect(speak()).rejects.toThrow('Speech generation failed: Text too long');
+    answer(() => new Response('<html>', { status: 502, statusText: 'Bad Gateway' }));
+    await expect(speak()).rejects.toThrow('Speech generation failed: Bad Gateway');
+    answer(() => {
+      throw new TypeError('fetch failed');
+    });
+    await expect(speak()).rejects.toThrow('fetch failed');
+
+    const controller = new AbortController();
+    answer((init) => {
+      controller.abort();
+      init.signal?.throwIfAborted();
+      return sound();
+    });
+    await expect(speak(controller.signal)).rejects.toThrow('Speech generation request aborted');
   });
 });

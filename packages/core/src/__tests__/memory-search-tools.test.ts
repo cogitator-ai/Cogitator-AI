@@ -126,6 +126,16 @@ describe('memory search tools', () => {
     expect((await entities.execute({ query: 'an' }, context)).entities.map((e) => e.name)).toEqual([
       'Ana',
     ]);
+
+    await items.write(
+      ['tennis', 'chess', 'go'].map((game) =>
+        said({ content: `Zed plays ${game}`, subject: 'Zed', attribute: game })
+      )
+    );
+    expect((await entities.execute({}, context)).entities).toEqual([
+      { name: 'Zed', items: 3 },
+      { name: 'Ana', items: 2 },
+    ]);
   });
 
   it("leaves the run's own question out of what it finds", async () => {
@@ -171,6 +181,130 @@ describe('memory search tools', () => {
     );
     expect(excerpts.some((excerpt) => excerpt.includes('4471'))).toBe(true);
     expect(excerpts).not.toContain('What is my locker code?');
+  });
+
+  it('finds an item by its meaning, and embeds it once', async () => {
+    const embedded: string[] = [];
+    const vectorOf = (text: string) => (/lives|dwelling/.test(text) ? [1, 0] : [0, 1]);
+    const [search] = createMemorySearchTools({
+      memory,
+      agentId: 'concierge',
+      embedding: {
+        model: 'fake',
+        dimensions: 2,
+        embed: async (text) => vectorOf(text),
+        embedBatch: async (texts) => {
+          embedded.push(...texts);
+          return texts.map(vectorOf);
+        },
+      },
+    });
+
+    const found = await search.execute({ query: 'dwelling' }, context);
+    expect(found.results[0]).toMatchObject({ kind: 'item', text: 'Ana lives in Lisbon' });
+    await search.execute({ query: 'dwelling place' }, context);
+    expect(embedded.sort()).toEqual(['Ana lives in Lisbon', 'Ana works at Acme']);
+  });
+
+  it('shows the start of a long turn on one line', async () => {
+    await memory.addEntry({
+      threadId: 't',
+      message: { role: 'user', content: `zebra\n\n  crossing ${'x'.repeat(300)}` },
+      tokenCount: 5,
+    });
+    await memory.addEntry({
+      threadId: 't',
+      message: { role: 'user', content: 'What about it?' },
+      tokenCount: 5,
+    });
+
+    const found = await tools().search.execute({ query: 'zebra crossing' }, context);
+
+    const [turn] = found.results;
+    const excerpt = turn?.kind === 'turn' ? turn.excerpt : '';
+    expect(excerpt).toHaveLength(280);
+    expect(excerpt).toMatch(/^zebra crossing x+\u2026$/);
+  });
+
+  it('says when a fact held', async () => {
+    const lived = (value: string, n: number) =>
+      said({
+        content: `Cy resides in ${value}`,
+        subject: 'Cy',
+        attribute: 'home',
+        value,
+        saidAt: day(n),
+        sessionAt: day(n),
+        validFrom: day(n),
+      });
+    await items.write([lived('Rome', 3)]);
+    await items.write([lived('Paris', 5)]);
+
+    const found = await tools().search.execute({ query: 'Where does Cy reside?' }, context);
+
+    expect(found.results).toContainEqual(
+      expect.objectContaining({ text: 'Cy resides in Paris', held: 'since 2026-03-05' })
+    );
+  });
+
+  it('gives no more results than asked for', async () => {
+    const found = await tools().search.execute({ query: 'fresh bread', limit: 2 }, context);
+    expect(found.results).toHaveLength(2);
+  });
+
+  it('opens turns in their order, each once, as far around as asked', async () => {
+    const path = await memory.getEntries({ threadId: 't' });
+    if (!path.success) throw new Error(path.error);
+    const ids = path.data.map((entry) => entry.id);
+    const { open } = tools();
+    const refs = async (asked: number[], around?: number) =>
+      (await open.execute({ ids: asked.map((at) => ids[at]!), around }, context)).turns.map(
+        (turn) => ids.indexOf(turn.ref.replace('turn:', ''))
+      );
+
+    expect(await refs([5, 4])).toEqual([3, 4, 5, 6]);
+    expect(await refs([5, 2], 0)).toEqual([2, 5]);
+    expect(await refs([0, ids.length - 1], 2)).toEqual([
+      0,
+      1,
+      2,
+      ids.length - 3,
+      ids.length - 2,
+      ids.length - 1,
+    ]);
+  });
+
+  it('reads nothing of the thread for a run the runtime let into no thread', async () => {
+    const path = await memory.getEntries({ threadId: 't' });
+    if (!path.success) throw new Error(path.error);
+    await items.write([
+      said({
+        content: 'The locker code is 4471',
+        scope: { agentId: 'concierge', threadId: 't' },
+      }),
+    ]);
+    for (const place of [undefined, { threadId: 't', leafId: null }]) {
+      const [search, open] = createMemorySearchTools({
+        memory,
+        agentId: 'concierge',
+        placeOf: () => place,
+      });
+      const id = path.data[0]!.id;
+      expect(await open.execute({ ids: [id] }, context)).toMatchObject({
+        turns: [],
+        missing: [id],
+      });
+      const found = await search.execute({ query: 'locker code climbing gym' }, context);
+      expect(found.results.filter((result) => result.kind === 'turn')).toEqual([]);
+      expect(JSON.stringify(found).includes('4471')).toBe(place !== undefined);
+    }
+  });
+
+  it('fails when the thread cannot be read', async () => {
+    memory.getPath = async () => ({ success: false, error: 'connection lost' });
+    await expect(tools().search.execute({ query: 'locker' }, context)).rejects.toThrow(
+      'Reading thread t failed: connection lost'
+    );
   });
 
   it('says so when nothing matches', async () => {

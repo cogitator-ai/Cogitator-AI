@@ -1,139 +1,48 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { datetime } from '../tools/datetime';
+import { createToolContext } from './helpers/tool-context';
 
-const mockContext = {
-  agentId: 'agent_test',
-  runId: 'run_test',
-  signal: new AbortController().signal,
-};
+type Args = Parameters<typeof datetime.execute>[0];
 
-describe('datetime tool', () => {
+describe('datetime', () => {
   beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2024-12-30T15:30:45.000Z'));
+    vi.useFakeTimers({ now: new Date('2026-12-30T15:30:45.678Z'), toFake: ['Date'] });
   });
 
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  describe('default format (iso)', () => {
-    it('returns ISO format by default', async () => {
-      const result = (await datetime.execute({}, mockContext)) as {
-        datetime: string;
-        timezone: string;
-        format: string;
-      };
-      expect(result.datetime).toBe('2024-12-30T15:30:45.000Z');
-      expect(result.format).toBe('iso');
-    });
+  const now = (args: Args = {}) => datetime.execute(args, createToolContext());
 
-    it('includes timezone in response', async () => {
-      const result = (await datetime.execute({}, mockContext)) as {
-        datetime: string;
-        timezone: string;
-        format: string;
-      };
-      expect(result.timezone).toBeDefined();
-      expect(typeof result.timezone).toBe('string');
+  it('is in UTC as ISO 8601 unless told otherwise, and names the zone of the system', async () => {
+    expect(await now()).toEqual({
+      datetime: '2026-12-30T15:30:45.678Z',
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      format: 'iso',
     });
   });
 
-  describe('unix format', () => {
-    it('returns unix timestamp', async () => {
-      const result = (await datetime.execute({ format: 'unix' }, mockContext)) as {
-        datetime: string;
-        timezone: string;
-        format: string;
-      };
-      expect(result.datetime).toBe('1735572645');
-      expect(result.format).toBe('unix');
+  it.each<[NonNullable<Args['format']>, string, RegExp]>([
+    ['iso', 'Asia/Tokyo', /^2026-12-31T00:30:45$/],
+    ['iso', 'America/New_York', /^2026-12-30T10:30:45$/],
+    ['unix', 'Asia/Tokyo', /^1798644645$/],
+    ['readable', 'Asia/Tokyo', /^Thursday, December 31, 2026 at 12:30:45\sAM GMT\+9$/],
+    ['date', 'Asia/Tokyo', /^12\/31\/2026$/],
+    ['time', 'America/New_York', /^10:30:45$/],
+    ['time', 'Europe/Berlin', /^16:30:45$/],
+  ])('as %s in %s', async (format, timezone, expected) => {
+    expect(await now({ format, timezone })).toEqual({
+      datetime: expect.stringMatching(expected),
+      timezone,
+      format,
     });
   });
 
-  describe('readable format', () => {
-    it('returns human-readable format', async () => {
-      const result = (await datetime.execute({ format: 'readable' }, mockContext)) as {
-        datetime: string;
-        timezone: string;
-        format: string;
-      };
-      expect(result.datetime).toContain('2024');
-      expect(result.datetime).toContain('December');
-      expect(result.format).toBe('readable');
-    });
-  });
-
-  describe('date format', () => {
-    it('returns date only', async () => {
-      const result = (await datetime.execute({ format: 'date' }, mockContext)) as {
-        datetime: string;
-        timezone: string;
-        format: string;
-      };
-      expect(result.datetime).toMatch(/\d{2}\/\d{2}\/\d{4}/);
-      expect(result.format).toBe('date');
-    });
-  });
-
-  describe('time format', () => {
-    it('returns time only', async () => {
-      const result = (await datetime.execute({ format: 'time' }, mockContext)) as {
-        datetime: string;
-        timezone: string;
-        format: string;
-      };
-      expect(result.datetime).toMatch(/\d{2}:\d{2}:\d{2}/);
-      expect(result.format).toBe('time');
-    });
-  });
-
-  describe('timezone support', () => {
-    it('accepts valid timezone', async () => {
-      const result = (await datetime.execute({ timezone: 'America/New_York' }, mockContext)) as {
-        datetime: string;
-        timezone: string;
-        format: string;
-      };
-      expect(result.timezone).toBe('America/New_York');
-    });
-
-    it('returns error for invalid timezone', async () => {
-      const result = (await datetime.execute({ timezone: 'Invalid/Timezone' }, mockContext)) as {
-        error: string;
-        timezone: string;
-      };
-      expect(result.error).toContain('Invalid timezone');
-    });
-
-    it('formats time in specified timezone', async () => {
-      const utcResult = (await datetime.execute(
-        { timezone: 'UTC', format: 'iso' },
-        mockContext
-      )) as {
-        datetime: string;
-        timezone: string;
-        format: string;
-      };
-      expect(utcResult.datetime).toContain('15:30:45');
-    });
-  });
-
-  describe('tool metadata', () => {
-    it('has correct name', () => {
-      expect(datetime.name).toBe('datetime');
-    });
-
-    it('has description', () => {
-      expect(datetime.description).toContain('current date and time');
-    });
-
-    it('returns valid JSON schema', () => {
-      const schema = datetime.toJSON();
-      expect(schema.name).toBe('datetime');
-      expect(schema.parameters.type).toBe('object');
-      expect(schema.parameters.properties).toHaveProperty('timezone');
-      expect(schema.parameters.properties).toHaveProperty('format');
+  it('refuses a zone that does not exist', async () => {
+    expect(await now({ timezone: 'Mars/Olympus' })).toEqual({
+      error: 'Invalid timezone: Mars/Olympus',
+      timezone: 'Mars/Olympus',
     });
   });
 });
