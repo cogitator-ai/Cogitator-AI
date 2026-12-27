@@ -166,7 +166,12 @@ describe('createLLMFallbackExecutor', () => {
     const breakers = new CircuitBreakerRegistry({ failureThreshold: 1 });
     const executor = (provider: string, model: string) =>
       createLLMFallbackExecutor({ providers: [{ provider, model }] }, breakers);
-    const failing = executor('openai', 'a')(async () => Promise.reject(rateLimited));
+    const failing = executor(
+      'openai',
+      'a'
+    )(async () => {
+      throw rateLimited;
+    });
     const failed = expect(failing).rejects.toThrow('All fallback options exhausted');
     await vi.runAllTimersAsync();
     await failed;
