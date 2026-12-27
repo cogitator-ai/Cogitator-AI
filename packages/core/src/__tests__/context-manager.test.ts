@@ -166,16 +166,6 @@ describe('ContextManager', () => {
       expect(kept).toEqual(image);
       expect(rest).toEqual([]);
     });
-
-    it('sends the system messages alone when they fill the window', async () => {
-      const result = await manage(truncate).compress(
-        [message(WINDOW, 'system', 'system'), ...turns(2, 10)],
-        MODEL
-      );
-
-      expect(names(result.messages)).toEqual(['system']);
-      expect(result).toMatchObject({ compressedTokens: WINDOW, truncated: 2 });
-    });
   });
 
   describe('sliding-window', () => {
@@ -465,7 +455,8 @@ describe('ContextManager', () => {
       MODEL
     );
 
-    const left = WINDOW - 20 - 4 - 3000 - 20;
+    const calling = 4 + 3 * (8 + 1 + 1);
+    const left = WINDOW - 20 - calling - 3000 - 20;
     expect(result.messages.map((m) => text(m).length)).toEqual([
       64,
       0,
@@ -525,13 +516,13 @@ describe('ContextManager', () => {
         );
 
       it('keep some text of every message while there is room for it', async () => {
-        const result = await compress(24);
+        const result = await compress(40);
 
         expect(names(result.messages)).toEqual(['rules', 'question', '', 'result']);
         expect(result.compressedTokens).toBeLessThanOrEqual(WINDOW);
       });
 
-      it.each([6, 13])('keep the question alone in the last %i tokens', async (left) => {
+      it.each([6, 39])('keep the question alone in the last %i tokens', async (left) => {
         const result = await compress(left);
 
         expect(result.messages).toHaveLength(2);
@@ -541,11 +532,44 @@ describe('ContextManager', () => {
     }
   );
 
-  it('cuts nothing when not even the question fits, for the provider to say so', async () => {
-    const conversation = [message(WINDOW - 4, 'rules', 'system'), message(50, 'question ')];
+  it.each(['truncate', 'sliding-window', 'summarize', 'hybrid'] as const)(
+    'cuts nothing when not even the question fits, for the provider to say so (%s)',
+    async (strategy) => {
+      for (const system of [WINDOW - 4, WINDOW, 2 * WINDOW]) {
+        const conversation = [message(system, 'rules', 'system'), message(50, 'question ')];
+        const { messages } = await manage({ strategy }).compress(conversation, MODEL);
+        expect(messages).toEqual(conversation);
+      }
+    }
+  );
 
-    expect((await manage({}).compress(conversation, MODEL)).messages).toEqual(conversation);
+  it('counts what a tool is called with', () => {
+    const wrote = (text: string) =>
+      ({
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'a', name: 'write_file', arguments: { text } }],
+      }) as Message;
+
+    expect(manage({}).checkState([wrote('')], MODEL).currentTokens).toBe(4 + 8 + 3 + 3);
+    expect(manage({}).shouldCompress([wrote('x'.repeat(WINDOW * 4))], MODEL)).toBe(true);
   });
+
+  it.each(['summarize', 'sliding-window'] as const)(
+    'sums up by itself when the model has nothing to say, and cuts it when it says too much (%s)',
+    async (strategy) => {
+      const summaryOf = async (content: string) => {
+        const { route } = summarizer(content);
+        const manager = new ContextManager({ strategy, summaryModel: 'mock/small' }, { route });
+        const result = await manager.compress(turns(20, 500), MODEL);
+        expect(result.compressedTokens).toBeLessThanOrEqual(WINDOW + 20);
+        return text(result.messages[0]);
+      };
+
+      expect(await summaryOf(' \n')).toMatch(/m\d+ \.+/);
+      expect(await summaryOf('y'.repeat(60_000))).toMatch(/y(\.\.\.|\n\[Summary truncated\])$/);
+    }
+  );
 
   it('drops a tool call at the end that never got its result', async () => {
     const calls = [{ id: 'a', name: 'weather', arguments: { city: 'a' } }];

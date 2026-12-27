@@ -1,4 +1,5 @@
 import type { LoggingConfig } from '@cogitator-ai/types';
+import { safeJson } from './observability/genai';
 import { builtinModule, readEnv } from './utils/env';
 
 /**
@@ -51,7 +52,7 @@ function formatPretty(entry: LogEntry): string {
 
   if (entry.context && Object.keys(entry.context).length > 0) {
     const contextStr = Object.entries(entry.context)
-      .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+      .map(([k, v]) => `${k}=${v === undefined ? 'undefined' : safeJson(v)}`)
       .join(' ');
     output += ` ${LEVEL_COLORS.debug}${contextStr}${RESET}`;
   }
@@ -60,7 +61,17 @@ function formatPretty(entry: LogEntry): string {
 }
 
 function formatJson(entry: LogEntry): string {
-  return JSON.stringify(entry);
+  return safeJson(entry);
+}
+
+function print(level: LogLevel, formatted: string): void {
+  if (level === 'error') {
+    console.error(formatted);
+  } else if (level === 'warn') {
+    console.warn(formatted);
+  } else {
+    console.log(formatted);
+  }
 }
 
 export class Logger {
@@ -97,12 +108,8 @@ export class Logger {
 
     if (this.output) {
       this.output(entry, formatted);
-    } else if (level === 'error') {
-      console.error(formatted);
-    } else if (level === 'warn') {
-      console.warn(formatted);
     } else {
-      console.log(formatted);
+      print(level, formatted);
     }
   }
 
@@ -142,12 +149,12 @@ let defaultLogger: Logger | null = null;
 /**
  * Get or create the default logger
  */
-const VALID_LOG_LEVELS = new Set<string>(['debug', 'info', 'warn', 'error']);
+const isLogLevel = (level: string): level is LogLevel | 'silent' =>
+  Object.hasOwn(LOG_LEVELS, level);
 
 export function getLogger(): Logger {
   const envLevel = readEnv('LOG_LEVEL');
-  const level: LogLevel =
-    envLevel && VALID_LOG_LEVELS.has(envLevel) ? (envLevel as LogLevel) : 'info';
+  const level = envLevel && isLogLevel(envLevel) ? envLevel : 'info';
   defaultLogger ??= new Logger({
     level,
     format: readEnv('NODE_ENV') === 'production' ? 'json' : 'pretty',
@@ -176,8 +183,8 @@ interface AppendFileModule {
 /**
  * A logger built from the `logging` section of the Cogitator config:
  * `level`, `format`, and `destination` — `'file'` appends one line per entry
- * to `filePath` (JSON unless `format` says otherwise). Where the runtime has no file system, or `filePath` is
- * missing, it logs to the console and says why.
+ * to `filePath` (JSON unless `format` says otherwise). Where the runtime has no file system,
+ * `filePath` is missing or the file cannot be written, it logs to the console and says why.
  */
 export function createLoggerFromConfig(config: LoggingConfig): Logger {
   const options: LoggerOptions = {
@@ -198,9 +205,23 @@ export function createLoggerFromConfig(config: LoggingConfig): Logger {
   }
 
   const filePath = config.filePath;
+  let failing = false;
   return new Logger({
     ...options,
     format: config.format ?? 'json',
-    output: (_entry, formatted) => fs.appendFileSync(filePath, `${formatted}\n`),
+    output: (entry, formatted) => {
+      try {
+        fs.appendFileSync(filePath, `${formatted}\n`);
+        failing = false;
+      } catch (error) {
+        if (!failing) {
+          console.warn(
+            `Cannot write the log file ${filePath}, logging to the console: ${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+        failing = true;
+        print(entry.level, formatted);
+      }
+    },
   });
 }

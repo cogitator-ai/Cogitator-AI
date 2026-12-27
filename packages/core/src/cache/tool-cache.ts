@@ -7,7 +7,8 @@ import type {
   WithCacheOptions,
   RedisClientLike,
 } from '@cogitator-ai/types';
-import { parseDuration, generateCacheKey, paramsToQueryString } from './cache-key';
+import { getLogger } from '../logger';
+import { parseDuration, generateCacheKey, paramsToQueryString, toolKeyPrefix } from './cache-key';
 import { InMemoryToolCacheStorage } from './storage/memory';
 import { RedisToolCacheStorage } from './storage/redis';
 
@@ -34,6 +35,19 @@ export function withCache<TParams, TResult>(
     storage = new InMemoryToolCacheStorage(config.maxSize, { onEvict: config.onEvict });
   }
 
+  /** A storage that is down makes the cache useless, not the tool */
+  const attempt = async <T>(what: string, use: () => Promise<T>): Promise<T | undefined> => {
+    try {
+      return await use();
+    } catch (error) {
+      getLogger().warn(`Tool cache could not ${what}, going on without it`, {
+        tool: tool.name,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
+  };
+
   const cachedExecute = async (params: TParams, context: ToolContext): Promise<TResult> => {
     const cacheKey = generateCacheKey({
       toolName: tool.name,
@@ -41,7 +55,7 @@ export function withCache<TParams, TResult>(
       prefix,
     });
 
-    const exactMatch = await storage.get(cacheKey);
+    const exactMatch = await attempt('look up a call', () => storage.get(cacheKey));
     if (exactMatch) {
       storage.recordHit();
       config.onHit?.(cacheKey, params);
@@ -53,7 +67,12 @@ export function withCache<TParams, TResult>(
         const queryStr = paramsToQueryString(params);
         const queryEmbedding = await config.embeddingService.embed(queryStr);
 
-        const similar = await storage.findSimilar(queryEmbedding, similarity, 1);
+        const similar = await storage.findSimilar(
+          queryEmbedding,
+          similarity,
+          1,
+          toolKeyPrefix(cacheKey)
+        );
         if (similar.length > 0) {
           storage.recordHit();
           config.onHit?.(similar[0].key, params);
@@ -85,7 +104,7 @@ export function withCache<TParams, TResult>(
       } catch {}
     }
 
-    await storage.set(cacheKey, entry);
+    await attempt('keep an answer', () => storage.set(cacheKey, entry));
 
     return result;
   };

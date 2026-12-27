@@ -37,19 +37,11 @@ export class TruncateStrategy implements CompressionStrategyHandler {
     }
 
     const systemTokens = systemMessages.reduce((sum, m) => sum + countMessageTokens(m), 0);
-    const availableForHistory = targetTokens - systemTokens;
-
-    if (availableForHistory <= 0) {
-      return {
-        messages: systemMessages,
-        originalTokens,
-        compressedTokens: systemTokens,
-        strategy: this.name,
-        truncated: otherMessages.length,
-      };
-    }
-
-    const { recent } = splitRecent(otherMessages, otherMessages.length, availableForHistory);
+    const { recent } = splitRecent(
+      otherMessages,
+      otherMessages.length,
+      targetTokens - systemTokens
+    );
     const result = [...systemMessages, ...recent];
     return {
       messages: result,

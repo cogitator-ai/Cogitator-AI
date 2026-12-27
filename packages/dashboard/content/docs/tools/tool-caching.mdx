@@ -130,7 +130,7 @@ The lookup flow:
 3. If a similar entry is found, return its cached result
 4. Otherwise, execute the tool and cache the result with its embedding
 
-Embedding failures are ignored: the lookup falls back to running the tool, and the entry is stored without an embedding.
+Embedding failures are ignored: the lookup falls back to running the tool, and the entry is stored without an embedding. A semantic lookup only finds answers of the same tool, also when several tools share one Redis prefix.
 
 ---
 
@@ -187,7 +187,7 @@ const cachedScrape = withCache(webScrape, {
 });
 ```
 
-Its `scan` is relative to the client's `keyPrefix` and walks every master in cluster mode, so `cache.clear()` and semantic lookups work in both modes; in a cluster, give the client a `{hashtag}` prefix so the storage's multi-key commands (`mget`, `del`) stay in one slot. Other clients need a small adapter: node-redis, for example, spells the commands `setEx`/`zAdd` and takes `SCAN` options as an object. Entries are written with `SETEX`, so Redis expires them on its own as well.
+Its `scan` is relative to the client's `keyPrefix` and walks every master in cluster mode, so `cache.clear()` and semantic lookups work in both modes; in a cluster, give the client a `{hashtag}` prefix so the storage's multi-key commands (`mget`, `del`) stay in one slot. Other clients need a small adapter: node-redis, for example, spells the commands `setEx`/`zAdd` and takes `SCAN` options as an object. Entries are written with `SETEX`, so Redis expires them on its own as well. When Redis cannot be reached, the tool runs as if nothing was cached and a warning is logged.
 
 The storage keeps its data under `keyPrefix` (a `:` is appended when it does not end with one): each entry at `<prefix>:entry:<cache key>`, the LRU order in the sorted set `<prefix>:lru` and the entry count in `<prefix>:counter`. The cache key itself is `<keyPrefix>:<toolName>:<hash>` (again with a single `:` after the prefix), so with `keyPrefix: 'myapp:tools'` (the ioredis example) an entry lives at `myapp:tools:entry:myapp:tools:web_scrape:<hash>`. Cached tools that share a `keyPrefix` share one LRU and one `maxSize`, and `cache.clear()` deletes every key under the prefix. A `keyPrefix` set on the Redis client itself comes in front of all of these.
 
@@ -303,6 +303,7 @@ Avoid caching tools that:
 - **Have side effects** (file_write, send_email, exec) -- caching would silently skip the action
 - **Must return real-time data** (datetime, random_number) -- cached values would be stale
 - **Depend on external state** that changes frequently between calls
+- **Answer by who asks** (the `userId` or `threadId` of the tool context) -- the key holds the parameters only, so one user would get the answer cached for another
 
 ---
 

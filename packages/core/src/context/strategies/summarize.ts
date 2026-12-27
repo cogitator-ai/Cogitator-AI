@@ -125,7 +125,10 @@ export class SummarizeStrategy implements CompressionStrategyHandler {
         temperature: 0.2,
       });
 
-      return response.content;
+      const summary = response.content.trim();
+      return summary
+        ? this.cutSummary(summary, maxTokens)
+        : this.generateFallbackSummary(messages, maxTokens);
     } catch {
       return this.generateFallbackSummary(messages, maxTokens);
     }
@@ -170,14 +173,11 @@ export class SummarizeStrategy implements CompressionStrategyHandler {
       sections.push(`\nTool interactions: ${toolMessages.length} tool calls were made`);
     }
 
-    let summary = sections.join('\n');
+    return this.cutSummary(sections.join('\n'), maxTokens);
+  }
 
-    const currentTokens = countTokens(summary);
-    if (currentTokens > maxTokens) {
-      const maxChars = maxTokens * 4;
-      summary = summary.slice(0, maxChars) + '\n[Summary truncated]';
-    }
-
-    return summary;
+  private cutSummary(summary: string, maxTokens: number): string {
+    if (countTokens(summary) <= maxTokens) return summary;
+    return summary.slice(0, maxTokens * 4) + '\n[Summary truncated]';
   }
 }

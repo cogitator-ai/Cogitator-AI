@@ -199,7 +199,9 @@ logging:
   filePath: ./logs/cogitator.log
 ```
 
-Without `logging`, the logger logs at `info` (or `LOG_LEVEL`), as JSON when `NODE_ENV=production` and pretty-printed otherwise. In code, build the same logger with `createLoggerFromConfig()` or your own with `createLogger()`, and install it with `setLogger()`:
+A log file that cannot be written does not stop the run: the lines go to the console, with one warning that says why.
+
+Without `logging`, the logger logs at `info` (or `LOG_LEVEL`, `silent` included), as JSON when `NODE_ENV=production` and pretty-printed otherwise. In code, build the same logger with `createLoggerFromConfig()` or your own with `createLogger()`, and install it with `setLogger()`:
 
 ```typescript
 import { createLogger, createLoggerFromConfig, setLogger } from '@cogitator-ai/core';

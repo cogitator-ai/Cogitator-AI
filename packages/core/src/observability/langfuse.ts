@@ -28,7 +28,10 @@ export interface LangfuseConfig {
  * The part of the Langfuse client the exporter uses, taken from the real `langfuse` types so a
  * change in the client is a compile error here.
  */
-type LangfuseClient = Pick<Langfuse, 'trace' | 'flushAsync' | 'shutdownAsync'>;
+type LangfuseClient = Pick<Langfuse, 'trace' | 'span' | 'flushAsync' | 'shutdownAsync'>;
+
+/** The span of a whole run, whose parent belongs to another run and so to another trace */
+const RUN_SPAN = 'agent.run';
 
 export class LangfuseExporter {
   private client: LangfuseClient | null = null;
@@ -135,8 +138,8 @@ export class LangfuseExporter {
 
   /**
    * Traces every run of a runtime: pass it in `observers` of the Cogitator
-   * config, after `await init()`. Spans arrive finished, so each is opened and
-   * closed at once under its run's trace.
+   * config, after `await init()`. Spans arrive finished and children first, so
+   * each is sent at once with its own times and the id of its parent.
    */
   observer(): RunObserver {
     return {
@@ -153,13 +156,14 @@ export class LangfuseExporter {
 
   onSpanStart(runId: string, span: Omit<Span, 'endTime' | 'duration' | 'status'>): void {
     const trace = this.activeTraces.get(runId);
-    if (!trace) return;
+    if (!this.client || !trace) return;
 
-    const parent = span.parentId ? this.activeSpans.get(span.parentId) : null;
-    const target = parent ?? trace;
-
-    const langfuseSpan = target.span({
+    const langfuseSpan = this.client.span({
+      id: span.id,
+      traceId: trace.id,
       name: span.name,
+      startTime: new Date(span.startTime),
+      ...(span.parentId && span.name !== RUN_SPAN && { parentObservationId: span.parentId }),
       metadata: span.attributes as Record<string, unknown>,
     });
 
@@ -171,8 +175,14 @@ export class LangfuseExporter {
     const langfuseSpan = this.activeSpans.get(span.id);
     if (!langfuseSpan) return;
 
-    langfuseSpan.end({
+    const failure = span.attributes['tool.error'] ?? span.attributes.error;
+    langfuseSpan.update({
       output: span.attributes.output,
+      endTime: new Date(span.endTime),
+      ...(span.status === 'error' && {
+        level: 'ERROR',
+        ...(typeof failure === 'string' && { statusMessage: failure }),
+      }),
     });
 
     this.activeSpans.delete(span.id);

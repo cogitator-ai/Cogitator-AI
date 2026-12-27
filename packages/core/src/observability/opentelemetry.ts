@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Span as CogitatorSpan, RunObserver, RunResult } from '@cogitator-ai/types';
-import { GEN_AI_DOUBLE_ATTRIBUTES, genAiSpanName } from './genai';
+import { GEN_AI_DOUBLE_ATTRIBUTES, genAiSpanName, safeJson } from './genai';
 
 export interface OTLPExporterConfig {
   endpoint: string;
@@ -55,6 +55,10 @@ type OTLPAnyValue =
   | { arrayValue: { values: OTLPAnyValue[] } };
 
 const MAX_PENDING_SPANS = 10_000;
+const FLUSH_AT_SPANS = 100;
+const FLUSH_INTERVAL_MS = 5000;
+/** How long a collector may take to answer, as OTLP exporters give it by default */
+const EXPORT_TIMEOUT_MS = 10_000;
 const TRACE_ID_BYTES = 16;
 const SPAN_ID_BYTES = 8;
 const NANOS_PER_MILLI = 1_000_000n;
@@ -80,7 +84,7 @@ function toAnyValue(value: unknown, double = false): OTLPAnyValue {
     return Number.isInteger(value) ? { intValue: String(value) } : { doubleValue: value };
   }
   if (typeof value === 'string') return { stringValue: value };
-  return { stringValue: JSON.stringify(value) ?? String(value) };
+  return { stringValue: typeof value === 'object' ? safeJson(value) : String(value) };
 }
 
 function toUnixNano(milliseconds: number): string {
@@ -91,6 +95,9 @@ export class OTLPExporter {
   private config: OTLPExporterConfig;
   private pendingSpans: OTLPSpan[] = [];
   private flushTimer: ReturnType<typeof setInterval> | null = null;
+  private sending?: Promise<void>;
+  /** When spans that pile up are sent again, after a batch the collector could not take */
+  private retryAt = 0;
 
   constructor(config: OTLPExporterConfig) {
     this.config = {
@@ -105,8 +112,8 @@ export class OTLPExporter {
     if (this.flushTimer) return;
 
     this.flushTimer = setInterval(() => {
-      void this.flush();
-    }, 5000);
+      if (!this.sending) void this.flush();
+    }, FLUSH_INTERVAL_MS);
     this.flushTimer.unref?.();
   }
 
@@ -192,14 +199,23 @@ export class OTLPExporter {
 
     this.pendingSpans.push(otlpSpan);
 
-    if (this.pendingSpans.length >= 100) {
+    if (this.pendingSpans.length >= FLUSH_AT_SPANS && !this.sending && Date.now() >= this.retryAt) {
       void this.flush();
     }
   }
 
+  /** Sends what waits, after the batch under way, and resolves when both are done */
   async flush(): Promise<void> {
+    while (this.sending) await this.sending;
     if (this.pendingSpans.length === 0) return;
 
+    this.sending = this.sendPending().finally(() => {
+      this.sending = undefined;
+    });
+    await this.sending;
+  }
+
+  private async sendPending(): Promise<void> {
     const spans = this.pendingSpans.splice(0, this.pendingSpans.length);
 
     const resourceSpans: ResourceSpans = {
@@ -225,6 +241,7 @@ export class OTLPExporter {
           ...this.config.headers,
         },
         body: JSON.stringify({ resourceSpans: [resourceSpans] }),
+        signal: AbortSignal.timeout(EXPORT_TIMEOUT_MS),
       });
 
       if (!response.ok) {
@@ -243,6 +260,7 @@ export class OTLPExporter {
   }
 
   private pushBackSpans(spans: OTLPSpan[]): void {
+    this.retryAt = Date.now() + FLUSH_INTERVAL_MS;
     const total = this.pendingSpans.length + spans.length;
     if (total > MAX_PENDING_SPANS) {
       const toDrop = total - MAX_PENDING_SPANS;

@@ -73,6 +73,15 @@ describe.each(['memory', 'redis'] as const)('createToolCacheStorage in %s', (typ
     expect(storage.getStats()).toMatchObject({ size: 2, evictions: 2 });
   });
 
+  it('makes no room for an entry it has already', async () => {
+    const storage = create({ maxSize: 2 });
+    await fill(storage, ['a', 'b', 'b', 'a']);
+
+    expect(await storage.has('a')).toBe(true);
+    expect(await storage.has('b')).toBe(true);
+    expect(storage.getStats()).toMatchObject({ size: 2, evictions: 0 });
+  });
+
   it('gives the closest entries first, as many as asked', async () => {
     const storage = create();
     await storage.set('far', entry('far', { embedding: [0, 1] }));
@@ -103,6 +112,21 @@ describe('the Redis cache', () => {
 
   const cache = (options: { keyPrefix?: string; maxSize?: number } = {}) =>
     createToolCacheStorage('redis', { redisClient: redis, ...options });
+
+  it('counts an entry stored again after Redis expired it once', async () => {
+    const storage = cache({ maxSize: 5 });
+    for (let round = 0; round < 6; round++) {
+      await storage.set('a', entry('a'));
+      vi.setSystemTime(Date.now() + 61_000);
+    }
+    await fill(storage, ['a', 'b']);
+
+    expect(await storage.size()).toBe(2);
+    expect(storage.getStats().evictions).toBe(0);
+    await storage.delete('a');
+    await storage.delete('a');
+    expect(await storage.size()).toBe(1);
+  });
 
   it('refuses to start without a client', () => {
     expect(() => createToolCacheStorage('redis')).toThrow('redisClient required for redis storage');

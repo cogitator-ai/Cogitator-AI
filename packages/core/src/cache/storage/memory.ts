@@ -1,5 +1,33 @@
 import type { CacheEntry, CacheStats, ToolCacheStorage } from '@cogitator-ai/types';
-import { cosineSimilarity } from '../cache-key';
+import { cosineSimilarity, toolKeyPrefix } from '../cache-key';
+
+/** A copy of plain data, so who gets an answer cannot change the cached one. The rest is shared */
+function copyOf(value: unknown, copies = new Map<object, unknown>()): unknown {
+  if (typeof value !== 'object' || value === null) return value;
+  const known = copies.get(value);
+  if (known) return known;
+
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    copies.set(value, copy);
+    for (const item of value) copy.push(copyOf(item, copies));
+    return copy;
+  }
+
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  const copy = Object.create(prototype as object | null) as Record<string, unknown>;
+  copies.set(value, copy);
+  for (const [key, item] of Object.entries(value)) {
+    Object.defineProperty(copy, key, {
+      value: copyOf(item, copies),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return copy;
+}
 
 export class InMemoryToolCacheStorage implements ToolCacheStorage {
   private cache = new Map<string, CacheEntry>();
@@ -57,15 +85,15 @@ export class InMemoryToolCacheStorage implements ToolCacheStorage {
 
     entry.hits++;
     entry.lastAccessedAt = Date.now();
-    return entry;
+    return { ...entry, result: copyOf(entry.result) };
   }
 
   async set(key: string, entry: CacheEntry): Promise<void> {
     if (this.maxSize <= 0) return;
-    while (this.cache.size >= this.maxSize) {
+    while (!this.cache.has(key) && this.cache.size >= this.maxSize) {
       await this.evictOldest();
     }
-    this.cache.set(key, entry);
+    this.cache.set(key, { ...entry, result: copyOf(entry.result) });
     this.stats.size = this.cache.size;
   }
 
@@ -110,7 +138,8 @@ export class InMemoryToolCacheStorage implements ToolCacheStorage {
   async findSimilar(
     embedding: number[],
     threshold: number,
-    limit: number = 1
+    limit: number = 1,
+    keyPrefix?: string
   ): Promise<Array<CacheEntry & { score: number }>> {
     const results: Array<CacheEntry & { score: number }> = [];
     const now = Date.now();
@@ -118,6 +147,7 @@ export class InMemoryToolCacheStorage implements ToolCacheStorage {
     for (const entry of this.cache.values()) {
       if (now > entry.expiresAt) continue;
       if (!entry.embedding) continue;
+      if (keyPrefix !== undefined && toolKeyPrefix(entry.key) !== keyPrefix) continue;
 
       const score = cosineSimilarity(embedding, entry.embedding);
       if (score >= threshold) {
@@ -125,7 +155,10 @@ export class InMemoryToolCacheStorage implements ToolCacheStorage {
       }
     }
 
-    return results.sort((a, b) => b.score - a.score).slice(0, limit);
+    return results
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map((entry) => ({ ...entry, result: copyOf(entry.result) }));
   }
 
   private async evictOldest(): Promise<void> {
