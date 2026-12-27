@@ -1,5 +1,14 @@
 # @cogitator-ai/express
 
+## 0.16.25
+
+### Patch Changes
+
+- Updated dependencies [[`35c4ecc`](https://github.com/cogitator-ai/Cogitator-AI/commit/35c4ecc4cb878003e2de9378f49efcf95dd29567), [`db4b51b`](https://github.com/cogitator-ai/Cogitator-AI/commit/db4b51b2562fb318d4e95420c6ff8498ff6ae53b), [`c0b5c38`](https://github.com/cogitator-ai/Cogitator-AI/commit/c0b5c38507860b7ffb3472f1765d5aabbd622a5c), [`1d4b819`](https://github.com/cogitator-ai/Cogitator-AI/commit/1d4b81956f1bdab96dffa6b7aee908730f14c6d3)]:
+  - @cogitator-ai/core@0.86.7
+  - @cogitator-ai/types@0.94.2
+  - @cogitator-ai/server-shared@0.17.11
+
 ## 0.16.24
 
 ### Patch Changes

@@ -1,5 +1,43 @@
 # @cogitator-ai/channels
 
+## 0.23.4
+
+### Patch Changes
+
+- [#449](https://github.com/cogitator-ai/Cogitator-AI/pull/449) [`c0b5c38`](https://github.com/cogitator-ai/Cogitator-AI/commit/c0b5c38507860b7ffb3472f1765d5aabbd622a5c) - Fix what tests of subagents, triggers and middleware found.
+
+  Security:
+
+  - A trigger secret that is an empty string in code (`process.env.SECRET ?? ''`) counts as not set and the route answers 503. Webhooks, GitHub deliveries and mail signed with an empty key used to be let in. A mail trigger without a secret answers 503 like the others
+  - A subagent's `MEMORY.md` that is a link no longer reaches its prompt, and a `.claude/agent-memory` that leads out of the project gives no notes and takes none
+  - `send_message` keeps the tools of the run's MCP servers from a subagent that names the server when the run that continues it may not use them
+
+  Lost work:
+
+  - The worktree of a subagent stays when git's settings hide its new files, and when its commits are only on its branch
+  - The answer of a subagent is kept when its MCP servers fail to close
+  - A change to a schedule file whose lock was taken over meanwhile is made again instead of overwriting the other, and does not remove the other's lock
+  - The subagents of a thread are not forgotten past 500 threads while one still runs
+
+  Triggers and schedules:
+
+  - A queued firing that cannot start is recorded as failed and the ones behind it go on. They used to wait forever
+  - A repeating task of a channel that is cancelled or paused while it runs stays so
+  - A trigger payload keeps an object it holds in several places
+
+  Runs:
+
+  - A background subagent still being set up when its run is aborted does not start
+  - `onToolInputStart`, `onToolInputDelta` and `onToolInputAvailable` fire with `security.pii` in `mask` mode too, with the real values
+
+- Updated dependencies [[`35c4ecc`](https://github.com/cogitator-ai/Cogitator-AI/commit/35c4ecc4cb878003e2de9378f49efcf95dd29567), [`db4b51b`](https://github.com/cogitator-ai/Cogitator-AI/commit/db4b51b2562fb318d4e95420c6ff8498ff6ae53b), [`c0b5c38`](https://github.com/cogitator-ai/Cogitator-AI/commit/c0b5c38507860b7ffb3472f1765d5aabbd622a5c), [`1d4b819`](https://github.com/cogitator-ai/Cogitator-AI/commit/1d4b81956f1bdab96dffa6b7aee908730f14c6d3)]:
+  - @cogitator-ai/core@0.86.7
+  - @cogitator-ai/types@0.94.2
+  - @cogitator-ai/browser@0.5.4
+  - @cogitator-ai/mcp@19.12.19
+  - @cogitator-ai/memory@0.29.18
+  - @cogitator-ai/rag@0.9.32
+
 ## 0.23.3
 
 ### Patch Changes

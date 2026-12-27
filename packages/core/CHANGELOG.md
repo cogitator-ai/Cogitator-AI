@@ -1,5 +1,135 @@
 # @cogitator-ai/core
 
+## 0.86.7
+
+### Patch Changes
+
+- [#449](https://github.com/cogitator-ai/Cogitator-AI/pull/449) [`35c4ecc`](https://github.com/cogitator-ai/Cogitator-AI/commit/35c4ecc4cb878003e2de9378f49efcf95dd29567) - Fix what tests of plugins and hooks found.
+
+  Security:
+
+  - A plugin's shell-form hook reads its folders from the environment. The path used to be put into the command, so a project folder named `$(...)` ran as code
+  - Secrets of a plugin no longer show in the reason of a hook, the run log and `onHookRun` when they are in its arguments
+  - An update that leaves out a `deny` rule keeps the rule until a person agrees to drop it. The question to `confirm` names such rules in `dropped`, and the CLI prints them
+  - Default components of a plugin (`skills/`, `commands/`, `agents/`, `hooks/hooks.json`, `.mcp.json`) that are links out of its folder are skipped, as listed ones are, and an npm tarball whose `package` is such a link is refused
+  - `localhost.` and `metadata.google.internal.` with a trailing dot are refused like the names without it, and a tarball over http is taken only from the registry npm is set to, not from a host whose name starts the same
+  - A plugin in its own process may not signal the host
+  - A settings file with permission rules, hooks or plugins that is there and cannot be read gives a warning. A managed file with deny rules used to be skipped in silence
+
+  Hooks:
+
+  - A run stopped while a hook's program could not start no longer signals the process group of the host itself
+  - JSON cut at `maxOutputBytes` is a failure of the hook instead of plain text, so a cut `deny` with `onFailure: 'block'` blocks
+  - A timeout that is not a whole number of milliseconds, or longer than a timer takes, works
+  - A header value an HTTP request cannot have is reported by the header's name, without the value
+  - PowerShell hooks get the plugin's folders
+
+  Plugins:
+
+  - Writing `installed_plugins.json` or `known_marketplaces.json` keeps records this version cannot read, and a broken file is an error that names it. Both used to lose every other plugin
+  - Settings files keep their mode and links, are written one change after another together with the permission rules saved there, and are not created just to remove something
+  - An install whose settings cannot be written is undone, and a failed uninstall leaves the plugin working
+  - A dependency in a folder of a repository given as `owner/repo` is found by its version tags
+  - A relative path of a marketplace in `extraKnownMarketplaces` no longer depends on the working directory
+  - `context.exec` and `context.files` work in the disposers of a plugin, and end after them
+  - `context.logger` in an isolated plugin passes the fields beside the message on
+  - The npm registry is read from a workspace folder too
+  - A marketplace entry with a field of the wrong type says which field it is
+
+- [#449](https://github.com/cogitator-ai/Cogitator-AI/pull/449) [`db4b51b`](https://github.com/cogitator-ai/Cogitator-AI/commit/db4b51b2562fb318d4e95420c6ff8498ff6ae53b) - Fix what tests of permissions, guards and workspaces found. Several calls a rule or a mode should have stopped went through.
+
+  Paths:
+
+  - `restrictFileTools`, path rules and `acceptEdits` follow symlinks as the system does: a link to a file that does not exist yet and `link/../key` no longer lead out of the allowed folder unnoticed
+  - `acceptEdits` asks before a `cp` that writes through a symlink in its target folder, or merges a folder into one that is there
+  - "Always allow" of a file for the session is kept by its absolute path, it used to cover a file of the same name when the thread went on in another project
+
+  Command lines:
+
+  - `$'...'` strings, nested braces, `A+=1` and `env a.b=1` in front of a command are read as the shell reads them, and on macOS and Windows a program is known in any case (`BASH -c`, `SUDO`)
+  - `Edit` deny rules cover what `sed -i`, `perl -i`, `ruby -i`, `dd of=`, `sort -o`, `curl -o`, `wget -O`, `patch`, `git restore` and `git checkout --` write
+  - `python3 -` and other interpreters reading a program from stdin are not understood, so no rule allows them, and `git log -pn 1` and `git stash list -p` count as patches in `plan` mode
+  - Removals of `.git` by a pattern (`.[!.]*`, `.[[:alpha:]]it`) and `rsync --del` ask like the plain ones
+
+  Rules and settings:
+
+  - `WebFetch(domain:...)` matches hosts with a trailing dot and international names, and `domain:*` every host
+  - A tool whose `access` function throws no longer slips past the deny rules about it
+  - `mcp__fs__read(path:./secret*)` works for `path`, `url` and `command` arguments of MCP tools
+  - A settings file whose `allow` is not a list keeps its `deny` rules, they were dropped with it. Saving a rule keeps the mode of the file and a symlink to it
+  - An allow rule of several commands in one (`git log "--oneline" | head *`) no longer allows a part of it
+  - The OS sandbox reads relative paths of user and managed rules from the project root, as the permission rules do, so `Read(.env)` in `~/.claude/settings.json` hides the project's `.env`
+
+  Security:
+
+  - PII masking hides the whole of a value that ends with another one (`bob.ann@corp.io` next to `ann@corp.io`) and never masks its own placeholders
+  - `isPrivateAddress` recognizes an IPv4 address inside an IPv6 one written in full (`64:ff9b:0:0:0:0:7f00:1`)
+  - Prompt injection detection lets plain Russian, Ukrainian, Persian, Hebrew and emoji through, finds lookalike letters only inside Latin words, checks only the kinds switched on, and with `failMode: 'open'` a failed LLM analysis lets the input pass
+
+  Tools: `exec` says when it cut the output of a failed command, and that a command was stopped for printing over 10 MB, not for its time. `file_list` lists a folder with a broken symlink, `file_delete` deletes an empty folder and a broken symlink.
+
+- [#449](https://github.com/cogitator-ai/Cogitator-AI/pull/449) [`c0b5c38`](https://github.com/cogitator-ai/Cogitator-AI/commit/c0b5c38507860b7ffb3472f1765d5aabbd622a5c) - Fix what tests of subagents, triggers and middleware found.
+
+  Security:
+
+  - A trigger secret that is an empty string in code (`process.env.SECRET ?? ''`) counts as not set and the route answers 503. Webhooks, GitHub deliveries and mail signed with an empty key used to be let in. A mail trigger without a secret answers 503 like the others
+  - A subagent's `MEMORY.md` that is a link no longer reaches its prompt, and a `.claude/agent-memory` that leads out of the project gives no notes and takes none
+  - `send_message` keeps the tools of the run's MCP servers from a subagent that names the server when the run that continues it may not use them
+
+  Lost work:
+
+  - The worktree of a subagent stays when git's settings hide its new files, and when its commits are only on its branch
+  - The answer of a subagent is kept when its MCP servers fail to close
+  - A change to a schedule file whose lock was taken over meanwhile is made again instead of overwriting the other, and does not remove the other's lock
+  - The subagents of a thread are not forgotten past 500 threads while one still runs
+
+  Triggers and schedules:
+
+  - A queued firing that cannot start is recorded as failed and the ones behind it go on. They used to wait forever
+  - A repeating task of a channel that is cancelled or paused while it runs stays so
+  - A trigger payload keeps an object it holds in several places
+
+  Runs:
+
+  - A background subagent still being set up when its run is aborted does not start
+  - `onToolInputStart`, `onToolInputDelta` and `onToolInputAvailable` fire with `security.pii` in `mask` mode too, with the real values
+
+- [#449](https://github.com/cogitator-ai/Cogitator-AI/pull/449) [`1d4b819`](https://github.com/cogitator-ai/Cogitator-AI/commit/1d4b81956f1bdab96dffa6b7aee908730f14c6d3) - Fix what tests of the built-in tools against real servers and databases found.
+
+  Security:
+
+  - `sql_query` with `readOnly` lets no second statement through on PostgreSQL. A `COMMIT` hidden behind an `E'\''` string, a nested comment or a name with `$$` in it ended the read-only transaction. The server is now asked in a protocol that takes one statement only as well
+  - `recall` and `forget` leave out graph facts of other users, and `remember` notes whose fact it is in `metadata.userId`. Facts kept before have no user and stay shared. `forget` refuses an empty query, which deleted everything
+  - `list_tasks` and `cancel_task` see only the tasks of the run's user, and those kept without one
+  - `analyzeImage` downloads the image of a URL itself, from public hosts only, and gives it to the model as data. Local backends used to fetch any address a model named. `allowPrivateNetwork` and `fetch` work as in the other tools
+  - `generateImage` sends `OPENAI_API_KEY` to OpenAI only. With a `baseUrl` of another server pass its key as `apiKey`
+  - `github_api` refuses `.` and `..` in an owner, a repository or a path, which led to other endpoints
+  - A redirect to another site no longer takes `Proxy-Authorization` and `Host` along
+  - `regex_match` and `regex_replace` run in a worker thread that ends after 5 seconds or with the run, a pattern such as `(a+)+$` blocked the process
+  - `http_request`, `web_scrape`, robots.txt, images and audio stop downloading (and unpacking) at a limit instead of reading a body of any size into memory
+
+  Cancellation: search, GitHub, mail, image and audio requests also end with the run, or at their time limit, while the body is still coming. `sql_query` and `vector_search` on PostgreSQL end with the run.
+
+  Results:
+
+  - `sql_query` puts no `LIMIT` into a write that starts with `WITH` or into `SELECT ... INTO`, where it cut the write
+  - `http_request` keeps the numbers of a JSON body as the server wrote them, large ids used to lose digits, and reads text in the charset the server names
+  - `web_scrape` reads the charset of the page, keeps lines apart in text and the cells of tables in markdown, and resolves links from where a redirect led
+  - `github_api` lists a directory in `get_file` and says when a file is too large to have its text, it returned an empty one
+  - `send_email` lists `rejected` recipients of an SMTP server, and does not report a mail Resend took as failed, which made agents send it twice
+  - `calculator` reads `-2^2` as `-4` and refuses `10 20`, which it took for `1020`
+  - robots.txt: a `Sitemap` line between `User-agent` lines no longer drops the rules of the agents above it, and paths match in any percent-encoding
+  - `transcribeAudio` takes data URLs with parameters (`data:audio/webm;codecs=opus;base64,...`)
+  - `OLLAMA_HOST` without a port means port 11434, and a wildcard address `localhost`
+  - A connection every address of a host refused says why, and `web_search` survives a date it cannot compute
+
+  `image_base64` content parts take a `detail`, for the backends of OpenAI.
+
+- Updated dependencies [[`1d4b819`](https://github.com/cogitator-ai/Cogitator-AI/commit/1d4b81956f1bdab96dffa6b7aee908730f14c6d3)]:
+  - @cogitator-ai/types@0.94.2
+  - @cogitator-ai/memory@0.29.18
+  - @cogitator-ai/sandbox@0.11.7
+
 ## 0.86.6
 
 ### Patch Changes
