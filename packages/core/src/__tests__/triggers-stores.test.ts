@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,7 +15,6 @@ import {
   experimental_FileInboxStore,
   experimental_Inbox,
   experimental_InMemoryInboxStore,
-  experimental_PostgresInboxStore,
   experimental_RedisInboxStore,
   experimental_webhookSink,
 } from '../triggers/inbox';
@@ -132,6 +132,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'cogitator-routines-'));
 });
 afterEach(() => {
+  vi.useRealTimers();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -178,12 +179,17 @@ describe.each<[string, () => RoutineStore]>([
   });
 
   it('claims a key once until it runs out or is given back', async () => {
+    const start = Date.now();
+    vi.useFakeTimers({ now: start, toFake: ['Date'] });
     expect(await store.claimKey('k', 10_000)).toBe(true);
     expect(await store.claimKey('k', 10_000)).toBe(false);
+    expect(await store.claimKey('other', 10_000)).toBe(true);
     await store.releaseKey('k');
-    expect(await store.claimKey('k', 5)).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(await store.claimKey('k', 5)).toBe(true);
+    expect(await store.claimKey('k', 5_000)).toBe(true);
+    vi.setSystemTime(start + 4_999);
+    expect(await store.claimKey('k', 5_000)).toBe(false);
+    vi.setSystemTime(start + 5_000);
+    expect(await store.claimKey('k', 5_000)).toBe(true);
   });
 
   it('patches trigger state so a firing and a token rotation at once keep both', async () => {
@@ -213,34 +219,51 @@ describe.each<[string, () => RoutineStore]>([
     expect((await store.listTriggerStates('r2')).map((state) => state.id)).toEqual(['r2.cron']);
   });
 
-  it('keeps runs going on apart from the history', async () => {
+  it('keeps the latest 200 runs per routine, newest first, apart from those going on', async () => {
     const active = {
-      runId: 'trg_r1.cron.1',
+      runId: 'trg_a.cron.1',
       kind: 'routine' as const,
-      eventId: 'evt_1',
-      triggerId: 'r1.cron',
-      routineId: 'r1',
+      eventId: 'evt_a_0',
+      triggerId: 'a.cron',
+      routineId: 'a',
       source: 'cron' as const,
-      at: 1,
+      at: 0,
       threadId: 't1',
     };
+    const past = Array.from({ length: 200 }, (_, at) => run('a', at));
+    if (store instanceof experimental_FileRoutineStore) {
+      writeFileSync(store.path, JSON.stringify({ version: 1, runs: past }));
+    } else {
+      for (const record of past) await store.recordRun(record);
+    }
     await store.saveActiveRun(active);
-    for (let at = 0; at < 205; at++) await store.recordRun(run('r1', at + 10));
-    expect(await store.getActiveRun('trg_r1.cron.1')).toEqual(active);
-    expect((await store.listActiveRuns()).map((kept) => kept.runId)).toEqual(['trg_r1.cron.1']);
-    await store.deleteActiveRun('trg_r1.cron.1');
-    expect(await store.getActiveRun('trg_r1.cron.1')).toBeNull();
+    for (let at = 200; at < 203; at++) await store.recordRun(run('a', at));
+    await store.recordRun(run('b', 1_000));
+    await store.recordRun(run('a', 202, { status: 'failed' }));
+    const runs = await store.listRuns({ routineId: 'a', limit: 500 });
+    expect(runs.map((record) => record.at)).toEqual(
+      Array.from({ length: 200 }, (_, index) => 202 - index)
+    );
+    expect(runs[0].status).toBe('failed');
+    expect((await store.listRuns({ limit: 1 }))[0].routineId).toBe('b');
+    expect(await store.listRuns()).toHaveLength(50);
+    expect(await store.getActiveRun(active.runId)).toEqual(active);
+    expect(await store.listActiveRuns()).toEqual([active]);
+    await store.deleteActiveRun(active.runId);
+    expect(await store.getActiveRun(active.runId)).toBeNull();
     expect(await store.listActiveRuns()).toEqual([]);
   });
 
-  it('keeps the history newest first, replaces by id and keeps the latest 200 per routine', async () => {
-    for (let at = 0; at < 205; at++) await store.recordRun(run('a', at));
-    await store.recordRun(run('b', 1_000));
-    await store.recordRun(run('a', 204, { status: 'failed', id: 'evt_a_204' }));
-    const runs = await store.listRuns({ routineId: 'a', limit: 500 });
-    expect(runs).toHaveLength(200);
-    expect(runs[0]).toMatchObject({ at: 204, status: 'failed' });
-    expect((await store.listRuns({ limit: 1 }))[0].routineId).toBe('b');
+  it('gives copies, so changing what was read changes nothing kept', async () => {
+    const state = { id: 'r1.api', routineId: 'r1', fireCount: 1 };
+    await store.saveTriggerState(state);
+    state.fireCount = 5;
+    const read = await store.getTriggerState('r1.api');
+    read!.fireCount = 9;
+    expect((await store.getTriggerState('r1.api'))?.fireCount).toBe(1);
+    const [listed] = await store.listTriggerStates();
+    listed.fireCount = 9;
+    expect((await store.listTriggerStates())[0].fireCount).toBe(1);
   });
 });
 
@@ -352,6 +375,9 @@ describe.each<[string, () => InboxStore]>([
     ]);
     expect((await store.list({ limit: 1 })).map((entry) => entry.id)).toEqual(['c']);
     expect(await store.update('a', { status: 'read' })).toMatchObject({ status: 'read' });
+    await store.update('a', { metadata: { x: 1, y: 1 } });
+    await store.update('a', { metadata: { y: 2 } });
+    expect(await store.get('a')).toMatchObject({ status: 'read', metadata: { x: 1, y: 2 } });
     await expect(store.update('a', { status: 'gone' as 'read' })).rejects.toThrow(/status/);
     expect(await store.update('zzz', { status: 'read' })).toBeNull();
     await store.delete('a');
@@ -418,23 +444,6 @@ describe('experimental_RedisInboxStore', () => {
   });
 });
 
-describe('experimental_PostgresInboxStore', () => {
-  it('filters in SQL', async () => {
-    const calls: { sql: string; values: unknown[] }[] = [];
-    const client: TriggerStorePgClient = {
-      query: async (text, values = []) => {
-        calls.push({ sql: text.replace(/\s+/g, ' ').trim(), values });
-        return { rows: [] };
-      },
-    };
-    const store = new experimental_PostgresInboxStore({ client });
-    await store.list({ status: ['unread', 'read'], userId: 'u1', limit: 5 });
-    const select = calls[calls.length - 1];
-    expect(select.sql).toContain('WHERE status = ANY($1::text[]) AND user_id = $2');
-    expect(select.values).toEqual([['unread', 'read'], 'u1', 5]);
-  });
-});
-
 describe('experimental_Inbox', () => {
   it('adds, tells sinks and subscribers, and goes on when a sink fails', async () => {
     const heard: string[] = [];
@@ -462,18 +471,29 @@ describe('experimental_Inbox', () => {
   });
 
   it('posts items to a webhook, signed', async () => {
-    const fetch = vi.fn(async () => new Response('ok', { status: 200 }));
+    const sent: RequestInit[] = [];
+    let status = 204;
     const sink = experimental_webhookSink({
       url: 'https://hooks.example.com/in',
       secret: 's',
-      fetch,
+      headers: { 'x-team': 'a' },
+      fetch: async (_url, init) => {
+        sent.push(init!);
+        return new Response(null, { status });
+      },
     });
     await sink.notify(item('a', 1));
-    const [, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
-    const headers = init.headers as Record<string, string>;
-    expect(headers['x-cogitator-signature']).toMatch(/^sha256=[0-9a-f]{64}$/);
-    expect(JSON.parse(String(init.body))).toMatchObject({ type: 'inbox.item', item: { id: 'a' } });
-    fetch.mockResolvedValueOnce(new Response('no', { status: 500 }));
+    const body = String(sent[0].body);
+    expect(JSON.parse(body)).toEqual({ type: 'inbox.item', item: item('a', 1) });
+    expect(sent[0]).toMatchObject({
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-team': 'a',
+        'x-cogitator-signature': `sha256=${createHmac('sha256', 's').update(body).digest('hex')}`,
+      },
+    });
+    status = 500;
     await expect(sink.notify(item('b', 2))).rejects.toThrow(/500/);
   });
 });

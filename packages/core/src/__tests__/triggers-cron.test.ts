@@ -43,6 +43,23 @@ describe('cron engine', () => {
     expect(fall).toEqual([at('2026-11-01T05:30:00Z')]);
   });
 
+  it('fires every hour once across daylight saving, the repeated one twice', () => {
+    const hours = (from: string, to: string) =>
+      engine
+        .between('0 * * * *', at(from), at(to), 'America/New_York')
+        .map((time) => new Date(time).toISOString().slice(11, 16));
+    expect(hours('2026-03-08T05:30:00Z', '2026-03-08T08:00:00Z')).toEqual([
+      '06:00',
+      '07:00',
+      '08:00',
+    ]);
+    expect(hours('2026-11-01T04:30:00Z', '2026-11-01T07:00:00Z')).toEqual([
+      '05:00',
+      '06:00',
+      '07:00',
+    ]);
+  });
+
   it('takes presets of its own on top of the parser', () => {
     const custom = experimental_createCronEngine(CronExpressionParser, {
       presets: { '@every_5_minutes': '*/5 * * * *' },
@@ -61,6 +78,9 @@ describe('cron engine', () => {
     expect(engine.problem('61 * * * *')).toMatch(/Invalid cron expression/);
     expect(engine.problem('0 9 * * *', 'Mars/Olympus')).toMatch(/Unknown time zone/);
     expect(engine.problem('')).toMatch(/Invalid cron expression: it is empty/);
+    expect(engine.problem('* * * * * * *')).toMatch(/has 7 fields/);
+    expect(engine.problem('0 0 30 2 *')).toMatch(/Invalid cron expression/);
+    expect(engine.problem('@never')).toMatch(/Invalid cron expression/);
   });
 
   it('lists occurrences before and between times', () => {
@@ -72,6 +92,19 @@ describe('cron engine', () => {
     expect(
       engine.between('0 * * * *', at('2026-03-02T08:00:00Z'), at('2026-03-02T10:00:00Z'), 'UTC')
     ).toEqual([at('2026-03-02T09:00:00Z'), at('2026-03-02T10:00:00Z')]);
+  });
+
+  it('lists no more than asked, and nothing of a time that is empty', () => {
+    const [from, to] = [at('2026-03-02T08:00:00Z'), at('2026-03-02T10:00:00Z')];
+    expect(engine.between('* * * * *', from, to, 'UTC')).toHaveLength(100);
+    expect(engine.between('* * * * *', from, to, 'UTC', 2)).toEqual([
+      from + 60_000,
+      from + 120_000,
+    ]);
+    expect(engine.between('* * * * *', from, to, 'UTC', 0)).toEqual([]);
+    expect(engine.between('* * * * *', to, from, 'UTC')).toEqual([]);
+    expect(engine.previous('0 * * * *', from, 'UTC', 0)).toEqual([]);
+    expect(engine.previous('0 * * * *', from - 1, 'UTC')).toEqual([from - 3_600_000]);
   });
 
   it('loads cron-parser lazily as an optional peer', async () => {
@@ -189,6 +222,10 @@ describe('planOccurrences', () => {
     expect(stale.next).toBe(at('2026-03-02T10:00:00Z'));
   });
 
+  it('needs an engine for a cron expression', () => {
+    expect(() => planOccurrences(hourly, undefined, { now, graceMs: 0 })).toThrow(/cron engine/);
+  });
+
   it('plans intervals and one-shot entries', () => {
     const every = planOccurrences({ firesAt: 1_000, interval: 1_000 }, undefined, {
       now: 4_500,
@@ -196,6 +233,22 @@ describe('planOccurrences', () => {
     });
     expect(every.fire).toEqual([4_000]);
     expect(every.next).toBe(5_000);
+    const plan = (now: number, extra: Partial<Parameters<typeof planOccurrences>[0]>) =>
+      planOccurrences({ firesAt: 1_000, interval: 1_000, ...extra }, undefined, {
+        now,
+        graceMs: 100,
+        maxCatchUp: 2,
+      });
+    expect(plan(1_000, {})).toEqual({ fire: [1_000], missed: false, next: 2_000 });
+    expect(plan(3_500, { catchUp: 'all' })).toEqual({
+      fire: [2_000, 3_000],
+      missed: true,
+      next: 4_000,
+    });
+    expect(plan(3_100, { catchUp: 'none' }).fire).toEqual([3_000]);
+    expect(plan(3_101, { catchUp: 'none' }).fire).toEqual([]);
+    expect(plan(3_100, { catchUpWindowMs: 100 }).fire).toEqual([3_000]);
+    expect(plan(3_100, { catchUpWindowMs: 99 }).fire).toEqual([]);
     const once = planOccurrences({ firesAt: 1_000 }, undefined, { now: 9_000, graceMs: 0 });
     expect(once).toEqual({ fire: [1_000], missed: false, next: null });
   });

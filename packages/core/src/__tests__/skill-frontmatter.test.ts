@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseSkillFile, splitSkillFile } from '../skills/frontmatter';
+import { parseSkillFile, splitSkillFile, splitToolList } from '../skills/frontmatter';
 
 const origin = {
   folderName: 'pdf-processing',
@@ -13,13 +13,6 @@ function skill(frontmatter: string, body = '# PDF\n\nSteps.'): string {
 }
 
 describe('splitSkillFile', () => {
-  it('splits the frontmatter from the body', () => {
-    expect(splitSkillFile('---\nname: a\n---\n# Body\n')).toEqual({
-      frontmatter: 'name: a\n',
-      body: '# Body\n',
-    });
-  });
-
   it('accepts a byte order mark, CRLF line ends and spaces after the fences', () => {
     expect(splitSkillFile('﻿---  \r\nname: a\r\n--- \r\nBody')).toEqual({
       frontmatter: 'name: a\r\n',
@@ -31,14 +24,12 @@ describe('splitSkillFile', () => {
     expect(splitSkillFile('# Title\n---\nname: a\n---\n')).toBeUndefined();
     expect(splitSkillFile('---\nname: a\n')).toBeUndefined();
     expect(splitSkillFile('')).toBeUndefined();
+    expect(splitSkillFile('---\nname: a')).toBeUndefined();
   });
 
-  it('keeps later --- lines in the body', () => {
+  it('keeps later --- lines in the body, and an empty body of a file that ends at the fence', () => {
     expect(splitSkillFile('---\na: 1\n---\nintro\n---\nmore')?.body).toBe('intro\n---\nmore');
-  });
-
-  it('reads a long frontmatter that never closes as none', () => {
-    expect(splitSkillFile(`---\n${'k: v\n'.repeat(50_000)}`)).toBeUndefined();
+    expect(splitSkillFile('---\na: 1\n---')).toEqual({ frontmatter: 'a: 1\n', body: '' });
   });
 });
 
@@ -73,23 +64,26 @@ describe('parseSkillFile', () => {
     });
   });
 
-  it('skips a skill without a description', () => {
-    const parsed = parseSkillFile(skill('name: pdf-processing'), origin);
+  it.each([
+    ['without a description', skill('name: pdf-processing')],
+    ['with a blank description', skill('name: pdf-processing\ndescription: "  "')],
+    ['without frontmatter', '# Just markdown'],
+    ['with invalid YAML', skill('description: PDFs.\nname: [unclosed')],
+    ['with a frontmatter that is no mapping', skill('- a\n- b')],
+  ])('skips a skill %s, with an error', (_, text) => {
+    const parsed = parseSkillFile(text, origin);
     expect(parsed.manifest).toBeUndefined();
-    expect(parsed.diagnostics).toEqual([
-      expect.objectContaining({ level: 'error', message: expect.stringContaining('description') }),
-    ]);
-    expect(parseSkillFile(skill('name: pdf-processing\ndescription: "  "'), origin).manifest).toBe(
-      undefined
-    );
+    expect(parsed.diagnostics).toEqual([expect.objectContaining({ level: 'error' })]);
   });
 
-  it('skips a file without frontmatter, with invalid YAML or a frontmatter that is no mapping', () => {
-    for (const text of ['# Just markdown', skill('name: [unclosed'), skill('- a\n- b')]) {
-      const parsed = parseSkillFile(text, origin);
-      expect(parsed.manifest).toBeUndefined();
-      expect(parsed.diagnostics[0]?.level).toBe('error');
+  it('skips a frontmatter whose aliases expand without end', () => {
+    const lines = ['description: PDFs.', 'a0: &a0 [x, x, x, x, x, x, x, x, x, x]'];
+    for (let i = 1; i < 9; i++) {
+      lines.push(`a${i}: &a${i} [${Array.from({ length: 10 }, () => `*a${i - 1}`).join(', ')}]`);
     }
+    const parsed = parseSkillFile(skill(lines.join('\n')), origin);
+    expect(parsed.manifest).toBeUndefined();
+    expect(parsed.diagnostics).toEqual([expect.objectContaining({ level: 'error' })]);
   });
 
   it('loads a skill whose name breaks the rules, with a warning for each rule', () => {
@@ -135,43 +129,28 @@ describe('parseSkillFile', () => {
     ]);
   });
 
-  it('ignores metadata that is not a mapping', () => {
-    const parsed = parseSkillFile(
-      skill('name: pdf-processing\ndescription: PDFs.\nmetadata: [a]'),
-      origin
-    );
-    expect(parsed.manifest?.metadata).toBeUndefined();
-    expect(parsed.diagnostics[0]?.message).toContain('metadata is not a mapping');
-  });
-
-  it('keeps a rule with spaces in its parentheses whole and splits on commas too', () => {
-    const parsed = parseSkillFile(
-      skill(
-        'name: pdf-processing\ndescription: PDFs.\nallowed-tools: "Bash(git status *), Read Edit(./docs/a b.md)"'
-      ),
-      origin
-    );
-    expect(parsed.manifest?.allowedTools).toEqual([
+  it('splits a tool list on commas and spaces, but never inside parentheses', () => {
+    expect(splitToolList('Bash(git status *), Read Edit(./docs/a b.md)')).toEqual([
       'Bash(git status *)',
       'Read',
       'Edit(./docs/a b.md)',
     ]);
+    expect(splitToolList('Read) Bash(rg (a b) c) Edit')).toEqual([
+      'Read)',
+      'Bash(rg (a b) c)',
+      'Edit',
+    ]);
   });
 
-  it('takes allowed-tools as a list too, and ignores any other type', () => {
+  it('takes allowed-tools as a list too, each entry split on its own', () => {
     const listed = parseSkillFile(
-      skill('name: pdf-processing\ndescription: PDFs.\nallowed-tools:\n  - Read\n  - Bash'),
+      skill(
+        'name: pdf-processing\ndescription: PDFs.\nallowed-tools:\n  - Read, Grep\n  - Bash(git status *)'
+      ),
       origin
     );
-    expect(listed.manifest?.allowedTools).toEqual(['Read', 'Bash']);
+    expect(listed.manifest?.allowedTools).toEqual(['Read', 'Grep', 'Bash(git status *)']);
     expect(listed.diagnostics).toEqual([]);
-
-    const wrong = parseSkillFile(
-      skill('name: pdf-processing\ndescription: PDFs.\nallowed-tools: 3'),
-      origin
-    );
-    expect(wrong.manifest?.allowedTools).toBeUndefined();
-    expect(wrong.diagnostics[0]?.message).toContain('allowed-tools');
   });
 
   it('warns about a description or compatibility past their limits and keeps them', () => {
@@ -204,9 +183,19 @@ describe('parseSkillFile', () => {
     expect(emitted).toEqual([]);
   });
 
-  it('ignores a license of the wrong type and fields the format does not define', () => {
+  it('leaves out each optional field of the wrong type with a warning, and unknown fields quietly', () => {
     const parsed = parseSkillFile(
-      skill('name: pdf-processing\ndescription: PDFs.\nlicense: 2\nmodel: some-model'),
+      skill(
+        [
+          'name: pdf-processing',
+          'description: PDFs.',
+          'license: 2',
+          'compatibility: [a]',
+          'metadata: [a]',
+          'allowed-tools: [Read, 3]',
+          'model: some-model',
+        ].join('\n')
+      ),
       origin
     );
     expect(parsed.manifest).toEqual({
@@ -215,8 +204,27 @@ describe('parseSkillFile', () => {
       location: '/skills/pdf-processing',
       source: 'host',
     });
-    expect(parsed.diagnostics.map((d) => d.message)).toEqual([
-      'license is not a string, it is ignored',
+    expect(parsed.diagnostics.map((d) => [d.level, d.message.split(' ')[0]])).toEqual([
+      ['warning', 'license'],
+      ['warning', 'compatibility'],
+      ['warning', 'metadata'],
+      ['warning', 'allowed-tools'],
+    ]);
+  });
+
+  it('reads optional fields left empty as not set, without a warning', () => {
+    const parsed = parseSkillFile(
+      skill(
+        'name: pdf-processing\ndescription: PDFs.\nlicense:\ncompatibility:\nmetadata:\nallowed-tools:'
+      ),
+      origin
+    );
+    expect(parsed.diagnostics).toEqual([]);
+    expect(Object.keys(parsed.manifest ?? {}).sort()).toEqual([
+      'description',
+      'location',
+      'name',
+      'source',
     ]);
   });
 });

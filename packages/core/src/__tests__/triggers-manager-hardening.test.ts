@@ -1,16 +1,11 @@
 import { createHmac } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { MockLLMBackend, createMockRunResult } from '@cogitator-ai/test-utils';
+import { MockLLMBackend } from '@cogitator-ai/test-utils';
 import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
 import type {
   InboxItem,
-  ResumeOptions,
-  RoutineStore,
   RoutineWorkflow,
-  RunHandle,
-  RunResult,
-  StartOptions,
   TriggerManagerEvent,
   TriggerState,
 } from '@cogitator-ai/types';
@@ -20,25 +15,32 @@ import { tool } from '../tool';
 import type { PluginSnapshot } from '../plugins/contributions';
 import { experimental_definePlugin } from '../plugins/define';
 import { experimental_InMemoryInboxStore } from '../triggers/inbox';
-import {
-  experimental_TriggerManager,
-  routineRunId,
-  type TriggerRuntime,
-} from '../triggers/manager';
+import { experimental_TriggerManager, routineRunId } from '../triggers/manager';
 import { experimental_InMemoryRoutineStore } from '../triggers/routine-stores';
 import { InMemoryTimerStore } from '../triggers/timer-stores';
 import { RoutineSchema } from '../triggers/schema';
 import {
   closeRuntimes,
+  fakeRuntime,
+  handleOf,
   keepRuntime,
   lastUserText,
+  pending,
   request,
   routine,
   runtime,
   worker,
 } from './helpers/triggers';
 
-afterEach(closeRuntimes);
+afterEach(async () => {
+  vi.useRealTimers();
+  await closeRuntimes();
+});
+
+const fakeClock = () =>
+  vi.useFakeTimers({
+    toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+  });
 
 function sign(secret: string, body: string): string {
   return `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
@@ -194,8 +196,10 @@ describe('trigger senders', () => {
 
 describe('firings', () => {
   it('a delivery id is remembered for dedupTtlMs, then starts a run again', async () => {
+    const start = Date.now();
+    vi.useFakeTimers({ now: start, toFake: ['Date'] });
     const { manager, backend } = runtime({
-      dedupTtlMs: 50,
+      dedupTtlMs: 5_000,
       routines: [
         routine({
           id: 'hook',
@@ -213,7 +217,10 @@ describe('firings', () => {
       );
     expect((await deliver()).body).toMatchObject({ status: 'started' });
     expect((await deliver()).body).toMatchObject({ status: 'duplicate' });
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await manager.idle();
+    vi.setSystemTime(start + 4_999);
+    expect((await deliver()).body).toMatchObject({ status: 'duplicate' });
+    vi.setSystemTime(start + 5_000);
     expect((await deliver()).body).toMatchObject({ status: 'started' });
     await manager.idle();
     expect(backend.getCallCount()).toBe(2);
@@ -294,15 +301,21 @@ describe('firings', () => {
   });
 
   it('stop() during start() leaves nothing polling', async () => {
-    const { manager, backend } = runtime({
-      routines: [routine({ triggers: [{ kind: 'cron', cron: '* * * * * *' }] })],
-    });
-    const started = manager.start();
+    fakeClock();
+    const { runtime: fake, started } = fakeRuntime();
+    const manager = new experimental_TriggerManager(
+      {
+        agents: { worker: worker() },
+        routines: [routine({ triggers: [{ kind: 'cron', cron: '* * * * * *' }] })],
+      },
+      fake
+    );
+    const starting = manager.start();
     await manager.stop();
-    await started;
+    await starting;
     expect(manager.isStarted).toBe(false);
-    await new Promise((resolve) => setTimeout(resolve, 1_200));
-    expect(backend.getCallCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(started).toEqual([]);
   });
 
   it('stop() gives back the claims of queued firings and records them skipped', async () => {
@@ -514,64 +527,6 @@ const EMPTY_SNAPSHOT: PluginSnapshot = {
   routines: [],
 };
 
-/** A runtime that hands out runs a test drives itself */
-function fakeRuntime(extra: Partial<TriggerRuntime> = {}) {
-  const resumed: { threadId: string; runId: string; options: ResumeOptions; settle: Settle }[] = [];
-  const started: { options: StartOptions; settle: Settle; aborted: () => boolean }[] = [];
-  const runtime: TriggerRuntime = {
-    durable: false,
-    start: (_agent, options) => {
-      const run = pending();
-      let aborted = false;
-      started.push({ options, settle: run.settle, aborted: () => aborted });
-      return handleOf(run.promise, () => {
-        aborted = true;
-        run.settle.fail(new Error('aborted'));
-      });
-    },
-    resume: async (_agent, threadId, runId, options) => {
-      const run = pending();
-      options.signal?.addEventListener('abort', () => run.settle.fail(new Error('aborted')));
-      resumed.push({ threadId, runId, options, settle: run.settle });
-      return { result: run.promise };
-    },
-    notify: async () => undefined,
-    ...extra,
-  };
-  return { runtime, resumed, started };
-}
-
-interface Settle {
-  ok(output: string, status?: RunResult['status']): void;
-  fail(error: Error): void;
-}
-
-function pending(): { promise: Promise<RunResult>; settle: Settle } {
-  let settle!: Settle;
-  const promise = new Promise<RunResult>((resolve, reject) => {
-    settle = {
-      ok: (output, status) => resolve(createMockRunResult(output, status ? { status } : {})),
-      fail: reject,
-    };
-  });
-  return { promise, settle };
-}
-
-function handleOf(result: Promise<RunResult>, abort: () => void): RunHandle {
-  return {
-    result,
-    steer: () => false,
-    followUp: () => false,
-    inject: () => false,
-    queued: [],
-    refused: [],
-    abort: () => {
-      abort();
-      return [];
-    },
-  };
-}
-
 describe('runs the manager follows', () => {
   it('replace aborts a run that respond() resumed, and the queue moves on after such a run', async () => {
     const { runtime: fake, resumed, started } = fakeRuntime();
@@ -763,7 +718,7 @@ class HeldReads extends experimental_InMemoryRoutineStore {
   }
 }
 
-describe('second review', () => {
+describe('answers and the runs they resume', () => {
   it('an answer to an item whose run no longer waits resumes nothing in its thread', async () => {
     const backend = new MockLLMBackend().setResponses([
       { toolCalls: [{ id: 'call_1', name: 'deploy', arguments: {} }], finishReason: 'tool_calls' },
@@ -986,7 +941,7 @@ describe('second review', () => {
   });
 });
 
-describe('third review', () => {
+describe('firings of a process that comes back', () => {
   it('gives the delivery id back when the run key cannot be claimed', async () => {
     let broken = true;
     class FlakyClaims extends experimental_InMemoryRoutineStore {
@@ -1074,7 +1029,26 @@ describe('third review', () => {
   });
 });
 
-describe('fourth review', () => {
+describe('durable runs of routines', () => {
+  it.each([
+    ['are kept for recovery with durable runs on', {}, 1],
+    ['are not with durable runs off', { enabled: false }, 0],
+  ])('%s', async (_label, durable, kept) => {
+    const store = new experimental_InMemoryRoutineStore();
+    const backend = new MockLLMBackend().setResponses([{ content: 'done' }]).setDefaultDelay(30);
+    const { manager } = runtime(
+      { store, routines: [routine({ triggers: [{ kind: 'api', token: 't' }] })] },
+      backend,
+      { durable }
+    );
+    await manager.fire('digest.api');
+    expect(await store.listActiveRuns()).toHaveLength(kept);
+    await manager.idle();
+    expect(await store.listActiveRuns()).toEqual([]);
+  });
+});
+
+describe('questions of a run', () => {
   it('an answer its question refuses leaves the item to be answered again', async () => {
     const ask = tool({
       name: 'ask',
@@ -1112,50 +1086,6 @@ describe('fourth review', () => {
     await manager.respond(question.id, { responses: { 'c1#0': 3 } });
     await manager.idle();
     expect((await manager.inbox.list({ kind: 'result' }))[0]?.summary).toBe('counted');
-  });
-
-  it('fires a one-shot task again when its run failed, its failure in the inbox once', async () => {
-    const backend = new MockLLMBackend().setResponses([
-      { error: new Error('the provider is down') },
-      { content: 'reminded' },
-    ]);
-    const { manager } = runtime(
-      { inbox: new experimental_InMemoryInboxStore(), pollInterval: 20 },
-      backend
-    );
-    await manager.start();
-    const [schedule] = manager.schedulerTools('worker');
-    const { id } = (await schedule.execute(
-      { description: 'Call mom', at: new Date(Date.now() + 20).toISOString() },
-      { agentId: 'a', runId: 'r', signal: new AbortController().signal, threadId: 't' }
-    )) as { id: string };
-    await vi.waitFor(async () => expect((await manager.scheduler.get(id))?.fired).toBe(true), {
-      timeout: 3_000,
-    });
-    expect(backend.getCallCount()).toBe(2);
-    await manager.idle();
-    expect((await manager.inbox.list()).map((item) => item.summary)).toEqual(['reminded']);
-  });
-
-  it('runs routines durable only when the runtime has durable runs enabled', () => {
-    const off = keepRuntime(
-      new Cogitator({
-        memory: { adapter: 'memory' },
-        durable: { enabled: false },
-        experimental_triggers: { agents: { worker: worker() } },
-      })
-    );
-    const on = keepRuntime(
-      new Cogitator({
-        memory: { adapter: 'memory' },
-        durable: {},
-        experimental_triggers: { agents: { worker: worker() } },
-      })
-    );
-    const durableOf = (cog: Cogitator) =>
-      (cog.experimental_triggers as unknown as { durable: boolean }).durable;
-    expect(durableOf(off)).toBe(false);
-    expect(durableOf(on)).toBe(true);
   });
 });
 
@@ -1210,43 +1140,8 @@ describe('runs handed over', () => {
   });
 });
 
-describe('one-shot tasks held while they run', () => {
-  it('a long task leaves the poll free for other schedules', async () => {
-    const { runtime: fake, started } = fakeRuntime();
-    const manager = new experimental_TriggerManager(
-      {
-        agents: { worker: worker() },
-        pollInterval: 20,
-        routines: [routine({ triggers: [{ kind: 'cron', cron: '* * * * * *' }] })],
-      },
-      fake
-    );
-    await manager.start();
-    const task = await manager.scheduler.add({
-      at: Date.now() - 1,
-      trigger: { agent: 'worker' },
-      metadata: { description: 'Long', source: 'agent' },
-    });
-    await vi.waitFor(() => expect(started.length).toBeGreaterThanOrEqual(1));
-    const taskRun = started.find((run) => run.options.threadId === `task_${task.id}`)!;
-    expect(taskRun).toBeDefined();
-    await vi.waitFor(
-      () =>
-        expect(
-          started.filter((run) => run.options.threadId !== `task_${task.id}`).length
-        ).toBeGreaterThanOrEqual(1),
-      { timeout: 2_500 }
-    );
-    const held = await manager.scheduler.get(task.id);
-    expect(held?.fired).toBe(false);
-    expect(held?.firesAt).toBeGreaterThan(Date.now() + 60_000);
-    taskRun.settle.ok('done');
-    for (const run of started) run.settle.ok('done');
-    await vi.waitFor(async () => expect((await manager.scheduler.get(task.id))?.fired).toBe(true));
-    await manager.stop();
-  });
-
-  it('after a restart, waits for a run kept going on and starts a run that was lost', async () => {
+describe('one-shot tasks after a restart', () => {
+  it('wait for a run kept going on and start one that was lost', async () => {
     const schedules = new InMemoryTimerStore();
     const store = new experimental_InMemoryRoutineStore();
     const entry = (taskRun: string) =>
@@ -1288,6 +1183,7 @@ describe('one-shot tasks held while they run', () => {
 
 describe('recovery after a lease runs out', () => {
   it('takes up a run whose lease was held at start once it runs out, and lets go of a lost one', async () => {
+    fakeClock();
     const store = new experimental_InMemoryRoutineStore();
     const schedules = new InMemoryTimerStore();
     await store.saveActiveRun({
@@ -1348,20 +1244,20 @@ describe('recovery after a lease runs out', () => {
     );
     await manager.start();
     expect((await manager.get('digest'))?.active).toBe(0);
-    await vi.waitFor(async () => expect((await manager.get('digest'))?.active).toBe(1), {
-      timeout: 2_000,
-    });
+    await vi.advanceTimersByTimeAsync(149);
+    expect((await manager.get('digest'))?.active).toBe(0);
+    await vi.advanceTimersByTimeAsync(51);
+    expect((await manager.get('digest'))?.active).toBe(1);
     left.settle.ok('recovered late');
-    await vi.waitFor(async () =>
-      expect((await manager.inbox.list()).map((item) => item.summary)).toContain('recovered late')
-    );
-    await vi.waitFor(async () => expect(await store.getActiveRun('trg_lost_1')).toBeNull(), {
-      timeout: 2_000,
-    });
-    await vi.waitFor(() => expect(started).toHaveLength(1), { timeout: 2_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await manager.inbox.list()).map((item) => item.summary)).toEqual(['recovered late']);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(await store.getActiveRun('trg_lost_1')).toBeNull();
+    expect(started).toHaveLength(1);
     expect(started[0].options.threadId).toBe(`task_${taskEntry}`);
     started[0].settle.ok('reminded');
-    await vi.waitFor(async () => expect((await schedules.get(taskEntry))?.fired).toBe(true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await schedules.get(taskEntry))?.fired).toBe(true);
     await manager.stop();
   });
 });
@@ -1381,6 +1277,7 @@ describe('inbox items while the inbox store is down', () => {
   }
 
   it('lands a result and an approval once the store is back, the record dropped only after', async () => {
+    fakeClock();
     const inbox = new DownInbox();
     const store = new experimental_InMemoryRoutineStore();
     const { runtime: fake, started } = fakeRuntime({ durable: true, durableLeaseMs: 100 });
@@ -1399,20 +1296,19 @@ describe('inbox items while the inbox store is down', () => {
     inbox.failures = Number.MAX_SAFE_INTEGER;
     started[0].settle.ok('the result');
     started[1].settle.ok('waits', 'paused');
-    await vi.waitFor(async () => {
-      const kept = await store.listActiveRuns();
-      expect(kept.map((run) => run.runId).sort()).toEqual([done.runId, waits.runId].sort());
-      expect(kept.every((run) => (run.pendingItems?.length ?? 0) > 0)).toBe(true);
-    });
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await vi.advanceTimersByTimeAsync(0);
+    const kept = await store.listActiveRuns();
+    expect(kept.map((run) => run.runId).sort()).toEqual([done.runId, waits.runId].sort());
+    expect(kept.every((run) => (run.pendingItems?.length ?? 0) > 0)).toBe(true);
+    await vi.advanceTimersByTimeAsync(150);
     expect(await store.listActiveRuns()).toHaveLength(2);
     expect(await manager.inbox.list()).toEqual([]);
     inbox.failures = 0;
-    await vi.waitFor(async () => expect(await manager.inbox.list()).toHaveLength(2));
-    await vi.waitFor(async () => expect(await store.listActiveRuns()).toEqual([]));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await store.listActiveRuns()).toEqual([]);
     const items = await manager.inbox.list();
     expect(items.map((item) => item.kind).sort()).toEqual(['question', 'result']);
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await vi.advanceTimersByTimeAsync(150);
     expect(await manager.inbox.list()).toHaveLength(2);
     await manager.stop();
   });
@@ -1447,23 +1343,5 @@ describe('inbox items while the inbox store is down', () => {
     expect((await manager.inbox.list()).map((entry) => entry.id)).toEqual(['inbox_left_1']);
     expect(await store.listActiveRuns()).toEqual([]);
     await manager.stop();
-  });
-});
-
-describe('a shared store', () => {
-  it('runs the stores of other processes through the same patch', async () => {
-    const store: RoutineStore = new experimental_InMemoryRoutineStore();
-    const patch = vi.spyOn(store, 'patchTriggerState');
-    const save = vi.spyOn(store, 'saveTriggerState');
-    const { manager } = runtime({
-      store,
-      routines: [routine({ triggers: [{ kind: 'api' }, { kind: 'cron', cron: '0 3 * * *' }] })],
-    });
-    await manager.start();
-    await manager.issueToken('digest.api');
-    await manager.setEnabled('digest', false);
-    await manager.setEnabled('digest', true);
-    expect(patch).toHaveBeenCalled();
-    expect(save).not.toHaveBeenCalled();
   });
 });

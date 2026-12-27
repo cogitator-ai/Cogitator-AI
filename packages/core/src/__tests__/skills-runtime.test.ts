@@ -10,7 +10,12 @@ import { Agent } from '../agent';
 import { tool } from '../tool';
 import { defineSkill } from '../skill';
 import { SkillRegistry } from '../skills/skill-registry';
-import { availableSkillsSection, MAX_SKILL_CATALOG_CHARS } from '../skills/skill-tools';
+import {
+  activeSkillsIn,
+  availableSkillsSection,
+  MAX_SKILL_CATALOG_CHARS,
+  skillKey,
+} from '../skills/skill-tools';
 import { keepThroughCompaction, RunHarness } from '../cogitator/harness';
 import { ContextManager } from '../context/index';
 import { compactionMiddleware } from '../middleware/builtins';
@@ -247,18 +252,65 @@ describe('SKILL.md skills in a run', () => {
 });
 
 describe('availableSkillsSection', () => {
-  it('lists names only past the description budget', () => {
-    const skills = Array.from({ length: 40 }, (_, i) => ({
-      name: `skill-${i}`,
-      description: 'd'.repeat(1000),
+  const manifests = (count: number, description: string, name = 'skill') =>
+    Array.from({ length: count }, (_, i) => ({
+      name: `${name}-${i}`,
+      description,
       location: `/s/${i}`,
       source: 'host' as const,
     }));
-    const section = availableSkillsSection(skills);
-    const described = section.match(/<skill name="[^"]+">/g) ?? [];
-    expect(described.length).toBeGreaterThan(0);
-    expect(described.length * 1000).toBeLessThanOrEqual(MAX_SKILL_CATALOG_CHARS);
-    expect(section).toContain('<skill name="skill-39"/>');
+  const described = (section: string) => section.match(/<skill name="[^"]+">/g) ?? [];
+  const named = (section: string) => section.match(/<skill name="[^"]+"\/>/g) ?? [];
+
+  it('lists names only past the description budget, a short skill after a long one too', () => {
+    const section = availableSkillsSection([
+      ...manifests(40, 'd'.repeat(1000)),
+      ...manifests(1, 'Short.', 'last'),
+    ]);
+    expect(described(section)).toHaveLength(Math.floor(MAX_SKILL_CATALOG_CHARS / 1035));
+    expect(described(section).length + named(section).length).toBe(41);
+    expect(section).toContain('<skill name="last-0"/>');
+    expect(section).not.toContain('not listed');
+  });
+
+  it('counts the skills past the budget for names', () => {
+    const section = availableSkillsSection(manifests(400, 'd'.repeat(1000), 'n'.repeat(50)));
+    const listed = described(section).length + named(section).length;
+    expect(listed).toBeLessThan(400);
+    expect(section).toContain(`${400 - listed} more skills, not listed`);
+  });
+
+  it('cuts a description past 1024 characters', () => {
+    const [, text] =
+      /<skill name="skill-0">(.*)<\/skill>/.exec(
+        availableSkillsSection(manifests(1, 'd'.repeat(1100)))
+      ) ?? [];
+    expect(text).toBe(`${'d'.repeat(1021)}...`);
+  });
+});
+
+describe('activeSkillsIn', () => {
+  const folder = '/skills/a "b" <c> & d';
+  const tag = `<skill_content name="pdf" source="host" location="/skills/a &quot;b&quot; &lt;c&gt; &amp; d">\nBody`;
+
+  it('reads the skill of a use_skill result and of a system message by its folder', () => {
+    const [, result] = useSkillTurn('s1', tag);
+    const expected = new Set([skillKey({ source: 'host', location: folder })]);
+    expect(activeSkillsIn([result!])).toEqual(expected);
+    expect(activeSkillsIn([{ role: 'system', content: tag }])).toEqual(expected);
+  });
+
+  it.each<[string, Message]>([
+    ['a user message', { role: 'user', content: tag }],
+    ['an answer of the model', { role: 'assistant', content: tag }],
+    ['the result of another tool', { role: 'tool', content: tag, toolCallId: 'x', name: 'fetch' }],
+    ['a system message that only quotes one', { role: 'system', content: `Seen: ${tag}` }],
+    [
+      'a tag of an unknown source',
+      { role: 'system', content: '<skill_content name="pdf" source="web" location="/x">\nBody' },
+    ],
+  ])('takes no skill from %s', (_, message) => {
+    expect(activeSkillsIn([message])).toEqual(new Set());
   });
 });
 
