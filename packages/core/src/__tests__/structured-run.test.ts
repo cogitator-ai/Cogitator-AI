@@ -125,6 +125,7 @@ describe('toLLMResponseFormat', () => {
   it.each<[string, z.ZodType]>([
     ['an optional field', optional],
     ['an optional field in a nested object', z.object({ person: optional })],
+    ['an optional field under a name JSON Schema uses', z.object({ required: optional })],
     ['an optional field in the items of a list', z.object({ people: z.array(optional) })],
     [
       'an optional field in one member of a union',
@@ -162,6 +163,9 @@ describe('parseStructuredOutput', () => {
     ['a fenced block without a language', '```\n"text"\n```', 'text'],
     ['a fenced block on one line', '```json 7```', 7],
     ['a value alone, blanks around it', '  null\n', null],
+    ['a list of one in prose', 'Here: [{"a":1}] done', [{ a: 1 }]],
+    ['a list of two in prose', 'Here: [{"a":1},{"a":2}] done', [{ a: 1 }, { a: 2 }]],
+    ['an object after a note in brackets', 'See [1]: {"a":[2]}', { a: [2] }],
     ['an object in prose', 'Here it is: {"a":1} - enjoy!', { a: 1 }],
     ['no JSON at all', 'Sure! Here you go.', undefined],
   ])('reads %s', (_name, text, value) => {

@@ -413,7 +413,7 @@ import {
   withTraceContext,
 } from './observability/trace-context';
 import { telemetryObservers } from './observability/telemetry';
-import { RunLimiter } from './cogitator/run-limiter';
+import { RunLimiter, type RunSlot } from './cogitator/run-limiter';
 import { findHandoffAgent, handoffTools } from './cogitator/handoffs';
 import { PromptRegistry } from './cogitator/prompts';
 import { createMemorySearchTools } from './tools/memory-search-tools';
@@ -863,6 +863,10 @@ export class Cogitator implements ToolInvoker {
   private readonly durableHolder: DurableRunHolder;
   /** The durable runs this runtime has going, by run id */
   private readonly durableRunsGoing = new Set<string>();
+  /** The paused runs a resume of this runtime carries on now, by run id */
+  private readonly resumesGoing = new Set<string>();
+  /** The slots of `limits.maxConcurrentRuns` the runs going on hold, by run id */
+  private readonly runSlots = new Map<string, RunSlot>();
   /** The Zod schemas of the questions tools of this process's runs wait on */
   private readonly interruptSchemas = new InterruptSchemas();
   /** Permission rules, settings files and session rules of this runtime's runs */
@@ -2591,6 +2595,10 @@ export class Cogitator implements ToolInvoker {
     let loopReached = false;
     /** The durable run this execution holds in `durableRunsGoing` */
     let reservedRun = resumeFrom?.recovered ? checkpoint?.runId : undefined;
+    /** The paused run this execution holds in `resumesGoing` */
+    let resumedRun: string | undefined;
+    /** The run paused and its checkpoint is not saved yet: its durable one is all there is */
+    let pauseUnsaved = false;
     const explicitTrace = normalizeTraceParent(options.trace);
     const parentTrace = explicitTrace ?? currentTraceContext();
     let traceId = parentTrace?.traceId ?? newTraceId();
@@ -2677,7 +2685,7 @@ export class Cogitator implements ToolInvoker {
     };
 
     const rootSpanId = newSpanId();
-    let releaseRunSlot: (() => void) | undefined;
+    let runSlot: RunSlot | undefined;
     let pluginLease: PluginLease | undefined;
     let budget: RunBudget | undefined;
     /** Set once a middleware asked to end the run, see `RunMiddlewareContext.stop` */
@@ -2694,7 +2702,7 @@ export class Cogitator implements ToolInvoker {
       let resumedInterrupts: RunInterrupt[] = [];
       let answeredDecisions: Record<string, ToolApprovalDecision> = {};
       let answeredNow: RunInterrupt[] = [];
-      releaseRunSlot = await this.acquireRunSlot(abortController.signal);
+      runSlot = await this.acquireRunSlot(abortController.signal);
       throwIfAborted(abortController.signal);
       this.classifierCharges.set(abortController.signal, (usage, model) => {
         earlyCharges.push({ usage, model });
@@ -2716,6 +2724,7 @@ export class Cogitator implements ToolInvoker {
             code: ErrorCode.RUN_NOT_PAUSED,
           });
         }
+        assertReadableCheckpoint(checkpoint);
         if (resumeFrom.checkUser && checkpoint.userId !== options.userId) {
           throw new CogitatorError({
             message: `The paused run in thread ${threadId} belongs to another user`,
@@ -2725,6 +2734,17 @@ export class Cogitator implements ToolInvoker {
         if (ownWindow === undefined && checkpoint.completionWindow !== undefined) {
           ownWindow = checkpoint.completionWindow;
           if (windowOf(agent)) dropDefaultTimeout();
+        }
+        if (!durable && checkpoint.branch?.activate !== false) {
+          if (this.resumesGoing.has(checkpoint.runId)) {
+            throw new CogitatorError({
+              message: `Run ${checkpoint.runId} is not paused any more: another resume carries it on`,
+              code: ErrorCode.RUN_NOT_PAUSED,
+              details: { runId: checkpoint.runId },
+            });
+          }
+          resumedRun = checkpoint.runId;
+          this.resumesGoing.add(resumedRun);
         }
         const kept = checkpoint.toolExecution;
         if (kept) {
@@ -2770,6 +2790,7 @@ export class Cogitator implements ToolInvoker {
       }
 
       this.runMemories.set(runId, runMemory);
+      if (runSlot) this.runSlots.set(runId, runSlot);
       if (durable) {
         if (!resumeFrom?.recovered) {
           if (this.durableRunsGoing.has(runId)) {
@@ -3743,6 +3764,14 @@ export class Cogitator implements ToolInvoker {
         await deliverLate(background.takeEnded());
       };
 
+      /** Forgets the pause this run was resumed from: the run goes on, its calls are settled */
+      const dropPause = async (): Promise<void> => {
+        checkpointKept = false;
+        if (runMemory.aside) return;
+        const store = this.runCheckpointStore();
+        if ((await store.load(threadId))?.runId === runId) await store.delete(threadId);
+      };
+
       const handleToolTurn = async (
         toolCalls: ToolCall[],
         resumed?: {
@@ -4130,11 +4159,7 @@ export class Cogitator implements ToolInvoker {
             .filter((entry) => !isAnswered(entry) && entry.toolCallId !== undefined)
             .map((entry) => [entry.toolCallId, entry])
         );
-        if (resumed) checkpointKept = false;
-        if (resumed && !runMemory.aside) {
-          const store = this.runCheckpointStore();
-          if ((await store.load(threadId))?.runId === runId) await store.delete(threadId);
-        }
+        if (resumed) await dropPause();
 
         /**
          * Decides the arguments a `wrapToolCall` middleware changed a call to: a deny refuses, an
@@ -4395,9 +4420,35 @@ export class Cogitator implements ToolInvoker {
           return undefined;
         };
 
+        const handedOver = (call: ToolCall): boolean => {
+          if (!handoffTargets.has(call.name)) return false;
+          const result = finished.get(call.id);
+          if (result) return result.error === undefined;
+          if (!done.has(call.id)) return false;
+          const message = messages.find(
+            (entry) => entry.role === 'tool' && entry.toolCallId === call.id
+          );
+          return message !== undefined && !getTextContent(message.content).startsWith('{"error"');
+        };
+
         const executeToolCall = async (toolCall: ToolCall): Promise<ToolOutcome> => {
           const toolSpanStart = Date.now();
           const toolSpanId = newSpanId();
+          const taken = handoffTargets.has(toolCall.name) && toolCalls.find(handedOver);
+          if (taken) {
+            return {
+              toolCall,
+              result: {
+                callId: toolCall.id,
+                name: toolCall.name,
+                result: null,
+                error: `Not handed over: this step handed the conversation over with ${taken.name} already`,
+              },
+              toolSpanId,
+              toolSpanStart,
+              toolSpanEnd: toolSpanStart,
+            };
+          }
           if (stopRequest) {
             return {
               toolCall,
@@ -4948,16 +4999,7 @@ export class Cogitator implements ToolInvoker {
             abortController.signal
           );
         }
-        const handedOver = (call: ToolCall): boolean => {
-          const result = finished.get(call.id);
-          if (result) return result.error === undefined;
-          if (!done.has(call.id)) return false;
-          const message = messages.find(
-            (entry) => entry.role === 'tool' && entry.toolCallId === call.id
-          );
-          return message !== undefined && !getTextContent(message.content).startsWith('{"error"');
-        };
-        const handoff = toolCalls.find((call) => handoffTargets.has(call.name) && handedOver(call));
+        const handoff = toolCalls.find(handedOver);
         const target = handoff && handoffTargets.get(handoff.name);
         if (handoff && target) await switchTo(target, handoff.arguments.reason);
         return undefined;
@@ -4984,7 +5026,7 @@ export class Cogitator implements ToolInvoker {
       };
 
       const reachedLimit = (): boolean => {
-        if (iterations < iterationCap) return false;
+        if (iterations < iterationCap || limit.closingTurn) return false;
         limit.reached = true;
         if (!answerAtLimit) return true;
         limit.closingTurn = true;
@@ -5068,7 +5110,7 @@ export class Cogitator implements ToolInvoker {
             instructions: harness.instructions.map((file) => ({ ...file })),
           }),
           ...(pendingContext.length > 0 && { context: [...pendingContext] }),
-          ...(running && limit.closingTurn && { closingTurn: true as const }),
+          ...(limit.closingTurn && { closingTurn: true as const }),
           ...(running && stopping && { stopping: true as const }),
           ...(ownWindow !== undefined && { completionWindow: ownWindow }),
           ...(running && queuedResponse && { queuedResponse }),
@@ -5113,9 +5155,27 @@ export class Cogitator implements ToolInvoker {
             `Resumed with the answers to ${answeredNow.map((entry) => entry.reason).join(', ')}`
           );
         }
+        const paused = Object.entries(checkpoint.turn.children ?? {});
+        /** Whether `id` is one of a paused delegate, not of this run */
+        const isNested = (id: string) => paused.some(([callId]) => id.startsWith(`${callId}/`));
+        const ownDecisions = (all: Record<string, ToolApprovalDecision>) =>
+          Object.fromEntries(Object.entries(all).filter(([id]) => !isNested(id)));
+        const childrenWith = (answers: Omit<DelegatedResume, 'checkpoint'>) =>
+          new Map<string, DelegatedResume>(
+            paused.map(([callId, child]) => [
+              callId,
+              {
+                ...answers,
+                checkpoint: child,
+                decisions: answersUnder(callId, answers.decisions),
+                responses: answersUnder(callId, answers.responses),
+              },
+            ])
+          );
         if (budgetStop) {
           takeOverLateResults(checkpoint);
           await closeTurnAtBudget(checkpoint.turn.toolCalls, checkpoint.turn.completed ?? []);
+          await dropPause();
         } else if (resumeFrom.recovered) {
           subagents?.restoreLost(threadId, runId, checkpoint.background ?? []);
           for (const { toolCall, result } of resumeFrom.recovered.repairs) {
@@ -5135,8 +5195,17 @@ export class Cogitator implements ToolInvoker {
             checkpoint.toolCalls
           );
           if (turnCalls.length > 0) {
-            pausedTurn = await handleToolTurn(turnCalls, {
+            const children = childrenWith({
               decisions: checkpoint.turn.decisions,
+              responses: Object.fromEntries(
+                resumedInterrupts
+                  .filter((entry) => entry.kind !== 'approval' && isAnswered(entry))
+                  .map((entry) => [entry.id, entry.response])
+              ),
+            });
+            pausedTurn = await handleToolTurn(turnCalls, {
+              decisions: ownDecisions(checkpoint.turn.decisions),
+              ...(children.size > 0 && { children }),
               interrupts: resumedInterrupts,
               completed: checkpoint.turn.completed ?? [],
               ...(checkpoint.turn.denied && { denied: checkpoint.turn.denied }),
@@ -5149,41 +5218,33 @@ export class Cogitator implements ToolInvoker {
           }
         } else {
           takeOverLateResults(checkpoint);
-          const children = new Map<string, DelegatedResume>(
-            Object.entries(checkpoint.turn.children ?? {}).map(([callId, child]) => [
-              callId,
-              {
-                checkpoint: child,
-                decisions: answersUnder(callId, resumeFrom.decisions),
-                responses: answersUnder(callId, resumeFrom.responses ?? {}),
-                ...(resumeFrom.defaultDecision && { defaultDecision: resumeFrom.defaultDecision }),
-              },
-            ])
-          );
-          const ownDecisions = (all: Record<string, ToolApprovalDecision>) =>
-            Object.fromEntries(
-              Object.entries(all).filter(
-                ([id]) => ![...children.keys()].some((callId) => id.startsWith(`${callId}/`))
-              )
-            );
+          const children = childrenWith({
+            decisions: resumeFrom.decisions,
+            responses: resumeFrom.responses ?? {},
+            ...(resumeFrom.defaultDecision && { defaultDecision: resumeFrom.defaultDecision }),
+          });
           const answeredOwn = ownDecisions(answeredDecisions);
           const resumedOwn = ownDecisions(resumeFrom.decisions);
           if (keeper) {
             const fallback = resumeFrom.defaultDecision;
             const decided = {
               ...checkpoint.turn.decisions,
-              ...answeredOwn,
-              ...resumedOwn,
+              ...answeredDecisions,
+              ...resumeFrom.decisions,
             };
+            const undecided = [
+              ...checkpoint.turn.toolCalls.map((call) => call.id).filter((id) => !children.has(id)),
+              ...resumedInterrupts
+                .filter((entry) => entry.kind === 'approval' && isNested(entry.id))
+                .map((entry) => entry.toolCallId ?? entry.id),
+            ].filter((id) => !(id in decided));
             await keepDurable(
               {
                 ...checkpoint.turn,
                 decisions: {
                   ...(fallback &&
                     Object.fromEntries(
-                      checkpoint.turn.toolCalls
-                        .filter((call) => !(call.id in decided) && !children.has(call.id))
-                        .map((call) => [call.id, withoutRemember(fallback)])
+                      undecided.map((id) => [id, withoutRemember(forEveryCall(fallback))])
                     )),
                   ...decided,
                 },
@@ -5918,7 +5979,11 @@ export class Cogitator implements ToolInvoker {
         }
         const placement = runMemory.placement;
         if (placement) pausedCheckpoint.branch = placement;
-        if (!runMemory.aside) await this.runCheckpointStore().save(pausedCheckpoint);
+        if (!runMemory.aside) {
+          pauseUnsaved = true;
+          await this.runCheckpointStore().save(pausedCheckpoint);
+          pauseUnsaved = false;
+        }
         spans.unshift(
           createSpan(
             'agent.run',
@@ -6184,7 +6249,7 @@ export class Cogitator implements ToolInvoker {
         await this.keepSessionSpend(threadId, options, budget).catch(() => undefined);
       }
       if (prompt) await this.recordPrompt(prompt, undefined, Date.now() - startTime);
-      if (loopReached && !handOver && !taken) keeper?.finish();
+      if (loopReached && !handOver && !taken && !pauseUnsaved) keeper?.finish();
       if (taken) {
         runMemory.seal();
         await endBackground?.(false);
@@ -6261,6 +6326,7 @@ export class Cogitator implements ToolInvoker {
       workspaceSeat?.release();
       finishRun();
       if (reservedRun !== undefined) this.durableRunsGoing.delete(reservedRun);
+      if (resumedRun !== undefined) this.resumesGoing.delete(resumedRun);
       if (resumeFrom?.recovered) {
         resumeFrom.recovered.stopHolding();
         if (!keeper) await resumeFrom.recovered.release();
@@ -6282,7 +6348,8 @@ export class Cogitator implements ToolInvoker {
       }
       this.classifierCharges.delete(abortController.signal);
       this.afterRunSpend.delete(runId);
-      releaseRunSlot?.();
+      if (this.runSlots.get(runId) === runSlot) this.runSlots.delete(runId);
+      runSlot?.release();
       pluginLease?.release();
       if (timeoutId) {
         clearTimeout(timeoutId);
@@ -7410,11 +7477,16 @@ export class Cogitator implements ToolInvoker {
     return 'pause';
   }
 
-  private async acquireRunSlot(signal: AbortSignal): Promise<(() => void) | undefined> {
+  /** A slot of `limits.maxConcurrentRuns`, for a run a tool started that of the run it serves if need be */
+  private async acquireRunSlot(signal: AbortSignal): Promise<RunSlot | undefined> {
     const max = this.config.limits?.maxConcurrentRuns;
     if (max === undefined) return undefined;
     this.runLimiter ??= new RunLimiter(max);
-    return this.runLimiter.acquire(signal);
+    const caller = currentToolRuns()
+      .map((id) => this.runSlots.get(id))
+      .filter((slot) => slot !== undefined)
+      .at(-1);
+    return this.runLimiter.acquire(signal, caller);
   }
 
   /**
@@ -9491,6 +9563,15 @@ type StartResumeArgs<TDeps> = unknown extends TDeps
   ? [options?: StartResumeOptions]
   : [options: StartResumeOptions<TDeps> & { deps: TDeps }];
 
+/** Refuses a checkpoint a newer version wrote: what it says may mean something else by now */
+function assertReadableCheckpoint(checkpoint: RunCheckpoint): void {
+  if (checkpoint.version === 1) return;
+  throw new CogitatorError({
+    message: `Unsupported run checkpoint version: ${String((checkpoint as { version?: unknown }).version)}`,
+    code: ErrorCode.VALIDATION_ERROR,
+  });
+}
+
 /**
  * The run options and the resume a resumed run launches with: from `target`, a checkpoint or the
  * thread whose paused run goes on, and the decisions and answers of `options`
@@ -9508,12 +9589,7 @@ function resumeLaunch(
       code: ErrorCode.VALIDATION_ERROR,
     });
   }
-  if (typeof target !== 'string' && target.version !== 1) {
-    throw new CogitatorError({
-      message: `Unsupported run checkpoint version: ${String(target.version)}`,
-      code: ErrorCode.VALIDATION_ERROR,
-    });
-  }
+  if (typeof target !== 'string') assertReadableCheckpoint(target);
   const { decisions = {}, defaultDecision, responses, userId, ...rest } = options;
   const threadId = typeof target === 'string' ? target : target.threadId;
   return {

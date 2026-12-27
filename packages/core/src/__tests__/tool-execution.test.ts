@@ -108,6 +108,25 @@ describe('scheduleToolCalls', () => {
     await expect(done).resolves.toEqual(['a', 'b', 'c', 'd']);
   });
 
+  it.each([0, -1, NaN])(
+    'runs every safe call, one at a time, with a maxParallel of %s',
+    async (max) => {
+      const started: number[] = [];
+      const outcomes = await scheduleToolCalls({
+        count: 3,
+        safe: () => true,
+        maxParallel: max,
+        run: async (index) => {
+          started.push(index);
+          return index;
+        },
+      });
+
+      expect(started).toEqual([0, 1, 2]);
+      expect(outcomes).toEqual([0, 1, 2]);
+    }
+  );
+
   it('runs a call that is not safe alone, after the calls before it and before the ones after', async () => {
     const gates = Array.from({ length: 4 }, () => deferred<number>());
     const started: number[] = [];

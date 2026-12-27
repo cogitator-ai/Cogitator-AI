@@ -341,7 +341,7 @@ result.usage.reasoningTokens; // thinking tokens, billed as output
 
 ## Handoffs
 
-An agent can hand the conversation over to another one. `handoffs` lists the agents it may pass to; each becomes a `transfer_to_<name>` tool described by the target's `description`. When the model calls it, the rest of the run goes on **as the target agent** — its instructions, tools, model and reasoning — with the whole conversation so far:
+An agent can hand the conversation over to another one. `handoffs` lists the agents it may pass to; each becomes a `transfer_to_<name>` tool described by the target's `description`. A step hands over once: when the model calls several of them, the first counts and it reads that the others did not happen. After a handoff the rest of the run goes on **as the target agent** — its instructions, tools, model and reasoning — with the whole conversation so far:
 
 ```typescript
 const billing = new Agent({

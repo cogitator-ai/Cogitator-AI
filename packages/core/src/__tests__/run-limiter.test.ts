@@ -10,11 +10,11 @@ describe('RunLimiter', () => {
     const limiter = new RunLimiter(2);
     const order: string[] = [];
     const take = async (name: string) => {
-      const release = await limiter.acquire(never);
+      const slot = await limiter.acquire(never);
       order.push(name);
-      return release;
+      return slot;
     };
-    const releaseA = await take('a');
+    const a = await take('a');
     await take('b');
     const c = take('c');
     const d = take('d');
@@ -23,21 +23,21 @@ describe('RunLimiter', () => {
     expect(order).toEqual(['a', 'b']);
     expect([limiter.running, limiter.queued]).toEqual([2, 2]);
 
-    releaseA();
-    releaseA();
+    a.release();
+    a.release();
     await c;
     await settle();
     expect(order).toEqual(['a', 'b', 'c']);
     expect([limiter.running, limiter.queued]).toEqual([2, 1]);
 
-    (await c)();
+    (await c).release();
     await d;
     expect(order).toEqual(['a', 'b', 'c', 'd']);
   });
 
   it('drops a waiting run from the queue when it aborts, and no other', async () => {
     const limiter = new RunLimiter(1);
-    const release = await limiter.acquire(never);
+    const slot = await limiter.acquire(never);
     const controller = new AbortController();
     const quitting = limiter.acquire(controller.signal);
     const patient = limiter.acquire(never);
@@ -46,8 +46,8 @@ describe('RunLimiter', () => {
     await expect(quitting).rejects.toThrow('gave up');
     expect(limiter.queued).toBe(1);
 
-    release();
-    (await patient)();
+    slot.release();
+    (await patient).release();
     expect([limiter.running, limiter.queued]).toEqual([0, 0]);
   });
 
@@ -58,6 +58,60 @@ describe('RunLimiter', () => {
       'too late'
     );
     expect(limiter.running).toBe(0);
+  });
+
+  it('lends the slot of a run to one run at a time that it waits for, when no other is free', async () => {
+    const limiter = new RunLimiter(2);
+    const parent = await limiter.acquire(never);
+    const free = await limiter.acquire(never, parent);
+    expect(limiter.running).toBe(2);
+
+    const child = await limiter.acquire(never, parent);
+    const grandchild = await limiter.acquire(never, child);
+    const order: string[] = [];
+    const next = limiter.acquire(never, parent).then((slot) => {
+      order.push('next child');
+      return slot;
+    });
+    const stranger = limiter.acquire(never).then((slot) => {
+      order.push('stranger');
+      return slot;
+    });
+    child.release();
+    await settle();
+    expect(order).toEqual([]);
+
+    grandchild.release();
+    await settle();
+    expect(order).toEqual(['next child']);
+    expect([limiter.running, limiter.queued]).toEqual([2, 1]);
+
+    parent.release();
+    await settle();
+    expect(order).toEqual(['next child']);
+    (await next).release();
+    await settle();
+    expect(order).toEqual(['next child', 'stranger']);
+
+    free.release();
+    (await stranger).release();
+    expect([limiter.running, limiter.queued]).toEqual([0, 0]);
+  });
+
+  it('forgets a run that gave up waiting for the slot of the run that started it', async () => {
+    const limiter = new RunLimiter(1);
+    const parent = await limiter.acquire(never);
+    const first = await limiter.acquire(never, parent);
+    const controller = new AbortController();
+    const quitting = limiter.acquire(controller.signal, parent);
+    controller.abort(new Error('gave up'));
+    await expect(quitting).rejects.toThrow('gave up');
+
+    first.release();
+    const second = await limiter.acquire(never, parent);
+    second.release();
+    parent.release();
+    expect([limiter.running, limiter.queued]).toEqual([0, 0]);
   });
 
   it.each([0, 1.5])('refuses a limit of %s', (max) => {
