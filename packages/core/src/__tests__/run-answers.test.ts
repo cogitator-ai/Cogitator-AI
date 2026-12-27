@@ -150,16 +150,16 @@ describe('a run that goes on after its answers', () => {
   it('has the deadline it was started with, unless the resume gives one', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const hang: ScriptedTurn = () => new Promise(() => undefined);
-    const { cog, agent } = cashier([callTools([pay('a', 1)]), hang]);
-    const paused = await cog.run(agent, { input: 'pay', timeouts: { totalMs: 1_000 } });
     const outcomes: string[] = [];
-    const resume = (name: string, options: { timeout?: number }) => {
+    const resume = async (name: string, options: { timeout?: number }) => {
+      const { cog, agent } = cashier([callTools([pay('a', 1)]), hang]);
+      const paused = await cog.run(agent, { input: 'pay', timeouts: { totalMs: 1_000 } });
       void cog
         .resume(agent, paused.checkpoint!, { defaultDecision: { approved: true }, ...options })
         .catch((error: { code?: string }) => outcomes.push(`${name} ${error.code}`));
     };
-    resume('kept', {});
-    resume('given', { timeout: 5_000 });
+    await resume('kept', {});
+    await resume('given', { timeout: 5_000 });
 
     await vi.advanceTimersByTimeAsync(1_000);
     expect(outcomes).toEqual([`kept ${ErrorCode.RUN_TIMEOUT}`]);

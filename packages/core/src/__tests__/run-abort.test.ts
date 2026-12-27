@@ -4,6 +4,7 @@ import type { CogitatorConfig, RunOptions } from '@cogitator-ai/types';
 import { ErrorCode } from '@cogitator-ai/types';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
+import { agentAsTool } from '../agent-tool';
 import { tool } from '../tool';
 import { InMemoryDurableRunStore } from '../cogitator/durable-stores';
 import {
@@ -214,6 +215,42 @@ describe('a run aborted while', () => {
 });
 
 describe('the slot of a run', () => {
+  it('also carries the runs its tools start, one after another when no other is free', async () => {
+    let going = 0;
+    let most = 0;
+    const work =
+      (content: string): ScriptedTurn =>
+      async () => {
+        most = Math.max(most, ++going);
+        await settle();
+        going--;
+        return answer(content);
+      };
+    const { cog } = runtime([
+      callTools([
+        { id: 'c1', name: 'ask', arguments: { task: 'one' } },
+        { id: 'c2', name: 'ask', arguments: { task: 'two' } },
+      ]),
+      work('first'),
+      work('second'),
+      answer('both done'),
+    ]);
+    const helper = new Agent({ name: 'helper', model: 'mock/m', instructions: 'Help.' });
+    const ask = agentAsTool(cog, helper, { name: 'ask', description: 'Asks' });
+    const lead = new Agent({
+      name: 'lead',
+      model: 'mock/m',
+      instructions: 'Lead.',
+      tools: [{ ...ask, isConcurrencySafe: true }],
+    });
+
+    const result = await cog.run(lead, { input: 'go', parallelToolCalls: true, timeout: 2_000 });
+
+    expect(result.output).toBe('both done');
+    expect(most).toBe(1);
+    await cog.close();
+  });
+
   it('is waited for within the timeout of the run', async () => {
     const { cog, agentWith, requests } = runtime([
       async ({ signal }) => untilAborted(signal),

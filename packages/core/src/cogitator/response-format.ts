@@ -39,6 +39,12 @@ export function toLLMResponseFormat(
   }
 }
 
+/** The keywords of a JSON Schema that hold schemas by a name of the author's own */
+const NAMED_SCHEMAS = new Set(['properties', 'patternProperties', '$defs', 'definitions']);
+
+/** The keywords of a JSON Schema that hold values, not schemas */
+const VALUES = new Set(['required', 'enum', 'const', 'default', 'examples']);
+
 function isStrictCompatible(schema: unknown): boolean {
   if (typeof schema !== 'object' || schema === null) return true;
   if (Array.isArray(schema)) return schema.every(isStrictCompatible);
@@ -51,9 +57,11 @@ function isStrictCompatible(schema: unknown): boolean {
     if (node.additionalProperties !== false) return false;
   }
 
-  return Object.entries(node).every(
-    ([key, value]) => key === 'required' || key === 'enum' || isStrictCompatible(value)
-  );
+  return Object.entries(node).every(([key, value]) => {
+    if (VALUES.has(key)) return true;
+    if (NAMED_SCHEMAS.has(key)) return Object.values(value as object).every(isStrictCompatible);
+    return isStrictCompatible(value);
+  });
 }
 
 /**
@@ -108,18 +116,21 @@ function parseJson(text: string): unknown {
   const whole = tryParse(candidate);
   if (whole !== undefined) return whole;
 
-  for (const [open, close] of [
-    ['{', '}'],
-    ['[', ']'],
-  ] as const) {
-    const start = candidate.indexOf(open);
-    const end = candidate.lastIndexOf(close);
-    if (start !== -1 && end > start) {
-      const embedded = tryParse(candidate.slice(start, end + 1));
-      if (embedded !== undefined) return embedded;
-    }
+  const object = span(candidate, '{', '}');
+  const list = span(candidate, '[', ']');
+  const listIsOutermost = object && list && list.start < object.start && list.end > object.end;
+  for (const found of listIsOutermost ? [list, object] : [object, list]) {
+    const embedded = found && tryParse(candidate.slice(found.start, found.end + 1));
+    if (embedded !== undefined) return embedded;
   }
   return undefined;
+}
+
+/** From the first `open` of `text` to its last `close` */
+function span(text: string, open: string, close: string) {
+  const start = text.indexOf(open);
+  const end = text.lastIndexOf(close);
+  return start !== -1 && end > start ? { start, end } : undefined;
 }
 
 function unfence(text: string): string | undefined {

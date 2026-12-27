@@ -6,6 +6,7 @@ import { Agent } from '../agent';
 import { tool } from '../tool';
 import { findHandoffAgent, handoffTools } from '../cogitator/handoffs';
 import { isProviderSafeToolName } from '../tool-name';
+import { answer, callTools, scriptedBackend as inTurn } from './helpers/scripted-backend';
 
 const refund = tool({
   name: 'refund',
@@ -208,6 +209,30 @@ describe('handoffs', () => {
       'Billing__EU',
       'billing',
     ]);
+  });
+
+  it('hands over once a step, and tells the model that its other handoff did not happen', async () => {
+    const { backend, requests } = inTurn([
+      callTools([
+        { id: 'c1', name: 'transfer_to_b', arguments: {} },
+        { id: 'c2', name: 'transfer_to_c', arguments: {} },
+      ]),
+      answer('b here'),
+    ]);
+    const named = (name: string, handoffs: Agent[] = []) =>
+      new Agent({ name, model: 'mock/m', instructions: 'x', handoffs });
+    const cog = new Cogitator({ llm: { backends: { mock: backend } } });
+
+    const result = await cog.run(named('a', [named('b'), named('c')]), { input: 'go' });
+
+    expect(result).toMatchObject({ output: 'b here', finalAgent: 'b' });
+    expect(result.handoffs).toHaveLength(1);
+    const told = requests[1].messages.filter((message) => message.role === 'tool');
+    expect(told.map((message) => String(message.content))).toEqual([
+      expect.stringContaining('"transferred":true'),
+      expect.stringContaining('Not handed over'),
+    ]);
+    await cog.close();
   });
 
   it('leaves a default name alone when only a handoff with its own toolName looks the same', () => {

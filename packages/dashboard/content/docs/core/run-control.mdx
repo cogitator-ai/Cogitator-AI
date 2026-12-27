@@ -84,7 +84,8 @@ await cog.run(agent, { input: 'Actually, use Postgres', threadId, multitaskStrat
 - `rollback` uses the branches of the session log (see [Runs on Branches](/docs/core/cogitator#runs-on-branches)). The interrupted run's entries are not deleted, they stay on a branch of their own, and the thread's active branch goes on from before them. A rollback run that names its own `branch` keeps it, and a resumed run treats `rollback` as `interrupt`.
 - A run started from a tool call of the run going on is never held back, it would wait for itself. Other runs of the same trace, such as the nodes of one workflow, follow the strategy like any run.
 - A run on a branch that leaves the active leaf where it is (`branch.activate: false`) does not count as the thread's run.
-- A run that waits (`enqueue`, or after an interrupt) holds no slot of `limits.maxConcurrentRuns`, and stops waiting when its `signal` aborts.
+- A run that waits (`enqueue`, or after an interrupt) holds no slot of `limits.maxConcurrentRuns`, and stops waiting when its `signal` aborts. Its `timeout` starts once its turn comes.
+- A paused run is resumed once, with or without a strategy: a second `resume()` while the first goes on in this runtime fails with `RUN_NOT_PAUSED`, so an approval clicked twice runs its call once. Between processes only [durable runs](/docs/core/durable-runs) are held this way.
 
 The [server adapters](/docs/server-adapters) take `multitaskStrategy` in the body of a run or stream request, and the [Gateway](/docs/channels/gateway#queue-modes) takes the same strategies as its `queueMode`.
 

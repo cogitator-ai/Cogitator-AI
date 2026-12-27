@@ -25,7 +25,7 @@ export interface ToolCallSchedule<T> {
  */
 export async function scheduleToolCalls<T>(schedule: ToolCallSchedule<T>): Promise<T[]> {
   const { count, safe, run, stops } = schedule;
-  const maxParallel = Math.max(1, Math.floor(schedule.maxParallel));
+  const maxParallel = Math.max(1, Math.floor(schedule.maxParallel) || 1);
   const outcomes = new Map<number, T>();
   let stopped = false;
   let failed = false;
