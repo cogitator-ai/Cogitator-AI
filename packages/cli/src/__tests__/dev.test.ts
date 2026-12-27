@@ -15,6 +15,12 @@ afterEach(() => {
 describe('cogitator dev', () => {
   it('serves the studio for the project and loads its registry', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const real = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.startsWith('http://127.0.0.1:')) throw new Error(`the test asked for ${url}`);
+      return real(input, init);
+    });
     const studio = await runDev(FIXTURE, { port: '0', watch: false });
     try {
       await studio.ready();
