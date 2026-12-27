@@ -5,6 +5,7 @@
 import { z } from 'zod';
 import { tool } from '../tool';
 import { createLinkedAbortController, getAbortErrorMessage } from '../utils/abort';
+import { charsetOf, decodeText, readLimited } from '../utils/body';
 import { createPublicFetch, type FetchFunction } from '../utils/public-network';
 
 const httpRequestParams = z.object({
@@ -30,13 +31,18 @@ const httpRequestParams = z.object({
     .describe('Request timeout in milliseconds (default: 30000, max: 60000)'),
 });
 
-function normalizeJsonBody(body: string): string {
-  if (!body.trim()) return body;
+/** Most characters of a body the model gets, and most bytes of it that are downloaded */
+const MAX_SHOWN = 100_000;
+const MAX_DOWNLOAD = 5 * 1024 * 1024;
+
+/** JSON without the whitespace between its tokens, numbers and strings as the server wrote them */
+function compactJson(body: string): string {
   try {
-    return JSON.stringify(JSON.parse(body));
+    JSON.parse(body);
   } catch {
     return body;
   }
+  return body.replace(/("[^"\\]*(?:\\.[^"\\]*)*")|\s+/g, '$1');
 }
 
 /** How an `http_request` tool reaches the network. */
@@ -82,23 +88,16 @@ export function createHttpRequestTool(options: HttpRequestToolOptions = {}) {
         });
 
         const contentType = response.headers.get('content-type') || '';
-        const rawBody = await response.text();
-        let responseBody = contentType.includes('application/json')
-          ? normalizeJsonBody(rawBody)
-          : rawBody;
-
-        const maxBodySize = 100000;
-        const truncated = responseBody.length > maxBodySize;
-        if (truncated) {
-          responseBody = responseBody.slice(0, maxBodySize);
-        }
+        const download = await readLimited(response, MAX_DOWNLOAD);
+        const text = decodeText(download.bytes, charsetOf(contentType));
+        const whole = contentType.includes('application/json') ? compactJson(text) : text;
 
         return {
           status: response.status,
           statusText: response.statusText,
           headers: responseHeaders,
-          body: responseBody,
-          truncated,
+          body: whole.slice(0, MAX_SHOWN),
+          truncated: download.truncated || whole.length > MAX_SHOWN,
           url,
           method,
         };

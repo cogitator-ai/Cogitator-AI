@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createWebSearchTool, toPublishedAt, webSearch } from '../tools/web-search';
+import { stalledResponse } from './helpers/stalled-response';
 import { createToolContext } from './helpers/tool-context';
 
 type Args = Parameters<typeof webSearch.execute>[0];
@@ -402,6 +403,17 @@ describe('the arguments of a web search', () => {
   });
 });
 
+describe('a web search whose answer stalls', () => {
+  it.each(['tavily', 'brave', 'serper'] as const)('stops with the run: %s', async (provider) => {
+    vi.stubEnv(`${provider.toUpperCase()}_API_KEY`, 'k');
+    const controller = new AbortController();
+    answer((init) => stalledResponse(init, () => controller.abort()));
+    expect(await search({ provider }, controller.signal)).toMatchObject({
+      error: expect.stringContaining('search aborted'),
+    });
+  });
+});
+
 describe('toPublishedAt', () => {
   const now = Date.parse('2026-10-04T12:00:00Z');
 
@@ -416,6 +428,7 @@ describe('toPublishedAt', () => {
     ['updated 3 hours ago', undefined],
     ['3 hours ago today', undefined],
     ['recently', undefined],
+    ['99999999999 years ago', undefined],
     [42, undefined],
   ])('reads %j as %j', (value, expected) => {
     expect(toPublishedAt(value, now)).toBe(expected);

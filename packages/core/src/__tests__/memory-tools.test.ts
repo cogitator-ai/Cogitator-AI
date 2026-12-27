@@ -80,6 +80,33 @@ describe('createMemoryTools', () => {
       });
     });
 
+    it.each([
+      ['by its words', undefined],
+      ['by its meaning', async () => [1, 0]],
+    ])('neither finds %s nor deletes the fact of another user', async (_how, embeddingFn) => {
+      const { remember, recall, forget } = memoryTools({ ...(embeddingFn && { embeddingFn }) });
+      const ann = createToolContext({ userId: 'ann' });
+      const bo = createToolContext({ userId: 'bo' });
+      for (let i = 0; i < 12; i++) await remember.execute({ fact: `Ann has pet ${i}` }, ann);
+      await remember.execute({ fact: 'Bo has a pet' }, bo);
+      await remember.execute({ fact: 'The office has a pet' }, stubContext);
+      const found = async (context: typeof bo) =>
+        (await recall.execute({ query: 'pet' }, context)).results.map(({ fact }) => fact).sort();
+
+      expect(await found(bo)).toEqual(['Bo has a pet', 'The office has a pet']);
+      expect(await found(stubContext)).toEqual(['The office has a pet']);
+      expect(await found(ann)).toHaveLength(10);
+      expect(await forget.execute({ query: 'has' }, bo)).toMatchObject({ deleted: 2 });
+      expect(await kept()).toHaveLength(12);
+    });
+
+    it('forgets nothing when it is not told what', () => {
+      const { forget } = memoryTools();
+      for (const query of ['', '  ']) {
+        expect(forget.parameters.safeParse({ query }).success).toBe(false);
+      }
+    });
+
     it('neither finds nor deletes the facts of another agent', async () => {
       await memoryTools({ agentId: 'a2' }).remember.execute({ fact: 'Likes pizza' }, stubContext);
       const byWords = memoryTools();

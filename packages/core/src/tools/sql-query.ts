@@ -1,6 +1,8 @@
+import type { QueryConfig } from 'pg';
 import { z } from 'zod';
 import { tool } from '../tool';
 import { readEnv } from '../utils/env';
+import { withPostgres } from '../utils/postgres';
 
 const sqlQueryParams = z.object({
   query: z.string().min(1).describe('SQL query to execute'),
@@ -36,94 +38,78 @@ export interface QueryResult {
   executionTime: number;
 }
 
+const SQL_WORD = /[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*/y;
+const SQL_DOLLAR_TAG = /\$(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/y;
+const SQL_STRING = /'[^']*(?:''[^']*)*'?/y;
+const SQL_ESCAPE_STRING = /'[^'\\]*(?:(?:\\[^]|'')[^'\\]*)*'?/y;
+const SQL_QUOTED_NAME = /"[^"]*(?:""[^"]*)*"?/y;
+const SQL_LINE_COMMENT = /--[^\r\n]*/y;
+
+/** Where a block comment that starts at `index` ends. PostgreSQL nests them */
+function endOfBlockComment(query: string, index: number): number {
+  let depth = 0;
+  for (let at = index; at < query.length; at++) {
+    if (query[at] === '/' && query[at + 1] === '*') {
+      depth++;
+      at++;
+    } else if (query[at] === '*' && query[at + 1] === '/') {
+      depth--;
+      at++;
+      if (depth === 0) return at + 1;
+    }
+  }
+  return query.length;
+}
+
+/** The query with strings, quoted names and comments blanked, as PostgreSQL reads them */
 function stripSqlLiteralsAndComments(query: string): string {
   let output = '';
   let index = 0;
 
+  const read = (pattern: RegExp): string => {
+    pattern.lastIndex = index;
+    return pattern.exec(query)?.[0] ?? '';
+  };
+  const blankTo = (end: number) => {
+    output += ' '.repeat(end - index);
+    index = end;
+  };
+  /** An `E'...'` string goes on in the next quoted part when only a line break is between them */
+  const blankEscapeString = () => {
+    for (;;) {
+      blankTo(index + read(SQL_ESCAPE_STRING).length);
+      let next = index;
+      while (next < query.length && /\s/.test(query[next])) next++;
+      if (query[next] !== "'" || !/[\r\n]/.test(query.slice(index, next))) return;
+      blankTo(next);
+    }
+  };
+
   while (index < query.length) {
     const char = query[index];
-    const next = query[index + 1];
-
-    if (char === '-' && next === '-') {
-      output += '  ';
-      index += 2;
-      while (index < query.length && query[index] !== '\n') {
-        output += ' ';
-        index++;
-      }
-      continue;
-    }
-
-    if (char === '/' && next === '*') {
-      output += '  ';
-      index += 2;
-      while (index < query.length && !(query[index] === '*' && query[index + 1] === '/')) {
-        output += ' ';
-        index++;
-      }
-      if (index < query.length) {
-        output += '  ';
-        index += 2;
-      }
-      continue;
-    }
-
-    const dollarQuote = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(query.slice(index));
-    if (dollarQuote) {
-      const tag = dollarQuote[0];
-      output += ' '.repeat(tag.length);
-      index += tag.length;
-      const end = query.indexOf(tag, index);
-      const contentEnd = end === -1 ? query.length : end;
-      output += ' '.repeat(contentEnd - index);
-      index = contentEnd;
-      if (end !== -1) {
-        output += ' '.repeat(tag.length);
-        index += tag.length;
-      }
-      continue;
-    }
-
     if (char === "'") {
-      output += ' ';
-      index++;
-      while (index < query.length) {
-        output += ' ';
-        if (query[index] === "'" && query[index + 1] === "'") {
-          output += ' ';
-          index += 2;
-          continue;
-        }
-        if (query[index] === "'") {
-          index++;
-          break;
-        }
+      blankTo(index + read(SQL_STRING).length);
+    } else if (char === '"') {
+      blankTo(index + read(SQL_QUOTED_NAME).length);
+    } else if (char === '-' && query[index + 1] === '-') {
+      blankTo(index + read(SQL_LINE_COMMENT).length);
+    } else if (char === '/' && query[index + 1] === '*') {
+      blankTo(endOfBlockComment(query, index));
+    } else if (char === '$') {
+      const tag = read(SQL_DOLLAR_TAG);
+      if (tag) {
+        const end = query.indexOf(tag, index + tag.length);
+        blankTo(end === -1 ? query.length : end + tag.length);
+      } else {
+        output += char;
         index++;
       }
-      continue;
+    } else {
+      const word = read(SQL_WORD) || char;
+      output += word;
+      index += word.length;
+      if (word.toLowerCase() === 'e' && query[index] === "'") blankEscapeString();
     }
-
-    if (char === '"') {
-      output += ' ';
-      index++;
-      while (index < query.length) {
-        output += ' ';
-        if (query[index] === '"' && query[index + 1] === '"') {
-          output += ' ';
-          index += 2;
-          continue;
-        }
-        if (query[index] === '"') {
-          index++;
-          break;
-        }
-        index++;
-      }
-      continue;
-    }
-
-    output += char;
-    index++;
   }
 
   return output;
@@ -216,15 +202,16 @@ function isReadOnlyQuery(query: string): boolean {
   return true;
 }
 
+/** The query with a row limit, unless it has one or writes, where a limit would cut the write */
 function withRowLimit(query: string, maxRows: number): string {
   const firstKeyword = firstSqlKeyword(query);
   if (firstKeyword !== 'SELECT' && firstKeyword !== 'WITH') {
     return query;
   }
 
-  if (hasTopLevelKeyword(query, 'LIMIT') || hasTopLevelKeyword(query, 'FETCH')) {
-    return query;
-  }
+  const unlimited = ['LIMIT', 'FETCH', 'INTO'];
+  if (firstKeyword === 'WITH') unlimited.push('INSERT', 'UPDATE', 'DELETE', 'MERGE');
+  if (unlimited.some((keyword) => hasTopLevelKeyword(query, keyword))) return query;
 
   return `${trimTrailingSqlTerminator(query)}\nLIMIT ${maxRows + 1}`;
 }
@@ -234,30 +221,20 @@ async function queryPostgres(
   query: string,
   params: unknown[],
   maxRows: number,
-  readOnly: boolean
+  readOnly: boolean,
+  signal: AbortSignal | undefined
 ): Promise<QueryResult> {
-  let pg: typeof import('pg');
-  try {
-    pg = await import('pg');
-  } catch {
-    throw new Error('pg package not installed. Run: pnpm add pg');
-  }
-
-  const client = new pg.default.Client({ connectionString });
   const start = Date.now();
-
-  try {
-    await client.connect();
-
+  return withPostgres(connectionString, signal, async (client) => {
     const limitedQuery = withRowLimit(query, maxRows);
 
     let result: { rows: unknown[] };
     if (readOnly) {
       await client.query('BEGIN TRANSACTION READ ONLY');
       try {
-        result = await client.query(limitedQuery, params);
+        result = await client.query(oneStatement(limitedQuery, params));
       } finally {
-        await client.query('ROLLBACK');
+        await client.query('ROLLBACK').catch(() => undefined);
       }
     } else {
       result = await client.query(limitedQuery, params);
@@ -274,9 +251,15 @@ async function queryPostgres(
       database: 'postgres',
       executionTime,
     };
-  } finally {
-    await client.end();
-  }
+  });
+}
+
+/**
+ * A query sent in the extended protocol, in which the server refuses more than one statement, so
+ * none can leave the READ ONLY transaction whatever the check of the text missed
+ */
+function oneStatement(text: string, values: unknown[]): QueryConfig {
+  return { text, values, queryMode: 'extended' } as QueryConfig;
 }
 
 async function querySqlite(
@@ -355,14 +338,10 @@ export const sqlQuery = tool({
   parameters: sqlQueryParams,
   category: 'database',
   tags: ['sql', 'database', 'postgres', 'sqlite', 'query'],
-  execute: async ({
-    query,
-    database,
-    connectionString,
-    params = [],
-    maxRows = 100,
-    readOnly = true,
-  }) => {
+  execute: async (
+    { query, database, connectionString, params = [], maxRows = 100, readOnly = true },
+    context
+  ) => {
     const connStr = connectionString ?? readEnv('DATABASE_URL');
 
     if (!connStr) {
@@ -384,7 +363,7 @@ export const sqlQuery = tool({
     try {
       switch (db) {
         case 'postgres':
-          return await queryPostgres(connStr, query, params, maxRows, readOnly);
+          return await queryPostgres(connStr, query, params, maxRows, readOnly, context?.signal);
         case 'sqlite':
           return await querySqlite(connStr, query, params, maxRows, readOnly);
         default:

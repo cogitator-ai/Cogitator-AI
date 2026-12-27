@@ -12,7 +12,6 @@ import type {
   Evidence,
   GraphAdapter,
   GraphNode,
-  GraphSemanticSearchOptions,
   MemoryAdapter,
   MemoryEntry,
   MemoryItem,
@@ -27,6 +26,10 @@ export interface CoreFactsLike {
 }
 
 export interface MemoryToolsConfig {
+  /**
+   * The graph facts are kept in, each with its run's user in `metadata.userId`: `recall` and
+   * `forget` leave out the facts of other users, those without one are shared
+   */
   graphAdapter: GraphAdapter;
   coreFacts?: CoreFactsLike;
   embeddingFn?: (text: string) => Promise<number[]>;
@@ -49,6 +52,9 @@ export interface MemoryToolsConfig {
 
 /** Memory items `recall` returns at most */
 const RECALLED_ITEMS = 10;
+
+/** Facts of the graph `recall` returns at most */
+const RECALLED_FACTS = 10;
 
 /** Entries of a thread, the newest, among which `remember` looks for its quote */
 const QUOTE_LOOKBACK = 200;
@@ -90,7 +96,10 @@ const recallParams = z.object({
 });
 
 const forgetParams = z.object({
-  query: z.string().describe('Pattern to match facts to delete'),
+  query: z
+    .string()
+    .refine((query) => query.trim() !== '', 'Say which facts to forget')
+    .describe('Pattern to match facts to delete'),
 });
 
 export function createMemoryTools(config: MemoryToolsConfig) {
@@ -140,6 +149,24 @@ export function createMemoryTools(config: MemoryToolsConfig) {
     context.userId !== undefined
       ? item.scope.userId === context.userId
       : item.scope.threadId !== undefined && item.scope.threadId === context.threadId;
+
+  /** Whether the run may see a fact of the graph: its user's own, or one without a user */
+  const mayTouch = (node: GraphNode, context: BaseToolContext): boolean => {
+    const owner = node.metadata?.userId;
+    return owner === undefined || owner === null || owner === context.userId;
+  };
+
+  /** The closest facts the run may see, looking further while others' facts take the places */
+  const closestFacts = async (vector: number[], context: BaseToolContext) => {
+    for (let limit = RECALLED_FACTS; ; limit *= 4) {
+      const found = await graphAdapter.searchNodesSemantic({ agentId, vector, limit });
+      if (!found.success) return [];
+      const seen = found.data.filter((node) => mayTouch(node, context));
+      if (seen.length >= RECALLED_FACTS || found.data.length < limit) {
+        return seen.slice(0, RECALLED_FACTS);
+      }
+    }
+  };
 
   const retriever = new MemoryRetriever();
 
@@ -192,6 +219,7 @@ export function createMemoryTools(config: MemoryToolsConfig) {
         embedding,
         confidence: usersOwn ? 1 : 0.6,
         source: usersOwn ? 'user' : 'inferred',
+        ...(context.userId !== undefined && { metadata: { userId: context.userId } }),
         ...(said && quote && { evidence: [{ entryId: said.id, quote }] }),
       });
 
@@ -252,36 +280,20 @@ export function createMemoryTools(config: MemoryToolsConfig) {
 
       if (embeddingFn) {
         const vector = await embeddingFn(query);
-        const searchOpts: GraphSemanticSearchOptions = {
-          agentId,
-          vector,
-          limit: 10,
-        };
-        const semanticResult = await graphAdapter.searchNodesSemantic(searchOpts);
-        if (semanticResult.success) {
-          for (const node of semanticResult.data) {
-            results.push({
-              fact: node.name,
-              type: 'semantic',
-              confidence: node.score,
-            });
-          }
+        for (const node of await closestFacts(vector, context)) {
+          results.push({ fact: node.name, type: 'semantic', confidence: node.score });
         }
       } else {
         const nodeQuery: NodeQuery = {
           agentId,
           namePattern: query,
-          limit: 10,
         };
         const textResult = await graphAdapter.queryNodes(nodeQuery);
-        if (textResult.success) {
-          for (const node of textResult.data) {
-            results.push({
-              fact: node.name,
-              type: 'text',
-              confidence: node.confidence ?? 1,
-            });
-          }
+        const seen = textResult.success
+          ? textResult.data.filter((node) => mayTouch(node, context)).slice(0, RECALLED_FACTS)
+          : [];
+        for (const node of seen) {
+          results.push({ fact: node.name, type: 'text', confidence: node.confidence ?? 1 });
         }
       }
 
@@ -317,7 +329,9 @@ export function createMemoryTools(config: MemoryToolsConfig) {
       };
       const found = await graphAdapter.queryNodes(nodeQuery);
 
-      const nodes: GraphNode[] = found.success ? found.data : [];
+      const nodes: GraphNode[] = found.success
+        ? found.data.filter((node) => mayTouch(node, context))
+        : [];
       const deletedNames: string[] = [];
       const failed: Array<{ id: string; name: string; error: string }> = [];
 

@@ -49,6 +49,12 @@ describe('the rules of a robots.txt', () => {
     expect(allowed(agent, path)).toBe(expected);
   });
 
+  it('are for every agent named before them, a sitemap between the names or not', () => {
+    const robots = 'User-agent: a\nSitemap: https://a.test/s.xml\nUser-agent: b\nDisallow: /';
+    expect(allowed('a', '/x', robots)).toBe(false);
+    expect(allowed('b', '/x', robots)).toBe(false);
+  });
+
   it('read lines that end like on Windows', () => {
     expect(allowed('x', '/a', 'User-agent: *\r\nDisallow: /a\r\n')).toBe(false);
   });
@@ -88,6 +94,10 @@ describe('a pattern of a robots.txt', () => {
     ['/exact$', '/exact', true],
     ['/exact$', '/exactly', false],
     ['*', '/anything', true],
+    ['/личное', '/%D0%BB%D0%B8%D1%87%D0%BD%D0%BE%D0%B5/a', true],
+    ['/%d0%bb', '/%D0%BB', true],
+    ['/%7Eann', '/~ann', true],
+    ['/a%2Fb', '/a/b', false],
   ])('%s against %s: %s', (pattern, path, expected) => {
     expect(matches(pattern, path)).toBe(expected);
   });

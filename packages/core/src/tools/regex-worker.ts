@@ -45,6 +45,7 @@ export class RegexWorker {
   constructor(private readonly options: RegexWorkerOptions) {
     this.worker = new Worker(WORKER_SOURCE, {
       eval: true,
+      execArgv: [],
       workerData: { pattern: options.pattern, flags: options.flags },
     });
     this.worker.unref();

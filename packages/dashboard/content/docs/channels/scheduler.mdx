@@ -20,9 +20,9 @@ capabilities:
 
 This adds three tools to the agent automatically:
 
-- **schedule_task** — Schedule a one-off or recurring task
-- **list_tasks** — List all pending scheduled tasks
-- **cancel_task** — Cancel a task by ID
+- **schedule_task** - Schedule a one-off or recurring task
+- **list_tasks** - List the user's pending scheduled tasks
+- **cancel_task** - Cancel a task of the user by ID
 
 Timers are stored in `~/.cogitator/timers.json` and polled every 30 seconds. A task created in chat remembers the conversation's channel, chat and user, and fires back into it; tasks without one go to the first channel in `cogitator.yml` and its first owner.
 

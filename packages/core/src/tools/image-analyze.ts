@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { tool } from '../tool';
+import { resolveImage } from '../utils/image-fetch';
+import { createPublicFetch, type FetchFunction } from '../utils/public-network';
 import type { ContentPart, LLMBackend } from '@cogitator-ai/types';
 
 const imageSourceSchema = z.union([
@@ -15,10 +17,19 @@ const imageSourceSchema = z.union([
 export interface AnalyzeImageConfig {
   llm: LLMBackend;
   defaultModel?: string;
+  /**
+   * Let the tool reach loopback, private and link-local hosts. Off by default: a model chooses
+   * the URL of the image, and the tool downloads it itself, whatever backend it is for
+   */
+  allowPrivateNetwork?: boolean;
+  /** Downloads images instead of the built-in client, which it then trusts with every URL */
+  fetch?: FetchFunction;
 }
 
 export function createAnalyzeImageTool(config: AnalyzeImageConfig) {
   const { llm, defaultModel = 'gpt-6.1-sol' } = config;
+  const fetchImage =
+    config.fetch ?? createPublicFetch({ allowPrivateNetwork: config.allowPrivateNetwork });
 
   return tool({
     name: 'analyzeImage',
@@ -40,7 +51,7 @@ export function createAnalyzeImageTool(config: AnalyzeImageConfig) {
         ),
       model: z.string().optional().describe('Vision model to use. Defaults to gpt-6.1-sol.'),
     }),
-    execute: async ({ image, prompt, detail, model }) => {
+    execute: async ({ image, prompt, detail, model }, context) => {
       const content: ContentPart[] = [];
 
       content.push({
@@ -51,11 +62,16 @@ export function createAnalyzeImageTool(config: AnalyzeImageConfig) {
       });
 
       if (typeof image === 'string') {
+        const fetched = await resolveImage(image, {
+          fetch: fetchImage,
+          ...(context?.signal && { signal: context.signal }),
+        });
         content.push({
-          type: 'image_url',
-          image_url: {
-            url: image,
-            detail: detail || 'auto',
+          type: 'image_base64',
+          image_base64: {
+            data: fetched.data,
+            media_type: fetched.mediaType,
+            ...(detail && { detail }),
           },
         });
       } else {
@@ -64,6 +80,7 @@ export function createAnalyzeImageTool(config: AnalyzeImageConfig) {
           image_base64: {
             data: image.data,
             media_type: image.mimeType,
+            ...(detail && { detail }),
           },
         });
       }
@@ -71,6 +88,7 @@ export function createAnalyzeImageTool(config: AnalyzeImageConfig) {
       const response = await llm.chat({
         model: model || defaultModel,
         messages: [{ role: 'user', content }],
+        ...(context?.signal && { signal: context.signal }),
       });
 
       return {

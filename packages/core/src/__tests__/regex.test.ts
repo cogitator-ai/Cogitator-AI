@@ -10,7 +10,7 @@ const replace = (text: string, pattern: string, replacement: string, flags?: str
   regexReplace.execute({ text, pattern, replacement, flags }, createToolContext());
 
 afterEach(() => {
-  vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('regex_match', () => {
@@ -44,6 +44,7 @@ describe('regex_match', () => {
     expect((result as { matches: { index: number }[] }).matches.map((m) => m.index)).toEqual([
       0, 1, 2, 3,
     ]);
+    expect(await match('😀', 'x*', 'gu')).toMatchObject({ count: 2 });
   });
 });
 
@@ -74,8 +75,19 @@ describe('regex_replace', () => {
 });
 
 describe.each([
-  ['regex_match', match],
-  ['regex_replace', (text: string, pattern: string) => replace(text, pattern, '')],
+  [
+    'regex_match',
+    (text: string, pattern: string, signal?: AbortSignal) =>
+      regexMatch.execute({ text, pattern }, createToolContext(signal && { signal })),
+  ],
+  [
+    'regex_replace',
+    (text: string, pattern: string, signal?: AbortSignal) =>
+      regexReplace.execute(
+        { text, pattern, replacement: '' },
+        createToolContext(signal && { signal })
+      ),
+  ],
 ])('the limits of %s', (_name, run) => {
   it('refuse a pattern that is none', async () => {
     expect(await run('hello', '[invalid')).toEqual({
@@ -91,13 +103,23 @@ describe.each([
     });
   });
 
-  it('stop matching after five seconds', async () => {
-    let now = 0;
-    vi.spyOn(Date, 'now').mockImplementation(() => (now += 2000));
-    expect(await run('aa', 'a')).toMatchObject({ pattern: 'a' });
-    expect(await run('aaaa', 'a')).toEqual({
+  it('stop a pattern that backtracks without end after five seconds', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const running = run(`${'a'.repeat(44)}!`, '^(a+)+$');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await running).toEqual({
       error: 'Regex execution timed out after 5000ms',
-      pattern: 'a',
+      pattern: '^(a+)+$',
+    });
+  });
+
+  it('stop with the run', async () => {
+    const controller = new AbortController();
+    const running = run(`${'a'.repeat(44)}!`, '^(a+)+$', controller.signal);
+    controller.abort();
+    expect(await running).toMatchObject({ error: 'Regex execution aborted' });
+    expect(await run('a', 'a', controller.signal)).toMatchObject({
+      error: 'Regex execution aborted',
     });
   });
 });

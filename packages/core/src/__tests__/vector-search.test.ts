@@ -108,6 +108,10 @@ describe('vector_search', () => {
         'https://ollama.example.com',
       ],
       [{ OLLAMA_BASE_URL: '  ', OLLAMA_URL: 'http://b' }, 'http://b'],
+      [{ OLLAMA_HOST: 'gpu-box' }, 'http://gpu-box:11434'],
+      [{ OLLAMA_HOST: '0.0.0.0' }, 'http://localhost:11434'],
+      [{ OLLAMA_HOST: ':8080' }, 'http://localhost:8080'],
+      [{ OLLAMA_HOST: 'gpu-box/ollama/' }, 'http://gpu-box:11434/ollama'],
       [{}, 'http://localhost:11434'],
     ])('finds Ollama by %j', async (env, base) => {
       for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);

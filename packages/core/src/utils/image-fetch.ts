@@ -1,11 +1,21 @@
 import type { ImageBase64ContentPart } from '@cogitator-ai/types';
 import { createLinkedAbortController, getAbortErrorMessage } from './abort';
+import { readLimited } from './body';
+import type { FetchFunction } from './public-network';
 
 export type ImageMediaType = ImageBase64ContentPart['image_base64']['media_type'];
 
 export interface FetchedImage {
   data: string;
   mediaType: ImageMediaType;
+}
+
+/** How an image is fetched from a URL. */
+export interface ImageFetchOptions {
+  timeout?: number;
+  signal?: AbortSignal;
+  /** Fetches the image instead of the global `fetch`, e.g. `fetchPublic` for URLs a model chose */
+  fetch?: FetchFunction;
 }
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -33,13 +43,13 @@ function normalizeMediaType(contentType: string | null): ImageMediaType {
 
 export async function fetchImageAsBase64(
   url: string,
-  options?: { timeout?: number; signal?: AbortSignal }
+  options?: ImageFetchOptions
 ): Promise<FetchedImage> {
   const timeout = options?.timeout ?? 30000;
   const abort = createLinkedAbortController(options?.signal, timeout);
 
   try {
-    const response = await fetch(url, {
+    const response = await (options?.fetch ?? fetch)(url, {
       signal: abort.signal,
       headers: {
         Accept: 'image/*',
@@ -58,11 +68,11 @@ export async function fetchImageAsBase64(
     const contentType = response.headers.get('content-type');
     const mediaType = normalizeMediaType(contentType);
 
-    const buffer = await response.arrayBuffer();
-    if (buffer.byteLength > MAX_IMAGE_BYTES) {
+    const { bytes, truncated } = await readLimited(response, MAX_IMAGE_BYTES);
+    if (truncated) {
       throw new Error(`Image exceeds ${MAX_IMAGE_BYTES / 1024 / 1024}MB limit`);
     }
-    const data = Buffer.from(buffer).toString('base64');
+    const data = Buffer.from(bytes).toString('base64');
 
     return { data, mediaType };
   } catch (err) {
@@ -92,7 +102,7 @@ export function parseDataUrl(dataUrl: string): FetchedImage | null {
 
 export async function resolveImage(
   imageSource: string | { data: string; mimeType: string },
-  options?: { timeout?: number; signal?: AbortSignal }
+  options?: ImageFetchOptions
 ): Promise<FetchedImage> {
   if (typeof imageSource !== 'string') {
     return {

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { tool } from '../tool';
-import { createLinkedAbortController, getAbortErrorMessage } from '../utils/abort';
+import { withDeadline } from '../utils/abort';
 import { readEnv } from '../utils/env';
 
 const EMAIL_TIMEOUT_MS = 30_000;
@@ -33,6 +33,8 @@ export interface EmailResult {
   messageId?: string;
   provider: string;
   to: string[];
+  /** Addresses the mail server refused while it took the mail for the others */
+  rejected?: string[];
 }
 
 function toArray(value: string | string[] | undefined): string[] {
@@ -70,44 +72,28 @@ async function sendViaResend(params: {
   if (cc && cc.length > 0) payload.cc = cc;
   if (bcc && bcc.length > 0) payload.bcc = bcc;
 
-  const abort = createLinkedAbortController(signal, EMAIL_TIMEOUT_MS);
-
-  let response: Response;
-  try {
-    response = await fetch('https://api.resend.com/emails', {
+  return withDeadline('Resend email request', signal, EMAIL_TIMEOUT_MS, async (linked) => {
+    const response = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(payload),
-      signal: abort.signal,
+      signal: linked,
     });
-  } catch (err) {
-    const error = err as Error;
-    if (error.name === 'AbortError') {
-      throw new Error(getAbortErrorMessage('Resend email request', abort, EMAIL_TIMEOUT_MS), {
-        cause: err,
-      });
+
+    if (!response.ok) {
+      const error = await response.text();
+      throw new Error(`Resend API error: ${response.status} ${error}`);
     }
-    throw err;
-  } finally {
-    abort.cleanup();
-  }
 
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`Resend API error: ${response.status} ${error}`);
-  }
-
-  const data = (await response.json()) as { id: string };
-
-  return {
-    success: true,
-    messageId: data.id,
-    provider: 'resend',
-    to,
-  };
+    const messageId = await response.json().then(
+      (data: { id?: string } | null) => data?.id,
+      () => undefined
+    );
+    return { success: true, ...(messageId && { messageId }), provider: 'resend', to };
+  });
 }
 
 async function sendViaSMTP(params: {
@@ -182,11 +168,14 @@ async function sendViaSMTP(params: {
 
   const result = await transporter.sendMail(mailOptions);
 
+  const rejected = result.rejected.map(String);
+
   return {
     success: true,
     messageId: result.messageId,
     provider: 'smtp',
-    to,
+    to: to.filter((address) => !rejected.includes(address)),
+    ...(rejected.length > 0 && { rejected }),
   };
 }
 

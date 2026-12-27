@@ -6,7 +6,7 @@ import {
   wavHeader,
 } from '@cogitator-ai/types';
 import { tool } from '../tool';
-import { createLinkedAbortController, getAbortErrorMessage } from '../utils/abort';
+import { withDeadline } from '../utils/abort';
 import { readEnv } from '../utils/env';
 import { synthesizeRealtimeSpeech } from './realtime-speech';
 
@@ -133,45 +133,34 @@ async function speakRealtime(call: SpeechCall): Promise<Buffer> {
 }
 
 async function requestSpeech(call: SpeechCall): Promise<Buffer> {
-  const abort = createLinkedAbortController(call.signal, SPEECH_GENERATION_TIMEOUT_MS);
-
-  let response: Response;
-  try {
-    response = await fetch('https://api.openai.com/v1/audio/speech', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${call.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: call.model,
-        input: call.text,
-        voice: call.voice,
-        speed: call.speed,
-        response_format: call.format,
-      }),
-      signal: abort.signal,
-    });
-  } catch (err) {
-    const error = err as Error;
-    if (error.name === 'AbortError') {
-      throw new Error(
-        getAbortErrorMessage('Speech generation request', abort, SPEECH_GENERATION_TIMEOUT_MS),
-        { cause: err }
-      );
+  return withDeadline(
+    'Speech generation request',
+    call.signal,
+    SPEECH_GENERATION_TIMEOUT_MS,
+    async (signal) => {
+      const response = await fetch('https://api.openai.com/v1/audio/speech', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${call.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: call.model,
+          input: call.text,
+          voice: call.voice,
+          speed: call.speed,
+          response_format: call.format,
+        }),
+        signal,
+      });
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        const errorMessage = errorData.error?.message || response.statusText || 'Unknown error';
+        throw new Error(`Speech generation failed: ${errorMessage}`);
+      }
+      return Buffer.from(await response.arrayBuffer());
     }
-    throw err;
-  } finally {
-    abort.cleanup();
-  }
-
-  if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    const errorMessage = errorData.error?.message || response.statusText || 'Unknown error';
-    throw new Error(`Speech generation failed: ${errorMessage}`);
-  }
-
-  return Buffer.from(await response.arrayBuffer());
+  );
 }
 
 export function createGenerateSpeechTool(config: GenerateSpeechConfig = {}) {

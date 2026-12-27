@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createServer, type AddressInfo } from 'node:net';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -133,6 +134,11 @@ describe('sql_query on PostgreSQL', () => {
     ['a shared lock', 'SELECT * FROM users FOR SHARE'],
     ['a shared lock of the key', 'SELECT * FROM users FOR KEY SHARE'],
     ['nothing but a comment', '-- SELECT 1'],
+    ["a second statement after an escaped quote of an E'' string", "SELECT E'\\''; COMMIT; --'"],
+    ["one after an E'' string over two lines", "SELECT E'a'\n'\\''; COMMIT; --'"],
+    ['one after a name with dollars in it', 'SELECT 1 AS a$$; COMMIT; SELECT 1 AS b$$'],
+    ['one after a comment in a comment', "SELECT 1 /* /* */ ' */; COMMIT; --'"],
+    ['one after a comment a carriage return ends', 'SELECT 1 --\r; COMMIT'],
   ])('refuses %s in read-only mode before it connects', async (_name, query) => {
     expect(await run({ query })).toEqual({
       error: expect.stringContaining('Only SELECT queries are allowed'),
@@ -147,6 +153,9 @@ describe('sql_query on PostgreSQL', () => {
     ['a block comment', 'SELECT 1 /* DROP; * LIMIT */ + 1'],
     ['a dollar-quoted text', 'SELECT $$DROP; LIMIT$$, $tag$DELETE; $$ LIMIT$tag$'],
     ['part of a longer name', 'SELECT updated_at, rate_limit, limit_1 FROM created_users'],
+    ['an escaped quote', "SELECT E'it\\'s; DROP; LIMIT'"],
+    ['a comment in a comment', 'SELECT 1 /* /* DROP; */ LIMIT */ + 1'],
+    ['a parameter and a price', "SELECT $1 || '$', cost$ FROM log"],
     ['a subquery', 'SELECT * FROM (SELECT id FROM users LIMIT 5) AS u'],
   ])('reads no keyword in %s, and still limits the rows', async (_name, query) => {
     expect(await run({ query, maxRows: 7 })).not.toHaveProperty('error');
@@ -188,6 +197,41 @@ describe('sql_query on PostgreSQL', () => {
     const query = 'DELETE FROM users WHERE id = $1';
     expect(await run({ query, params: [7], readOnly: false })).not.toHaveProperty('error');
     expect(postgres.statements).toEqual([{ text: query, values: ['7'] }]);
+  });
+
+  it.each([
+    'WITH old AS (SELECT id FROM users) DELETE FROM users WHERE id IN (SELECT id FROM old)',
+    'WITH s AS (SELECT * FROM users) INSERT INTO copy SELECT * FROM s',
+    'SELECT * INTO copy FROM users',
+  ])('puts no row limit on a write: %s', async (query) => {
+    await run({ query, readOnly: false });
+    expect(sent()).toEqual([query]);
+  });
+
+  it('sends a read in the protocol that takes one statement only', async () => {
+    await run({ query: 'SELECT 1' });
+    expect(postgres.statements[1]).toEqual({ text: 'SELECT 1\nLIMIT 101', values: [] });
+  });
+
+  it('stops waiting when the run is stopped, and drops the connection', async () => {
+    const controller = new AbortController();
+    const silent = createServer((socket) => {
+      socket.on('error', () => undefined);
+      socket.resume();
+      controller.abort();
+    });
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+    const { port } = silent.address() as AddressInfo;
+    const query = {
+      query: 'SELECT pg_sleep(3600)',
+      connectionString: `postgres://u@127.0.0.1:${port}/d`,
+    };
+    const stopped = { error: 'Database query aborted', database: 'postgres' };
+    const context = createToolContext({ signal: controller.signal });
+
+    expect(await sqlQuery.execute(query, context)).toEqual(stopped);
+    expect(await sqlQuery.execute(query, context)).toEqual(stopped);
+    await new Promise((resolve) => silent.close(resolve));
   });
 
   it('takes postgresql:// for the same database', async () => {
@@ -252,6 +296,18 @@ describe('sql_query on SQLite', () => {
     expect(
       await run({ ...write, query: "DELETE FROM users WHERE team = 'web' RETURNING name" })
     ).toMatchObject({ rows: [{ name: 'Cy' }], rowCount: 1 });
+  });
+
+  it('writes every row of a write that starts with WITH', async () => {
+    const db = new Database(path);
+    db.exec(`WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 300)
+      INSERT INTO users (name, team) SELECT n, 'many' FROM c`);
+    db.close();
+    const query =
+      "WITH m AS (SELECT id FROM users WHERE team = 'many') DELETE FROM users WHERE id IN m";
+    expect(await run({ query, connectionString: path, readOnly: false })).toMatchObject({
+      rowCount: 300,
+    });
   });
 
   it('closes the file, whose log SQLite then clears away', async () => {

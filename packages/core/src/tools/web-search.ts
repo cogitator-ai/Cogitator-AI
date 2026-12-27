@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { tool } from '../tool';
-import { createLinkedAbortController, getAbortErrorMessage } from '../utils/abort';
+import { withDeadline } from '../utils/abort';
 import { readEnv } from '../utils/env';
 import { TAVILY_COUNTRIES } from './search-countries';
 
@@ -151,7 +151,8 @@ export function toPublishedAt(value: unknown, now: number = Date.now()): string 
   const relative = /^(\d+|an?) (second|minute|hour|day|week|month|year)s? ago$/i.exec(text);
   if (relative) {
     const count = /^\d+$/.test(relative[1]) ? Number(relative[1]) : 1;
-    return new Date(now - count * RELATIVE_UNIT_MS[relative[2].toLowerCase()]).toISOString();
+    const date = new Date(now - count * RELATIVE_UNIT_MS[relative[2].toLowerCase()]);
+    return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
   }
 
   const zoneless = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(text);
@@ -183,27 +184,20 @@ function withSiteOperators(request: SearchRequest): string {
   return parts.join(' ');
 }
 
-async function fetchSearch(
+async function fetchSearch<T>(
   provider: string,
   url: string,
   init: RequestInit,
   signal: AbortSignal
-): Promise<Response> {
-  const abort = createLinkedAbortController(signal, SEARCH_TIMEOUT_MS);
-
-  try {
-    return await fetch(url, { ...init, signal: abort.signal });
-  } catch (err) {
-    const error = err as Error;
-    if (error.name === 'AbortError') {
-      throw new Error(getAbortErrorMessage(`${provider} search`, abort, SEARCH_TIMEOUT_MS), {
-        cause: err,
-      });
+): Promise<T> {
+  return withDeadline(`${provider} search`, signal, SEARCH_TIMEOUT_MS, async (linked) => {
+    const response = await fetch(url, { ...init, signal: linked });
+    if (!response.ok) {
+      const text = await response.text();
+      throw new Error(`${provider} API error: ${response.status} ${text}`);
     }
-    throw err;
-  } finally {
-    abort.cleanup();
-  }
+    return (await response.json()) as T;
+  });
 }
 
 async function searchTavily(
@@ -212,7 +206,17 @@ async function searchTavily(
   signal: AbortSignal
 ): Promise<SearchResponse> {
   const country = request.country && TAVILY_COUNTRIES[request.country.toUpperCase()];
-  const response = await fetchSearch(
+  const data = await fetchSearch<{
+    results?: Array<{
+      title: string;
+      url: string;
+      content: string;
+      score?: number;
+      published_date?: string | null;
+      raw_content?: string | null;
+    }>;
+    answer?: string;
+  }>(
     'Tavily',
     'https://api.tavily.com/search',
     {
@@ -243,23 +247,6 @@ async function searchTavily(
     },
     signal
   );
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Tavily API error: ${response.status} ${text}`);
-  }
-
-  const data = (await response.json()) as {
-    results?: Array<{
-      title: string;
-      url: string;
-      content: string;
-      score?: number;
-      published_date?: string | null;
-      raw_content?: string | null;
-    }>;
-    answer?: string;
-  };
 
   return {
     query: request.query,
@@ -311,7 +298,10 @@ async function searchBrave(
   if (request.country) params.set('country', request.country.toUpperCase());
   if (request.language) params.set('search_lang', request.language.toLowerCase());
 
-  const response = await fetchSearch(
+  const data = await fetchSearch<{
+    web?: { results: BraveResult[] };
+    results?: BraveResult[];
+  }>(
     'Brave Search',
     `https://api.search.brave.com/res/v1/${news ? 'news' : 'web'}/search?${params}`,
     {
@@ -322,16 +312,6 @@ async function searchBrave(
     },
     signal
   );
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Brave Search API error: ${response.status} ${text}`);
-  }
-
-  const data = (await response.json()) as {
-    web?: { results: BraveResult[] };
-    results?: BraveResult[];
-  };
   const results = (news ? data.results : data.web?.results) ?? [];
 
   return {
@@ -374,7 +354,11 @@ async function searchSerper(
   const tbs = request.dateRange
     ? serperDateRange(request.dateRange)
     : request.recency && SERPER_TIME_RANGE[request.recency];
-  const response = await fetchSearch(
+  const data = await fetchSearch<{
+    organic?: Array<{ title: string; link: string; snippet: string; date?: string }>;
+    news?: Array<{ title: string; link: string; snippet: string; date?: string; source?: string }>;
+    answerBox?: { answer?: string; snippet?: string };
+  }>(
     'Serper',
     `https://google.serper.dev/${news ? 'news' : 'search'}`,
     {
@@ -394,17 +378,6 @@ async function searchSerper(
     },
     signal
   );
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Serper API error: ${response.status} ${text}`);
-  }
-
-  const data = (await response.json()) as {
-    organic?: Array<{ title: string; link: string; snippet: string; date?: string }>;
-    news?: Array<{ title: string; link: string; snippet: string; date?: string; source?: string }>;
-    answerBox?: { answer?: string; snippet?: string };
-  };
   const now = Date.now();
 
   if (news) {
