@@ -134,6 +134,8 @@ interface RunState {
   events: RunStreamEvent[];
   ended: boolean;
   pending?: PendingToolOutputs;
+  /** Whether the client that started or last resumed the run reads its tokens */
+  stream: boolean;
   /** Outputs the client submitted for its function calls, by tool call id */
   clientOutputs: Map<string, string>;
   /** Stores of the messages the run wrote, awaited before the run completes */
@@ -552,6 +554,7 @@ export class OpenAIAdapter {
       emitter: new EventEmitter<StreamEmitterEvents>(),
       events: [],
       ended: false,
+      stream: !!request.stream,
       clientOutputs: new Map(),
       messageWrites: [],
       outbox: Promise.resolve(),
@@ -668,6 +671,7 @@ export class OpenAIAdapter {
     }
 
     state.pending = undefined;
+    state.stream = !!request.stream;
     this.clearExpiry(state);
     state.run.status = 'in_progress';
     state.run.required_action = null;
@@ -1082,7 +1086,6 @@ export class OpenAIAdapter {
 
       const turnOptions = {
         signal,
-        stream: !!request.stream,
         parallelToolCalls: run.parallel_tool_calls,
         onToken: (token: string) => {
           if (signal.aborted) return;
@@ -1120,6 +1123,7 @@ export class OpenAIAdapter {
 
       let result = await this.cogitator.run(agent, {
         ...turnOptions,
+        stream: state.stream,
         input,
         images,
         threadId,
@@ -1139,6 +1143,7 @@ export class OpenAIAdapter {
         );
         result = await this.cogitator.resume(agent, result.checkpoint, {
           ...turnOptions,
+          stream: state.stream,
           decisions: this.toDecisions(state, result.pendingApprovals, outputs, clientToolNames),
         });
       }
