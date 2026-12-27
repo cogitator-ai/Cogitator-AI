@@ -1,5 +1,13 @@
 # @cogitator-ai/wasm-tools
 
+## 0.11.36
+
+### Patch Changes
+
+- [#451](https://github.com/cogitator-ai/Cogitator-AI/pull/451) [`45fd0d1`](https://github.com/cogitator-ai/Cogitator-AI/commit/45fd0d108f25704cc4cbd78b86e6432f6514b6a4) - The package ships its compiled WASM modules again. Since 0.7.0 the 18 `.wasm` files on npm were empty, so every pre-built tool failed. The release now compiles them, and refuses to publish a package with an empty file.
+- Updated dependencies [[`72eba70`](https://github.com/cogitator-ai/Cogitator-AI/commit/72eba7023be69a855dfce4e0efd36f29895f65df)]:
+  - @cogitator-ai/types@0.94.3
+
 ## 0.11.35
 
 ### Patch Changes

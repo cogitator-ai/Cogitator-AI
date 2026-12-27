@@ -1,5 +1,12 @@
 # @cogitator-ai/memory
 
+## 0.29.19
+
+### Patch Changes
+
+- Updated dependencies [[`72eba70`](https://github.com/cogitator-ai/Cogitator-AI/commit/72eba7023be69a855dfce4e0efd36f29895f65df)]:
+  - @cogitator-ai/types@0.94.3
+
 ## 0.29.18
 
 ### Patch Changes

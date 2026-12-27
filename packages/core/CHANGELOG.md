@@ -1,5 +1,40 @@
 # @cogitator-ai/core
 
+## 0.86.8
+
+### Patch Changes
+
+- [#450](https://github.com/cogitator-ai/Cogitator-AI/pull/450) [`72eba70`](https://github.com/cogitator-ai/Cogitator-AI/commit/72eba7023be69a855dfce4e0efd36f29895f65df) - The tool cache, context compression, the logger and the telemetry exporters hold when something around them fails:
+
+  - Tool cache: a Redis that fails no longer fails the tool, a semantic lookup finds answers of the same tool only, storing a key again evicts nothing and is counted once, `Map`, `Set` and bigint parameters get keys of their own, and changing an answer does not change the cached one.
+  - Context compression counts tool call arguments, falls back to its own summary when the model gives an empty one, cuts a summary to the room left, and `truncate` keeps the question when the instructions fill the window, as the other strategies do.
+  - The logger prints circular and bigint values, takes `LOG_LEVEL=silent`, and logs to the console while its file cannot be written.
+  - The OTLP exporter sends one batch at a time, waits for it on close, leaves a failing collector alone for 5 seconds and gives it 10 seconds to answer. Langfuse spans keep their times, their parent and their failure.
+  - `cog.close()` closes everything it opened even when one part fails to close.
+
+- [#450](https://github.com/cogitator-ai/Cogitator-AI/pull/450) [`64ad953`](https://github.com/cogitator-ai/Cogitator-AI/commit/64ad9530ada39c678c3bfa52f3d1287492ffe376) - Guardrails, learning, reasoning, time travel and causal reasoning decide on what they really know:
+
+  - Guardrails: a verdict that cannot be read blocks instead of passing, a rewritten answer is offered only when it passes the filter itself, and the tool guard sees a dangerous `rm` with its flags in any order, quoted, behind `sudo` or in `bash -c`, and sensitive paths however they are written.
+  - Learning: candidates are compared with the current instructions as the same judge rates them, an A/B test uses a correct p-value and ends when its agent is rolled back, a repeated rollback goes further back, the critical alerts of one trace roll back once, streamed tool calls are captured, and `captureContent: false` leaves out the system prompt, demos and tool arguments too.
+  - Tree of Thoughts keeps the answer it found when it cannot go on from it, cancels running calls on abort and timeout, and counts what reflection costs.
+  - Time travel: live replays send the images of the input, keep their own instructions when a prompt version is deployed, and each finished fork is recorded. Traces hold what the model said at each step.
+  - Causal reasoning: `do()` on a variable with an equation, unobserved mediators and logistic equations, the frontdoor criterion and its estimate, latent variables, instruments, connections of any length, relations that would form a cycle, and plans that respect `forbidden` in their backups.
+  - Cost routing takes a limit of 0 as a limit.
+
+- [#450](https://github.com/cogitator-ai/Cogitator-AI/pull/450) [`b288fd4`](https://github.com/cogitator-ai/Cogitator-AI/commit/b288fd4fa1273fc6849a807fc0448f9259313577) - Paused, durable and delegated runs go on as they were left:
+
+  - Two resumes of one paused run at the same time no longer run its approved calls twice: the second fails with `RUN_NOT_PAUSED`.
+  - A durable run whose process dies right after a resume goes on with its paused delegate and the answers it was given, and a decision for every call no longer carries arguments over after the crash. A pause that could not be saved keeps the durable checkpoint.
+  - A run stopped at its budget is no longer listed as paused, a pause before the closing answer asks for it once, and a checkpoint a newer version wrote is refused from a store too.
+  - With `limits.maxConcurrentRuns` a delegate goes on in the slot of the run that waits for it instead of waiting until the timeout.
+  - Several handoffs in one step: the first counts and the model reads that the others did not happen. `maxParallelToolCalls: NaN` no longer skips the calls.
+  - Structured output reads a list of one in prose as a list, and a schema with an optional field under a property named `required` or `enum` is no longer sent as strict.
+
+- Updated dependencies [[`72eba70`](https://github.com/cogitator-ai/Cogitator-AI/commit/72eba7023be69a855dfce4e0efd36f29895f65df)]:
+  - @cogitator-ai/types@0.94.3
+  - @cogitator-ai/memory@0.29.19
+  - @cogitator-ai/sandbox@0.11.8
+
 ## 0.86.7
 
 ### Patch Changes
