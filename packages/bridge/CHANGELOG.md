@@ -1,5 +1,13 @@
 # @cogitator-ai/bridge
 
+## 0.15.11
+
+### Patch Changes
+
+- Updated dependencies [[`ed7cc0e`](https://github.com/cogitator-ai/Cogitator-AI/commit/ed7cc0e686dedd4e5ffa94aa4fe5a6b1518e48c6)]:
+  - @cogitator-ai/server-shared@0.17.9
+  - @cogitator-ai/a2a@0.12.10
+
 ## 0.15.10
 
 ### Patch Changes
