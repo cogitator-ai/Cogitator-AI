@@ -66,12 +66,15 @@ for (const [network, prefix] of [
   PRIVATE_RANGES.addSubnet(network, prefix, 'ipv6');
 }
 
+/** An IPv6 address as a URL writes it: lowercase, zeros left out, no zone */
+function shortIPv6(address: string): string {
+  return new URL(`http://[${address.split('%')[0]}]`).hostname.slice(1, -1);
+}
+
 function embeddedIPv4(ipv6: string): string | null {
-  const lower = ipv6.toLowerCase();
   for (const prefix of ['::ffff:', '64:ff9b::', '::']) {
-    if (!lower.startsWith(prefix)) continue;
-    const rest = lower.slice(prefix.length);
-    if (isIP(rest) === 4) return rest;
+    if (!ipv6.startsWith(prefix)) continue;
+    const rest = ipv6.slice(prefix.length);
     const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
     if (hex) {
       const high = parseInt(hex[1], 16);
@@ -89,8 +92,9 @@ function embeddedIPv4(ipv6: string): string | null {
  * A string that is not an IP address is not private.
  */
 export function isPrivateAddress(address: string): boolean {
-  const ip = address.replace(/^\[|\]$/g, '');
-  const family = isIP(ip);
+  const written = address.replace(/^\[|\]$/g, '');
+  const family = isIP(written);
+  const ip = family === 6 ? shortIPv6(written) : written;
   if (family === 4) return PRIVATE_RANGES.check(ip, 'ipv4');
   if (family === 6) {
     const v4 = embeddedIPv4(ip);
