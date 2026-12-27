@@ -20,7 +20,7 @@ Keep what was lost between a document, a model and the reader
 - A removed source is no longer found by multi-query retrieval over a local keyword index
 - An emoji is not cut in half, a list inside a JSON file keeps its content, a byte order mark is dropped, a selector that matches nested elements takes their text once, and the charset of an HTML `<meta>` is used
 
-Sources chunked by `SemanticChunker`, or by `RecursiveChunker` with an overlap, are embedded again the next time they are ingested.
+The chunks of all three built-in chunkers can differ now, so a source is embedded again the next time it is ingested, once.
 
 **ai-sdk**: `fromAISDK` fails a stream that ends without its finish part instead of taking the text for a whole answer, cancels the model's stream when the reader stops early, and keeps the message of an error a provider sends as a plain object.
 

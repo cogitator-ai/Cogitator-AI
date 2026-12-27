@@ -26,7 +26,7 @@ export class FixedSizeChunker implements Chunker {
   }
 
   get fingerprint(): string {
-    return JSON.stringify(['fixed', 1, this.chunkSize, this.chunkOverlap]);
+    return JSON.stringify(['fixed', 2, this.chunkSize, this.chunkOverlap]);
   }
 
   chunk(text: string, documentId: string): DocumentChunk[] {
