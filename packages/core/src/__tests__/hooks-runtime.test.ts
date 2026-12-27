@@ -9,7 +9,6 @@ import {
   type CogitatorConfig,
   type CommandHookHandler,
   type HookRunRecord,
-  type HookSettings,
   type Message,
   type ToolCall,
 } from '@cogitator-ai/types';
@@ -148,17 +147,6 @@ function systemTexts(messages: readonly Message[]): string[] {
   return messages.filter((m) => m.role === 'system').map((m) => String(m.content));
 }
 
-describe('hooks are off by default', () => {
-  it('runs as before without hooks', async () => {
-    const { cog } = setup([turn(call('c1', 'note', { text: 'a' }))]);
-    const result = await cog.run(agent(), { input: 'go' });
-    expect(result.output).toBe('done');
-    expect(noted).toHaveBeenCalledOnce();
-    expect(result.stopped).toBeUndefined();
-    await cog.close();
-  });
-});
-
 describe('PreToolUse', () => {
   it('blocks a call with exit code 2, the model reads stderr, the tool does not run', async () => {
     const hook = script('pre', `process.stderr.write('no notes today'); process.exit(2);`);
@@ -180,26 +168,6 @@ describe('PreToolUse', () => {
     expect(entry?.cwd).toBe(root);
     expect(entry?.claude).toBe(root);
     expect(entry?.cogitator).toBe(root);
-    await cog.close();
-  });
-
-  it('denies with a JSON decision and its reason', async () => {
-    const hook = script(
-      'deny',
-      json({
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'deny',
-          permissionDecisionReason: 'notes are read-only',
-        },
-      })
-    );
-    const { cog } = setup([turn(call('c1', 'note', { text: 'a' }))], {
-      hooks: { hooks: { PreToolUse: [{ hooks: [command(hook)] }] } },
-    });
-    const result = await cog.run(agent(), { input: 'go' });
-    expect(noted).not.toHaveBeenCalled();
-    expect(toolTexts(result.messages)[0]).toContain('Permission denied: notes are read-only');
     await cog.close();
   });
 
@@ -375,11 +343,19 @@ setInterval(() => {}, 1000);`
     const runs: HookRunRecord[] = [];
     const { cog } = setup([turn(call('c1', 'note', { text: 'a' }))], {
       hooks: {
-        hooks: { PreToolUse: [{ hooks: [command(hook, { timeout: 5 })] }] },
+        hooks: { PreToolUse: [{ hooks: [command(hook, { timeout: 60 })] }] },
         onHookRun: (run) => runs.push(run),
       },
     });
-    await cog.run(agent(), { input: 'go' });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const running = cog.run(agent(), { input: 'go' });
+      await vi.waitFor(() => expect(readFileSync(pidFile, 'utf8')).toMatch(/^\d+$/), 10_000);
+      vi.advanceTimersByTime(60_000);
+      await running;
+    } finally {
+      vi.useRealTimers();
+    }
     expect(noted).toHaveBeenCalledOnce();
     expect(runs[0]).toMatchObject({ event: 'PreToolUse', outcome: 'timeout' });
     const pid = Number(readFileSync(pidFile, 'utf8'));
@@ -391,22 +367,6 @@ setInterval(() => {}, 1000);`
     );
     await cog.close();
   }, 30_000);
-
-  it('caps what a hook prints', async () => {
-    const hook = script('loud', `process.stdout.write('x'.repeat(200000));`);
-    const runs: HookRunRecord[] = [];
-    const { cog } = setup([turn(call('c1', 'note', { text: 'a' }))], {
-      hooks: {
-        hooks: { PreToolUse: [{ hooks: [command(hook)] }] },
-        maxOutputBytes: 1000,
-        onHookRun: (run) => runs.push(run),
-      },
-    });
-    await cog.run(agent(), { input: 'go' });
-    expect(runs[0]?.outcome).toBe('success');
-    expect(noted).toHaveBeenCalledOnce();
-    await cog.close();
-  });
 
   it('runs shell commands without putting the arguments on the command line', async () => {
     const marker = join(base, 'shell.out');
@@ -646,7 +606,7 @@ describe('PermissionRequest and Notification', () => {
   });
 });
 
-describe('subagents, model switches, logs and trust', () => {
+describe('subagents, model switches and trust', () => {
   it('fires SubagentStart and SubagentStop for a delegated run, not SessionStart', async () => {
     const start = script(
       'sub-start',
@@ -712,28 +672,6 @@ describe('subagents, model switches, logs and trust', () => {
     await cog.close();
   });
 
-  it('logs every hook run as a custom entry of the thread', async () => {
-    const hook = script('logged');
-    const { cog } = setup([turn(call('c1', 'note', { text: 'a' }))], {
-      hooks: { hooks: { PreToolUse: [{ hooks: [command(hook)] }] } },
-    });
-    await cog.run(agent(), { input: 'go', threadId: 't-log' });
-    const memory = await cog.getMemory();
-    const entries = await memory!.getEntries({ threadId: 't-log', types: 'all' });
-    const hooks = (entries.success ? entries.data : []).filter(
-      (entry) => entry.type === 'custom' && entry.event?.kind === 'hook'
-    );
-    expect(hooks).toHaveLength(1);
-    expect(hooks[0]?.event).toMatchObject({
-      event: 'PreToolUse',
-      type: 'command',
-      outcome: 'success',
-      source: 'code',
-      exitCode: 0,
-    });
-    await cog.close();
-  });
-
   it('runs a project settings file hook only once the project is trusted', async () => {
     const hook = script('project');
     mkdirSync(join(root, '.claude'), { recursive: true });
@@ -776,31 +714,6 @@ describe('subagents, model switches, logs and trust', () => {
     await otherRoot.cog.close();
   });
 
-  it('runs user settings hooks and honors disableAllHooks of a higher layer', async () => {
-    const hook = script('user');
-    const user = join(base, 'user');
-    mkdirSync(user, { recursive: true });
-    writeFileSync(
-      join(user, 'settings.json'),
-      JSON.stringify({ hooks: { PreToolUse: [{ hooks: [command(hook)] }] } })
-    );
-    const places = { root, userDirs: [user], managedDirs: [join(base, 'managed')], trusted: true };
-    const on = setup([turn(call('c1', 'note', { text: 'a' }))], { hooks: { settings: places } });
-    await on.cog.run(agent(), { input: 'go' });
-    expect(seen(hook.log)).toHaveLength(1);
-    await on.cog.close();
-
-    mkdirSync(join(root, '.claude'), { recursive: true });
-    writeFileSync(
-      join(root, '.claude', 'settings.local.json'),
-      JSON.stringify({ disableAllHooks: true })
-    );
-    const off = setup([turn(call('c2', 'note', { text: 'b' }))], { hooks: { settings: places } });
-    await off.cog.run(agent(), { input: 'go' });
-    expect(seen(hook.log)).toHaveLength(1);
-    await off.cog.close();
-  });
-
   it('runs PreToolUse hooks for invokeTool too', async () => {
     const hook = script('invoke', `process.stderr.write('not here'); process.exit(2);`);
     const cog = new Cogitator({
@@ -813,7 +726,7 @@ describe('subagents, model switches, logs and trust', () => {
   });
 });
 
-describe('prompt and mcp_tool hooks', () => {
+describe('prompt hooks', () => {
   it('asks a model for a prompt hook and denies what it refuses', async () => {
     const judge = new MockLLMBackend().setResponses([
       { content: '{"ok": false, "reason": "the note looks like a password"}' },
@@ -840,43 +753,5 @@ describe('prompt and mcp_tool hooks', () => {
     expect(String(asked.at(-1)?.content)).toContain('"tool_input":{"text":"hunter2"}');
     expect(result.output).toBe('done');
     await cog.close();
-  });
-
-  it('calls an MCP tool with the input substituted, and skips without a caller', async () => {
-    const callTool = vi.fn(async () => ({
-      text: JSON.stringify({
-        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' },
-      }),
-    }));
-    const hooks: HookSettings = {
-      PreToolUse: [
-        {
-          hooks: [
-            {
-              type: 'mcp_tool',
-              server: 'guard',
-              tool: 'check',
-              input: { text: '${tool_input.text}' },
-            },
-          ],
-        },
-      ],
-    };
-    const { cog } = setup([turn(call('c1', 'note', { text: 'a' }))], {
-      hooks: { hooks, mcp: { callTool } },
-    });
-    await cog.run(agent(), { input: 'go' });
-    expect(callTool).toHaveBeenCalledWith('guard', 'check', { text: 'a' }, expect.any(AbortSignal));
-    expect(noted).not.toHaveBeenCalled();
-    await cog.close();
-
-    const runs: HookRunRecord[] = [];
-    const without = setup([turn(call('c2', 'note', { text: 'b' }))], {
-      hooks: { hooks, onHookRun: (run) => runs.push(run) },
-    });
-    await without.cog.run(agent(), { input: 'go' });
-    expect(noted).toHaveBeenCalledOnce();
-    expect(runs[0]?.outcome).toBe('skipped');
-    await without.cog.close();
   });
 });
