@@ -29,6 +29,7 @@ Rules and settings:
 Security:
 
 - PII masking hides the whole of a value that ends with another one (`bob.ann@corp.io` next to `ann@corp.io`) and never masks its own placeholders
+- `isPrivateAddress` recognizes an IPv4 address inside an IPv6 one written in full (`64:ff9b:0:0:0:0:7f00:1`)
 - Prompt injection detection lets plain Russian, Ukrainian, Persian, Hebrew and emoji through, finds lookalike letters only inside Latin words, checks only the kinds switched on, and with `failMode: 'open'` a failed LLM analysis lets the input pass
 
 Tools: `exec` says when it cut the output of a failed command, and that a command was stopped for printing over 10 MB, not for its time. `file_list` lists a folder with a broken symlink, `file_delete` deletes an empty folder and a broken symlink.
