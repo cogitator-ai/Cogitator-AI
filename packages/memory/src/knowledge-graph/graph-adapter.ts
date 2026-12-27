@@ -48,6 +48,12 @@ export interface PostgresGraphAdapterConfig {
   vectorDimensions?: number;
 }
 
+/** A stored vector: `pg` gives pgvector's text form, or an array once pgvector's types are registered */
+function vectorOf(value: unknown): number[] | undefined {
+  if (value === null || value === undefined) return undefined;
+  return typeof value === 'string' ? (JSON.parse(value) as number[]) : (value as number[]);
+}
+
 export class PostgresGraphAdapter implements GraphAdapter {
   private pool: Pool;
   private schema: string;
@@ -894,9 +900,9 @@ export class PostgresGraphAdapter implements GraphAdapter {
       type: row.type as EntityType,
       name: row.name as string,
       aliases: (row.aliases as string[]) ?? [],
-      description: row.description as string | undefined,
+      description: (row.description as string | null) ?? undefined,
       properties: (row.properties as Record<string, unknown>) ?? {},
-      embedding: includeEmbedding ? (row.embedding as number[] | undefined) : undefined,
+      embedding: includeEmbedding ? vectorOf(row.embedding) : undefined,
       confidence: row.confidence as number,
       source: row.source as GraphNode['source'],
       createdAt: new Date(row.created_at as string),
@@ -915,7 +921,7 @@ export class PostgresGraphAdapter implements GraphAdapter {
       sourceNodeId: row.source_node_id as string,
       targetNodeId: row.target_node_id as string,
       type: row.type as RelationType,
-      label: row.label as string | undefined,
+      label: (row.label as string | null) ?? undefined,
       weight: row.weight as number,
       bidirectional: row.bidirectional as boolean,
       properties: (row.properties as Record<string, unknown>) ?? {},
@@ -937,7 +943,7 @@ export class PostgresGraphAdapter implements GraphAdapter {
       sourceNodeId: row.source_node_id as string,
       targetNodeId: row.target_node_id as string,
       type: row.edge_type as RelationType,
-      label: row.label as string | undefined,
+      label: (row.label as string | null) ?? undefined,
       weight: row.weight as number,
       bidirectional: row.bidirectional as boolean,
       properties: (row.edge_properties as Record<string, unknown>) ?? {},
