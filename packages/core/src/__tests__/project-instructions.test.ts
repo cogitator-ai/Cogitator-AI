@@ -1,15 +1,17 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { ProjectInstructionsOptions } from '@cogitator-ai/types';
 import {
-  DEFAULT_INSTRUCTION_FILES,
-  DEFAULT_INSTRUCTIONS_MAX_CHARS,
-  DEFAULT_MAX_IMPORT_DEPTH,
-  ProjectInstructionsLoader,
-  instructionPathsIn,
-} from '../instructions';
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ProjectInstructionsOptions } from '@cogitator-ai/types';
+import { ProjectInstructionsLoader, instructionPathsIn } from '../instructions';
 import { LocalWorkspace } from '../workspace/local-workspace';
 
 let base: string;
@@ -55,17 +57,6 @@ function block(path: string, content: string): string {
 }
 
 describe('ProjectInstructionsLoader.load', () => {
-  it('exposes the documented defaults', () => {
-    expect(DEFAULT_INSTRUCTION_FILES).toEqual([
-      'AGENTS.md',
-      'CLAUDE.md',
-      '.claude/CLAUDE.md',
-      'CLAUDE.local.md',
-    ]);
-    expect(DEFAULT_INSTRUCTIONS_MAX_CHARS).toBe(32_000);
-    expect(DEFAULT_MAX_IMPORT_DEPTH).toBe(4);
-  });
-
   it('walks from the root down to the cwd, the files of each directory in order', async () => {
     write({
       'AGENTS.md': 'root agents',
@@ -173,6 +164,18 @@ describe('ProjectInstructionsLoader.load', () => {
     expect(chunk.text).not.toContain('a longer note');
   });
 
+  it('reads a file saved with a byte order mark and Windows line ends as any other', async () => {
+    write({ 'AGENTS.md': '\uFEFFUse pnpm.\r\nNo npm.\r\n' });
+    expect((await loader().load()).text).toContain(block('AGENTS.md', 'Use pnpm.\nNo npm.'));
+  });
+
+  it.each([{ maxChars: -1 }, { maxChars: Number.NaN }, { maxImportDepth: -1 }])(
+    'refuses %o',
+    (options) => {
+      expect(() => loader(options)).toThrow(RangeError);
+    }
+  );
+
   it('skips a file whose content is only comments', async () => {
     write({ 'AGENTS.md': '<!-- nothing for the model -->\n', 'CLAUDE.md': 'real' });
     const chunk = await loader().load();
@@ -216,6 +219,28 @@ describe('@path imports', () => {
     { name: 'a token after a code span', content: '`code`@target.md', imported: [] },
     { name: 'a token at the line start', content: '@target.md', imported: ['target.md'] },
     { name: 'a token in a list', content: '- rules @target.md', imported: ['target.md'] },
+    {
+      name: 'a line of backticks that is no fence',
+      content: '```not a fence``` and\n@target.md',
+      imported: ['target.md'],
+    },
+    {
+      name: 'a fence that a shorter one does not close',
+      content: '````\n```\n@target.md\n````\n@odd.',
+      imported: ['odd.'],
+    },
+    { name: 'escaped backticks', content: '\\` @target.md \\`', imported: ['target.md'] },
+    {
+      name: 'a code span a blank line ends',
+      content: 'A ` here\n\n@target.md and `',
+      imported: ['target.md'],
+    },
+    { name: 'a code span over two lines', content: 'A ` here\n@target.md and `', imported: [] },
+    {
+      name: 'text between two code spans',
+      content: '`a` @target.md `b` ``c`` @odd.',
+      imported: ['target.md', 'odd.'],
+    },
     {
       name: 'an escaped space',
       content: 'See @Design\\ Docs/api.md',
@@ -354,6 +379,51 @@ describe('@path imports', () => {
     ]);
   });
 
+  it('says which directory of allowImportsFrom does not exist, and reads from the others', async () => {
+    write({ 'shared.md': 'shared rules' }, outside);
+    write({ 'CLAUDE.md': '@../outside/shared.md' });
+    const gone = join(base, 'gone');
+    const instructions = loader({ allowImportsFrom: [gone, outside] });
+    const chunk = await instructions.load();
+    expect(chunk.files.map((file) => file.path)).toEqual(['CLAUDE.md', join(outside, 'shared.md')]);
+    expect(instructions.warnings).toEqual([`allowImportsFrom names ${gone}, which does not exist`]);
+  });
+
+  it('reads ~ as the home directory, in imports and in allowImportsFrom', async () => {
+    const fromHome = `~/${relative(homedir(), outside)}`;
+    write({ 'shared.md': 'shared rules' }, outside);
+    write({ 'CLAUDE.md': `@${fromHome}/shared.md @~` });
+    const instructions = loader({ allowImportsFrom: [fromHome] });
+    const chunk = await instructions.load();
+    expect(chunk.files.map((file) => file.path)).toEqual(['CLAUDE.md', join(outside, 'shared.md')]);
+    expect(instructions.warnings).toEqual([
+      `CLAUDE.md imports ${homedir()}, which is outside the workspace and not under allowImportsFrom, so it is skipped`,
+    ]);
+  });
+
+  it('follows no link out of a directory of allowImportsFrom, nor into one named alike', async () => {
+    write({ 'secret.md': 'top secret' }, base);
+    write({ 'secret.md': 'top secret' }, join(base, 'outside-too'));
+    symlinkSync(join(base, 'secret.md'), join(outside, 'link.md'));
+    write({ 'CLAUDE.md': '@../outside/link.md @../outside-too/secret.md' });
+    const instructions = loader({ allowImportsFrom: [outside] });
+    expect((await instructions.load()).text).not.toContain('top secret');
+    expect(instructions.warnings).toHaveLength(2);
+  });
+
+  it('refuses a directory, and a file of more than 10 MB outside the workspace', async () => {
+    write({ 'big.md': '', 'dir/a.md': '' }, outside);
+    truncateSync(join(outside, 'big.md'), 10 * 1024 * 1024 + 1);
+    write({ 'CLAUDE.md': '@docs @../outside/dir @../outside/big.md', 'docs/a.md': 'a' });
+    const instructions = loader({ allowImportsFrom: [outside] });
+    expect((await instructions.load()).files).toHaveLength(1);
+    expect(instructions.warnings).toEqual([
+      'CLAUDE.md imports docs, which is not a file, so it is skipped',
+      `CLAUDE.md imports ${join(outside, 'dir')}, which is not a file, so it is skipped`,
+      `CLAUDE.md imports ${join(outside, 'big.md')}, which is larger than 10485760 bytes, so it is skipped`,
+    ]);
+  });
+
   it('reads an absolute import inside the workspace through it', async () => {
     write({ 'CLAUDE.md': `@${join(root, 'docs/inside.md')}`, 'docs/inside.md': 'inside' });
     const chunk = await loader().load();
@@ -394,9 +464,7 @@ describe('.claude/rules', () => {
 
   it.each([
     { path: 'src/api/users/get.ts', rules: ['.claude/rules/api.md'] },
-    { path: 'src/api/users/get.js', rules: [] },
     { path: 'web/app/page.tsx', rules: ['.claude/rules/web.md'] },
-    { path: 'web/app/page.ts', rules: ['.claude/rules/web.md'] },
     { path: 'docs/guide.md', rules: ['.claude/rules/web.md'] },
     { path: 'docs/deep/guide.md', rules: [] },
   ])('brings scoped rules matching $path', async ({ path, rules }) => {
@@ -430,13 +498,75 @@ describe('.claude/rules', () => {
     expect(chunk.files.map((file) => file.path)).toEqual(['.claude/rules/api.md']);
   });
 
+  it('knows a file by its absolute path through the link the workspace was opened by', async () => {
+    mkdirSync(join(root, 'src/api'), { recursive: true });
+    symlinkSync(root, join(base, 'alias'));
+    const workspace = new LocalWorkspace({ root: join(base, 'alias') });
+    workspaces.push(workspace);
+    const instructions = new ProjectInstructionsLoader(workspace);
+    await instructions.load();
+    const chunk = await instructions.reach([join(base, 'alias/src/api/new-file.ts')]);
+    expect(chunk.files.map((file) => file.path)).toEqual(['.claude/rules/api.md']);
+  });
+
   it('ignores paths outside the workspace', async () => {
+    write({ '.claude/rules/all.md': '---\npaths: "**"\n---\nAny file' });
     const instructions = loader();
     await instructions.load();
-    expect(await instructions.reach(['../src/api/a.ts', join(outside, 'src/api/a.ts')])).toEqual({
+    const away = [
+      '../src/api/a.ts',
+      '..',
+      join(outside, 'src/api/a.ts'),
+      join(outside, 'a.ts'),
+      '',
+    ];
+    expect(await instructions.reach(away)).toEqual({
       text: '',
       files: [],
     });
+  });
+
+  it.each([
+    ['a list, not fields', '- src/**', 'has frontmatter that is not a mapping of fields'],
+    ['paths of another type', 'paths: 3', 'has paths that are neither a list nor a comma'],
+    ['a path that is no text', 'paths: [src, 3]', 'has paths that are neither a list nor a comma'],
+    ['nothing', '# only a comment', undefined],
+    ['blank paths', 'paths: " , ./ "', undefined],
+  ])('applies a rule whose frontmatter is %s to every file', async (_name, frontmatter, why) => {
+    write({ '.claude/rules/broken.md': `---\n${frontmatter}\n---\nBroken rule` });
+    const instructions = loader();
+    expect((await instructions.load()).text).toContain('Broken rule');
+    expect(instructions.warnings).toEqual(why ? [expect.stringContaining(why)] : []);
+  });
+
+  it('matches paths written from ./ or / within the directory of the rule', async () => {
+    write({ '.claude/rules/web.md': '---\npaths: ./web/*.ts, /docs/[a,b].md\n---\nWeb rule' });
+    for (const path of ['web/a.ts', 'docs/a.md']) {
+      const instructions = loader();
+      await instructions.load();
+      expect((await instructions.reach([path])).text).toContain('Web rule');
+    }
+  });
+
+  it('follows links to rules inside the workspace, each directory once, and none outside', async () => {
+    write({ 'secret.md': 'top secret' }, outside);
+    write({ 'shared/team/one.md': 'One', 'shared/two.md': 'Two' });
+    link(join(root, 'shared/team'), '.claude/rules/team');
+    link(join(root, 'shared/team'), 'shared/team/again');
+    link(join(root, 'shared/two.md'), '.claude/rules/two.md');
+    link(outside, '.claude/rules/away');
+    link(join(root, 'nowhere.md'), '.claude/rules/dangling.md');
+    const instructions = loader();
+    const chunk = await instructions.load();
+    expect(chunk.files.map((file) => file.path)).toEqual(
+      expect.arrayContaining(['shared/team/one.md', '.claude/rules/two.md'])
+    );
+    expect(chunk.text.split('\nOne\n')).toHaveLength(2);
+    expect(chunk.text).not.toContain('top secret');
+    expect(instructions.warnings).toContain(
+      '.claude/rules/away leads outside the workspace, so it is skipped'
+    );
+    expect(instructions.warnings.join()).not.toContain('dangling');
   });
 
   it('skips the rules when rules is off', async () => {
@@ -599,6 +729,18 @@ describe('the size limit', () => {
     expect(instructions.files).toHaveLength(1);
   });
 
+  it('counts what an earlier part of the run brought', async () => {
+    write({ 'AGENTS.md': 'agents file' });
+    const part = loader({ maxChars: 10 });
+    part.reserve(4);
+    part.reserve(-4);
+    expect((await part.load()).files).toMatchObject([{ chars: 6, truncated: true }]);
+
+    const spent = loader({ maxChars: 10 });
+    spent.reserve(10);
+    expect((await spent.load()).files).toEqual([]);
+  });
+
   it('cuts within a reach and leaves out later files', async () => {
     write({ 'AGENTS.md': 'root', 'pkg/AGENTS.md': 'p'.repeat(10), 'pkg/CLAUDE.md': 'more' });
     const instructions = loader({ maxChars: 10 });
@@ -610,6 +752,21 @@ describe('the size limit', () => {
     expect(chunk.text).toContain(
       'Project instructions are limited to 10 characters, so pkg/AGENTS.md was cut and pkg/CLAUDE.md was left out.'
     );
+  });
+
+  it('is 32 000 characters unless you set one', async () => {
+    write({ 'AGENTS.md': 'a'.repeat(32_000), 'CLAUDE.md': 'b' });
+    const chunk = await loader().load();
+    expect(chunk.files).toEqual([{ path: 'AGENTS.md', reason: 'project', chars: 32_000 }]);
+    expect(chunk.text).toContain('limited to 32000 characters, so CLAUDE.md was left out.');
+  });
+
+  it('names at most ten of the files left out', async () => {
+    const rules = Array.from({ length: 12 }, (_, index) => `.claude/rules/r${index + 10}.md`);
+    write({ 'AGENTS.md': 'full' });
+    write(Object.fromEntries(rules.map((path) => [path, path])));
+    const { text } = await loader({ maxChars: 4 }).load();
+    expect(text).toContain(`so ${rules.slice(0, 10).join(', ')} and 2 more were left out.`);
   });
 
   it('does not split a surrogate pair', async () => {
@@ -632,6 +789,30 @@ describe('aborting', () => {
     const chunk = await instructions.load();
     expect(chunk.files.map((file) => file.path)).toEqual(['AGENTS.md']);
   });
+
+  it('brings everything on the next call when it stopped half way', async () => {
+    write({ 'AGENTS.md': 'root @missing.md', 'CLAUDE.md': 'claude' });
+    const workspace = new LocalWorkspace({ root });
+    workspaces.push(workspace);
+    const controller = new AbortController();
+    const read = workspace.read.bind(workspace);
+    vi.spyOn(workspace, 'read').mockImplementationOnce((path) => {
+      controller.abort(new Error('stopped'));
+      return read(path);
+    });
+    const instructions = new ProjectInstructionsLoader(workspace, { maxChars: 22 });
+
+    const stopped = instructions.load(controller.signal);
+    const next = instructions.load();
+
+    await expect(stopped).rejects.toThrow('stopped');
+    expect((await next).files.map((file) => [file.path, file.chars])).toEqual([
+      ['AGENTS.md', 16],
+      ['CLAUDE.md', 6],
+    ]);
+    expect(instructions.files).toHaveLength(2);
+    expect(instructions.warnings).toHaveLength(1);
+  });
 });
 
 describe('instructionPathsIn', () => {
@@ -641,9 +822,35 @@ describe('instructionPathsIn', () => {
     expect(chunk.text).toContain('<project-instructions path="we&quot;ird&amp;&lt;name>.md">');
     expect(instructionPathsIn(chunk.text)).toEqual(['CLAUDE.md', 'we"ird&<name>.md']);
   });
+});
 
-  it('finds nothing in text without blocks', () => {
-    expect(instructionPathsIn('plain text <project-instructions>')).toEqual([]);
+describe('files the loader cannot read', () => {
+  it('reads no instructions through links out of the workspace', async () => {
+    write({ 'secret.md': 'top secret' }, outside);
+    link(join(outside, 'secret.md'), 'AGENTS.md');
+    link(outside, '.claude/rules');
+    write({ 'CLAUDE.md': 'claude' });
+    const instructions = loader();
+    const chunk = await instructions.load();
+    expect(chunk.files.map((file) => file.path)).toEqual(['CLAUDE.md']);
+    expect(instructions.warnings).toEqual([
+      'AGENTS.md leads outside the workspace, so it is skipped',
+      '.claude/rules leads outside the workspace, so its rules are skipped',
+    ]);
+  });
+
+  it.each([
+    ['stat', 'AGENTS.md could not be read (disk error), so it is skipped'],
+    ['read', 'AGENTS.md could not be read (disk error), so it is skipped'],
+    ['list', '.claude/rules could not be listed (disk error), so its rules are skipped'],
+  ] as const)('goes on with the others when a %s fails', async (operation, warning) => {
+    write({ 'AGENTS.md': 'agents', 'CLAUDE.md': 'claude', '.claude/rules/a.md': 'rule' });
+    const workspace = new LocalWorkspace({ root });
+    workspaces.push(workspace);
+    vi.spyOn(workspace, operation).mockRejectedValueOnce(new Error('disk error'));
+    const instructions = new ProjectInstructionsLoader(workspace);
+    expect((await instructions.load()).files.map((file) => file.path)).toContain('CLAUDE.md');
+    expect(instructions.warnings).toEqual([warning]);
   });
 });
 

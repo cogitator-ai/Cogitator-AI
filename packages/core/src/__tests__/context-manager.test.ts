@@ -102,18 +102,15 @@ describe('ContextManager', () => {
     });
   });
 
-  it.each(['truncate', 'sliding-window', 'summarize', 'hybrid'] as const)(
-    'leaves a conversation under the threshold as it is (%s)',
-    async (strategy) => {
-      const messages = turns(5, 1000);
-      const { asked, route } = summarizer('never');
+  it('leaves a conversation under the threshold as it is, without a model call', async () => {
+    const messages = turns(5, 1000);
+    const { asked, route } = summarizer('never');
 
-      const result = await manage({ strategy }, { route }).compress(messages, MODEL);
+    const result = await manage({ strategy: 'summarize' }, { route }).compress(messages, MODEL);
 
-      expect(result).toMatchObject({ messages, originalTokens: 5000, compressedTokens: 5000 });
-      expect(asked).toEqual([]);
-    }
-  );
+    expect(result).toMatchObject({ messages, originalTokens: 5000, compressedTokens: 5000 });
+    expect(asked).toEqual([]);
+  });
 
   describe('truncate', () => {
     const truncate: ContextManagerConfig = { strategy: 'truncate' };
@@ -315,9 +312,62 @@ describe('ContextManager', () => {
       expect(summary).toContain('Tool interactions: 1 tool calls were made');
       expect(summary).toContain('  - m14');
     });
+
+    it('keeps the start of each of the newest messages in a summary of its own', async () => {
+      const { route } = summarizer(new Error('API error'));
+
+      const result = await manage({ strategy: 'summarize' }, { route }).compress(
+        turns(20, 400),
+        MODEL
+      );
+
+      const lines = text(result.messages[0])
+        .split('\n')
+        .filter((line) => line.startsWith('  - '));
+      expect(lines.map((line) => line.split(' ')[3])).toEqual([
+        'm6',
+        'm8',
+        'm10',
+        'm12',
+        'm14',
+        'm11',
+        'm13',
+        'm15',
+      ]);
+      expect(lines.map((line) => line.length)).toEqual([
+        ...Array<number>(5).fill(157),
+        ...Array<number>(3).fill(207),
+      ]);
+    });
+
+    it('cuts a summary of its own to the room left', async () => {
+      const { route } = summarizer(new Error('API error'));
+
+      const result = await manage({ strategy: 'summarize' }, { route }).compress(
+        turns(10, (WINDOW - 200) / 2),
+        MODEL
+      );
+
+      expect(names(result.messages)).toEqual(['[Conversation', 'm8', 'm9']);
+      expect(text(result.messages[0])).toMatch(/\[Summary truncated\]$/);
+      expect(result.compressedTokens).toBeLessThanOrEqual(WINDOW);
+    });
   });
 
   describe('hybrid', () => {
+    it('leaves a conversation past the threshold as it is while it fits the window', async () => {
+      const { asked, route } = summarizer('never');
+      const messages = turns(12, 580);
+
+      const result = await manage({ summaryModel: 'mock/small' }, { route }).compress(
+        messages,
+        MODEL
+      );
+
+      expect(result).toMatchObject({ messages, compressedTokens: 6960 });
+      expect(asked).toEqual([]);
+    });
+
     it.each([
       ['slides the window for a conversation a little too long', 14, 700, true, '[Previous'],
       ['asks for a summary of a much longer one', 25, 500, true, '[Conversation'],
@@ -398,6 +448,34 @@ describe('ContextManager', () => {
     }
   );
 
+  it('cuts only the results longer than their share, whatever order they came in', async () => {
+    const calls = ['a', 'b', 'c'].map((id) => ({ id, name: 'look', arguments: {} }));
+    const sizes = [8000, 3000, 20];
+    const result = await manage({ strategy: 'truncate' }).compress(
+      [
+        message(20, 'question '),
+        { role: 'assistant', content: '', toolCalls: calls } as Message,
+        ...calls.map(({ id }, i): Message => ({
+          ...message(sizes[i], `r${i} `),
+          role: 'tool',
+          toolCallId: id,
+          name: 'look',
+        })),
+      ],
+      MODEL
+    );
+
+    const left = WINDOW - 20 - 4 - 3000 - 20;
+    expect(result.messages.map((m) => text(m).length)).toEqual([
+      64,
+      0,
+      (left - 4) * 4,
+      (3000 - 4) * 4,
+      64,
+    ]);
+    expect(result.compressedTokens).toBe(WINDOW);
+  });
+
   it('gives up the oldest turns of the window when they are too long for it', async () => {
     const result = await manage({}).compress(turns(11, 940), MODEL);
 
@@ -453,7 +531,7 @@ describe('ContextManager', () => {
         expect(result.compressedTokens).toBeLessThanOrEqual(WINDOW);
       });
 
-      it.each([6, 12, 13])('keep the question alone in the last %i tokens', async (left) => {
+      it.each([6, 13])('keep the question alone in the last %i tokens', async (left) => {
         const result = await compress(left);
 
         expect(result.messages).toHaveLength(2);

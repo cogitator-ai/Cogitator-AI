@@ -1,600 +1,388 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import type { EmbeddingService, ToolContext, WithCacheOptions } from '@cogitator-ai/types';
 import { tool } from '../tool';
 import {
-  withCache,
-  createToolCacheStorage,
-  InMemoryToolCacheStorage,
+  cosineSimilarity,
   generateCacheKey,
   paramsToQueryString,
-  cosineSimilarity,
   parseDuration,
-  stableStringify,
+  withCache,
 } from '../cache/index';
-import type { ToolContext, EmbeddingService } from '@cogitator-ai/types';
+import { FakeRedis } from './helpers/fake-redis';
+import { createToolContext } from './helpers/tool-context';
 
-const mockContext: ToolContext = {
-  agentId: 'test-agent',
-  runId: 'test-run',
-  signal: new AbortController().signal,
-};
+const MINUTE = 60_000;
 
-describe('Tool Cache', () => {
-  describe('parseDuration', () => {
-    it('parses milliseconds', () => {
-      expect(parseDuration('100ms')).toBe(100);
-      expect(parseDuration('1000ms')).toBe(1000);
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-01-01T00:00:00Z') });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('parseDuration', () => {
+  it('reads every unit, fractions, and a space before the unit', () => {
+    const durations = ['250ms', '30s', '5m', '24h', '7d', '2w', '1.25h', '10 S'];
+
+    expect(durations.map(parseDuration)).toEqual([
+      250, 30_000, 300_000, 86_400_000, 604_800_000, 1_209_600_000, 4_500_000, 10_000,
+    ]);
+  });
+
+  it.each(['10', '-5m', 'in 5m', '5m or so'])('refuses "%s"', (duration) => {
+    expect(() => parseDuration(duration)).toThrow(`Invalid duration format: ${duration}`);
+  });
+});
+
+describe('generateCacheKey', () => {
+  it('keeps the format of keys already in a shared cache', () => {
+    const params = { query: 'hooks', filter: { b: [2, 1], a: null }, at: new Date(0) };
+
+    expect(generateCacheKey({ toolName: 'search', params })).toBe(
+      'toolcache:search:07db1da53f500eaa'
+    );
+    expect(generateCacheKey({ toolName: 'search', params, prefix: 'app' })).toBe(
+      'app:search:07db1da53f500eaa'
+    );
+    expect(generateCacheKey({ toolName: 'search', params, prefix: 'app:' })).toBe(
+      'app:search:07db1da53f500eaa'
+    );
+  });
+
+  it('is the same whatever the order of the fields, also of nested ones', () => {
+    expect(generateCacheKey({ toolName: 't', params: { a: 1, b: { c: 2, d: 3 } } })).toBe(
+      generateCacheKey({ toolName: 't', params: { b: { d: 3, c: 2 }, a: 1 } })
+    );
+  });
+
+  it('differs for every other call', () => {
+    const calls = [
+      { x: 1 },
+      { x: '1' },
+      { x: 2 },
+      { y: 1 },
+      { x: null },
+      {},
+      [],
+      { x: [1, 2] },
+      { x: [2, 1] },
+      { x: { y: 1 } },
+      { x: new Date(1) },
+      { x: new Date(2) },
+    ];
+    const keys = calls.map((params) => generateCacheKey({ toolName: 't', params }));
+
+    expect(new Set([...keys, generateCacheKey({ toolName: 'u', params: { x: 1 } })]).size).toBe(
+      calls.length + 1
+    );
+  });
+});
+
+describe('paramsToQueryString', () => {
+  it.each([
+    ['plain text', 'hello', 'hello'],
+    ['the first field that holds a question', { text: 'b', query: 'a', limit: 3 }, 'a'],
+    ['the next one when the first is not text', { query: 7, question: 'why' }, 'why'],
+    ['everything when no field does', { city: 'Porto', days: 2 }, '{"city":"Porto","days":2}'],
+    ['a number', 42, '42'],
+    ['nothing', null, 'null'],
+  ])('embeds %s', (_name, params, text) => {
+    expect(paramsToQueryString(params)).toBe(text);
+  });
+});
+
+describe('cosineSimilarity', () => {
+  it('compares directions, whatever the lengths, and never vectors of two models', () => {
+    const pairs = [
+      [[1, 2, 3], [2, 4, 6], 1],
+      [[1, 0], [0, 1], 0],
+      [[1, 0], [-1, 0], -1],
+      [[1, 0], [1, 1], Math.SQRT1_2],
+      [[0, 0], [1, 2], 0],
+      [[1, 2], [1, 2, 3], 0],
+    ] as const;
+
+    for (const [a, b, similarity] of pairs) {
+      expect(cosineSimilarity([...a], [...b])).toBeCloseTo(similarity, 10);
+    }
+  });
+});
+
+describe.each(['memory', 'redis'] as const)('withCache in %s', (storage) => {
+  const context = createToolContext();
+
+  /** A cached tool that answers `<query> #<n>` on its nth run, and what the cache reported */
+  function setup(
+    options: Partial<WithCacheOptions> = {},
+    run: (query: string, context: ToolContext) => unknown = (query) => query
+  ) {
+    const calls: string[] = [];
+    const events: string[] = [];
+    const search = tool({
+      name: 'search',
+      description: 'Searches',
+      parameters: z.object({ query: z.string(), limit: z.number().optional() }),
+      requiresApproval: true,
+      execute: async ({ query }, given) => {
+        calls.push(query);
+        return run(`${query} #${calls.length}`, given);
+      },
     });
-
-    it('parses seconds', () => {
-      expect(parseDuration('1s')).toBe(1000);
-      expect(parseDuration('30s')).toBe(30000);
+    const cached = withCache(search, {
+      strategy: 'exact',
+      ttl: '10m',
+      maxSize: 100,
+      storage,
+      redisClient: new FakeRedis(),
+      onHit: (key, params) => events.push(`hit ${key} ${JSON.stringify(params)}`),
+      onMiss: (key) => events.push(`miss ${key}`),
+      onEvict: (key) => events.push(`evict ${key}`),
+      ...options,
     });
+    const ask = (query: string, limit?: number) =>
+      cached.execute({ query, ...(limit !== undefined && { limit }) }, context);
+    return { search, cached, calls, events, ask };
+  }
+  const keyOf = (query: string) => generateCacheKey({ toolName: 'search', params: { query } });
 
-    it('parses minutes', () => {
-      expect(parseDuration('1m')).toBe(60000);
-      expect(parseDuration('5m')).toBe(300000);
-    });
+  it('answers the same call from the cache, any other from the tool', async () => {
+    const { calls, events, cached, ask } = setup();
 
-    it('parses hours', () => {
-      expect(parseDuration('1h')).toBe(3600000);
-      expect(parseDuration('24h')).toBe(86400000);
-    });
+    expect(await ask('a')).toBe('a #1');
+    expect(await ask('a')).toBe('a #1');
+    expect(await ask('a', 5)).toBe('a #2');
+    expect(await cached.execute({ limit: 5, query: 'a' }, context)).toBe('a #2');
 
-    it('parses days', () => {
-      expect(parseDuration('1d')).toBe(86400000);
-      expect(parseDuration('7d')).toBe(604800000);
-    });
+    await ask('b');
 
-    it('parses weeks', () => {
-      expect(parseDuration('1w')).toBe(604800000);
-    });
-
-    it('throws on invalid format', () => {
-      expect(() => parseDuration('invalid')).toThrow('Invalid duration format');
-      expect(() => parseDuration('10')).toThrow('Invalid duration format');
+    expect(calls).toEqual(['a', 'a', 'b']);
+    expect(events.slice(0, 2)).toEqual([`miss ${keyOf('a')}`, `hit ${keyOf('a')} {"query":"a"}`]);
+    expect(cached.cache.stats()).toEqual({
+      hits: 2,
+      misses: 3,
+      hitRate: 0.4,
+      size: 3,
+      evictions: 0,
     });
   });
 
-  describe('stableStringify', () => {
-    it('produces consistent output for same objects', () => {
-      const obj1 = { b: 2, a: 1 };
-      const obj2 = { a: 1, b: 2 };
-      expect(stableStringify(obj1)).toBe(stableStringify(obj2));
-    });
+  it('stays the tool it wraps, its approval included, and hands on the context', async () => {
+    const { search, cached } = setup({}, (_query, given) => given.runId);
 
-    it('handles nested objects', () => {
-      const obj = { z: { b: 2, a: 1 }, y: 0 };
-      expect(stableStringify(obj)).toBe('{"y":0,"z":{"a":1,"b":2}}');
+    expect({ ...cached, execute: search.execute, cache: undefined }).toEqual({
+      ...search,
+      cache: undefined,
     });
-
-    it('handles arrays', () => {
-      expect(stableStringify([3, 1, 2])).toBe('[3,1,2]');
-    });
-
-    it('handles primitives', () => {
-      expect(stableStringify('hello')).toBe('"hello"');
-      expect(stableStringify(42)).toBe('42');
-      expect(stableStringify(null)).toBe('null');
-    });
-
-    it('preserves Date values in cache keys', () => {
-      const first = stableStringify({ at: new Date('2026-01-01T00:00:00.000Z') });
-      const second = stableStringify({ at: new Date('2026-01-02T00:00:00.000Z') });
-
-      expect(first).toBe('{"at":"2026-01-01T00:00:00.000Z"}');
-      expect(second).toBe('{"at":"2026-01-02T00:00:00.000Z"}');
-      expect(first).not.toBe(second);
-    });
+    expect(cached.requiresApproval).toBe(true);
+    expect(await cached.execute({ query: 'a' }, createToolContext({ runId: 'run-7' }))).toBe(
+      'run-7'
+    );
   });
 
-  describe('generateCacheKey', () => {
-    it('generates consistent keys for same inputs', () => {
-      const key1 = generateCacheKey({
-        toolName: 'test',
-        params: { query: 'hello' },
-      });
-      const key2 = generateCacheKey({
-        toolName: 'test',
-        params: { query: 'hello' },
-      });
-      expect(key1).toBe(key2);
-    });
+  it('runs the tool again once the answer is older than the ttl', async () => {
+    const { ask } = setup();
+    await ask('a');
 
-    it('generates different keys for different params', () => {
-      const key1 = generateCacheKey({
-        toolName: 'test',
-        params: { query: 'hello' },
-      });
-      const key2 = generateCacheKey({
-        toolName: 'test',
-        params: { query: 'world' },
-      });
-      expect(key1).not.toBe(key2);
-    });
-
-    it('uses prefix', () => {
-      const key = generateCacheKey({
-        toolName: 'test',
-        params: {},
-        prefix: 'myprefix',
-      });
-      expect(key.startsWith('myprefix:')).toBe(true);
-    });
-
-    it('does not double the separator of a prefix that ends with a colon', () => {
-      const plain = generateCacheKey({ toolName: 'test', params: { a: 1 }, prefix: 'app' });
-      const colon = generateCacheKey({ toolName: 'test', params: { a: 1 }, prefix: 'app:' });
-
-      expect(colon).toBe(plain);
-      expect(colon).not.toContain('::');
-    });
+    vi.setSystemTime(Date.now() + 10 * MINUTE - 1);
+    expect(await ask('a')).toBe('a #1');
+    vi.setSystemTime(Date.now() + 2);
+    expect(await ask('a')).toBe('a #2');
   });
 
-  describe('createToolCacheStorage', () => {
-    it('reports memory evictions through onEvict', async () => {
-      const onEvict = vi.fn();
-      const storage = createToolCacheStorage('memory', { maxSize: 1, onEvict });
-      const now = Date.now();
-      const entry = (key: string) => ({
-        key,
-        result: key,
-        createdAt: now,
-        expiresAt: now + 60_000,
-        hits: 0,
-        lastAccessedAt: now,
-      });
+  it('drops the answer used least lately past maxSize', async () => {
+    const { ask, calls, events, cached } = setup({ maxSize: 2 });
+    for (const query of ['a', 'b', 'a', 'c']) {
+      vi.setSystemTime(Date.now() + 1000);
+      await ask(query);
+    }
 
-      await storage.set('a', entry('a'));
-      await storage.set('b', entry('b'));
-
-      expect(onEvict).toHaveBeenCalledExactlyOnceWith('a');
-    });
+    expect(events.at(-1)).toBe(`evict ${keyOf('b')}`);
+    expect(cached.cache.stats()).toMatchObject({ size: 2, evictions: 1 });
+    await ask('a');
+    await ask('c');
+    expect(calls).toEqual(['a', 'b', 'c']);
   });
 
-  describe('paramsToQueryString', () => {
-    it('returns string params as-is', () => {
-      expect(paramsToQueryString('hello')).toBe('hello');
-    });
+  it('keeps an empty answer, and never a failure', async () => {
+    const empty = setup({}, () => null);
+    expect(await empty.ask('a')).toBeNull();
+    expect(await empty.ask('a')).toBeNull();
+    expect(empty.calls).toHaveLength(1);
 
-    it('extracts query field', () => {
-      expect(paramsToQueryString({ query: 'test query' })).toBe('test query');
+    let down = true;
+    const flaky = setup({}, (query) => {
+      if (down) throw new Error('rate limited');
+      return query;
     });
-
-    it('extracts text field', () => {
-      expect(paramsToQueryString({ text: 'some text' })).toBe('some text');
-    });
-
-    it('extracts input field', () => {
-      expect(paramsToQueryString({ input: 'user input' })).toBe('user input');
-    });
-
-    it('falls back to JSON for unknown structure', () => {
-      expect(paramsToQueryString({ foo: 'bar' })).toBe('{"foo":"bar"}');
-    });
+    await expect(flaky.ask('a')).rejects.toThrow('rate limited');
+    down = false;
+    expect(await flaky.ask('a')).toBe('a #2');
   });
 
-  describe('cosineSimilarity', () => {
-    it('returns 1 for identical vectors', () => {
-      const v = [1, 2, 3];
-      expect(cosineSimilarity(v, v)).toBeCloseTo(1);
+  it('needs none of the callbacks, and keeps its keys under toolcache', async () => {
+    const redisClient = new FakeRedis();
+    const { ask, calls, cached } = setup({
+      maxSize: 1,
+      redisClient,
+      onHit: undefined,
+      onMiss: undefined,
+      onEvict: undefined,
     });
+    for (const query of ['a', 'a', 'b']) await ask(query);
+    await cached.cache.invalidate({ query: 'b' });
+    await ask('b');
 
-    it('returns 0 for orthogonal vectors', () => {
-      expect(cosineSimilarity([1, 0], [0, 1])).toBeCloseTo(0);
-    });
-
-    it('returns -1 for opposite vectors', () => {
-      expect(cosineSimilarity([1, 0], [-1, 0])).toBeCloseTo(-1);
-    });
-
-    it('handles zero vectors', () => {
-      expect(cosineSimilarity([0, 0], [1, 2])).toBe(0);
-    });
-
-    it('returns 0 for different length vectors', () => {
-      expect(cosineSimilarity([1, 2], [1, 2, 3])).toBe(0);
-    });
+    expect(calls).toEqual(['a', 'b', 'b']);
+    expect(redisClient.keys().every((key) => key.startsWith('toolcache:'))).toBe(true);
+    expect(redisClient.keys()).toHaveLength(storage === 'redis' ? 3 : 0);
   });
 
-  describe('InMemoryToolCacheStorage', () => {
-    let storage: InMemoryToolCacheStorage;
+  it('keeps its keys under a prefix of yours', async () => {
+    const { ask, events } = setup({ keyPrefix: 'mine' });
+    await ask('a');
 
-    beforeEach(() => {
-      storage = new InMemoryToolCacheStorage(3);
-    });
+    expect(events).toEqual([expect.stringMatching(/^miss mine:search:/)]);
+  });
 
-    it('stores and retrieves entries', async () => {
-      const entry = {
-        key: 'test-key',
-        result: { data: 'test' },
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 10000,
-        hits: 0,
-        lastAccessedAt: Date.now(),
+  it('lets go of one answer or of all', async () => {
+    const { ask, calls, events, cached } = setup();
+    await ask('a');
+    await ask('b');
+
+    expect(await cached.cache.invalidate({ query: 'a' })).toBe(true);
+    expect(await cached.cache.invalidate({ query: 'a' })).toBe(false);
+    expect(events.filter((event) => event.startsWith('evict'))).toEqual([`evict ${keyOf('a')}`]);
+    await ask('a');
+    await ask('b');
+    expect(calls).toEqual(['a', 'b', 'a']);
+
+    await cached.cache.clear();
+    expect(cached.cache.stats().size).toBe(0);
+    await ask('b');
+    expect(calls).toEqual(['a', 'b', 'a', 'b']);
+  });
+
+  it('answers from what it was warmed with', async () => {
+    const { ask, calls, cached } = setup();
+    await cached.cache.warmup([
+      { params: { query: 'a' }, result: 'warm a' },
+      { params: { query: 'b' }, result: 'warm b' },
+    ]);
+
+    expect([await ask('a'), await ask('b')]).toEqual(['warm a', 'warm b']);
+    expect(calls).toEqual([]);
+    vi.setSystemTime(Date.now() + 10 * MINUTE + 1);
+    expect(await ask('a')).toBe('a #1');
+  });
+
+  describe('by meaning', () => {
+    /** Embeds a text as the angle it names, in degrees */
+    function angles(): EmbeddingService & { texts: string[] } {
+      const texts: string[] = [];
+      const embed = async (text: string) => {
+        texts.push(text);
+        const angle = (Number.parseFloat(text) * Math.PI) / 180;
+        if (Number.isNaN(angle)) throw new Error('embedding model down');
+        return [Math.cos(angle), Math.sin(angle)];
       };
-      await storage.set('test-key', entry);
-      const retrieved = await storage.get('test-key');
-      expect(retrieved?.result).toEqual({ data: 'test' });
-    });
-
-    it('returns null for missing entries', async () => {
-      expect(await storage.get('nonexistent')).toBeNull();
-    });
-
-    it('expires old entries', async () => {
-      const entry = {
-        key: 'test-key',
-        result: 'data',
-        createdAt: Date.now() - 10000,
-        expiresAt: Date.now() - 1000,
-        hits: 0,
-        lastAccessedAt: Date.now() - 10000,
+      return {
+        texts,
+        embed,
+        embedBatch: (all) => Promise.all(all.map(embed)),
+        dimensions: 2,
+        model: 'angles',
       };
-      await storage.set('test-key', entry);
-      expect(await storage.get('test-key')).toBeNull();
+    }
+    const semantic = (options: Partial<WithCacheOptions> = {}) =>
+      setup({ strategy: 'semantic', embeddingService: angles(), ...options });
+
+    it('answers a question like an earlier one, 0.95 alike unless told otherwise', async () => {
+      const { ask, events, cached } = semantic();
+      await ask('0');
+
+      expect(await ask('18')).toBe('0 #1');
+      expect(events.at(-1)).toBe(`hit ${keyOf('0')} {"query":"18"}`);
+      expect(cached.cache.stats()).toMatchObject({ hits: 1, misses: 1 });
+      expect(await ask('-19')).toBe('-19 #2');
+
+      const strict = semantic({ similarity: 0.99 });
+      await strict.ask('0');
+      expect(await strict.ask('8')).toBe('0 #1');
+      expect(await strict.ask('9')).toBe('9 #2');
     });
 
-    it('evicts oldest entries when at capacity', async () => {
-      const now = Date.now();
-      await storage.set('k1', {
-        key: 'k1',
-        result: 1,
-        createdAt: now,
-        expiresAt: now + 60000,
-        hits: 0,
-        lastAccessedAt: now - 3000,
-      });
-      await storage.set('k2', {
-        key: 'k2',
-        result: 2,
-        createdAt: now,
-        expiresAt: now + 60000,
-        hits: 0,
-        lastAccessedAt: now - 2000,
-      });
-      await storage.set('k3', {
-        key: 'k3',
-        result: 3,
-        createdAt: now,
-        expiresAt: now + 60000,
-        hits: 0,
-        lastAccessedAt: now - 1000,
-      });
-
-      await storage.set('k4', {
-        key: 'k4',
-        result: 4,
-        createdAt: now,
-        expiresAt: now + 60000,
-        hits: 0,
-        lastAccessedAt: now,
-      });
-
-      expect(await storage.has('k1')).toBe(false);
-      expect(await storage.has('k4')).toBe(true);
-    });
-
-    it('tracks stats', async () => {
-      const now = Date.now();
-      await storage.set('k1', {
-        key: 'k1',
-        result: 1,
-        createdAt: now,
-        expiresAt: now + 60000,
-        hits: 0,
-        lastAccessedAt: now,
-      });
-
-      storage.recordHit();
-      storage.recordMiss();
-      storage.recordMiss();
-
-      const stats = storage.getStats();
-      expect(stats.hits).toBe(1);
-      expect(stats.misses).toBe(2);
-      expect(stats.hitRate).toBeCloseTo(1 / 3);
-    });
-
-    it('finds similar entries', async () => {
-      const now = Date.now();
-      await storage.set('k1', {
-        key: 'k1',
-        result: 'result1',
-        embedding: [1, 0, 0],
-        createdAt: now,
-        expiresAt: now + 60000,
-        hits: 0,
-        lastAccessedAt: now,
-      });
-      await storage.set('k2', {
-        key: 'k2',
-        result: 'result2',
-        embedding: [0.9, 0.1, 0],
-        createdAt: now,
-        expiresAt: now + 60000,
-        hits: 0,
-        lastAccessedAt: now,
-      });
-
-      const similar = await storage.findSimilar([1, 0, 0], 0.9, 10);
-      expect(similar.length).toBe(2);
-      expect(similar[0].key).toBe('k1');
-      expect(similar[0].score).toBeCloseTo(1);
-    });
-  });
-
-  describe('withCache', () => {
-    it('caches exact match results', async () => {
-      let callCount = 0;
-      const testTool = tool({
-        name: 'test_tool',
-        description: 'A test tool',
-        parameters: z.object({ input: z.string() }),
-        execute: async ({ input }) => {
-          callCount++;
-          return { result: input.toUpperCase() };
-        },
-      });
-
-      const cachedTool = withCache(testTool, {
-        strategy: 'exact',
-        ttl: '1h',
-        maxSize: 100,
-        storage: 'memory',
-      });
-
-      const result1 = await cachedTool.execute({ input: 'hello' }, mockContext);
-      const result2 = await cachedTool.execute({ input: 'hello' }, mockContext);
-
-      expect(result1).toEqual({ result: 'HELLO' });
-      expect(result2).toEqual({ result: 'HELLO' });
-      expect(callCount).toBe(1);
-    });
-
-    it('reports entries evicted to make room through onEvict', async () => {
-      const upper = tool({
-        name: 'upper',
-        description: 'Upper-case',
-        parameters: z.object({ input: z.string() }),
-        execute: async ({ input }) => input.toUpperCase(),
-      });
-      const onEvict = vi.fn();
-      const cached = withCache(upper, {
-        strategy: 'exact',
-        ttl: '1h',
-        maxSize: 1,
-        storage: 'memory',
-        onEvict,
-      });
-
-      await cached.execute({ input: 'a' }, mockContext);
-      await cached.execute({ input: 'b' }, mockContext);
-
-      expect(onEvict).toHaveBeenCalledExactlyOnceWith(
-        generateCacheKey({ toolName: 'upper', params: { input: 'a' }, prefix: 'toolcache' })
+    it('takes the closest of the answers that would do', async () => {
+      const { ask, cached } = semantic({ similarity: 0.5, onHit: undefined });
+      await cached.cache.warmup(
+        ['0', '100', '61', '20'].map((query) => ({ params: { query }, result: `at ${query}` }))
       );
-      expect(cached.cache.stats().evictions).toBe(1);
+
+      expect(await ask('50')).toBe('at 61');
     });
 
-    it('keys entries under a keyPrefix that ends with a colon without doubling it', async () => {
-      const upper = tool({
-        name: 'upper',
-        description: 'Upper-case',
-        parameters: z.object({ input: z.string() }),
-        execute: async ({ input }) => input.toUpperCase(),
-      });
-      const onMiss = vi.fn();
-      const cached = withCache(upper, {
-        strategy: 'exact',
-        ttl: '1h',
-        maxSize: 10,
-        storage: 'memory',
-        keyPrefix: 'app:',
-        onMiss,
-      });
+    it('gives no answer older than the ttl', async () => {
+      const { ask } = semantic();
+      await ask('0');
+      vi.setSystemTime(Date.now() + 10 * MINUTE + 1);
 
-      await cached.execute({ input: 'a' }, mockContext);
-
-      const [key] = onMiss.mock.calls[0] as [string];
-      expect(key).toMatch(/^app:upper:[0-9a-f]{16}$/);
+      expect(await ask('1')).toBe('1 #2');
     });
 
-    it('throws immediately when redis storage has no client', () => {
-      const testTool = tool({
-        name: 'test_tool',
-        description: 'A test tool',
-        parameters: z.object({ input: z.string() }),
-        execute: async ({ input }) => ({ result: input }),
-      });
+    it('counts a use by meaning when it picks what to drop', async () => {
+      const { ask, events } = semantic({ maxSize: 2 });
+      for (const query of ['0', '90', '1', '180']) {
+        vi.setSystemTime(Date.now() + 1000);
+        await ask(query);
+      }
 
-      expect(() =>
-        withCache(testTool, {
-          strategy: 'exact',
-          ttl: '1h',
-          maxSize: 100,
-          storage: 'redis',
-        })
-      ).toThrow('redisClient required for redis storage');
+      expect(events.at(-1)).toBe(`evict ${keyOf('90')}`);
     });
 
-    it('does not cache different params', async () => {
-      let callCount = 0;
-      const testTool = tool({
-        name: 'test_tool',
-        description: 'A test tool',
-        parameters: z.object({ input: z.string() }),
-        execute: async ({ input }) => {
-          callCount++;
-          return { result: input.toUpperCase() };
-        },
-      });
+    it('finds the answers it was warmed with', async () => {
+      const { ask, cached } = semantic();
+      await cached.cache.warmup([{ params: { query: '45' }, result: 'warm' }]);
 
-      const cachedTool = withCache(testTool, {
-        strategy: 'exact',
-        ttl: '1h',
-        maxSize: 100,
-        storage: 'memory',
-      });
-
-      await cachedTool.execute({ input: 'hello' }, mockContext);
-      await cachedTool.execute({ input: 'world' }, mockContext);
-
-      expect(callCount).toBe(2);
+      expect(await ask('46')).toBe('warm');
     });
 
-    it('tracks cache stats', async () => {
-      const testTool = tool({
-        name: 'test_tool',
-        description: 'A test tool',
-        parameters: z.object({ x: z.number() }),
-        execute: async ({ x }) => x * 2,
-      });
+    it('runs the tool when the embedding fails, and still keeps the exact answer', async () => {
+      const { ask, calls, cached } = semantic();
+      await cached.cache.warmup([{ params: { query: 'north' }, result: 'warm' }]);
 
-      const cachedTool = withCache(testTool, {
-        strategy: 'exact',
-        ttl: '1h',
-        maxSize: 100,
-        storage: 'memory',
-      });
-
-      await cachedTool.execute({ x: 1 }, mockContext);
-      await cachedTool.execute({ x: 1 }, mockContext);
-      await cachedTool.execute({ x: 2 }, mockContext);
-
-      const stats = cachedTool.cache.stats();
-      expect(stats.hits).toBe(1);
-      expect(stats.misses).toBe(2);
+      expect(await ask('north')).toBe('warm');
+      expect(await ask('south')).toBe('south #1');
+      expect(await ask('south')).toBe('south #1');
+      expect(await ask('10')).toBe('10 #2');
+      expect(calls).toEqual(['south', '10']);
     });
 
-    it('supports invalidate', async () => {
-      let callCount = 0;
-      const testTool = tool({
-        name: 'test_tool',
-        description: 'A test tool',
-        parameters: z.object({ x: z.number() }),
-        execute: async ({ x }) => {
-          callCount++;
-          return x * 2;
-        },
-      });
+    it('embeds nothing for the exact strategy, and needs no service', async () => {
+      const service = angles();
+      const exact = setup({ embeddingService: service });
+      await exact.ask('0');
+      await exact.cached.cache.warmup([{ params: { query: '5' }, result: 'warm' }]);
+      expect(await exact.ask('1')).toBe('1 #2');
+      expect(service.texts).toEqual([]);
 
-      const cachedTool = withCache(testTool, {
-        strategy: 'exact',
-        ttl: '1h',
-        maxSize: 100,
-        storage: 'memory',
-      });
-
-      await cachedTool.execute({ x: 1 }, mockContext);
-      expect(callCount).toBe(1);
-
-      await cachedTool.cache.invalidate({ x: 1 });
-
-      await cachedTool.execute({ x: 1 }, mockContext);
-      expect(callCount).toBe(2);
-    });
-
-    it('supports warmup', async () => {
-      let callCount = 0;
-      const testTool = tool({
-        name: 'test_tool',
-        description: 'A test tool',
-        parameters: z.object({ x: z.number() }),
-        execute: async ({ x }) => {
-          callCount++;
-          return x * 2;
-        },
-      });
-
-      const cachedTool = withCache(testTool, {
-        strategy: 'exact',
-        ttl: '1h',
-        maxSize: 100,
-        storage: 'memory',
-      });
-
-      await cachedTool.cache.warmup([
-        { params: { x: 1 }, result: 2 },
-        { params: { x: 2 }, result: 4 },
-      ]);
-
-      const r1 = await cachedTool.execute({ x: 1 }, mockContext);
-      const r2 = await cachedTool.execute({ x: 2 }, mockContext);
-
-      expect(r1).toBe(2);
-      expect(r2).toBe(4);
-      expect(callCount).toBe(0);
-    });
-
-    it('calls onHit and onMiss callbacks', async () => {
-      const onHit = vi.fn();
-      const onMiss = vi.fn();
-
-      const testTool = tool({
-        name: 'test_tool',
-        description: 'A test tool',
-        parameters: z.object({ x: z.number() }),
-        execute: async ({ x }) => x * 2,
-      });
-
-      const cachedTool = withCache(testTool, {
-        strategy: 'exact',
-        ttl: '1h',
-        maxSize: 100,
-        storage: 'memory',
-        onHit,
-        onMiss,
-      });
-
-      await cachedTool.execute({ x: 1 }, mockContext);
-      expect(onMiss).toHaveBeenCalledTimes(1);
-      expect(onHit).toHaveBeenCalledTimes(0);
-
-      await cachedTool.execute({ x: 1 }, mockContext);
-      expect(onHit).toHaveBeenCalledTimes(1);
-    });
-
-    it('supports semantic caching with embedding service', async () => {
-      let callCount = 0;
-
-      const mockEmbeddingService: EmbeddingService = {
-        embed: async (text: string) => {
-          if (text.includes('hello')) return [1, 0, 0];
-          if (text.includes('hi')) return [0.98, 0.02, 0];
-          return [0, 0, 1];
-        },
-        embedBatch: async (texts: string[]) =>
-          Promise.all(texts.map((t) => mockEmbeddingService.embed(t))),
-        dimensions: 3,
-        model: 'test-model',
-      };
-
-      const testTool = tool({
-        name: 'greet',
-        description: 'Greet',
-        parameters: z.object({ query: z.string() }),
-        execute: async ({ query }) => {
-          callCount++;
-          return `Response to: ${query}`;
-        },
-      });
-
-      const cachedTool = withCache(testTool, {
-        strategy: 'semantic',
-        similarity: 0.95,
-        ttl: '1h',
-        maxSize: 100,
-        storage: 'memory',
-        embeddingService: mockEmbeddingService,
-      });
-
-      await cachedTool.execute({ query: 'hello world' }, mockContext);
-      expect(callCount).toBe(1);
-
-      const result = await cachedTool.execute({ query: 'hi there' }, mockContext);
-      expect(callCount).toBe(1);
-      expect(result).toBe('Response to: hello world');
+      const none = setup({ strategy: 'semantic' });
+      await none.ask('0');
+      expect(await none.ask('0')).toBe('0 #1');
+      expect(await none.ask('1')).toBe('1 #2');
     });
   });
+});
+
+it('refuses a Redis cache without a client', () => {
+  const now = tool({
+    name: 'now',
+    description: 'Now',
+    parameters: z.object({}),
+    execute: async () => 0,
+  });
+
+  expect(() =>
+    withCache(now, { strategy: 'exact', ttl: '1h', maxSize: 1, storage: 'redis' })
+  ).toThrow('redisClient required for redis storage');
 });

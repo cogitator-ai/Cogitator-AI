@@ -1,307 +1,201 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Logger, createLogger, createLoggerFromConfig, getLogger, setLogger } from '../logger';
 import { Cogitator } from '../cogitator';
-import type { LogEntry } from '../logger';
+import {
+  Logger,
+  createLogger,
+  createLoggerFromConfig,
+  getLogger,
+  setLogger,
+  type LogEntry,
+} from '../logger';
+
+const NOW = '2026-01-02T03:04:05.678Z';
+
+/** Everything the console got, by the method that got it */
+let printed: Array<[method: string, line: string]>;
+
+beforeEach(() => {
+  printed = [];
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date(NOW) });
+  for (const method of ['log', 'warn', 'error'] as const) {
+    vi.spyOn(console, method).mockImplementation((line: string) => {
+      printed.push([method, line]);
+    });
+  }
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  setLogger(createLogger());
+});
+
+function logAll(logger: Logger) {
+  logger.debug('d');
+  logger.info('i');
+  logger.warn('w');
+  logger.error('e');
+}
 
 describe('Logger', () => {
-  describe('log levels', () => {
-    it('respects minimum log level', () => {
-      const entries: LogEntry[] = [];
-      const logger = createLogger({
-        level: 'warn',
-        output: (entry) => entries.push(entry),
-      });
+  it('logs what is at its level or above, its children too', () => {
+    const levels = [
+      ['debug', ['d', 'i', 'w', 'e']],
+      ['info', ['i', 'w', 'e']],
+      [undefined, ['i', 'w', 'e']],
+      ['toString' as 'info', ['i', 'w', 'e']],
+      ['warn', ['w', 'e']],
+      ['error', ['e']],
+      ['silent', []],
+    ] as const;
+    for (const [level, messages] of levels) {
+      const seen: string[] = [];
+      const logger = createLogger({ level, output: ({ message }) => seen.push(message) });
 
-      logger.debug('debug message');
-      logger.info('info message');
-      logger.warn('warn message');
-      logger.error('error message');
+      logAll(logger);
+      logAll(logger.child({ component: 'memory' }));
 
-      expect(entries).toHaveLength(2);
-      expect(entries[0].level).toBe('warn');
-      expect(entries[1].level).toBe('error');
-    });
-
-    it('outputs all levels when set to debug', () => {
-      const entries: LogEntry[] = [];
-      const logger = createLogger({
-        level: 'debug',
-        output: (entry) => entries.push(entry),
-      });
-
-      logger.debug('debug');
-      logger.info('info');
-      logger.warn('warn');
-      logger.error('error');
-
-      expect(entries).toHaveLength(4);
-    });
-
-    it('defaults to info level', () => {
-      const entries: LogEntry[] = [];
-      const logger = createLogger({
-        output: (entry) => entries.push(entry),
-      });
-
-      logger.debug('debug');
-      logger.info('info');
-
-      expect(entries).toHaveLength(1);
-      expect(entries[0].level).toBe('info');
-    });
+      expect(seen, String(level)).toEqual([...messages, ...messages]);
+    }
   });
 
-  describe('context', () => {
-    it('includes context in log entry', () => {
-      const entries: LogEntry[] = [];
-      const logger = createLogger({
-        level: 'debug',
-        output: (entry) => entries.push(entry),
-      });
+  it('adds the context of the logger, its child and the call, the nearest one winning', () => {
+    const entries: LogEntry[] = [];
+    const logger = new Logger(
+      { output: (entry) => entries.push(entry) },
+      { service: 'api', at: 'parent' }
+    );
 
-      logger.info('test message', { userId: '123', action: 'login' });
+    logger.child({ requestId: 'r-1', at: 'child' }).info('a', { at: 'call' });
+    logger.info('b');
+    createLogger({ output: (entry) => entries.push(entry) }).info('c');
 
-      expect(entries[0].context).toEqual({ userId: '123', action: 'login' });
-    });
-
-    it('omits empty context', () => {
-      const entries: LogEntry[] = [];
-      const logger = createLogger({
-        level: 'debug',
-        output: (entry) => entries.push(entry),
-      });
-
-      logger.info('test message');
-
-      expect(entries[0].context).toBeUndefined();
-    });
+    expect(entries).toEqual([
+      {
+        level: 'info',
+        message: 'a',
+        timestamp: NOW,
+        context: { service: 'api', requestId: 'r-1', at: 'call' },
+      },
+      { level: 'info', message: 'b', timestamp: NOW, context: { service: 'api', at: 'parent' } },
+      { level: 'info', message: 'c', timestamp: NOW },
+    ]);
   });
 
-  describe('child logger', () => {
-    it('creates child with inherited context', () => {
-      const entries: LogEntry[] = [];
-      const parentWithContext = new Logger(
-        { level: 'debug', output: (entry) => entries.push(entry) },
-        { service: 'api' }
-      );
+  it('prints a line a person reads, each level on its console method', () => {
+    const logger = createLogger({ level: 'debug' });
 
-      const child = parentWithContext.child({ requestId: 'req-123' });
-      child.info('processing request');
+    logAll(logger);
+    logger.child({ user: 'ann', tries: 2 }).info('signed in');
 
-      expect(entries[0].context).toEqual({ service: 'api', requestId: 'req-123' });
-    });
-
-    it('can add call-time context to child', () => {
-      const entries: LogEntry[] = [];
-      const parent = new Logger(
-        { level: 'debug', output: (entry) => entries.push(entry) },
-        { service: 'api' }
-      );
-
-      const child = parent.child({ requestId: 'req-123' });
-      child.info('operation', { operation: 'fetch' });
-
-      expect(entries[0].context).toEqual({
-        service: 'api',
-        requestId: 'req-123',
-        operation: 'fetch',
-      });
-    });
+    expect(printed).toEqual([
+      ['log', '\x1b[90mDEBUG\x1b[0m 03:04:05 d'],
+      ['log', '\x1b[36mINFO \x1b[0m 03:04:05 i'],
+      ['warn', '\x1b[33mWARN \x1b[0m 03:04:05 w'],
+      ['error', '\x1b[31mERROR\x1b[0m 03:04:05 e'],
+      ['log', '\x1b[36mINFO \x1b[0m 03:04:05 signed in \x1b[90muser="ann" tries=2\x1b[0m'],
+    ]);
   });
 
-  describe('formatting', () => {
-    it('outputs JSON format', () => {
-      let formatted = '';
-      const logger = createLogger({
-        level: 'debug',
-        format: 'json',
-        output: (_, f) => (formatted = f),
-      });
+  it('prints one JSON object a line in json, children included', () => {
+    createLogger({ format: 'json' }).child({ user: 'ann' }).info('signed in');
 
-      logger.info('test', { key: 'value' });
+    expect(printed).toEqual([
+      [
+        'log',
+        `{"level":"info","message":"signed in","timestamp":"${NOW}","context":{"user":"ann"}}`,
+      ],
+    ]);
+  });
+});
 
-      const parsed = JSON.parse(formatted) as LogEntry;
-      expect(parsed.level).toBe('info');
-      expect(parsed.message).toBe('test');
-      expect(parsed.context).toEqual({ key: 'value' });
-      expect(parsed.timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    });
+describe('getLogger', () => {
+  /** The logger of a process that starts with `env` */
+  async function started(env: Record<string, string>) {
+    vi.resetModules();
+    for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+    return (await import('../logger')).getLogger();
+  }
 
-    it('outputs pretty format', () => {
-      let formatted = '';
-      const logger = createLogger({
-        level: 'debug',
-        format: 'pretty',
-        output: (_, f) => (formatted = f),
-      });
+  it.each([
+    [{ LOG_LEVEL: 'debug' }, 4],
+    [{ LOG_LEVEL: 'error' }, 1],
+    [{ LOG_LEVEL: 'loud' }, 3],
+    [{ LOG_LEVEL: '' }, 3],
+  ])('takes its level from %o', async (env, lines) => {
+    logAll(await started(env));
 
-      logger.info('test message');
-
-      expect(formatted).toContain('INFO');
-      expect(formatted).toContain('test message');
-    });
-
-    it('includes context in pretty format', () => {
-      let formatted = '';
-      const logger = createLogger({
-        level: 'debug',
-        format: 'pretty',
-        output: (_, f) => (formatted = f),
-      });
-
-      logger.info('test', { userId: '123' });
-
-      expect(formatted).toContain('userId="123"');
-    });
+    expect(printed).toHaveLength(lines);
   });
 
-  describe('timestamp', () => {
-    it('includes ISO timestamp', () => {
-      const entries: LogEntry[] = [];
-      const logger = createLogger({
-        level: 'debug',
-        output: (entry) => entries.push(entry),
-      });
+  it.each([
+    ['production', /^\{"level":"info"/],
+    ['development', /INFO .* i$/],
+  ])('prints for NODE_ENV %s', async (nodeEnv, line) => {
+    (await started({ NODE_ENV: nodeEnv, LOG_LEVEL: 'info' })).info('i');
 
-      logger.info('test');
-
-      expect(entries[0].timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
-    });
+    expect(printed[0][1]).toMatch(line);
   });
 
-  describe('default logger', () => {
-    let originalEnv: string | undefined;
+  it('gives the logger that was set', () => {
+    const custom = createLogger({ level: 'error' });
+    setLogger(custom);
 
-    beforeEach(() => {
-      originalEnv = process.env.LOG_LEVEL;
-    });
+    expect(getLogger()).toBe(custom);
+  });
+});
 
-    afterEach(() => {
-      if (originalEnv !== undefined) {
-        process.env.LOG_LEVEL = originalEnv;
-      } else {
-        process.env.LOG_LEVEL = undefined;
-      }
-      setLogger(createLogger());
-    });
+describe('createLoggerFromConfig', () => {
+  let dir: string;
 
-    it('getLogger returns singleton', () => {
-      const logger1 = getLogger();
-      const logger2 = getLogger();
-      expect(logger1).toBe(logger2);
-    });
-
-    it('setLogger replaces default', () => {
-      const entries: LogEntry[] = [];
-      const custom = createLogger({
-        level: 'debug',
-        output: (entry) => entries.push(entry),
-      });
-
-      setLogger(custom);
-
-      const retrieved = getLogger();
-      retrieved.info('test');
-
-      expect(entries).toHaveLength(1);
-    });
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'cogitator-log-'));
   });
 
-  describe('console output', () => {
-    it('uses console.error for error level', () => {
-      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const logger = createLogger({ level: 'debug', format: 'pretty' });
-
-      logger.error('error message');
-
-      expect(spy).toHaveBeenCalled();
-      spy.mockRestore();
-    });
-
-    it('uses console.warn for warn level', () => {
-      const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const logger = createLogger({ level: 'debug', format: 'pretty' });
-
-      logger.warn('warning');
-
-      expect(spy).toHaveBeenCalled();
-      spy.mockRestore();
-    });
-
-    it('uses console.log for info and debug', () => {
-      const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const logger = createLogger({ level: 'debug', format: 'pretty' });
-
-      logger.info('info');
-      logger.debug('debug');
-
-      expect(spy).toHaveBeenCalledTimes(2);
-      spy.mockRestore();
-    });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
   });
 
-  describe('logging config', () => {
-    afterEach(() => {
-      setLogger(createLogger());
-      vi.restoreAllMocks();
-    });
+  it('appends to logging.filePath, as JSON lines unless told otherwise', () => {
+    const filePath = join(dir, 'app.log');
+    const read = () => readFileSync(filePath, 'utf8').split('\n');
 
-    it('outputs nothing at level silent, children included', () => {
-      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const logger = createLoggerFromConfig({ level: 'silent' });
+    logAll(createLoggerFromConfig({ level: 'warn', destination: 'file', filePath }));
+    expect(read().map((line) => line && (JSON.parse(line) as LogEntry).message)).toEqual([
+      'w',
+      'e',
+      '',
+    ]);
 
-      logger.error('hidden');
-      logger.child({ component: 'x' }).error('hidden');
+    createLoggerFromConfig({ destination: 'file', filePath, format: 'pretty' }).info('i');
+    expect(read()[2]).toBe('\x1b[36mINFO \x1b[0m 03:04:05 i');
+    expect(printed).toEqual([]);
+  });
 
-      expect(log).not.toHaveBeenCalled();
-      expect(error).not.toHaveBeenCalled();
-    });
+  it('logs to the console and says why when the file destination has no filePath', () => {
+    createLoggerFromConfig({ destination: 'file' }).info('i');
 
-    it('appends JSON lines to logging.filePath for the file destination', () => {
-      const dir = mkdtempSync(join(tmpdir(), 'cogitator-log-'));
-      const filePath = join(dir, 'app.log');
-      try {
-        const logger = createLoggerFromConfig({ level: 'warn', destination: 'file', filePath });
+    expect(printed.map(([method]) => method)).toEqual(['warn', 'log']);
+    expect(printed[0][1]).toContain('logging.filePath is not set');
+  });
 
-        logger.info('skipped');
-        logger.warn('first', { n: 1 });
-        logger.error('second');
+  it('logs to the console and says why where there is no file system', () => {
+    vi.spyOn(process, 'getBuiltinModule').mockReturnValue(undefined as never);
 
-        const lines = readFileSync(filePath, 'utf8').trim().split('\n');
-        expect(lines.map((line) => (JSON.parse(line) as LogEntry).message)).toEqual([
-          'first',
-          'second',
-        ]);
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    });
+    createLoggerFromConfig({ destination: 'file', filePath: join(dir, 'app.log') }).info('i');
 
-    it('logs to the console and warns when the file destination has no filePath', () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(printed.map(([method]) => method)).toEqual(['warn', 'log']);
+    expect(printed[0][1]).toContain('this runtime has no file system');
+  });
 
-      createLoggerFromConfig({ destination: 'file' });
+  it('makes the default logger of a Cogitator created with logging', () => {
+    new Cogitator({ logging: { level: 'warn', format: 'json' } });
+    logAll(getLogger());
 
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('logging.filePath is not set'));
-    });
-
-    it('is applied to the default logger by a Cogitator created with logging', () => {
-      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-      new Cogitator({ logging: { level: 'warn', format: 'json' } });
-      getLogger().info('hidden');
-      getLogger().warn('shown');
-
-      expect(log).not.toHaveBeenCalled();
-      expect(JSON.parse(String(warn.mock.calls[0][0]))).toMatchObject({
-        level: 'warn',
-        message: 'shown',
-      });
-    });
+    expect(printed.map(([, line]) => (JSON.parse(line) as LogEntry).message)).toEqual(['w', 'e']);
   });
 });

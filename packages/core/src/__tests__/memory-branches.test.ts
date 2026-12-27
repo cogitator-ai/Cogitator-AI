@@ -474,30 +474,6 @@ describe('runs on branches of a thread', () => {
     expect(thread.success && thread.data?.activeLeafId).toBe(owned.memory?.leafId);
   });
 
-  it('records an interrupted run', async () => {
-    const slow: LLMBackend = {
-      provider: 'openai',
-      chat: vi.fn(
-        (_request: ChatRequest, signal?: AbortSignal) =>
-          new Promise<ChatResponse>((_resolve, reject) => {
-            signal?.addEventListener('abort', () => reject(new Error('aborted')));
-          })
-      ),
-      chatStream: vi.fn(async function* (): AsyncGenerator<ChatStreamChunk> {
-        yield { id: 's', delta: {}, finishReason: 'stop' };
-      }),
-    };
-    const cog = runtime(slow);
-    const controller = new AbortController();
-
-    const run = cog.run(agent, { input: 'wait', threadId: 't', signal: controller.signal });
-    setTimeout(() => controller.abort(new Error('the user stopped it')), 20);
-    await run.catch(() => undefined);
-
-    const all = await (await memoryOf(cog)).getPath!({ threadId: 't', types: 'all' });
-    expect(all.success && all.data.map((e) => e.type)).toEqual(['message', 'interrupt']);
-  });
-
   it('reports each entry a run saves through onMemoryEntry', async () => {
     const cog = runtime(echoingBackend());
     const seen: MemoryEntry[] = [];
@@ -517,12 +493,14 @@ describe('runs on branches of a thread', () => {
   });
 
   it('reports the entries of an interrupted run before it rejects', async () => {
+    const controller = new AbortController();
     const slow: LLMBackend = {
       provider: 'openai',
       chat: vi.fn(
         (_request: ChatRequest, signal?: AbortSignal) =>
           new Promise<ChatResponse>((_resolve, reject) => {
             signal?.addEventListener('abort', () => reject(new Error('aborted')));
+            controller.abort(new Error('stopped'));
           })
       ),
       chatStream: vi.fn(async function* (): AsyncGenerator<ChatStreamChunk> {
@@ -530,7 +508,6 @@ describe('runs on branches of a thread', () => {
       }),
     };
     const cog = runtime(slow);
-    const controller = new AbortController();
     const seen: MemoryEntry[] = [];
 
     const run = cog.run(agent, {
@@ -539,7 +516,6 @@ describe('runs on branches of a thread', () => {
       signal: controller.signal,
       onMemoryEntry: (entry) => seen.push(entry),
     });
-    setTimeout(() => controller.abort(new Error('stopped')), 20);
     await expect(run).rejects.toThrow('stopped');
 
     expect(seen.map((e) => e.type)).toEqual(['message', 'interrupt']);
@@ -596,7 +572,7 @@ describe('runs on branches of a thread', () => {
           throw new Error('observer broke');
         },
       });
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise((resolve) => setImmediate(resolve));
       expect(result.output).toBe('re: hello');
       expect(unhandled).not.toHaveBeenCalled();
     } finally {

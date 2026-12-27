@@ -14,10 +14,18 @@ import { z } from 'zod';
 import { MockLLMBackend, type MockChatResponse } from '@cogitator-ai/test-utils';
 import type { ChatRequest, HookRunRecord, Message, Tool, ToolCall } from '@cogitator-ai/types';
 import { Cogitator } from '../cogitator';
-import { createHarnessAgent, harnessPrompt } from '../harness-agent/index';
+import {
+  createHarnessAgent,
+  harnessPrompt,
+  type HarnessAgentOptions,
+} from '../harness-agent/index';
 import { tool } from '../tool';
 import { recallToolOutputTool } from '../tools/recall-tool-output';
-import { WORKSPACE_TOOL_NAMES, workspaceTools } from '../tools/workspace-tools';
+import {
+  WORKSPACE_TOOL_NAMES,
+  workspaceTools,
+  type WorkspaceToolName,
+} from '../tools/workspace-tools';
 import { LocalWorkspace } from '../workspace/local-workspace';
 
 let dir: string;
@@ -122,6 +130,7 @@ describe('createHarnessAgent: the coding preset', () => {
     }
     expect(agent.instructions).toContain('run_command');
     expect(agent.instructions).toContain('saved to a file of the workspace');
+    expect(agent.instructions).toContain('the ones that only read run at the same time');
     expect(agent.instructions).not.toContain('## More tools');
     expect(agent.instructions).not.toContain(dir);
   });
@@ -192,9 +201,12 @@ describe('createHarnessAgent: overrides', () => {
   });
 
   it('takes instructions, the prompt switch, the agent escape hatch and limits', () => {
+    const middleware = [{ name: 'audit' }];
     const harness = createHarnessAgent({
       workspace: dir,
       name: 'fixer',
+      description: 'Fixes bugs',
+      middleware,
       model: 'mock/m',
       instructions: 'You fix bugs.',
       maxIterations: 7,
@@ -208,6 +220,8 @@ describe('createHarnessAgent: overrides', () => {
       maxIterations: 7,
       timeouts: { toolMs: 1000 },
       temperature: 0.1,
+      description: 'Fixes bugs',
+      middleware,
     });
 
     const bare = createHarnessAgent({
@@ -381,7 +395,16 @@ describe('createHarnessAgent: overrides', () => {
     expect(createHarnessAgent({ workspace: dir, skills: list }).agent.config.skills).toEqual(list);
   });
 
+  it('reads no settings files and runs no hooks with hooks: false', () => {
+    const { config } = createHarnessAgent({ workspace: dir, settings: true, hooks: false });
+
+    expect(config.hooks).toBeUndefined();
+    expect(config.permissions?.settings).toEqual({ root: dir, trusted: false });
+  });
+
   it('refuses a cap of parallel calls that is not a whole number of 1 or more', () => {
+    const one = createHarnessAgent({ workspace: dir, parallelToolCalls: 1 });
+    expect(one.runOptions.maxParallelToolCalls).toBe(1);
     for (const cap of [0, -1, 1.5, Number.NaN]) {
       expect(() => createHarnessAgent({ workspace: dir, parallelToolCalls: cap })).toThrow(
         'parallelToolCalls must be a boolean or a whole number of calls, 1 or more'
@@ -404,24 +427,29 @@ describe('createHarnessAgent: tool_search', () => {
     const many = createHarnessAgent({ workspace: dir, tools: extraTools(5) });
     expect(many.agent.config.deferredTools).toEqual(names(extraTools(5)));
     expect(many.agent.instructions).toContain('## More tools');
-
-    const lean = createHarnessAgent({
-      workspace: dir,
-      tools: extraTools(5),
-      subagents: false,
-      skills: false,
-    });
-    expect(lean.agent.config.deferredTools).toBeUndefined();
   });
 
-  it('defers by name without copying or changing a tool', () => {
-    const tools = extraTools(3);
-    const harness = createHarnessAgent({ workspace: dir, tools, toolSearch: true });
-    for (const original of tools) {
-      expect(harness.agent.tools).toContain(original);
-      expect(original.deferred).toBeUndefined();
+  it.each<[string, HarnessAgentOptions]>([
+    ['subagents', { agent: { subagents: false } }],
+    ['skills', { skills: [] }],
+    ['compaction', { compaction: false }],
+    ['the clearing of tool outputs', { compaction: { clearToolOutputs: false } }],
+  ])('counts no tools of %s once it is off', (_piece, off) => {
+    const { agent } = createHarnessAgent({ workspace: dir, tools: extraTools(5), ...off });
+
+    expect(agent.config.deferredTools).toBeUndefined();
+  });
+
+  it('takes a threshold of your own, which must be a number of 0 or more', () => {
+    const deferred = (threshold: number) =>
+      createHarnessAgent({ workspace: dir, tools: extraTools(2), toolSearch: { threshold } }).agent
+        .config.deferredTools;
+
+    expect(deferred(0)).toEqual(['extra_0', 'extra_1']);
+    expect(deferred(100)).toBeUndefined();
+    for (const threshold of [-1, Number.NaN]) {
+      expect(() => deferred(threshold)).toThrow('toolSearch.threshold must be 0 or more');
     }
-    expect(harness.agent.config.deferredTools).toEqual(names(tools));
   });
 
   it('keeps the tools named in keep, the workspace tools and recall_tool_output', () => {
@@ -523,6 +551,8 @@ describe('createHarnessAgent: mergeConfig', () => {
     const kept = createHarnessAgent({ preset: 'assistant', workspace: dir }).mergeConfig(base);
     expect(kept.subagents).toMatchObject({ agents: { helper: { description: 'Helps' } } });
     expect(kept.commands).toMatchObject({ commands: { hello: 'Say hello' } });
+    expect(kept.permissions).toEqual(base.permissions);
+    expect(kept.hooks).toEqual(base.hooks);
 
     const cog = new Cogitator(off);
     try {
@@ -549,12 +579,21 @@ describe('createHarnessAgent: mergeConfig', () => {
 });
 
 describe('createHarnessAgent: the result', () => {
-  it('disposes a workspace it made, never one you passed', async () => {
-    const owned = createHarnessAgent({ workspace: join(dir, 'owned') });
-    await owned.workspace?.start();
-    await owned.dispose();
-    await expect(owned.workspace?.read('x.txt')).rejects.toThrow();
+  it.each([
+    ['a directory', (root: string) => root],
+    ['options', (root: string) => ({ root })],
+  ])('disposes the workspace it made from %s', async (_given, from) => {
+    const harness = createHarnessAgent({ workspace: from(dir) });
+    await harness.workspace?.start();
+    await harness.workspace?.write('x.txt', 'here');
+    expect(await harness.workspace?.read('x.txt')).toBe('here');
 
+    await harness.dispose();
+
+    await expect(harness.workspace?.read('x.txt')).rejects.toThrow(/dispos/i);
+  });
+
+  it('never disposes a workspace you passed, and has none to dispose without one', async () => {
     const yours = new LocalWorkspace({ root: join(dir, 'yours') });
     const harness = createHarnessAgent({ workspace: yours });
     expect(harness.workspace).toBe(yours);
@@ -562,6 +601,8 @@ describe('createHarnessAgent: the result', () => {
     await yours.write('x.txt', 'still open');
     expect(await yours.read('x.txt')).toBe('still open');
     await yours.dispose();
+
+    await createHarnessAgent({ workspace: false }).dispose();
   });
 
   it('makes a LocalWorkspace from its options', () => {
@@ -576,12 +617,68 @@ describe('harnessPrompt', () => {
     expect(harnessPrompt({ workspaceTools: [] })).toBe('');
   });
 
-  it('mentions only the tools the agent has', () => {
-    const prompt = harnessPrompt({ workspaceTools: ['read_file', 'list_files'] });
-    expect(prompt).toContain('List a directory with list_files');
-    expect(prompt).toContain('Read files with read_file.');
-    expect(prompt).not.toContain('grep');
-    expect(prompt).not.toContain('edit_file');
+  /** What the section on the workspace tells the model, line by line */
+  const lines = (features: Parameters<typeof harnessPrompt>[0]) =>
+    harnessPrompt(features)
+      .split('\n')
+      .filter((line) => line.startsWith('- '));
+
+  it.each<[WorkspaceToolName[], string[]]>([
+    [
+      ['read_file', 'list_files'],
+      [
+        '- List a directory with list_files, instead of guessing paths.',
+        '- Read files with read_file.',
+      ],
+    ],
+    [
+      ['glob', 'grep'],
+      [
+        '- Find files by name with glob, search their contents with grep, instead of guessing paths.',
+      ],
+    ],
+    [['grep'], ['- Search their contents with grep, instead of guessing paths.']],
+    [
+      ['read_file', 'edit_file', 'write_file'],
+      [
+        '- Read a file with read_file before you change it, then change part of a file with edit_file and create a file or replace a whole one with write_file.',
+      ],
+    ],
+    [
+      ['read_file', 'edit_file'],
+      [
+        '- Read a file with read_file before you change it, then change part of a file with edit_file.',
+      ],
+    ],
+    [
+      ['read_file', 'write_file'],
+      [
+        '- Read a file with read_file before you change it, then create a file or replace a whole one with write_file.',
+      ],
+    ],
+    [
+      ['delete_file'],
+      [
+        '- Delete files with delete_file, which moves them to the workspace trash so they can be restored.',
+      ],
+    ],
+  ])('with %j mentions those tools alone', (tools, told) => {
+    expect(lines({ workspaceTools: tools })).toEqual(told);
+  });
+
+  it('says where long results go to a model that can read them, and that reads run together', () => {
+    const features = { offload: true, parallelToolCalls: true };
+
+    expect(harnessPrompt({ ...features, workspaceTools: [] })).toBe('');
+    expect(lines({ ...features, workspaceTools: ['glob'] })).toEqual([
+      expect.stringContaining('glob'),
+      expect.stringContaining('in one turn'),
+    ]);
+    expect(lines({ ...features, workspaceTools: ['read_file'] })).toEqual([
+      '- Read files with read_file.',
+      expect.stringContaining('saved to a file of the workspace'),
+      expect.stringContaining('in one turn'),
+    ]);
   });
 });
 

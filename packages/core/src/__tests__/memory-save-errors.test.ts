@@ -44,60 +44,51 @@ const message = { role: 'assistant' as const, content: '' };
 const toolCalls = [{ id: 'call-1', name: 'lookup', arguments: {} }];
 
 describe('saveEntry', () => {
-  it('reports an entry the adapter refused to store', async () => {
+  it.each<[string, Partial<MemoryAdapter>, string]>([
+    [
+      'an entry the adapter refused to store',
+      { addEntry: async () => failed<MemoryEntry>('invalid input syntax for type json') },
+      'Memory addEntry failed: invalid input syntax for type json',
+    ],
+    [
+      'an error the adapter throws',
+      {
+        addEntry: async () => {
+          throw new Error('socket hang up');
+        },
+      },
+      'socket hang up',
+    ],
+  ])('reports %s', async (_what, overrides, reason) => {
     const onError = vi.fn();
-    const memory = adapter({
-      addEntry: vi.fn(async () => failed<MemoryEntry>('invalid input syntax for type json')),
-    });
 
-    await saveEntry('t-1', 'agent', message, memory, toolCalls, undefined, onError);
+    await saveEntry('t-1', 'agent', message, adapter(overrides), toolCalls, undefined, onError);
 
-    expect(onError).toHaveBeenCalledOnce();
-    const [error, operation] = onError.mock.calls[0] as [Error, string];
-    expect(operation).toBe('save');
-    expect(error.message).toBe('Memory addEntry failed: invalid input syntax for type json');
+    expect(onError.mock.calls).toEqual([[expect.objectContaining({ message: reason }), 'save']]);
   });
 
-  it('reports a thread that could not be looked up, without writing the entry', async () => {
+  it.each<[string, Partial<MemoryAdapter>, string]>([
+    [
+      'looked up',
+      { getThread: async () => failed<Thread | null>('connection refused') },
+      'Memory getThread failed: connection refused',
+    ],
+    [
+      'created',
+      {
+        getThread: async () => ok<Thread | null>(null),
+        createThread: async () => failed<Thread>('permission denied'),
+      },
+      'Memory createThread failed: permission denied',
+    ],
+  ])('writes nothing to a thread that could not be %s', async (_what, overrides, reason) => {
     const onError = vi.fn();
-    const memory = adapter({
-      getThread: vi.fn(async () => failed<Thread | null>('connection refused')),
-    });
+    const memory = adapter(overrides);
 
     await saveEntry('t-1', 'agent', message, memory, undefined, undefined, onError);
 
-    expect(onError.mock.calls[0]?.[0]).toMatchObject({
-      message: 'Memory getThread failed: connection refused',
-    });
+    expect(onError.mock.calls).toEqual([[expect.objectContaining({ message: reason }), 'save']]);
     expect(memory.addEntry).not.toHaveBeenCalled();
-  });
-
-  it('reports a thread that could not be created', async () => {
-    const onError = vi.fn();
-    const memory = adapter({
-      getThread: vi.fn(async () => ok<Thread | null>(null)),
-      createThread: vi.fn(async () => failed<Thread>('permission denied')),
-    });
-
-    await saveEntry('t-1', 'agent', message, memory, undefined, undefined, onError);
-
-    expect(onError.mock.calls[0]?.[0]).toMatchObject({
-      message: 'Memory createThread failed: permission denied',
-    });
-    expect(memory.addEntry).not.toHaveBeenCalled();
-  });
-
-  it('still reports errors the adapter throws', async () => {
-    const onError = vi.fn();
-    const memory = adapter({
-      addEntry: vi.fn(async () => {
-        throw new Error('socket hang up');
-      }),
-    });
-
-    await saveEntry('t-1', 'agent', message, memory, undefined, undefined, onError);
-
-    expect(onError.mock.calls[0]?.[0]).toMatchObject({ message: 'socket hang up' });
   });
 
   it('creates a missing thread and stores the entry', async () => {

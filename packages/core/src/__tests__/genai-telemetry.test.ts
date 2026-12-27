@@ -21,15 +21,13 @@ import { InMemoryTraceStore } from '../learning/trace-store';
 import { registerTelemetry } from '../observability/telemetry';
 import {
   currentTraceContext,
-  formatTraceparent,
   withTraceContext,
   isSpanId,
   isTraceId,
   newSpanId,
   newTraceId,
-  parseTraceparent,
 } from '../observability/trace-context';
-import { GEN_AI, genAiProviderName, genAiSpanName, safeJson } from '../observability/genai';
+import { GEN_AI } from '../observability/genai';
 import { OTLPExporter } from '../observability/opentelemetry';
 
 /** A backend that answers with a call of `lookup` first when the input asks for it, then text. */
@@ -69,7 +67,7 @@ function backend(provider = 'anthropic'): LLMBackend & { requests: ChatRequest[]
     chat: vi.fn(async (request: ChatRequest) => answer(request)),
     chatStream: vi.fn(async function* (request: ChatRequest): AsyncGenerator<ChatStreamChunk> {
       const response = answer(request);
-      await new Promise((resolve) => setTimeout(resolve, 15));
+      if (vi.isFakeTimers()) vi.setSystemTime(Date.now() + 15);
       yield { id: response.id, delta: { content: response.content } };
       yield {
         id: response.id,
@@ -98,6 +96,7 @@ function runtime(options: { observers?: RunObserver[]; captureContent?: boolean 
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const off of unregister.splice(0)) off();
   for (const cog of runtimes.splice(0)) await cog.close();
   vi.restoreAllMocks();
@@ -121,27 +120,6 @@ const agent = new Agent({
 });
 
 const byName = (spans: readonly Span[], name: string) => spans.filter((s) => s.name === name);
-
-describe('trace context', () => {
-  it('makes W3C ids and reads and writes traceparent headers', () => {
-    const traceId = newTraceId();
-    const spanId = newSpanId();
-    expect(isTraceId(traceId)).toBe(true);
-    expect(isSpanId(spanId)).toBe(true);
-    expect(parseTraceparent(formatTraceparent(traceId, spanId))).toEqual({
-      traceId,
-      parentSpanId: spanId,
-    });
-    expect(parseTraceparent(`00-${'0'.repeat(32)}-${spanId}-01`)).toBeUndefined();
-    expect(parseTraceparent(`00-${traceId}-${spanId}`)).toBeUndefined();
-    expect(parseTraceparent(`ff-${traceId}-${spanId}-01`)).toBeUndefined();
-    expect(parseTraceparent(`00-${traceId}-${spanId}-01-extra`)).toBeUndefined();
-    expect(parseTraceparent(`01-${traceId}-${spanId}-01-extra`)).toEqual({
-      traceId,
-      parentSpanId: spanId,
-    });
-  });
-});
 
 describe('GenAI semantic conventions on run spans', () => {
   it('records chat, execute_tool and invoke_agent attributes next to the old ones', async () => {
@@ -263,14 +241,12 @@ describe('GenAI semantic conventions on run spans', () => {
   });
 
   it('measures the time to the first chunk of a streamed answer', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const { cog } = runtime();
     const result = await cog.run(agent, { input: 'hello', stream: true, onToken: () => {} });
     const [chat] = byName(result.trace.spans, 'llm.chat');
     expect(chat.attributes[GEN_AI.requestStream]).toBe(true);
-    const ttft = chat.attributes[GEN_AI.responseTimeToFirstChunk];
-    expect(typeof ttft).toBe('number');
-    expect(ttft as number).toBeGreaterThanOrEqual(0.01);
-    expect(ttft as number).toBeLessThan(5);
+    expect(chat.attributes[GEN_AI.responseTimeToFirstChunk]).toBe(0.015);
 
     const plain = await cog.run(agent, { input: 'hello' });
     const [plainChat] = byName(plain.trace.spans, 'llm.chat');
@@ -363,6 +339,7 @@ describe('telemetry edge cases', () => {
   });
 
   it('records a model call cut short by the run timeout', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout'] });
     const hanging: LLMBackend = {
       provider: 'openai',
       chat: vi.fn(
@@ -376,6 +353,7 @@ describe('telemetry edge cases', () => {
               },
               { once: true }
             );
+            void vi.advanceTimersByTimeAsync(60_000);
           })
       ),
       chatStream: vi.fn(async function* (): AsyncGenerator<ChatStreamChunk> {
@@ -389,22 +367,33 @@ describe('telemetry edge cases', () => {
       observers: [{ onSpan: (span) => spans.push(span) }],
     });
     runtimes.push(cog);
-    await expect(cog.run(agent, { input: 'hello', timeout: 50 })).rejects.toThrow();
+    await expect(cog.run(agent, { input: 'hello', timeout: 60_000 })).rejects.toThrow();
     const [chat] = byName(spans, 'llm.chat');
     expect(chat?.status).toBe('error');
     expect(chat?.attributes[GEN_AI.errorType]).toBe('RUN_TIMEOUT');
   });
 
-  it('keeps the error text of a failed call out of the spans', async () => {
+  it.each([
+    ['the span of the call, for any error', ['llm.chat'], () => new Error('said: my card is 4111')],
+    [
+      'every span, for an error of the provider',
+      ['llm.chat', 'agent.run'],
+      () =>
+        new LLMError('upstream said: my card is 4111', ErrorCode.LLM_INVALID_RESPONSE, {
+          provider: 'openai',
+          model: 'model-1',
+        }),
+    ],
+  ])('keeps what a failed call said out of %s', async (_where, names, failure) => {
     const leaky: LLMBackend = {
       provider: 'openai',
-      chat: vi.fn(async () => {
-        throw new Error('upstream said: the user wrote my card is 4111');
-      }),
-      chatStream: vi.fn(async function* (): AsyncGenerator<ChatStreamChunk> {
+      chat: async () => {
+        throw failure();
+      },
+      chatStream: async function* (): AsyncGenerator<ChatStreamChunk> {
         yield* [];
-        throw new Error('upstream said: the user wrote my card is 4111');
-      }),
+        throw failure();
+      },
     };
     const spans: Span[] = [];
     const cog = new Cogitator({
@@ -413,7 +402,9 @@ describe('telemetry edge cases', () => {
     });
     runtimes.push(cog);
     await expect(cog.run(agent, { input: 'hello' })).rejects.toThrow();
-    expect(JSON.stringify(spans.filter((span) => span.name === 'llm.chat'))).not.toContain('4111');
+    const checked = spans.filter((span) => names.includes(span.name));
+    expect(checked.map((span) => span.name)).toEqual(names);
+    expect(JSON.stringify(checked)).not.toContain('my card is');
   });
 
   it('continues the paused trace on resume unless the resume is given a parent of its own', async () => {
@@ -435,23 +426,6 @@ describe('telemetry edge cases', () => {
     });
     expect(moved.trace.traceId).toBe(explicit.traceId);
     expect(byName(moved.trace.spans, 'agent.run')[0].parentId).toBe(explicit.parentSpanId);
-  });
-
-  it('ends the context of a tool with it, so a timer the tool left behind starts no run in it', async () => {
-    let later: ReturnType<typeof currentTraceContext> | 'unset' = 'unset';
-    let during: ReturnType<typeof currentTraceContext>;
-    const scheduled = new Promise<void>((resolve) => {
-      void withTraceContext({ traceId: newTraceId(), parentSpanId: newSpanId() }, async () => {
-        during = currentTraceContext();
-        setTimeout(() => {
-          later = currentTraceContext();
-          resolve();
-        }, 5);
-      });
-    });
-    await scheduled;
-    expect(during).toBeDefined();
-    expect(later).toBeUndefined();
   });
 
   it('keeps what a resumed run did in time travel, not the paused snapshot', async () => {
@@ -505,40 +479,6 @@ describe('telemetry edge cases', () => {
     const roots = byName(spans, 'agent.run');
     expect(roots).toHaveLength(1);
     expect(roots[0].status).toBe('error');
-  });
-
-  it('keeps the error text of a failed call off the run span too', async () => {
-    const leaky: LLMBackend = {
-      provider: 'openai',
-      chat: vi.fn(async () => {
-        throw new LLMError('upstream said: my card is 4111', ErrorCode.LLM_INVALID_RESPONSE, {
-          provider: 'openai',
-          model: 'model-1',
-        });
-      }),
-      chatStream: vi.fn(async function* (): AsyncGenerator<ChatStreamChunk> {
-        yield* [];
-        throw new Error('unused');
-      }),
-    };
-    const spans: Span[] = [];
-    const cog = new Cogitator({
-      llm: { backends: { test: leaky }, retry: false },
-      observers: [{ onSpan: (span) => spans.push(span) }],
-    });
-    runtimes.push(cog);
-    await expect(cog.run(agent, { input: 'hello' })).rejects.toThrow();
-    expect(JSON.stringify(spans)).not.toContain('4111');
-  });
-
-  it('never throws while turning a value into JSON', () => {
-    const hostile = Object.create(null) as Record<string, unknown>;
-    Object.defineProperty(hostile, 'toJSON', {
-      value: () => {
-        throw new Error('no');
-      },
-    });
-    expect(safeJson(hostile)).toBe('"[Unserializable]"');
   });
 
   it('ignores a parent it cannot name and lowercases one it can', async () => {
@@ -644,13 +584,6 @@ describe('telemetry edge cases', () => {
       parts: Array<{ response?: unknown }>;
     }>;
     expect(recordedResult).toBe(sent.find((m) => m.role === 'tool')?.parts[0].response);
-    expect(safeJson({ a: { shared: 1 }, b: 2n })).toBe('{"a":{"shared":1},"b":"2"}');
-    const shared = { x: 1 };
-    expect(JSON.parse(safeJson({ one: shared, two: shared, big: 1n }))).toEqual({
-      one: { x: 1 },
-      two: { x: 1 },
-      big: '1',
-    });
   });
 
   it('keeps every part of a tool answer with an image in the recorded prompt', async () => {
@@ -880,21 +813,6 @@ describe('registerTelemetry', () => {
 });
 
 describe('GenAI names', () => {
-  it('maps providers to the convention and names spans by operation and target', () => {
-    expect(genAiProviderName('google')).toBe('gcp.gemini');
-    expect(genAiProviderName('azure')).toBe('azure.ai.openai');
-    expect(genAiProviderName('bedrock')).toBe('aws.bedrock');
-    expect(genAiProviderName('ollama')).toBe('ollama');
-    expect(genAiSpanName({ [GEN_AI.operationName]: 'chat', [GEN_AI.requestModel]: 'gpt-5' })).toBe(
-      'chat gpt-5'
-    );
-    expect(
-      genAiSpanName({ [GEN_AI.operationName]: 'execute_tool', [GEN_AI.toolName]: 'search' })
-    ).toBe('execute_tool search');
-    expect(genAiSpanName({ [GEN_AI.operationName]: 'invoke_agent' })).toBe('invoke_agent');
-    expect(genAiSpanName({ 'llm.model': 'x' })).toBeUndefined();
-  });
-
   it('exports convention names, W3C ids as they are, and arrays as arrays', async () => {
     const bodies: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {

@@ -1,8 +1,10 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
+import { z } from 'zod';
 import type { ChatRequest, ChatStreamChunk, LLMBackend, Message } from '@cogitator-ai/types';
 import { InMemoryAdapter } from '@cogitator-ai/memory';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
+import { tool } from '../tool';
 import { getLogger } from '../logger';
 import { ContextManager } from '../context/context-manager';
 
@@ -138,6 +140,7 @@ describe('runs with memory.contextBuilder', () => {
         provider?: LLMBackend['provider'];
         agentMaxTokens?: number;
         compression?: boolean;
+        toolWords?: number;
       } = {}
     ) {
       const { backend, requests } = recordingBackend(setup.provider);
@@ -152,6 +155,16 @@ describe('runs with memory.contextBuilder', () => {
         model,
         instructions: 'Track shipments.',
         ...(setup.agentMaxTokens !== undefined && { maxTokens: setup.agentMaxTokens }),
+        ...(setup.toolWords !== undefined && {
+          tools: [
+            tool({
+              name: 'track',
+              description: 'parcel '.repeat(setup.toolWords),
+              parameters: z.object({}),
+              execute: async () => 'ok',
+            }),
+          ],
+        }),
       });
       await cog.run(agent, { input: 'warm up', threadId: 'thread-warmup' });
       const memory = cog.memory!;
@@ -176,10 +189,13 @@ describe('runs with memory.contextBuilder', () => {
       );
     }
 
-    it('fills the context window of the model the run is on', async () => {
-      const history = await seededRun('mock/gpt-4o', {});
+    it('fills the context window of the model the run is on, a small one when nobody knows it', async () => {
+      const known = await seededRun('mock/gpt-4o', {});
+      const unknown = await seededRun('mock/house-model', {});
 
-      expect(history).toHaveLength(30);
+      expect(known).toHaveLength(30);
+      expect(unknown.length).toBeGreaterThan(0);
+      expect(unknown.length).toBeLessThan(30);
     });
 
     it('keeps an explicit maxTokens over the model window', async () => {
@@ -195,6 +211,21 @@ describe('runs with memory.contextBuilder', () => {
       const longAnswer = await seededRun('mock/house-model', {}, { agentMaxTokens: 4000 });
 
       expect(longAnswer.length).toBeLessThan(roomy.length);
+    });
+
+    it('leaves room for the schemas of the tools, and says so when they take the window', async () => {
+      const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+      const full = () =>
+        warn.mock.calls.filter(([message]) => message.startsWith('No room for conversation'));
+      const bare = await seededRun('mock/house-model', {});
+      const some = await seededRun('mock/house-model', {}, { toolWords: 2500 });
+      expect(some.length).toBeGreaterThan(0);
+      expect(some.length).toBeLessThan(bare.length);
+      expect(full()).toEqual([]);
+
+      const none = await seededRun('mock/house-model', {}, { toolWords: 9000 });
+      expect(none.length).toBeLessThan(some.length);
+      expect(full()[0]?.[1]).toMatchObject({ agent: 'a', model: 'mock/house-model' });
     });
 
     it('keeps a local Ollama model within the context Ollama serves by default', async () => {
@@ -274,13 +305,6 @@ describe('runs with memory.contextBuilder', () => {
 
       expect(history.length).toBeGreaterThan(0);
       expect(compress).not.toHaveBeenCalled();
-    });
-
-    it('falls back to a window of 8192 tokens for a model nobody knows', async () => {
-      const history = await seededRun('mock/house-model', {});
-
-      expect(history.length).toBeGreaterThan(0);
-      expect(history.length).toBeLessThan(30);
     });
   });
 });

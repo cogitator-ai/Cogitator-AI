@@ -1,93 +1,15 @@
-import { describe, it, expect, expectTypeOf, beforeEach, vi } from 'vitest';
-import type { CacheEntry, RedisClientLike } from '@cogitator-ai/types';
-import { RedisToolCacheStorage, createToolCacheStorage } from '../cache/index';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import type { CacheEntry, RedisClientLike, ToolCacheStorage } from '@cogitator-ai/types';
+import { createToolCacheStorage } from '../cache/index';
+import { FakeRedis } from './helpers/fake-redis';
 
-class FakeRedis implements RedisClientLike {
-  readonly strings = new Map<string, string>();
-  readonly sortedSets = new Map<string, Map<string, number>>();
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-01-01T00:00:00Z') });
+});
 
-  expire(key: string): void {
-    this.strings.delete(key);
-  }
-
-  async get(key: string) {
-    return this.strings.get(key) ?? null;
-  }
-
-  async setex(key: string, _seconds: number, value: string) {
-    this.strings.set(key, value);
-    return 'OK';
-  }
-
-  async del(...keys: string[]) {
-    let removed = 0;
-    for (const key of keys) {
-      if (this.strings.delete(key) || this.sortedSets.delete(key)) removed++;
-    }
-    return removed;
-  }
-
-  async mget(...keys: string[]) {
-    return keys.map((key) => this.strings.get(key) ?? null);
-  }
-
-  async zadd(key: string, score: number, member: string) {
-    const set = this.sortedSets.get(key) ?? new Map<string, number>();
-    const isNew = !set.has(member);
-    set.set(member, score);
-    this.sortedSets.set(key, set);
-    return isNew ? 1 : 0;
-  }
-
-  async zrange(key: string, start: number, stopArg: string) {
-    const stop = Number(stopArg);
-    const members = [...(this.sortedSets.get(key) ?? new Map<string, number>()).entries()]
-      .sort((a, b) => a[1] - b[1])
-      .map(([member]) => member);
-    const end = stop < 0 ? members.length + stop + 1 : stop + 1;
-    return members.slice(start, end);
-  }
-
-  async zrem(key: string, ...members: string[]) {
-    const set = this.sortedSets.get(key);
-    if (!set) return 0;
-    let removed = 0;
-    for (const member of members) {
-      if (set.delete(member)) removed++;
-    }
-    return removed;
-  }
-
-  async incr(key: string) {
-    const next = Number(this.strings.get(key) ?? '0') + 1;
-    this.strings.set(key, String(next));
-    return next;
-  }
-
-  async decr(key: string) {
-    const next = Number(this.strings.get(key) ?? '0') - 1;
-    this.strings.set(key, String(next));
-    return next;
-  }
-
-  async exists(...keys: string[]) {
-    return keys.filter((key) => this.strings.has(key)).length;
-  }
-
-  async scan(
-    _cursor: number | string,
-    _matchToken: 'MATCH',
-    pattern: string,
-    _countToken: 'COUNT',
-    _count: number | string
-  ): Promise<[string, string[]]> {
-    const prefix = pattern.replace(/\*$/, '');
-    const keys = [...this.strings.keys(), ...this.sortedSets.keys()].filter((key) =>
-      key.startsWith(prefix)
-    );
-    return ['0', keys];
-  }
-}
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 function entry(key: string, overrides: Partial<CacheEntry> = {}): CacheEntry {
   const now = Date.now();
@@ -102,118 +24,174 @@ function entry(key: string, overrides: Partial<CacheEntry> = {}): CacheEntry {
   };
 }
 
-describe('RedisToolCacheStorage', () => {
+const keysOf = (found: readonly CacheEntry[]) => found.map(({ key }) => key);
+
+/** Stores the entries `keys` one second apart, so the first is the one used least lately */
+async function fill(storage: ToolCacheStorage, keys: string[]) {
+  for (const key of keys) {
+    vi.setSystemTime(Date.now() + 1000);
+    await storage.set(key, entry(key));
+  }
+}
+
+describe.each(['memory', 'redis'] as const)('createToolCacheStorage in %s', (type) => {
+  const create = (options: { maxSize?: number; onEvict?: (key: string) => void } = {}) =>
+    createToolCacheStorage(type, { redisClient: new FakeRedis(), ...options });
+
+  it('counts the uses of an entry and when it was used last', async () => {
+    const storage = create();
+    await fill(storage, ['a', 'b']);
+    expect((await storage.getOldest())?.key).toBe('a');
+
+    vi.setSystemTime(Date.now() + 1000);
+    await storage.get('b');
+    vi.setSystemTime(Date.now() + 1000);
+    const used = await storage.get('b');
+
+    expect(used).toMatchObject({ hits: 2, lastAccessedAt: Date.now() });
+  });
+
+  it('knows nothing of an entry past its time, or never stored', async () => {
+    const storage = create();
+    expect(await storage.getOldest()).toBeNull();
+    await fill(storage, ['a']);
+    expect(await storage.has('a')).toBe(true);
+    vi.setSystemTime(Date.now() + 60_001);
+
+    expect(await storage.has('a')).toBe(false);
+    expect(await storage.get('a')).toBeNull();
+    expect(await storage.has('b')).toBe(false);
+  });
+
+  it('drops the entries used least lately past maxSize, and says which', async () => {
+    const evicted: string[] = [];
+    const storage = create({ maxSize: 2, onEvict: (key) => evicted.push(key) });
+    await fill(storage, ['a', 'b', 'c', 'd']);
+
+    expect(evicted).toEqual(['a', 'b']);
+    expect(await storage.size()).toBe(2);
+    expect(storage.getStats()).toMatchObject({ size: 2, evictions: 2 });
+  });
+
+  it('gives the closest entries first, as many as asked', async () => {
+    const storage = create();
+    await storage.set('far', entry('far', { embedding: [0, 1] }));
+    await storage.set('near', entry('near', { embedding: [3, 1] }));
+    await storage.set('same', entry('same', { embedding: [1, 0] }));
+    await storage.set('plain', entry('plain'));
+    await storage.set('near2', entry('near2', { embedding: [2, 1] }));
+
+    expect(keysOf(await storage.findSimilar!([1, 0], 0.5, 5))).toEqual(['same', 'near', 'near2']);
+    expect(keysOf(await storage.findSimilar!([1, 0], 1, 5))).toEqual(['same']);
+    expect(keysOf(await storage.findSimilar!([1, 0], 0.5))).toEqual(['same']);
+  });
+});
+
+it('keeps nothing in memory with a maxSize of 0', async () => {
+  const storage = createToolCacheStorage('memory', { maxSize: 0 });
+  await storage.set('a', entry('a'));
+
+  expect(await storage.get('a')).toBeNull();
+});
+
+describe('the Redis cache', () => {
   let redis: FakeRedis;
-  let storage: RedisToolCacheStorage;
 
   beforeEach(() => {
     redis = new FakeRedis();
-    storage = new RedisToolCacheStorage({ client: redis, keyPrefix: 'tc:', maxSize: 2 });
   });
 
-  it('stores, reads and deletes entries while tracking size', async () => {
-    await storage.set('a', entry('a'));
+  const cache = (options: { keyPrefix?: string; maxSize?: number } = {}) =>
+    createToolCacheStorage('redis', { redisClient: redis, ...options });
 
-    expect(await storage.size()).toBe(1);
-    expect(await storage.has('a')).toBe(true);
-    expect((await storage.get('a'))?.result).toEqual({ value: 'a' });
+  it('refuses to start without a client', () => {
+    expect(() => createToolCacheStorage('redis')).toThrow('redisClient required for redis storage');
+  });
+
+  it.each([
+    [undefined, 'toolcache'],
+    ['app', 'app'],
+    ['app:', 'app'],
+  ])('names its keys under the prefix %s', async (keyPrefix, name) => {
+    await cache({ ...(keyPrefix && { keyPrefix }) }).set('search:abc', entry('search:abc'));
+
+    expect(redis.keys().sort()).toEqual([
+      `${name}:counter`,
+      `${name}:entry:search:abc`,
+      `${name}:lru`,
+    ]);
+  });
+
+  it('has Redis expire an entry with it, also after it was used', async () => {
+    const storage = cache();
+    const expiry = () => redis.strings.get('toolcache:entry:a')?.expiresAt;
+    await storage.set('a', entry('a'));
+    expect(expiry()).toBe(Date.now() + 60_000);
+
+    const end = Date.now() + 60_000;
+    vi.setSystemTime(Date.now() + 20_000);
+    await storage.get('a');
+    expect(expiry()).toBe(end);
+  });
+
+  it('stores no entry that is over already', async () => {
+    const storage = cache();
+    await storage.set('a', entry('a', { expiresAt: Date.now() }));
+
+    expect(await storage.size()).toBe(0);
+    expect(redis.keys()).toEqual([]);
+  });
+
+  it('drops an entry Redis still holds past its time', async () => {
+    const storage = cache();
+    await storage.set('a', entry('a', { expiresAt: Date.now() + 1500, embedding: [1, 0] }));
+    vi.setSystemTime(Date.now() + 1600);
+    expect(await redis.exists('toolcache:entry:a')).toBe(1);
+
+    expect(await storage.findSimilar!([1, 0], 0.5)).toEqual([]);
+    expect(await storage.get('a')).toBeNull();
+    expect(await redis.exists('toolcache:entry:a')).toBe(0);
+    expect(await storage.size()).toBe(0);
+  });
+
+  it('counts an entry stored again or deleted twice once', async () => {
+    const storage = cache();
+    await fill(storage, ['a', 'b', 'a']);
+    expect(await storage.size()).toBe(2);
 
     await storage.delete('a');
-
-    expect(await storage.size()).toBe(0);
-    expect(await storage.get('a')).toBeNull();
-  });
-
-  it('reports LRU evictions through onEvict', async () => {
-    const onEvict = vi.fn();
-    const evicting = new RedisToolCacheStorage({ client: redis, maxSize: 1, onEvict });
-
-    await evicting.set('a', entry('a', { lastAccessedAt: 1 }));
-    await evicting.set('b', entry('b', { lastAccessedAt: 2 }));
-
-    expect(onEvict).toHaveBeenCalledExactlyOnceWith('a');
-  });
-
-  it('forwards onEvict from createToolCacheStorage', async () => {
-    const onEvict = vi.fn();
-    const evicting = createToolCacheStorage('redis', { redisClient: redis, maxSize: 1, onEvict });
-
-    await evicting.set('a', entry('a', { lastAccessedAt: 1 }));
-    await evicting.set('b', entry('b', { lastAccessedAt: 2 }));
-
-    expect(onEvict).toHaveBeenCalledExactlyOnceWith('a');
-  });
-
-  it('separates a key prefix without a trailing colon from the key names', async () => {
-    const plain = new RedisToolCacheStorage({ client: redis, keyPrefix: 'toolcache' });
-
-    await plain.set('toolcache:search:abc', entry('toolcache:search:abc'));
-
-    expect([...redis.strings.keys()]).toEqual([
-      'toolcache:entry:toolcache:search:abc',
-      'toolcache:counter',
-    ]);
-    expect([...redis.sortedSets.keys()]).toEqual(['toolcache:lru']);
-  });
-
-  it('does not double count overwritten keys', async () => {
-    await storage.set('a', entry('a'));
-    await storage.set('a', entry('a', { result: 'updated' }));
-
+    await storage.delete('a');
     expect(await storage.size()).toBe(1);
+    expect(storage.getStats().size).toBe(1);
   });
 
-  it('evicts the least recently used entry when full', async () => {
-    await storage.set('a', entry('a', { lastAccessedAt: 1 }));
-    await storage.set('b', entry('b', { lastAccessedAt: 2 }));
-    await storage.set('c', entry('c', { lastAccessedAt: 3 }));
+  it('makes room out of what Redis expired before it drops anything in use', async () => {
+    const storage = cache({ maxSize: 150 });
+    const old = Array.from({ length: 149 }, (_, i) => `old${i}`);
+    for (const key of old) await storage.set(key, entry(key, { expiresAt: Date.now() + 1000 }));
+    await storage.set('kept', entry('kept', { lastAccessedAt: 0 }));
+    vi.setSystemTime(Date.now() + 2000);
 
-    expect(await storage.has('a')).toBe(false);
-    expect(await storage.has('b')).toBe(true);
-    expect(await storage.has('c')).toBe(true);
+    await storage.set('new', entry('new'));
+
     expect(await storage.size()).toBe(2);
-    expect(storage.getStats().evictions).toBe(1);
-  });
-
-  it('reconciles the size counter after Redis expires entries by TTL', async () => {
-    await storage.set('a', entry('a', { lastAccessedAt: 1 }));
-    await storage.set('b', entry('b', { lastAccessedAt: 2 }));
-    redis.expire('tc:entry:a');
-    redis.expire('tc:entry:b');
-
-    await storage.set('c', entry('c', { lastAccessedAt: 3 }));
-
-    expect(await storage.size()).toBe(1);
     expect(storage.getStats().evictions).toBe(0);
-    expect(await redis.zrange('tc:lru', 0, '-1')).toEqual(['c']);
+    expect(await redis.zrange('toolcache:lru', 0, '-1')).toEqual(['kept', 'new']);
   });
 
-  it('drops logically expired entries on read', async () => {
-    await storage.set('a', entry('a', { expiresAt: Date.now() + 5_000 }));
-    const stored = JSON.parse((await redis.get('tc:entry:a'))!) as CacheEntry;
-    await redis.setex('tc:entry:a', 1, JSON.stringify({ ...stored, expiresAt: Date.now() - 1 }));
+  it('searches and clears more keys than one scan returns, its own alone', async () => {
+    const storage = cache({ keyPrefix: 'mine' });
+    const other = cache({ keyPrefix: 'other' });
+    await other.set('a', entry('a'));
+    for (let i = 0; i < 250; i++) {
+      await storage.set(`k${i}`, entry(`k${i}`, { embedding: [1, 0] }));
+    }
+    expect(await storage.findSimilar!([1, 0], 0.9, 1000)).toHaveLength(250);
 
-    expect(await storage.get('a')).toBeNull();
-    expect(await storage.size()).toBe(0);
-  });
-
-  it('finds semantically similar entries above the threshold', async () => {
-    await storage.set('a', entry('a', { embedding: [1, 0] }));
-    await storage.set('b', entry('b', { embedding: [0, 1] }));
-
-    const matches = await storage.findSimilar([1, 0.1], 0.9, 5);
-
-    expect(matches.map((m) => m.key)).toEqual(['a']);
-    expect(matches[0].score).toBeGreaterThan(0.9);
-  });
-
-  it('clears every key under the prefix', async () => {
-    await storage.set('a', entry('a'));
     await storage.clear();
 
-    expect(await storage.size()).toBe(0);
-    expect(redis.strings.size).toBe(0);
-    expect(redis.sortedSets.size).toBe(0);
+    expect(redis.keys().sort()).toEqual(['other:counter', 'other:entry:a', 'other:lru']);
+    expect(storage.getStats().size).toBe(0);
   });
 });
 

@@ -1,10 +1,10 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { ChatStreamChunk, EmbeddingService, LLMBackend } from '@cogitator-ai/types';
 import type { BuildContextOptions, ContextBuilderDeps } from '@cogitator-ai/memory';
 import type { ContextBuilderConfig } from '@cogitator-ai/types';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InMemoryEmbeddingAdapter } from '@cogitator-ai/memory';
@@ -52,6 +52,11 @@ const backend: LLMBackend = {
 };
 
 describe('memory wiring', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
   it('gives the context builder the embedding service from memory.embedding', async () => {
     const cog = new Cogitator({
       llm: { backends: { mock: backend } },
@@ -148,7 +153,9 @@ describe('memory wiring', () => {
     });
 
     it('indexes a long thread written before the index a page at a time', async () => {
-      const path = join(mkdtempSync(join(tmpdir(), 'cogitator-index-')), 'memory.db');
+      const dir = mkdtempSync(join(tmpdir(), 'cogitator-index-'));
+      dirs.push(dir);
+      const path = join(dir, 'memory.db');
       const writer = new Cogitator({
         llm: { backends: { mock: backend } },
         memory: { adapter: 'sqlite', sqlite: { path }, contextBuilder: { strategy: 'recent' } },
@@ -186,50 +193,24 @@ describe('memory wiring', () => {
       await reader.close();
     });
 
-    it('defaults to the hybrid strategy with memory.embedding, indexing the thread', async () => {
+    it.each([
+      ['hybrid', 'indexing the thread, with memory.embedding', undefined, true, true],
+      ['recent', 'without an index, with no memory.embedding', undefined, false, false],
+      ['recent', 'without an index, when asked to', 'recent' as const, true, false],
+    ])('reads the %s way %s', async (strategy, _how, asked, embeds, indexes) => {
       const cog = new Cogitator({
         llm: { backends: { mock: backend } },
         memory: {
           adapter: 'memory',
-          contextBuilder: { maxTokens: 4000 },
-          embedding: fakeEmbedding(),
+          contextBuilder: { maxTokens: 4000, ...(asked && { strategy: asked }) },
+          ...(embeds && { embedding: fakeEmbedding() }),
         },
       });
 
       await cog.run(agent, { input: 'hi' });
 
-      expect(configs.at(-1)?.strategy).toBe('hybrid');
-      expect(captured.at(-1)?.messageIndex).toBeDefined();
-      await cog.close();
-    });
-
-    it('defaults to the recent strategy without memory.embedding', async () => {
-      const cog = new Cogitator({
-        llm: { backends: { mock: backend } },
-        memory: { adapter: 'memory', contextBuilder: { maxTokens: 4000 } },
-      });
-
-      await cog.run(agent, { input: 'hi' });
-
-      expect(configs.at(-1)?.strategy).toBe('recent');
-      expect(captured.at(-1)?.messageIndex).toBeUndefined();
-      await cog.close();
-    });
-
-    it('keeps no index for the recent strategy', async () => {
-      const cog = new Cogitator({
-        llm: { backends: { mock: backend } },
-        memory: {
-          adapter: 'memory',
-          contextBuilder: { maxTokens: 4000, strategy: 'recent' },
-          embedding: fakeEmbedding(),
-        },
-      });
-
-      await cog.run(agent, { input: 'hi' });
-
-      expect(configs.at(-1)?.strategy).toBe('recent');
-      expect(captured.at(-1)?.messageIndex).toBeUndefined();
+      expect(configs.at(-1)?.strategy).toBe(strategy);
+      expect(captured.at(-1)?.messageIndex !== undefined).toBe(indexes);
       await cog.close();
     });
   });

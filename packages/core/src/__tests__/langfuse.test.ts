@@ -1,529 +1,258 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { RunResult, Span } from '@cogitator-ai/types';
 import { LangfuseExporter, createLangfuseExporter } from '../observability/langfuse';
-import type { RunResult, Span, ToolCall, ToolResult } from '@cogitator-ai/types';
 
-function createMockGeneration() {
-  return {
-    id: `gen_${Math.random().toString(36).slice(2, 8)}`,
-    end: vi.fn(),
-  };
-}
-
-function createMockSpan(): {
+interface Recorded {
   id: string;
-  span: ReturnType<typeof vi.fn>;
-  generation: ReturnType<typeof vi.fn>;
-  end: ReturnType<typeof vi.fn>;
-} {
-  return {
-    id: `span_${Math.random().toString(36).slice(2, 8)}`,
-    span: vi.fn(),
-    generation: vi.fn(() => createMockGeneration()),
-    end: vi.fn(),
-  };
+  type: string;
+  [field: string]: unknown;
 }
 
-function createMockTrace() {
-  const mockSpan = createMockSpan();
-  const mockGeneration = createMockGeneration();
+const requests: Array<{ url: string; authorization: string | null; batch: Recorded[] }> = [];
 
-  return {
-    id: `trace_${Math.random().toString(36).slice(2, 8)}`,
-    span: vi.fn(() => mockSpan),
-    generation: vi.fn(() => mockGeneration),
-    event: vi.fn(),
-    update: vi.fn(),
-    _mockSpan: mockSpan,
-    _mockGeneration: mockGeneration,
-  };
+beforeEach(() => {
+  requests.length = 0;
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const { batch } = JSON.parse(String(init.body)) as {
+      batch: Array<{ type: string; body: Recorded }>;
+    };
+    requests.push({
+      url,
+      authorization: new Headers(init.headers).get('authorization'),
+      batch: batch.map(({ type, body }) => ({ ...body, type: type.split('-')[0] })),
+    });
+    return new Response('{"successes":[],"errors":[]}', { status: 207 });
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+async function langfuse(options: { enabled?: boolean } = { enabled: true }) {
+  const exporter = createLangfuseExporter({
+    publicKey: 'pk-test',
+    secretKey: 'sk-test',
+    baseUrl: 'http://langfuse.test',
+    ...options,
+  });
+  await exporter.init();
+  return exporter;
 }
 
-function createMockClient() {
-  const mockTrace = createMockTrace();
-  return {
-    trace: vi.fn(() => mockTrace),
-    flushAsync: vi.fn().mockResolvedValue(undefined),
-    shutdownAsync: vi.fn().mockResolvedValue(undefined),
-    _mockTrace: mockTrace,
-  };
+/** What Langfuse has after it took every event: the last word on each object, by its name */
+async function received(exporter: LangfuseExporter): Promise<Record<string, Recorded>> {
+  await exporter.flush();
+  const objects = new Map<string, Recorded>();
+  for (const event of requests.flatMap(({ batch }) => batch)) {
+    const known = objects.get(event.id);
+    objects.set(event.id, {
+      ...known,
+      ...event,
+      ...(known?.metadata !== undefined && {
+        metadata: { ...(known.metadata as object), ...(event.metadata as object) },
+      }),
+    });
+  }
+  return Object.fromEntries(
+    [...objects.values()].map((object) => [
+      object.type === 'trace' ? `trace ${object.id}` : String(object.name),
+      object,
+    ])
+  );
 }
+
+const start = (runId: string) => ({
+  runId,
+  agentId: 'agent-1',
+  agentName: 'support',
+  input: 'Where is my order?',
+  threadId: 'thread-1',
+  model: 'openai/gpt-5.4',
+});
+
+const usage = { inputTokens: 100, outputTokens: 50, totalTokens: 150, cost: 0.01, duration: 500 };
+
+const completed = (runId: string): RunResult => ({
+  runId,
+  agentId: 'agent-1',
+  threadId: 'thread-1',
+  output: 'On its way',
+  toolCalls: [{ id: 'call-1', name: 'track', arguments: {} }],
+  usage,
+  modelUsed: 'openai/gpt-5.4',
+  messages: [],
+  trace: { traceId: `trace-${runId}`, spans: [] },
+});
+
+const span = (id: string, overrides: Partial<Span> = {}): Span => ({
+  id,
+  traceId: 'trace-1',
+  name: id,
+  kind: 'internal',
+  status: 'ok',
+  startTime: 0,
+  endTime: 100,
+  duration: 100,
+  attributes: {},
+  ...overrides,
+});
 
 describe('LangfuseExporter', () => {
-  let exporter: LangfuseExporter;
-  let mockClient: ReturnType<typeof createMockClient>;
+  it('sends a run as a trace, with its output and usage once it is done', async () => {
+    const exporter = await langfuse();
+    const observer = exporter.observer();
 
-  beforeEach(() => {
-    mockClient = createMockClient();
-    exporter = new LangfuseExporter({
-      publicKey: 'pk-test',
-      secretKey: 'sk-test',
-      enabled: true,
+    observer.onRunStart?.(start('run-1'));
+    observer.onSpan?.(span('lookup', { attributes: { output: 'found' } }), {
+      runId: 'run-1',
+    } as never);
+    observer.onRunComplete?.(completed('run-1'));
+
+    const objects = await received(exporter);
+    expect(requests[0]).toMatchObject({
+      url: 'http://langfuse.test/api/public/ingestion',
+      authorization: `Basic ${Buffer.from('pk-test:sk-test').toString('base64')}`,
     });
-    (exporter as unknown as { client: unknown }).client = mockClient;
-  });
-
-  describe('onRunStart', () => {
-    it('creates a trace', () => {
-      exporter.onRunStart({
-        runId: 'run-1',
-        agentId: 'agent-1',
-        agentName: 'TestAgent',
-        input: 'Hello',
-        threadId: 'thread-1',
-        model: 'gpt-4',
-      });
-
-      expect(mockClient.trace).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id: 'run-1',
-          name: 'TestAgent',
-          input: 'Hello',
-          sessionId: 'thread-1',
-          tags: ['cogitator', 'TestAgent'],
-        })
-      );
+    expect(objects['trace run-1']).toMatchObject({
+      name: 'support',
+      input: 'Where is my order?',
+      output: 'On its way',
+      sessionId: 'thread-1',
+      metadata: { agentId: 'agent-1', model: 'openai/gpt-5.4', usage, toolCallCount: 1 },
+      tags: ['cogitator', 'support'],
     });
-
-    it('does nothing without client', () => {
-      const noClient = new LangfuseExporter({
-        publicKey: 'pk',
-        secretKey: 'sk',
-        enabled: false,
-      });
-
-      noClient.onRunStart({
-        runId: 'run-1',
-        agentId: 'agent-1',
-        agentName: 'Test',
-        input: 'Hello',
-      });
+    expect(objects.lookup).toMatchObject({
+      type: 'span',
+      traceId: 'run-1',
+      metadata: { output: 'found' },
+      output: 'found',
+      endTime: expect.any(String),
     });
   });
 
-  describe('onRunComplete', () => {
-    it('updates trace with output', () => {
-      exporter.onRunStart({
-        runId: 'run-1',
-        agentId: 'agent-1',
-        agentName: 'Test',
-        input: 'Hello',
-      });
+  it('marks a failed run, with what it spent, and ends only its own open work as an error', async () => {
+    const exporter = await langfuse();
+    const observer = exporter.observer();
+    for (const runId of ['run-1', 'run-2']) {
+      observer.onRunStart?.(start(runId));
+      exporter.onToolCall(runId, { id: `call ${runId}`, name: runId, arguments: { q: 1 } });
+      exporter.onLLMCall({ runId, model: `model ${runId}`, messages: [] });
+    }
 
-      const result: RunResult = {
-        runId: 'run-1',
-        agentId: 'agent-1',
-        threadId: 'thread-1',
-        output: 'Response here',
-        toolCalls: [],
-        usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150, cost: 0.01, duration: 500 },
-        modelUsed: 'gpt-4',
-        messages: [],
-        trace: { traceId: 'trace-run-1', spans: [] },
-      };
+    observer.onRunError?.(new TypeError('model unavailable'), 'run-1', usage);
 
-      exporter.onRunComplete(result);
-
-      const trace = mockClient._mockTrace;
-      expect(trace.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          output: 'Response here',
-        })
-      );
+    const objects = await received(exporter);
+    const error = { name: 'TypeError', message: 'model unavailable' };
+    expect(objects['trace run-1']).toMatchObject({
+      output: { error },
+      metadata: { status: 'error', error, usage },
     });
+    const failed = { level: 'ERROR', statusMessage: 'model unavailable' };
+    expect(objects['run-error']).toMatchObject({ ...failed, traceId: 'run-1' });
+    expect(objects['tool:run-1']).toMatchObject({ ...failed, input: { q: 1 } });
+    expect(objects['tool:run-2']).not.toHaveProperty('level');
+    const generations = requests
+      .flatMap(({ batch }) => batch)
+      .filter((event) => event.type === 'generation' && event.level === 'ERROR');
+    expect(generations.map((event) => event.traceId)).toEqual(['run-1']);
+  });
 
-    it('ignores unknown run id', () => {
-      const result: RunResult = {
-        runId: 'unknown',
-        agentId: 'agent-1',
-        threadId: 'thread-1',
-        output: 'Response',
-        toolCalls: [],
-        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, duration: 0 },
-        modelUsed: 'gpt-4',
-        messages: [],
-        trace: { traceId: 'trace-unknown', spans: [] },
-      };
+  it.each<[string, (exporter: LangfuseExporter) => void]>([
+    ['finished', (exporter) => exporter.onRunComplete(completed('run-1'))],
+    ['failed', (exporter) => exporter.onRunError(new Error('model unavailable'), 'run-1')],
+  ])('forgets a %s run: what comes late for it is not sent', async (_how, end) => {
+    const exporter = await langfuse();
+    exporter.onRunStart(start('run-1'));
+    exporter.onSpanStart('run-1', span('open'));
+    exporter.onToolCall('run-1', { id: 'call-1', name: 'track', arguments: {} });
+    const generationId = exporter.onLLMCall({ runId: 'run-1', model: 'm', messages: [] });
+    end(exporter);
+    await exporter.flush();
+    const sent = requests.length;
 
-      exporter.onRunComplete(result);
+    exporter.onSpanEnd(span('open'));
+    exporter.onSpanStart('run-1', span('late'));
+    exporter.onToolResult('run-1', { callId: 'call-1', name: 'track', result: 1 });
+    exporter.onToolCall('run-1', { id: 'call-2', name: 'track', arguments: {} });
+    exporter.onLLMResponse({ generationId, output: 'late' });
+    expect(exporter.onLLMCall({ runId: 'run-1', model: 'm', messages: [] })).toBe('');
+    exporter.onRunComplete(completed('run-1'));
+    exporter.onRunError(new Error('late'), 'run-1');
+    await exporter.flush();
+
+    expect(requests).toHaveLength(sent);
+  });
+
+  it('nests spans and model calls under the span they belong to while it is open', async () => {
+    const exporter = await langfuse();
+    exporter.onRunStart(start('run-1'));
+    exporter.onSpanStart('run-1', span('parent'));
+    exporter.onSpanStart('run-1', span('child', { parentId: 'parent' }));
+    exporter.onLLMCall({ runId: 'run-1', spanId: 'parent', model: 'm', messages: [] });
+
+    const { parent, child, 'llm-call': call } = await received(exporter);
+
+    expect(child.parentObservationId).toBe(parent.id);
+    expect(call.parentObservationId).toBe(parent.id);
+  });
+
+  it('sends a model call with its settings, its answer and the tokens it used', async () => {
+    const exporter = await langfuse();
+    exporter.onRunStart(start('run-1'));
+    const messages = [{ role: 'user' as const, content: 'Hello' }];
+
+    const generationId = exporter.onLLMCall({
+      runId: 'run-1',
+      model: 'gpt-5.4',
+      messages,
+      temperature: 0,
+      maxTokens: 1000,
     });
+    exporter.onLLMResponse({ generationId, output: 'Hi', inputTokens: 10, outputTokens: 20 });
 
-    it('cleans unfinished spans and generations for completed run', () => {
-      exporter.onRunStart({
-        runId: 'run-1',
-        agentId: 'agent-1',
-        agentName: 'Test',
-        input: 'Hello',
-      });
-
-      exporter.onSpanStart('run-1', {
-        id: 'span-1',
-        traceId: 'trace-run-1',
-        name: 'processing',
-        kind: 'internal',
-        startTime: Date.now(),
-        attributes: {},
-      });
-      const generationId = exporter.onLLMCall({
-        runId: 'run-1',
-        model: 'gpt-4',
-        messages: [],
-      });
-
-      const result: RunResult = {
-        runId: 'run-1',
-        agentId: 'agent-1',
-        threadId: 'thread-1',
-        output: 'Response',
-        toolCalls: [],
-        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, duration: 0 },
-        modelUsed: 'gpt-4',
-        messages: [],
-        trace: { traceId: 'trace-run-1', spans: [] },
-      };
-
-      exporter.onRunComplete(result);
-
-      const internals = exporter as unknown as {
-        activeSpans: Map<string, unknown>;
-        activeGenerations: Map<string, unknown>;
-        spanRunIds: Map<string, string>;
-        generationRunIds: Map<string, string>;
-      };
-      expect(internals.activeSpans.has('span-1')).toBe(false);
-      expect(internals.activeGenerations.has(generationId)).toBe(false);
-      expect(internals.spanRunIds.has('span-1')).toBe(false);
-      expect(internals.generationRunIds.has(generationId)).toBe(false);
+    expect((await received(exporter))['llm-call']).toMatchObject({
+      type: 'generation',
+      model: 'gpt-5.4',
+      input: messages,
+      modelParameters: { temperature: 0, maxTokens: 1000 },
+      output: 'Hi',
+      usage: { input: 10, output: 20, total: 30 },
     });
   });
 
-  describe('onRunError', () => {
-    it('keeps what a failed run spent in the trace metadata', () => {
-      exporter.onRunStart({ runId: 'run-3', agentId: 'agent-1', agentName: 'Test', input: 'Hi' });
-      const usage = {
-        inputTokens: 100,
-        outputTokens: 20,
-        totalTokens: 120,
-        cost: 0.01,
-        duration: 80,
-      };
+  it('sends a tool call with its arguments and its result', async () => {
+    const exporter = await langfuse();
+    exporter.onRunStart(start('run-1'));
 
-      exporter.observer().onRunError?.(new Error('timed out'), 'run-3', usage);
+    exporter.onToolCall('run-1', { id: 'call-1', name: 'track', arguments: { order: 7 } });
+    exporter.onToolResult('run-1', { callId: 'call-1', name: 'track', result: { days: 2 } });
 
-      expect(mockClient._mockTrace.update).toHaveBeenCalledWith({
-        output: { error: { name: 'Error', message: 'timed out' } },
-        metadata: { status: 'error', error: { name: 'Error', message: 'timed out' }, usage },
-      });
-    });
-
-    it('marks the trace failed, ends what is open as ERROR and drops the run', () => {
-      exporter.onRunStart({ runId: 'run-1', agentId: 'agent-1', agentName: 'Test', input: 'Hi' });
-      exporter.onToolCall('run-1', { id: 'call-1', name: 'search', arguments: {} });
-      const generationId = exporter.onLLMCall({ runId: 'run-1', model: 'gpt-4', messages: [] });
-
-      exporter.onRunError(new Error('model unavailable'), 'run-1');
-
-      const trace = mockClient._mockTrace;
-      expect(trace.event).toHaveBeenCalledWith({
-        name: 'run-error',
-        level: 'ERROR',
-        statusMessage: 'model unavailable',
-      });
-      expect(trace.update).toHaveBeenCalledWith({
-        output: { error: { name: 'Error', message: 'model unavailable' } },
-        metadata: { status: 'error', error: { name: 'Error', message: 'model unavailable' } },
-      });
-      expect(trace._mockSpan.end).toHaveBeenCalledWith({
-        level: 'ERROR',
-        statusMessage: 'model unavailable',
-      });
-      expect(trace._mockGeneration.end).toHaveBeenCalledWith({
-        level: 'ERROR',
-        statusMessage: 'model unavailable',
-      });
-
-      const internals = exporter as unknown as {
-        activeTraces: Map<string, unknown>;
-        activeSpans: Map<string, unknown>;
-        activeGenerations: Map<string, unknown>;
-      };
-      expect(internals.activeTraces.size).toBe(0);
-      expect(internals.activeSpans.size).toBe(0);
-      expect(internals.activeGenerations.has(generationId)).toBe(false);
-    });
-
-    it('is what the run observer reports failures to', () => {
-      const observer = exporter.observer();
-      observer.onRunStart?.({
-        runId: 'run-2',
-        agentId: 'agent-1',
-        agentName: 'Test',
-        input: 'Hi',
-        threadId: 'thread-1',
-      });
-      observer.onRunError?.(new Error('boom'), 'run-2');
-      expect(mockClient._mockTrace.event).toHaveBeenCalledOnce();
-      expect(
-        (exporter as unknown as { activeTraces: Map<string, unknown> }).activeTraces.size
-      ).toBe(0);
-    });
-
-    it('ignores an unknown run', () => {
-      exporter.onRunError(new Error('boom'), 'missing');
-      expect(mockClient._mockTrace.event).not.toHaveBeenCalled();
+    expect((await received(exporter))['tool:track']).toMatchObject({
+      input: { order: 7 },
+      metadata: { toolCallId: 'call-1' },
+      output: { days: 2 },
     });
   });
 
-  describe('onSpanStart / onSpanEnd', () => {
-    it('creates and ends spans', () => {
-      exporter.onRunStart({
-        runId: 'run-1',
-        agentId: 'agent-1',
-        agentName: 'Test',
-        input: 'Hello',
-      });
+  it('has sent what is queued once the observer is closed', async () => {
+    const observer = (await langfuse()).observer();
+    observer.onRunStart?.(start('run-1'));
+    expect(requests).toEqual([]);
 
-      const span: Omit<Span, 'endTime' | 'duration' | 'status'> = {
-        id: 'span-1',
-        traceId: 'trace-run-1',
-        name: 'processing',
-        kind: 'internal',
-        startTime: Date.now(),
-        attributes: { foo: 'bar' },
-      };
+    await observer.close?.();
 
-      exporter.onSpanStart('run-1', span);
-      expect(mockClient._mockTrace.span).toHaveBeenCalledWith(
-        expect.objectContaining({ name: 'processing' })
-      );
-
-      const fullSpan: Span = {
-        ...span,
-        endTime: Date.now() + 100,
-        duration: 100,
-        status: 'ok',
-        attributes: { foo: 'bar', output: 'result' },
-      };
-
-      exporter.onSpanEnd(fullSpan);
-
-      const langfuseSpan = mockClient._mockTrace._mockSpan;
-      expect(langfuseSpan.end).toHaveBeenCalledWith({ output: 'result' });
-    });
-
-    it('supports nested spans via parentId', () => {
-      exporter.onRunStart({
-        runId: 'run-1',
-        agentId: 'agent-1',
-        agentName: 'Test',
-        input: 'Hello',
-      });
-
-      const parentSpan: Omit<Span, 'endTime' | 'duration' | 'status'> = {
-        id: 'parent-1',
-        traceId: 'trace-run-1',
-        name: 'parent',
-        kind: 'internal',
-        startTime: Date.now(),
-        attributes: {},
-      };
-
-      exporter.onSpanStart('run-1', parentSpan);
-
-      const childSpan: Omit<Span, 'endTime' | 'duration' | 'status'> = {
-        id: 'child-1',
-        traceId: 'trace-run-1',
-        name: 'child',
-        kind: 'internal',
-        parentId: 'parent-1',
-        startTime: Date.now(),
-        attributes: {},
-      };
-
-      exporter.onSpanStart('run-1', childSpan);
-
-      expect(mockClient._mockTrace._mockSpan.span).toHaveBeenCalledWith(
-        expect.objectContaining({ name: 'child' })
-      );
-    });
+    expect(requests.flatMap(({ batch }) => batch)).toHaveLength(1);
   });
 
-  describe('onLLMCall / onLLMResponse', () => {
-    it('creates generation and finalizes with usage', () => {
-      exporter.onRunStart({
-        runId: 'run-1',
-        agentId: 'agent-1',
-        agentName: 'Test',
-        input: 'Hello',
-      });
+  it.each([{}, { enabled: false }])('sends nothing unless enabled: %o', async (options) => {
+    const exporter = await langfuse(options);
+    exporter.onRunStart(start('run-1'));
+    exporter.onRunComplete(completed('run-1'));
 
-      const genId = exporter.onLLMCall({
-        runId: 'run-1',
-        model: 'gpt-4',
-        messages: [{ role: 'user', content: 'Hello' }],
-        temperature: 0.7,
-        maxTokens: 1000,
-      });
+    await exporter.flush();
+    await exporter.shutdown();
 
-      expect(genId).toBeTruthy();
-      expect(mockClient._mockTrace.generation).toHaveBeenCalledWith(
-        expect.objectContaining({
-          name: 'llm-call',
-          model: 'gpt-4',
-        })
-      );
-
-      exporter.onLLMResponse({
-        generationId: genId,
-        output: 'Hi there!',
-        inputTokens: 10,
-        outputTokens: 20,
-      });
-
-      const gen = mockClient._mockTrace._mockGeneration;
-      expect(gen.end).toHaveBeenCalledWith({
-        output: 'Hi there!',
-        usage: { input: 10, output: 20, total: 30 },
-      });
-    });
-
-    it('returns empty string for unknown run', () => {
-      const genId = exporter.onLLMCall({
-        runId: 'unknown',
-        model: 'gpt-4',
-        messages: [],
-      });
-
-      expect(genId).toBe('');
-    });
-
-    it('ignores response for unknown generation', () => {
-      exporter.onLLMResponse({
-        generationId: 'unknown',
-        output: 'Hello',
-      });
-    });
-
-    it('handles missing token counts', () => {
-      exporter.onRunStart({
-        runId: 'run-1',
-        agentId: 'agent-1',
-        agentName: 'Test',
-        input: 'Hello',
-      });
-
-      const genId = exporter.onLLMCall({
-        runId: 'run-1',
-        model: 'gpt-4',
-        messages: [],
-      });
-
-      exporter.onLLMResponse({
-        generationId: genId,
-        output: 'Result',
-      });
-
-      const gen = mockClient._mockTrace._mockGeneration;
-      expect(gen.end).toHaveBeenCalledWith({
-        output: 'Result',
-        usage: { input: undefined, output: undefined, total: 0 },
-      });
-    });
-  });
-
-  describe('onToolCall / onToolResult', () => {
-    it('creates span for tool and ends on result', () => {
-      exporter.onRunStart({
-        runId: 'run-1',
-        agentId: 'agent-1',
-        agentName: 'Test',
-        input: 'Hello',
-      });
-
-      const toolCall: ToolCall = {
-        id: 'call-1',
-        name: 'calculator',
-        arguments: { expression: '2+2' },
-      };
-
-      exporter.onToolCall('run-1', toolCall);
-
-      expect(mockClient._mockTrace.span).toHaveBeenCalledWith(
-        expect.objectContaining({
-          name: 'tool:calculator',
-          input: { expression: '2+2' },
-        })
-      );
-
-      const toolResult: ToolResult = {
-        callId: 'call-1',
-        name: 'calculator',
-        result: '4',
-      };
-
-      exporter.onToolResult('run-1', toolResult);
-    });
-
-    it('ignores tool call for unknown run', () => {
-      const toolCall: ToolCall = {
-        id: 'call-1',
-        name: 'test',
-        arguments: {},
-      };
-
-      exporter.onToolCall('unknown', toolCall);
-    });
-  });
-
-  describe('flush / shutdown', () => {
-    it('waits until the client has sent its queued events', async () => {
-      let sent = false;
-      mockClient.flushAsync.mockImplementation(
-        () => new Promise<void>((resolve) => setTimeout(() => ((sent = true), resolve()), 20))
-      );
-
-      await exporter.flush();
-
-      expect(sent).toBe(true);
-    });
-
-    it('waits until the client has shut down', async () => {
-      let stopped = false;
-      mockClient.shutdownAsync.mockImplementation(
-        () => new Promise<void>((resolve) => setTimeout(() => ((stopped = true), resolve()), 20))
-      );
-
-      await exporter.shutdown();
-
-      expect(stopped).toBe(true);
-    });
-
-    it('mocks only methods the real Langfuse client has', async () => {
-      const { Langfuse } = await import('langfuse');
-      for (const method of ['trace', 'flushAsync', 'shutdownAsync']) {
-        expect(typeof Reflect.get(Langfuse.prototype, method)).toBe('function');
-      }
-    });
-
-    it('handles no client gracefully', async () => {
-      const noClient = new LangfuseExporter({
-        publicKey: 'pk',
-        secretKey: 'sk',
-      });
-
-      await noClient.flush();
-      await noClient.shutdown();
-    });
-  });
-
-  describe('createLangfuseExporter', () => {
-    it('creates an instance', () => {
-      const exp = createLangfuseExporter({
-        publicKey: 'pk',
-        secretKey: 'sk',
-        enabled: true,
-      });
-
-      expect(exp).toBeInstanceOf(LangfuseExporter);
-    });
+    expect(requests).toEqual([]);
   });
 });

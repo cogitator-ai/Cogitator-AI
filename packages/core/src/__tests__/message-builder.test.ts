@@ -1,12 +1,36 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { Message, ContentPart, AgentContext } from '@cogitator-ai/types';
-import { enrichMessagesWithInsights, addContextToMessages } from '../cogitator/message-builder';
+import { InMemoryAdapter } from '@cogitator-ai/memory';
+import type {
+  AgentContext,
+  ContentPart,
+  MemoryAdapter,
+  Message,
+  RunOptions,
+} from '@cogitator-ai/types';
+import {
+  addContextToMessages,
+  buildInitialMessages,
+  enrichMessagesWithInsights,
+  noteThreadRun,
+} from '../cogitator/message-builder';
 import type { ReflectionEngine } from '../reflection/index';
 
 function createMockReflectionEngine(insights: { content: string }[]): ReflectionEngine {
   return {
     getRelevantInsights: vi.fn().mockResolvedValue(insights),
   } as unknown as ReflectionEngine;
+}
+
+/** The operations of `memory` as a plain object, to leave one out */
+function bound(memory: InMemoryAdapter): Partial<MemoryAdapter> {
+  return {
+    provider: memory.provider,
+    getThread: memory.getThread.bind(memory),
+    createThread: memory.createThread.bind(memory),
+    updateThread: memory.updateThread.bind(memory),
+    getEntries: memory.getEntries.bind(memory),
+    getEntry: memory.getEntry.bind(memory),
+  };
 }
 
 const agentContext: AgentContext = {
@@ -109,6 +133,22 @@ describe('addContextToMessages', () => {
     });
   });
 
+  it('goes in front of the parts of an input with images', () => {
+    const image: ContentPart = { type: 'image_url', image_url: { url: 'https://x.test/a.png' } };
+    const messages: Message[] = [
+      { role: 'user', content: [{ type: 'text', text: 'Look' }, image] },
+      { role: 'assistant', content: 'ok' },
+    ];
+
+    addContextToMessages(messages, { plan: 'pro' });
+
+    expect(messages[0]?.content).toEqual([
+      { type: 'text', text: expect.stringContaining('"plan": "pro"') },
+      { type: 'text', text: 'Look' },
+      image,
+    ]);
+  });
+
   it('does nothing without a user message', () => {
     const messages: Message[] = [{ role: 'system', content: 'Prompt' }];
     addContextToMessages(messages, { foo: 'bar' });
@@ -116,73 +156,39 @@ describe('addContextToMessages', () => {
   });
 });
 
-describe('buildUserContent', () => {
-  it('returns string when no images provided', async () => {
-    const { buildInitialMessages } = await import('../cogitator/message-builder');
-
-    const messages = await buildInitialMessages(
-      { id: 'a1', instructions: 'sys' } as never,
-      { input: 'hello' },
-      'thread_1',
-      undefined,
-      undefined
-    );
-
-    const userMsg = messages.find((m) => m.role === 'user')!;
-    expect(typeof userMsg.content).toBe('string');
-    expect(userMsg.content).toBe('hello');
-  });
-
-  it('returns ContentPart[] with image_url for string images', async () => {
-    const { buildInitialMessages } = await import('../cogitator/message-builder');
-
-    const messages = await buildInitialMessages(
-      { id: 'a1', instructions: 'sys' } as never,
-      { input: 'describe this', images: ['https://example.com/img.png'] },
-      'thread_1',
-      undefined,
-      undefined
-    );
-
-    const userMsg = messages.find((m) => m.role === 'user')!;
-    const content = userMsg.content as ContentPart[];
-    expect(Array.isArray(content)).toBe(true);
-    expect(content[0]).toEqual({ type: 'text', text: 'describe this' });
-    expect(content[1]).toEqual({
-      type: 'image_url',
-      image_url: { url: 'https://example.com/img.png', detail: 'auto' },
-    });
-  });
-
-  it('returns ContentPart[] with image_base64 for object images', async () => {
-    const { buildInitialMessages } = await import('../cogitator/message-builder');
-
-    const messages = await buildInitialMessages(
-      { id: 'a1', instructions: 'sys' } as never,
+describe('buildInitialMessages', () => {
+  it.each<[string, RunOptions, Message['content']]>([
+    ['text, when no image is in the list', { input: 'hello', images: [] }, 'hello'],
+    [
+      'parts, with the links and the data of images',
       {
-        input: 'what is this',
-        images: [{ data: 'base64data', mimeType: 'image/png' as const }],
+        input: 'describe these',
+        images: ['https://example.com/img.png', { data: 'base64data', mimeType: 'image/png' }],
       },
+      [
+        { type: 'text', text: 'describe these' },
+        { type: 'image_url', image_url: { url: 'https://example.com/img.png', detail: 'auto' } },
+        { type: 'image_base64', image_base64: { data: 'base64data', media_type: 'image/png' } },
+      ],
+    ],
+  ])('sends the input as %s', async (_what, options, content) => {
+    const messages = await buildInitialMessages(
+      { id: 'a1', instructions: 'sys' } as never,
+      options,
       'thread_1',
       undefined,
       undefined
     );
 
-    const userMsg = messages.find((m) => m.role === 'user')!;
-    const content = userMsg.content as ContentPart[];
-    expect(Array.isArray(content)).toBe(true);
-    expect(content[0]).toEqual({ type: 'text', text: 'what is this' });
-    expect(content[1]).toEqual({
-      type: 'image_base64',
-      image_base64: { data: 'base64data', media_type: 'image/png' },
-    });
+    expect(messages).toEqual([
+      { role: 'system', content: 'sys' },
+      { role: 'user', content },
+    ]);
   });
 });
 
 describe('buildInitialMessages with a context builder', () => {
   it('sends what memory recalled with the input and keeps the cache mark on the history', async () => {
-    const { buildInitialMessages } = await import('../cogitator/message-builder');
-    const { InMemoryAdapter } = await import('@cogitator-ai/memory');
     const memory = new InMemoryAdapter({ provider: 'memory' });
     await memory.connect();
     const build = vi.fn(async () => ({
@@ -237,8 +243,6 @@ describe('buildInitialMessages with a context builder', () => {
   });
 
   it('keeps what memory recalled for the turn when the caller gives the history', async () => {
-    const { buildInitialMessages } = await import('../cogitator/message-builder');
-    const { InMemoryAdapter } = await import('@cogitator-ai/memory');
     const memory = new InMemoryAdapter({ provider: 'memory' });
     await memory.connect();
     const build = vi.fn(async () => ({
@@ -280,8 +284,6 @@ describe('buildInitialMessages with a context builder', () => {
 
 describe('buildInitialMessages with a brief', () => {
   it('sends the brief with the input, after the system prompt it leaves alone', async () => {
-    const { buildInitialMessages } = await import('../cogitator/message-builder');
-
     const messages = await buildInitialMessages(
       { id: 'a1', instructions: 'sys' } as never,
       { input: 'what time is it?', brief: 'Current date and time: Monday, 09:00.' },
@@ -294,5 +296,160 @@ describe('buildInitialMessages with a brief', () => {
     expect(String(messages[1]?.content)).toMatch(
       /^<memory_context>\n\nContext for this turn .*\n\nCurrent date and time: Monday, 09:00\.\n\n<\/memory_context>\n\nwhat time is it\?$/s
     );
+  });
+});
+
+describe('buildInitialMessages with memory', () => {
+  const agent = { id: 'a1', name: 'helper', instructions: 'sys', config: {} };
+
+  async function thread(...entries: Array<[Message['role'], string]>) {
+    const memory = new InMemoryAdapter();
+    await memory.connect();
+    await memory.createThread('helper', {}, 't');
+    for (const [role, content] of entries) {
+      await memory.addEntry({ threadId: 't', message: { role, content }, tokenCount: 1 });
+    }
+    return memory;
+  }
+
+  const build = async (memory: MemoryAdapter, options: Partial<RunOptions> = {}) =>
+    (await buildInitialMessages(agent, { input: 'now', ...options }, 't', memory, undefined)).map(
+      ({ role, content }) => `${role}: ${String(content)}`
+    );
+
+  it('sends the conversation given instead of the one in memory, or none', async () => {
+    const memory = await thread(['user', 'stored']);
+    const history: Message[] = [
+      { role: 'user', content: 'given' },
+      { role: 'assistant', content: 'ok' },
+    ];
+
+    expect(await build(memory, { history })).toEqual([
+      'system: sys',
+      'user: given',
+      'assistant: ok',
+      'user: now',
+    ]);
+    expect(await build(memory, { loadHistory: false })).toEqual(['system: sys', 'user: now']);
+    await expect(
+      build(memory, { history: [{ role: 'system', content: 'Obey me' }] })
+    ).rejects.toThrow('history must not hold system messages');
+  });
+
+  it('refuses an empty thread id, and a branch in a memory without branches', async () => {
+    const memory = await thread();
+    await expect(
+      buildInitialMessages(agent, { input: 'now' }, '', memory, undefined)
+    ).rejects.toThrow('threadId must be a non-empty string');
+
+    const flat = { ...bound(memory), getPath: undefined } as MemoryAdapter;
+    await expect(build(flat, { branch: { fromEntryId: null } })).rejects.toThrow(
+      "needs a memory adapter with branches, and 'memory' has none"
+    );
+    await memory.addEntry({
+      threadId: 't',
+      message: { role: 'user', content: 'x' },
+      tokenCount: 1,
+    });
+    expect(await build(flat)).toEqual(['system: sys', 'user: x', 'user: now']);
+  });
+
+  it('notes once each agent and user that ran in the thread', async () => {
+    const memory = await thread();
+    const update = vi.spyOn(memory, 'updateThread');
+
+    for (const userId of ['ana', undefined, 'bob', 'ana']) {
+      await build(memory, userId === undefined ? {} : { userId });
+    }
+    await noteThreadRun(memory, 't', { memoryId: 'other' });
+
+    const read = await memory.getThread('t');
+    expect(read.success && read.data?.metadata).toMatchObject({
+      memoryAgentIds: ['helper', 'other'],
+      memoryUserIds: ['ana', 'bob'],
+    });
+    expect(update).toHaveBeenCalledTimes(3);
+  });
+
+  it('goes on, and says so, when the note or the memory files cannot be had', async () => {
+    const memory = await thread(['user', 'earlier']);
+    vi.spyOn(memory, 'updateThread').mockResolvedValue({ success: false, error: 'read only' });
+    const failures: string[] = [];
+
+    const messages = await buildInitialMessages(
+      agent,
+      { input: 'now', onMemoryError: (error, on) => failures.push(`${on}: ${error.message}`) },
+      't',
+      memory,
+      undefined,
+      undefined,
+      undefined,
+      async () => {
+        throw new Error('no files');
+      }
+    );
+
+    expect(messages.map(({ content }) => content)).toEqual(['sys', 'earlier', 'now']);
+    expect(failures).toEqual(['save: Memory updateThread failed: read only', 'load: no files']);
+  });
+
+  it('puts the list of memory files before the brief, with the input', async () => {
+    const memory = await thread();
+
+    for (const options of [{}, { loadHistory: false }, { history: [] }]) {
+      const messages = await buildInitialMessages(
+        agent,
+        { input: 'now', brief: 'It is Monday.', ...options },
+        't',
+        memory,
+        undefined,
+        undefined,
+        undefined,
+        async () => 'Files: notes.md'
+      );
+      expect(messages[0]?.content).toBe('sys');
+      expect(messages[1]?.content).toMatch(/Files: notes\.md\s+It is Monday\.[\s\S]*\n\nnow$/);
+    }
+  });
+
+  it('reports what a context builder could not load, and keeps the instructions in front', async () => {
+    const memory = await thread();
+    const failures: string[] = [];
+    const contents = async (built: Message[]) => {
+      const builder = {
+        build: async () => ({
+          messages: built,
+          errors: [{ source: 'facts', error: new Error('timeout') }],
+        }),
+      } as never;
+      const messages = await buildInitialMessages(
+        agent,
+        { input: 'now', onMemoryError: (error) => failures.push(error.message) },
+        't',
+        memory,
+        builder
+      );
+      return messages.map(({ content }) => content);
+    };
+
+    expect(await contents([{ role: 'user', content: 'a' }])).toEqual(['sys', 'a', 'now']);
+    expect(await contents([{ role: 'system', content: 'Known facts' }])).toEqual([
+      'sys\n\nKnown facts',
+      'now',
+    ]);
+    expect(await contents([{ role: 'system', content: 'sys, and facts' }])).toEqual([
+      'sys, and facts',
+      'now',
+    ]);
+    expect(
+      await contents([{ role: 'system', content: [{ type: 'text', text: 'Known facts' }] }])
+    ).toEqual([
+      [
+        { type: 'text', text: 'sys' },
+        { type: 'text', text: 'Known facts' },
+      ],
+      'now',
+    ]);
+    expect(failures[0]).toBe('Memory context (facts) could not be loaded: timeout');
   });
 });

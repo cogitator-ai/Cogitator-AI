@@ -180,6 +180,55 @@ describe('memory upkeep', () => {
     await expect(cog.consolidateMemory(agent)).rejects.toThrow('needs a userId');
   });
 
+  it.each([
+    ['agent', {}, { agentId: 'helper' }],
+    ['thread', { userId: 'ana', threadId: 't' }, { ...scope, threadId: 't' }],
+    ['user', { threadId: 't' }, { agentId: 'helper', threadId: 't' }],
+  ])('passes over the memory extraction keeps per %s, for %o', async (kept, run, over) => {
+    const { llm } = backend({});
+    const { cog } = await runtime(llm, { consolidation: {}, extraction: { scope: kept } });
+
+    expect((await cog.consolidateMemory(agent, run)).scope).toEqual(over);
+  });
+
+  it('needs the thread for memory kept per thread', async () => {
+    const { llm } = backend({});
+    const { cog } = await runtime(llm, { consolidation: {}, extraction: { scope: 'thread' } });
+
+    await expect(cog.consolidateMemory(agent, { userId: 'ana' })).rejects.toThrow('a threadId');
+  });
+
+  it('looks for repeats only among what is newer than since', async () => {
+    const { llm, requests } = backend({ dedupe: () => '[]' });
+    const { cog, items } = await runtime(llm, { consolidation: { playbook: false } });
+    await items.write([item('Ana likes tea.'), item('Ana enjoys tea.')]);
+
+    await cog.consolidateMemory(agent, { userId: 'ana', since: new Date(Date.now() + 60_000) });
+    expect(requests).toHaveLength(0);
+
+    await cog.consolidateMemory(agent, { userId: 'ana' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('keeps the playbook from runs with showPlaybook: false', async () => {
+    const { llm, requests } = backend({
+      playbook: (request) => {
+        const lesson = /id="(mem_[^"]+)"/.exec(String(request.messages[1]?.content))?.[1];
+        return JSON.stringify([{ add: 'Keep answers short.', lessons: [lesson] }]);
+      },
+    });
+    const { cog, items } = await runtime(llm, {
+      consolidation: { showPlaybook: false },
+    });
+    await items.write([item('Short answers worked better.', 'lesson')]);
+    await cog.consolidateMemory(agent, { userId: 'ana' });
+
+    await cog.run(agent, { input: 'hello', threadId: 't', userId: 'ana' });
+
+    expect(requests.at(-1)?.messages[0]?.content).toBe('x');
+    expect(lastUser(requests.at(-1))).not.toContain('Keep answers short.');
+  });
+
   it('refuses a pass on demand when no upkeep is set up', async () => {
     const { llm } = backend({});
     const { cog } = await runtime(llm, {});
@@ -190,6 +239,41 @@ describe('memory upkeep', () => {
 });
 
 describe('memoryUpkeepMiddleware', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  type Upkeep = ReturnType<typeof memoryUpkeepMiddleware>;
+  type AfterRun = Parameters<NonNullable<Upkeep['afterRun']>>;
+
+  /** Tells the middleware about a run of Ana that ended on thread `t` */
+  const runEnded = (upkeep: Upkeep) =>
+    upkeep.afterRun?.(
+      {
+        status: 'completed',
+        result: {
+          runId: 'r',
+          agentId: 'helper',
+          memory: { threadId: 't', leafId: null, branchPoint: null },
+        },
+        model: 'mock/m',
+        memoryAgentId: 'helper',
+      } as unknown as AfterRun[0],
+      {
+        runId: 'r',
+        agentId: 'helper',
+        userId: 'ana',
+        iteration: 1,
+        signal: new AbortController().signal,
+        state: new Map(),
+      } as unknown as AfterRun[1]
+    );
+
+  const cursorOf = async (adapter: InMemoryAdapter) => {
+    const thread = await adapter.getThread('t');
+    return thread.success ? thread.data?.metadata.memoryConsolidation : undefined;
+  };
+
   it('passes after a compaction before the runs add up', async () => {
     const adapter = new InMemoryAdapter({ provider: 'memory' });
     await adapter.createThread('helper', { userId: 'ana' }, 't');
@@ -206,27 +290,8 @@ describe('memoryUpkeepMiddleware', () => {
       }
     );
     await new MemoryItems({ adapter }).write([item('Ana likes tea.'), item('Ana enjoys tea.')]);
-    const event = {
-      status: 'completed',
-      result: {
-        runId: 'r',
-        agentId: 'helper',
-        memory: { threadId: 't', leafId: null, branchPoint: null },
-      },
-      model: 'mock/m',
-      memoryAgentId: 'helper',
-    } as unknown as Parameters<NonNullable<typeof upkeep.afterRun>>[0];
-    const context = {
-      runId: 'r',
-      agentId: 'helper',
-      userId: 'ana',
-      iteration: 1,
-      signal: new AbortController().signal,
-      state: new Map(),
-    } as unknown as Parameters<NonNullable<typeof upkeep.afterRun>>[1];
-
-    await upkeep.afterRun?.(event, context);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await runEnded(upkeep);
+    await vi.waitFor(async () => expect(await cursorOf(adapter)).toEqual({ runs: 1 }));
     expect(calls).toBe(0);
     await upkeep.close();
 
@@ -242,10 +307,9 @@ describe('memoryUpkeepMiddleware', () => {
       }
     );
     again.noteCompaction('t');
-    await again.afterRun?.(event, context);
+    await runEnded(again);
     await vi.waitFor(() => expect(calls).toBe(1));
-    const thread = await adapter.getThread('t');
-    expect(thread.success && thread.data?.metadata.memoryConsolidation).toMatchObject({ runs: 0 });
+    await vi.waitFor(async () => expect(await cursorOf(adapter)).toMatchObject({ runs: 0 }));
     await again.close();
   });
 
@@ -265,35 +329,16 @@ describe('memoryUpkeepMiddleware', () => {
           }),
       }
     );
-    const event = {
-      status: 'completed',
-      result: {
-        runId: 'r',
-        agentId: 'helper',
-        memory: { threadId: 't', leafId: null, branchPoint: null },
-      },
-      model: 'mock/m',
-      memoryAgentId: 'helper',
-    } as unknown as Parameters<NonNullable<typeof upkeep.afterRun>>[0];
-    const context = {
-      runId: 'r',
-      agentId: 'helper',
-      userId: 'ana',
-      iteration: 1,
-      signal: new AbortController().signal,
-      state: new Map(),
-    } as unknown as Parameters<NonNullable<typeof upkeep.afterRun>>[1];
-
-    await upkeep.afterRun?.(event, context);
+    await runEnded(upkeep);
     await vi.waitFor(() => expect(entered).toBeDefined());
     await upkeep.close();
 
     expect(entered?.aborted).toBe(true);
-    const thread = await adapter.getThread('t');
-    expect(thread.success && thread.data?.metadata.memoryConsolidation).toEqual({ runs: 0 });
+    expect(await cursorOf(adapter)).toEqual({ runs: 0 });
   });
 
   it('keeps the cursor where it was until a pass went through every subject', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-01T10:00:00Z') });
     const adapter = new InMemoryAdapter({ provider: 'memory' });
     await adapter.createThread('helper', { userId: 'ana' }, 't');
     const items = new MemoryItems({ adapter });
@@ -304,7 +349,7 @@ describe('memoryUpkeepMiddleware', () => {
       bob('Bob likes coffee.'),
       bob('Bob enjoys coffee.'),
     ]);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    vi.setSystemTime(new Date('2026-12-01T11:00:00Z'));
     const upkeep = memoryUpkeepMiddleware(
       { consolidation: { everyRuns: 1, maxChanges: 1, playbook: false } },
       {
@@ -317,36 +362,14 @@ describe('memoryUpkeepMiddleware', () => {
         },
       }
     );
-    const event = {
-      status: 'completed',
-      result: {
-        runId: 'r',
-        agentId: 'helper',
-        memory: { threadId: 't', leafId: null, branchPoint: null },
-      },
-      model: 'mock/m',
-      memoryAgentId: 'helper',
-    } as unknown as Parameters<NonNullable<typeof upkeep.afterRun>>[0];
-    const context = {
-      runId: 'r',
-      agentId: 'helper',
-      userId: 'ana',
-      iteration: 1,
-      signal: new AbortController().signal,
-      state: new Map(),
-    } as unknown as Parameters<NonNullable<typeof upkeep.afterRun>>[1];
-
     const staleCount = async () =>
       (await Promise.all(written.map(async (one) => (await items.get(one.id))?.status))).filter(
         (status) => status === 'stale'
       ).length;
-    await upkeep.afterRun?.(event, context);
+    await runEnded(upkeep);
     await vi.waitFor(async () => expect(await staleCount()).toBe(1));
-    await vi.waitFor(async () => {
-      const thread = await adapter.getThread('t');
-      expect(thread.success && thread.data?.metadata.memoryConsolidation).toHaveProperty('at');
-    });
-    await upkeep.afterRun?.(event, context);
+    await vi.waitFor(async () => expect(await cursorOf(adapter)).toHaveProperty('at'));
+    await runEnded(upkeep);
     await vi.waitFor(async () => expect(await staleCount()).toBe(2));
     await upkeep.close();
   });
