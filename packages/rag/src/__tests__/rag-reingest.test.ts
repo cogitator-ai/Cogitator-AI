@@ -14,6 +14,8 @@ import { RAGPipelineBuilder } from '../rag-builder';
 import { TextLoader } from '../loaders/text-loader';
 import { documentId } from '../loaders/document-id';
 import { chunkId } from '../chunkers/chunk-id';
+import { FixedSizeChunker } from '../chunkers/fixed-chunker';
+import { RecursiveChunker } from '../chunkers/recursive-chunker';
 
 const VOCABULARY = ['cats', 'dogs', 'tea', 'coffee', 'alice', 'secret', 'paris', 'rome'];
 
@@ -407,6 +409,37 @@ describe('RAG ingest of unchanged and changed sources', () => {
     expect(again.unchanged).toBe(0);
     expect((await contents(store)).length).toBe(again.chunks);
   });
+
+  it.each([
+    ['fixed', FixedSizeChunker, []],
+    ['recursive', RecursiveChunker, [['\n\n', '\n', '. ', ' ', '']]],
+  ] as const)(
+    'embeds again what the %s chunker of an earlier version cut inside a character',
+    async (name, Current, extra) => {
+      const earlier: Chunker = {
+        fingerprint: JSON.stringify([name, 1, 3, 0, ...extra]),
+        chunk: (text, documentId) =>
+          [0, 3].map((start, order) => ({
+            id: chunkId(documentId, order),
+            documentId,
+            content: text.slice(start, start + 3),
+            startOffset: start,
+            endOffset: start + 3,
+            order,
+          })),
+      };
+      const current = new Current({ chunkSize: 3, chunkOverlap: 0 });
+      loader.parts = ['ab😀cd'];
+      const using = (chunker: Chunker) =>
+        partsPipeline(store, loader, embedding, 60, (b) => b.withChunker(chunker));
+      await using(earlier).ingest('book');
+      expect(await contents(store)).toEqual(['ab\uD83D', '\uDE00cd']);
+
+      expect((await using(current).ingest('book')).unchanged).toBe(0);
+      expect(await contents(store)).toEqual(['ab', 'd', '😀c']);
+      expect((await using(current).ingest('book')).unchanged).toBe(1);
+    }
+  );
 
   it('never takes a source as unchanged with a chunker that has no fingerprint', async () => {
     let size = 10;

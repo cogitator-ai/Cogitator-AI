@@ -31,14 +31,7 @@ export class RecursiveChunker implements Chunker {
   }
 
   get fingerprint(): string {
-    const version = this.chunkOverlap > 0 ? 2 : 1;
-    return JSON.stringify([
-      'recursive',
-      version,
-      this.chunkSize,
-      this.chunkOverlap,
-      this.separators,
-    ]);
+    return JSON.stringify(['recursive', 2, this.chunkSize, this.chunkOverlap, this.separators]);
   }
 
   chunk(text: string, documentId: string): DocumentChunk[] {
