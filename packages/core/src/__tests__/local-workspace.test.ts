@@ -15,7 +15,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceError, type WorkspaceErrorCode } from '@cogitator-ai/types';
-import { LocalWorkspace, WORKSPACE_TRASH_DIR } from '../workspace/local-workspace';
+import {
+  LocalWorkspace,
+  WORKSPACE_TRASH_DIR,
+  type LocalWorkspaceOptions,
+} from '../workspace/local-workspace';
+import { isAlive, timedOut } from './helpers/workspace-commands';
 
 let base: string;
 let root: string;
@@ -105,6 +110,20 @@ describe('LocalWorkspace paths', () => {
     await expectCode(workspace.read('leak.txt'), 'OUTSIDE_ROOT');
   });
 
+  it('refuses symlinks that lead to each other, and a path through a file', async () => {
+    symlinkSync(join(root, 'b'), join(root, 'a'));
+    symlinkSync(join(root, 'a'), join(root, 'b'));
+    writeFileSync(join(root, 'plain.txt'), 'x');
+
+    await expectCode(workspace.write('a', 'x'), 'INVALID_PATH');
+    await expectCode(workspace.write('plain.txt/x.txt', 'x'), 'NOT_A_DIRECTORY');
+    await expectCode(workspace.write('.', 'x'), 'NOT_A_FILE');
+    await expectCode(workspace.write('new/x.txt', 'x', { createParents: false }), 'NOT_FOUND');
+    await expectCode(workspace.list('plain.txt'), 'NOT_A_DIRECTORY');
+    await expectCode(workspace.exec('pwd', { cwd: 'plain.txt' }), 'NOT_A_DIRECTORY');
+    expect(existsSync(join(root, 'new'))).toBe(false);
+  });
+
   it('answers contains without throwing', async () => {
     symlinkSync(outside, join(root, 'out'));
     expect(await workspace.contains('anything/new.txt')).toBe(true);
@@ -144,6 +163,31 @@ describe('LocalWorkspace paths', () => {
     expect(() => new LocalWorkspace({ root, cwd: '../up' })).toThrow(/outside/);
     expect(() => new LocalWorkspace({ root, cwd: 'a/../../up' })).toThrow(/outside/);
     expect(new LocalWorkspace({ root, cwd: 'a/./b/' }).cwd).toBe('a/b');
+  });
+
+  it('refuses a cwd or a root that is no place to work in', async () => {
+    expect(() => new LocalWorkspace({ root: '' })).toThrow('needs a root');
+    expect(() => new LocalWorkspace({ root, cwd: root })).toThrow('relative to the root');
+    writeFileSync(join(base, 'file'), 'x');
+    const onFile = new LocalWorkspace({ root: join(base, 'file'), create: false });
+    await expectCode(onFile.start(), 'NOT_A_DIRECTORY');
+  });
+
+  it.each<[string, Partial<LocalWorkspaceOptions>]>([
+    ['maxFileBytes', { maxFileBytes: 0 }],
+    ['leftoverAge', { leftoverAge: Number.NaN }],
+    ['exec.timeout', { exec: { timeout: 0 } }],
+    ['exec.maxOutputBytes', { exec: { maxOutputBytes: Number.POSITIVE_INFINITY } }],
+    ['exec.killGrace', { exec: { killGrace: -1 } }],
+    ['snapshots.maxFileBytes', { snapshots: { maxFileBytes: 0 } }],
+    ['snapshots.gcGraceMs', { snapshots: { gcGraceMs: -1 } }],
+  ])('refuses a %s that sets no limit', (field, options) => {
+    expect(() => new LocalWorkspace({ root, ...options })).toThrow(
+      expect.objectContaining({
+        name: 'RangeError',
+        message: expect.stringContaining(field) as unknown,
+      })
+    );
   });
 
   it('refuses to start a missing root when told not to create it', async () => {
@@ -322,6 +366,9 @@ describe('LocalWorkspace housekeeping', () => {
     await workspace.mkdir('src');
     await expectCode(workspace.rename('src', 'dir', { overwrite: true }), 'NOT_EMPTY');
     await expectCode(workspace.rename('b.txt', 'dir', { overwrite: true }), 'NOT_A_FILE');
+    await expectCode(workspace.rename('src', 'b.txt', { overwrite: true }), 'NOT_A_DIRECTORY');
+    await expectCode(workspace.rename('dir', 'dir/deeper'), 'INVALID_PATH');
+    expect(await workspace.read('dir/inner.txt')).toBe('x');
     expect(readdirSync(join(root, '.cogitator', 'pending'))).toEqual([]);
   });
 
@@ -394,6 +441,26 @@ describe('LocalWorkspace exec', () => {
     }
   });
 
+  it('hands a command the variables it is told to, and no others', async () => {
+    vi.stubEnv('COGITATOR_TEST_SECRET', 'leak');
+    vi.stubEnv('COGITATOR_TEST_OTHER', 'other');
+    const seen = async (inheritEnv: boolean | string[]) => {
+      const inheriting = new LocalWorkspace({ root, exec: { inheritEnv } });
+      const { stdout } = await inheriting.exec(
+        'echo "[$COGITATOR_TEST_SECRET][$COGITATOR_TEST_OTHER][$HOME]"'
+      );
+      await inheriting.dispose();
+      return stdout.trim();
+    };
+    try {
+      expect(await seen(false)).toBe('[][][]');
+      expect(await seen(['COGITATOR_TEST_OTHER', 'COGITATOR_TEST_UNSET'])).toBe('[][other][]');
+      expect(await seen(true)).toMatch(/^\[leak\]\[other\]\[.+\]$/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('caps the output it keeps and says so', async () => {
     const result = await workspace.exec("head -c 5000 /dev/zero | tr '\\0' x", {
       maxOutputBytes: 100,
@@ -423,7 +490,7 @@ describe('LocalWorkspace exec', () => {
   });
 
   it('stops a command that holds its output open on a timeout, background included', async () => {
-    const result = await workspace.exec('sleep 69 & echo $! > bg.pid; sleep 70', { timeout: 1000 });
+    const result = await timedOut(workspace, 'sleep 69 & echo $! > bg.pid; echo go; sleep 70');
     expect(result.timedOut).toBe(true);
     const pid = Number((await workspace.read('bg.pid')).trim());
     await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 10_000 });
@@ -440,17 +507,50 @@ describe('LocalWorkspace exec', () => {
       },
     });
     expect((await wrapped.exec('echo $WRAPPED')).stdout.trim()).toBe('yes');
-    const result = await wrapped.exec('sleep 68', { timeout: 300 });
+    const result = await timedOut(wrapped, 'sleep 68 & echo $! > bg.pid; echo go; wait');
     expect(result.timedOut).toBe(true);
+    const pid = Number((await wrapped.read('bg.pid')).trim());
+    await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 10_000 });
     await wrapped.dispose();
   });
 
   it('kills the whole process group on a timeout', async () => {
-    const result = await workspace.exec('sleep 60 & echo $! > child.pid; wait', { timeout: 2000 });
+    const result = await timedOut(workspace, 'sleep 60 & echo $! > child.pid; echo go; wait');
     expect(result.timedOut).toBe(true);
     expect(result.exitCode).toBe(124);
     const pid = Number((await workspace.read('child.pid')).trim());
     await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 10_000 });
+  });
+
+  it('kills a command that ignores being asked to stop', async () => {
+    const strict = new LocalWorkspace({ root, exec: { killGrace: 50 } });
+    const controller = new AbortController();
+    await expectCode(
+      strict.exec("trap '' TERM; echo $$ > stubborn.pid; echo go; exec sleep 30", {
+        signal: controller.signal,
+        onStdout: () => controller.abort(),
+      }),
+      'ABORTED'
+    );
+    const pid = Number((await strict.read('stubborn.pid')).trim());
+    await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 10_000 });
+    await strict.dispose();
+  });
+
+  it.each([
+    ['TERM', 143],
+    ['KILL', 137],
+  ])('gives the exit code of a command ended by SIG%s', async (signal, exitCode) => {
+    expect(await workspace.exec(`kill -${signal} $$`)).toMatchObject({ exitCode, timedOut: false });
+  });
+
+  it('never streams half a character', async () => {
+    const pieces: string[] = [];
+    const result = await workspace.exec("printf 'a\\303'; sleep 0.05; printf '\\251b\\303'", {
+      onStdout: (chunk) => pieces.push(chunk),
+    });
+    expect(pieces.join('')).toBe('a\u00e9b\ufffd');
+    expect(result.stdout).toBe('a\u00e9b\ufffd');
   });
 
   it('kills the command and rejects when aborted', async () => {
@@ -484,13 +584,4 @@ function readPid(path: string): number {
   if (!existsSync(path)) return 0;
   const pid = Number(readFileSync(path, 'utf8').trim());
   return Number.isInteger(pid) && pid > 0 ? pid : 0;
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }

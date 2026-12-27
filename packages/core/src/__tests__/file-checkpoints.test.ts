@@ -590,6 +590,34 @@ describe('checkpointAt', () => {
     });
   });
 
+  it('takes the message written last after the point, whatever branch it is on', () => {
+    const at = (id: string, parentId: string, seq: number, minute: number, snapshot?: string) => ({
+      ...entry(id, 'user', snapshot),
+      parentId,
+      seq,
+      createdAt: new Date(2026, 0, 1, 0, minute),
+    });
+    const point = { ...entry('a1', 'assistant'), parentId: 'u1', seq: 2 };
+    const note = { ...entry('note', 'system'), parentId: 'a1', seq: 3 };
+    const tree = [
+      { ...entry('u1', 'user', 's1'), seq: 1 },
+      point,
+      note,
+      at('left', 'a1', 5, 9, 'left'),
+      at('right', 'note', 6, 1, 'right'),
+      at('bare', 'a1', 7, 9),
+      { ...entry('a2', 'assistant'), parentId: 'a1', seq: 8 },
+      at('after-work', 'a2', 9, 9, 'late'),
+    ];
+    expect(checkpointAt(tree.slice(0, 2), 1, tree)).toMatchObject({
+      entryId: 'right',
+      exact: true,
+    });
+    const untold = tree.map((each) => ({ ...each, seq: undefined }));
+    expect(checkpointAt(untold.slice(0, 2), 1, untold)).toMatchObject({ entryId: 'left' });
+    expect(checkpointAt(tree, 99, tree)).toBeUndefined();
+  });
+
   it('falls back to an earlier checkpoint, and to none', () => {
     const branch = [
       entry('u1', 'user', 's1'),

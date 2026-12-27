@@ -1,14 +1,24 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   PermissionRuleSet,
   addAllowRule,
   loadPermissionSettings,
+  readPermissionLayer,
   rememberFile,
   settingsChanged,
 } from '../permissions/index';
+import { addPermissionRule, defaultManagedDirs, defaultUserDirs } from '../permissions/settings';
 
 let base: string;
 let root: string;
@@ -120,6 +130,96 @@ describe('loadPermissionSettings', () => {
     expect(all.defaultMode()).toBeUndefined();
     const userOnly = await load({ layers: ['user'] });
     expect(new PermissionRuleSet(userOnly.layers).defaultMode()).toBe('bypassPermissions');
+    expect([...userOnly.files.keys()]).toEqual([join(user, 'settings.json')]);
+    expect(userOnly.dirs.size).toBe(0);
+  });
+
+  it('takes only the visible JSON files of the managed drop-in folder', async () => {
+    const dropIns = join(managed, 'managed-settings.d');
+    for (const name of ['a.json', '.b.json', 'c.json.bak', 'd.txt']) {
+      write(join(dropIns, name), { permissions: { deny: [`Bash(${name})`] } });
+    }
+    expect((await load()).layers.map((layer) => layer.deny)).toEqual([['Bash(a.json)']]);
+  });
+
+  it('leaves the rules of the user alone in a project that is not trusted', async () => {
+    write(join(user, 'settings.json'), { permissions: { allow: ['Read'] } });
+    expect((await load({ trusted: false })).layers[0].allow).toEqual(['Read']);
+  });
+
+  it.each([
+    ['darwin', '/Library/Application Support/Cogitator'],
+    ['linux', '/etc/cogitator'],
+    ['win32', 'C:\\Program Files\\Cogitator'],
+  ] as const)('looks for managed settings of %s where only an admin writes', (platform, dir) => {
+    expect(defaultManagedDirs(platform)[0]).toBe(dir);
+  });
+
+  it('follows CLAUDE_CONFIG_DIR for the settings of the user', () => {
+    vi.stubEnv('CLAUDE_CONFIG_DIR', user);
+    expect(defaultUserDirs()[1]).toBe(user);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', ' ');
+    expect(defaultUserDirs()[1]).toMatch(/\.claude$/);
+    vi.unstubAllEnvs();
+  });
+});
+
+describe('readPermissionLayer', () => {
+  const read = (json: unknown, layer: 'managed' | 'user' | 'project' | 'local' = 'user') => {
+    const warnings: string[] = [];
+    return { settings: readPermissionLayer(json, layer, 'f.json', '/anchor', warnings), warnings };
+  };
+
+  it.each([[['Bash']], [null], ['text']])('ignores a file that holds %j, and says so', (json) => {
+    const { settings, warnings } = read(json);
+    expect(settings).toBeUndefined();
+    expect(warnings).toEqual([expect.stringContaining('does not hold a JSON object')]);
+  });
+
+  it('keeps the sandbox of a file whose permissions cannot be read', () => {
+    const { settings, warnings } = read({ permissions: 'all', sandbox: { enabled: true } });
+    expect(settings).toMatchObject({ sandbox: { enabled: true } });
+    expect(warnings).toEqual([expect.stringContaining('permissions is not an object')]);
+  });
+
+  it('reads every list and switch', () => {
+    const permissions = {
+      ask: ['Bash'],
+      additionalDirectories: ['../shared'],
+      defaultMode: 'manual',
+      disableAutoMode: 'disable',
+      allowManagedPermissionRulesOnly: true,
+    };
+    const expected = {
+      origin: 'f.json',
+      anchor: '/anchor',
+      ask: ['Bash'],
+      additionalDirectories: ['../shared'],
+      defaultMode: 'default',
+      disableAutoMode: 'disable',
+    };
+    expect(read({ permissions }).settings).toEqual({ layer: 'user', ...expected });
+    expect(read({ permissions }, 'managed').settings).toEqual({
+      layer: 'managed',
+      ...expected,
+      allowManagedPermissionRulesOnly: true,
+    });
+  });
+
+  it('switches a mode off only by the word for it', () => {
+    const { settings } = read({
+      permissions: { disableAutoMode: 'no', disableBypassPermissionsMode: true },
+    });
+    expect(settings).toStrictEqual({ layer: 'user', origin: 'f.json', anchor: '/anchor' });
+  });
+
+  it.each([
+    ['project', 'auto', undefined],
+    ['local', 'auto', undefined],
+    ['local', 'bypassPermissions', undefined],
+    ['project', 'acceptEdits', 'acceptEdits'],
+  ] as const)('a %s file with the mode %s starts in %s', (layer, defaultMode, expected) => {
+    expect(read({ permissions: { defaultMode } }, layer).settings?.defaultMode).toBe(expected);
   });
 });
 
@@ -148,11 +248,27 @@ describe('addAllowRule', () => {
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ permissions: { allow: ['Read'] } });
     write(file, '[1]');
     await expect(addAllowRule(file, 'Edit')).rejects.toThrow(/JSON object/);
+    expect(readFileSync(file, 'utf8')).toBe('[1]');
+    write(file, '{}');
+    await addPermissionRule(file, 'deny', 'Edit');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ permissions: { deny: ['Edit'] } });
     expect(rememberFile('user', root, { userDirs: [user] })).toBe(join(user, 'settings.json'));
   });
 });
 
 describe('settingsChanged', () => {
+  it('notices a file that appears or changes', async () => {
+    const file = join(root, '.claude', 'settings.json');
+    const none = await load();
+    write(file, { permissions: { deny: ['Bash'] } });
+    utimesSync(file, 1000, 1000);
+    expect(await settingsChanged(none.files, none.dirs)).toBe(true);
+    const first = await load();
+    expect(await settingsChanged(first.files, first.dirs)).toBe(false);
+    utimesSync(file, 2000, 2000);
+    expect(await settingsChanged(first.files)).toBe(true);
+  });
+
   it('notices a drop-in file added after the first read', async () => {
     mkdirSync(managed, { recursive: true });
     const first = await load();

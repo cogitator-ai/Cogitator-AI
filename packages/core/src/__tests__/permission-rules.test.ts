@@ -79,17 +79,14 @@ afterAll(async () => {
   rmSync(base, { recursive: true, force: true });
 });
 
-function rules(
-  settings: Omit<PermissionLayerSettings, 'layer'>,
-  layer: PermissionLayerSettings['layer'] = 'project'
-) {
+function rules(settings: Rules, layer: PermissionLayerSettings['layer'] = 'project') {
   return new PermissionRuleSet([{ layer, anchor: root, origin: `${layer}.json`, ...settings }]);
 }
 
 async function decide(
   target: Tool,
   args: Record<string, unknown>,
-  settings: Omit<PermissionLayerSettings, 'layer'>,
+  settings: Rules,
   mode: PermissionMode = 'default',
   needsApproval = false
 ) {
@@ -101,6 +98,35 @@ async function decide(
     projectRoot: root,
   });
 }
+
+type Rules = Omit<PermissionLayerSettings, 'layer'>;
+
+const decideCommand = (
+  command: string,
+  settings: Rules,
+  mode: PermissionMode = 'default',
+  extra: Record<string, unknown> = {},
+  trustRepository?: boolean
+) =>
+  resolvePermission(
+    ws('run_command'),
+    { command, ...extra },
+    {
+      mode,
+      rules: rules(settings),
+      needsApproval: true,
+      workspace,
+      projectRoot: root,
+      trustRepository,
+    }
+  ).then((decision) => decision.decision);
+
+const run = (
+  command: string,
+  settings: Rules,
+  mode?: PermissionMode,
+  extra?: Record<string, unknown>
+) => decideCommand(command, settings, mode, extra);
 
 describe('parseRule', () => {
   it.each([
@@ -529,6 +555,13 @@ describe('the auto mode classifier answer', () => {
     });
     expect(() => parseClassification('I think it is fine')).toThrow(/no JSON/);
     expect(() => parseClassification('{"decision":"maybe","reason":"x"}')).toThrow(/decision/);
+    expect(() => parseClassification('{"decision":"allow","reason":"x"')).toThrow(/unfinished/);
+  });
+
+  it('is not misled by braces and quotes inside a reason, nor by a second object', () => {
+    const reason = 'closes "}" and opens {';
+    const answer = `${JSON.stringify({ decision: 'deny', reason })} {"decision":"allow","reason":"x"}`;
+    expect(parseClassification(answer)).toEqual({ decision: 'deny', reason });
   });
 
   it('shows the classifier the request, the conversation and the action', () => {
@@ -544,21 +577,26 @@ describe('the auto mode classifier answer', () => {
     expect(prompt).toContain('<recent_conversation>\nuser: list files');
     expect(prompt).toContain('"command": "ls"');
   });
+
+  it('refuses arguments it cannot show whole, so a person is asked', () => {
+    const show = (args: Record<string, unknown>) =>
+      classifierPrompt({
+        toolName: 'write_file',
+        description: 'Writes',
+        arguments: args,
+        request: 'write',
+        transcript: [],
+        reason: 'asks',
+      });
+    const looped: Record<string, unknown> = {};
+    looped.self = looped;
+    expect(show({ content: 'short' })).not.toContain('recent_conversation');
+    expect(() => show({ content: 'x'.repeat(100_000) })).toThrow(/too long to classify/);
+    expect(() => show(looped)).toThrow(/cannot be shown as JSON/);
+  });
 });
 
 describe('shell commands an allow rule cannot be fooled by', () => {
-  const run = (
-    command: string,
-    settings: Omit<PermissionLayerSettings, 'layer'>,
-    mode: PermissionMode = 'default',
-    extra: Record<string, unknown> = {}
-  ) =>
-    resolvePermission(
-      ws('run_command'),
-      { command, ...extra },
-      { mode, rules: rules(settings), needsApproval: true, workspace, projectRoot: root }
-    ).then((decision) => decision.decision);
-
   it.each([
     'rm -rf /',
     '"rm" -rf /',
@@ -720,7 +758,7 @@ describe('modes and names beyond the workspace tools', () => {
   const decideWith = (
     target: Tool,
     args: Record<string, unknown>,
-    settings: Omit<PermissionLayerSettings, 'layer'>,
+    settings: Rules,
     mode: PermissionMode = 'default'
   ) =>
     resolvePermission(target, args, {
@@ -822,23 +860,8 @@ describe('modes and names beyond the workspace tools', () => {
 });
 
 describe('what the parser does not take at face value', () => {
-  const run = (
-    command: string,
-    settings: Omit<PermissionLayerSettings, 'layer'>,
-    mode: PermissionMode = 'default'
-  ) =>
-    resolvePermission(
-      ws('run_command'),
-      { command },
-      {
-        mode,
-        rules: rules(settings),
-        needsApproval: true,
-        workspace,
-        projectRoot: root,
-        trustRepository: true,
-      }
-    ).then((decision) => decision.decision);
+  const run = (command: string, settings: Rules, mode?: PermissionMode) =>
+    decideCommand(command, settings, mode, {}, true);
   const touch = { deny: ['Bash(touch *)'], allow: ['Bash(echo *)'] };
   const read = { deny: ['Read(./secret.txt)'], allow: ['Bash(cat *)'] };
 
@@ -926,24 +949,9 @@ describe('what the parser does not take at face value', () => {
   });
 });
 
-describe('third review round', () => {
-  const run = (
-    command: string,
-    settings: Omit<PermissionLayerSettings, 'layer'>,
-    mode: PermissionMode = 'default'
-  ) =>
-    resolvePermission(
-      ws('run_command'),
-      { command },
-      {
-        mode,
-        rules: rules(settings),
-        needsApproval: true,
-        workspace,
-        projectRoot: root,
-        trustRepository: true,
-      }
-    ).then((decision) => decision.decision);
+describe('what a line may change before its next command, and plan mode', () => {
+  const run = (command: string, settings: Rules, mode?: PermissionMode) =>
+    decideCommand(command, settings, mode, {}, true);
 
   it('does not follow cd: what comes after one is not understood', async () => {
     const read = { deny: ['Read(./secret.txt)'], allow: ['Bash'] };
@@ -1025,18 +1033,7 @@ describe('third review round', () => {
   );
 });
 
-describe('fourth review round', () => {
-  const run = (
-    command: string,
-    settings: Omit<PermissionLayerSettings, 'layer'>,
-    mode: PermissionMode = 'default'
-  ) =>
-    resolvePermission(
-      ws('run_command'),
-      { command },
-      { mode, rules: rules(settings), needsApproval: true, workspace, projectRoot: root }
-    ).then((decision) => decision.decision);
-
+describe('assignments, copy targets and very long lines', () => {
   it('holds inline assignments to the safe list in every mode', async () => {
     expect(await run('PATH=/tmp/x ls', {}, 'plan')).toBe('deny');
     expect(await run('LD_PRELOAD=/tmp/x.so ls', { allow: ['Bash(ls *)'] })).toBe('ask');
@@ -1073,11 +1070,11 @@ describe('fourth review round', () => {
   });
 });
 
-describe('sixth review round', () => {
+describe('letter case and Unicode forms of paths', () => {
   const decide = (
     name: string,
     args: Record<string, unknown>,
-    settings: Omit<PermissionLayerSettings, 'layer'>,
+    settings: Rules,
     ignoreCase?: boolean
   ) =>
     resolvePermission(ws(name), args, {
@@ -1138,17 +1135,7 @@ function compiled(specifier: string) {
   return pattern;
 }
 
-describe('seventh review round', () => {
-  const run = (
-    command: string,
-    settings: Omit<PermissionLayerSettings, 'layer'>,
-    mode: PermissionMode = 'default'
-  ) =>
-    resolvePermission(
-      ws('run_command'),
-      { command },
-      { mode, rules: rules(settings), needsApproval: true, workspace, projectRoot: root }
-    ).then((decision) => decision.decision);
+describe('rules on files inside a folder a command walks', () => {
   const reads = { deny: ['Read(./src/lib/secret.ts)', 'Read(./notes.txt)'], allow: ['Bash'] };
   const edits = { deny: ['Edit(./src/lib/keep.ts)'], allow: ['Bash'] };
 
@@ -1231,18 +1218,7 @@ describe('seventh review round', () => {
   });
 });
 
-describe('eighth review round', () => {
-  const run = (
-    command: string,
-    settings: Omit<PermissionLayerSettings, 'layer'>,
-    mode: PermissionMode = 'default'
-  ) =>
-    resolvePermission(
-      ws('run_command'),
-      { command },
-      { mode, rules: rules(settings), needsApproval: true, workspace, projectRoot: root }
-    ).then((decision) => decision.decision);
-
+describe('lines that change the state of the shell', () => {
   it.each([
     ['printf -v PATH ./bin; ls', 'deny'],
     ['printf "%s" x', 'allow'],
@@ -1280,7 +1256,7 @@ describe('eighth review round', () => {
   });
 });
 
-describe('ninth review round', () => {
+describe('an ask rule inside a folder a command walks', () => {
   it.each([
     ['grep -r TOKEN .', 'ask'],
     ['rg TOKEN', 'ask'],
@@ -1302,14 +1278,7 @@ describe('ninth review round', () => {
   });
 });
 
-describe('twelfth review round', () => {
-  const run = (command: string, settings: Omit<PermissionLayerSettings, 'layer'>) =>
-    resolvePermission(
-      ws('run_command'),
-      { command },
-      { mode: 'default', rules: rules(settings), needsApproval: true, workspace, projectRoot: root }
-    ).then((decision) => decision.decision);
-
+describe('the home folder and wrappers around a command', () => {
   it('reads ~ and ~/ as the home directory, and does not understand ~user', async () => {
     const home = homedir();
     expect(parseCommandLine('cat ~/.ssh/id_rsa').commands[0].argv[1]).toBe(`${home}/.ssh/id_rsa`);

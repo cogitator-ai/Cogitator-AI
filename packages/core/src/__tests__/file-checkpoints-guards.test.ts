@@ -142,7 +142,7 @@ function codeOf(error: unknown): string | undefined {
   return error instanceof CogitatorError ? error.code : undefined;
 }
 
-describe('rewind and fork guards, round two', () => {
+describe('what a rewind waits for and what it undoes', () => {
   it('waits with force for a tool that ignores its abort before it restores, and refuses past the wait', async () => {
     const wrote = deferred();
     const slowStarted = deferred();
@@ -298,7 +298,7 @@ describe('rewind and fork guards, round two', () => {
   });
 });
 
-describe('rewind and fork guards, round seven', () => {
+describe('the checkpoint a fork takes along', () => {
   it('keeps the exact checkpoint of the point in a fork, for its rewinds and its forks', async () => {
     writeFileSync(join(root, 'a.txt'), 'v0');
     const { cog } = runtime({ one: [write('a.txt', 'v1')], two: [write('a.txt', 'v2')] });
@@ -330,7 +330,7 @@ describe('rewind and fork guards, round seven', () => {
   });
 });
 
-describe('rewind and fork guards, round five', () => {
+describe('repeated rewinds and refused forks', () => {
   async function threadIds(cog: Cogitator): Promise<string[]> {
     const memory = await cog.getMemory();
     const page = await memory!.listThreads();
@@ -511,7 +511,7 @@ describe('rewind and fork guards, round five', () => {
   });
 });
 
-describe('rewind and fork guards, round three', () => {
+describe('restores that could lose work, and workspaces inside one another', () => {
   const asRoot = process.getuid?.() === 0;
 
   it('refuses a restore it could not undo, a file in the way that cannot be read', async () => {
@@ -623,6 +623,29 @@ describe('rewind and fork guards, round three', () => {
     }
   });
 
+  it('a run or a hold told to stop does not wait for a workspace, nor take it later', async () => {
+    const runs = new WorkspaceRuns();
+    const run = {
+      runId: () => 'r',
+      threadId: 'r',
+      abort: () => undefined,
+      done: Promise.resolve(),
+    };
+    const release = await runs.lock(workspace);
+    const controller = new AbortController();
+    const waiting = [
+      runs.enter(run, workspace, controller.signal),
+      runs.lock(workspace, controller.signal),
+    ].map((each) => each.catch((error: unknown) => (error as Error).message));
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort(new Error('stopped'));
+    expect(await Promise.all(waiting)).toEqual(['stopped', 'stopped']);
+    await expect(runs.enter(run, workspace, controller.signal)).rejects.toThrow('stopped');
+    release();
+    (await runs.lock(workspace))();
+    expect(await runs.active(workspace)).toEqual([]);
+  });
+
   it('matches runs, tool calls and holds of overlapping roots both ways', async () => {
     const runs = new WorkspaceRuns();
     const parent = new LocalWorkspace({ root });
@@ -672,7 +695,7 @@ describe('rewind and fork guards, round three', () => {
   });
 });
 
-describe('rewind and fork guards', () => {
+describe('runs at work while files are rewound', () => {
   it('refuses while a run of another thread works in the same workspace, and stops it with force', async () => {
     const gate = deferred();
     const toolStarted = deferred();

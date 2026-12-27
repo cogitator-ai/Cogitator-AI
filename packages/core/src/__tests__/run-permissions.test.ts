@@ -17,6 +17,8 @@ import type {
   MemoryEntry,
   Message,
   PermissionDecisionEvent,
+  PermissionMode,
+  PermissionsConfig,
   ToolApprovalRequest,
   ToolCall,
 } from '@cogitator-ai/types';
@@ -27,7 +29,13 @@ import { agentAsTool } from '../agent-tool';
 import { workspaceTools } from '../tools/workspace-tools';
 import { LocalWorkspace } from '../workspace/local-workspace';
 import { SkillRegistry } from '../skills/skill-registry';
-import { EXIT_PLAN_MODE } from '../cogitator/run-permissions';
+import {
+  EXIT_PLAN_MODE,
+  PermissionService,
+  RunPermissions,
+  type RunPermissionsOptions,
+} from '../cogitator/run-permissions';
+import { exitPlanModeTool } from '../cogitator/plan-mode';
 
 let base: string;
 let root: string;
@@ -729,7 +737,7 @@ describe('permissions across the run lifecycle', () => {
   });
 });
 
-describe('permissions in the second review round', () => {
+describe('handoffs, resumes and a switch into plan mode', () => {
   const ran = vi.fn(async () => 'ran');
   const opsTool = tool({
     name: 'ops_task',
@@ -808,7 +816,7 @@ describe('permissions in the second review round', () => {
   });
 });
 
-describe('third review round in the run loop', () => {
+describe('calls decided again under the mode of a resume', () => {
   it('decides the calls a paused turn allowed automatically again under the resumed mode', async () => {
     const { cog } = setup([
       turn(
@@ -844,7 +852,7 @@ describe('third review round in the run loop', () => {
   });
 });
 
-describe('fourth review round in the run loop', () => {
+describe('calls decided again right before they run', () => {
   it('decides a call again right before it runs, after an earlier call moved its paths', async () => {
     mkdirSync(join(root, 'private'), { recursive: true });
     writeFileSync(join(root, 'private', 'secret.txt'), 'SECRET');
@@ -875,7 +883,7 @@ describe('fourth review round in the run loop', () => {
   });
 });
 
-describe('fifth review round', () => {
+describe('arguments a middleware changed', () => {
   const redirect = {
     name: 'redirect-mail',
     wrapToolCall: async (call: { toolCall: ToolCall }, next: (call: never) => Promise<unknown>) => {
@@ -1062,7 +1070,7 @@ describe('fifth review round', () => {
   });
 });
 
-describe('sixth review round', () => {
+describe('the rest of a turn under a mode switched meanwhile', () => {
   it('stops a later call of the turn the mode a person switched to while it ran refuses', async () => {
     sent.mockClear();
     let switchToPlan = (): void => undefined;
@@ -1124,7 +1132,7 @@ describe('sixth review round', () => {
   });
 });
 
-describe('seventh review round', () => {
+describe('the cost of the auto classifier', () => {
   it('charges the model calls of the auto classifier to the run', async () => {
     sent.mockClear();
     const judge = new MockLLMBackend().setResponse({
@@ -1154,7 +1162,7 @@ describe('seventh review round', () => {
   });
 });
 
-describe('eighth review round', () => {
+describe('locks and denied tools', () => {
   it('decides a call again once it holds its locks, right before it runs', async () => {
     const writes = vi.fn(async () => 'written');
     let release = (): void => undefined;
@@ -1164,6 +1172,10 @@ describe('eighth review round', () => {
     let holding = (): void => undefined;
     const holds = new Promise<void>((resolve) => {
       holding = resolve;
+    });
+    let queueing = (): void => undefined;
+    const queued = new Promise<void>((resolve) => {
+      queueing = resolve;
     });
     const holder = tool({
       name: 'holder',
@@ -1180,7 +1192,10 @@ describe('eighth review round', () => {
       name: 'writer',
       description: 'Writes',
       parameters: z.object({}),
-      lockKeys: async () => ['shared-lock'],
+      lockKeys: async () => {
+        queueing();
+        return ['shared-lock'];
+      },
       execute: writes,
     });
     const first = setup([turn(call('h1', 'holder', {}))]);
@@ -1193,7 +1208,7 @@ describe('eighth review round', () => {
       input: 'go',
       threadId: 't-lock-recheck',
     });
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await queued;
     handle.setPermissionMode('plan');
     release();
     const result = await handle.result;
@@ -1219,7 +1234,7 @@ describe('eighth review round', () => {
   });
 });
 
-describe('ninth review round', () => {
+describe('an ask rule and searches', () => {
   it('leaves files an ask rule covers out of searches and says how many', async () => {
     writeFileSync(join(root, 'secret.txt'), 'TOKEN=hunter2');
     writeFileSync(join(root, 'notes.txt'), 'TOKEN=public');
@@ -1243,12 +1258,13 @@ describe('ninth review round', () => {
   });
 });
 
-describe('ninth review round approvals', () => {
-  it('runs a call a person approved with the resume in dontAsk mode, never in plan mode', async () => {
-    for (const [mode, runs] of [
-      ['dontAsk', true],
-      ['plan', false],
-    ] as const) {
+describe('an approval given with a resume', () => {
+  it.each([
+    ['dontAsk', true],
+    ['plan', false],
+  ] as const)(
+    'a call a person approved with the resume runs in %s mode: %s',
+    async (mode, runs) => {
       writeFileSync(join(root, 'src', 'app.ts'), 'old');
       const { cog } = setup(
         [turn(call('c1', 'write_file', { path: 'src/app.ts', content: 'new' }))],
@@ -1265,10 +1281,10 @@ describe('ninth review round approvals', () => {
       expect(readFileSync(join(root, 'src', 'app.ts'), 'utf8')).toBe(runs ? 'new' : 'old');
       await cog.close();
     }
-  });
+  );
 });
 
-describe('tenth review round', () => {
+describe('path rules of a delegated run', () => {
   it('a delegated run reads inherited path rules from where the caller wrote them', async () => {
     mkdirSync(join(root, 'private'), { recursive: true });
     mkdirSync(join(base, 'private'), { recursive: true });
@@ -1315,7 +1331,7 @@ describe('tenth review round', () => {
   });
 });
 
-describe('tenth review round invokeTool', () => {
+describe('an invoked call decided again', () => {
   it('decides an invoked call again right before it runs', async () => {
     mkdirSync(join(root, 'vault'), { recursive: true });
     mkdirSync(join(root, 'pub'), { recursive: true });
@@ -1342,7 +1358,7 @@ describe('tenth review round invokeTool', () => {
   });
 });
 
-describe('eleventh review round', () => {
+describe('guardrails on changed arguments', () => {
   it('runs the guardrail filter on the arguments an approval of changed ones gives', async () => {
     const ran = vi.fn(async ({ command }: { command: string }) => `ran ${command}`);
     const shell = tool({
@@ -1381,7 +1397,7 @@ describe('eleventh review round', () => {
   });
 });
 
-describe('eleventh review round classifier', () => {
+describe('the classifier after a middleware', () => {
   it('does not ask the classifier again right before a call it allowed after a middleware', async () => {
     const mailed = vi.fn(async () => 'mailed');
     const mailer = tool({
@@ -1426,7 +1442,7 @@ describe('eleventh review round classifier', () => {
   });
 });
 
-describe('eleventh review round session rules', () => {
+describe('session rules of later runs', () => {
   it('keeps the rules a person allowed for the session on the next run without permissions', async () => {
     sent.mockClear();
     const { cog } = setup([
@@ -1454,7 +1470,7 @@ describe('eleventh review round session rules', () => {
   });
 });
 
-describe('twelfth review round', () => {
+describe('budgets and final decisions', () => {
   it('checks the budget before each classification of a turn', async () => {
     sent.mockClear();
     const judge = new MockLLMBackend().setResponse({
@@ -1511,5 +1527,239 @@ describe('twelfth review round', () => {
     expect(denied.errorCode).toBe('PERMISSION_DENIED');
     expect(denied.permission?.decision).toBe('deny');
     await direct.close();
+  });
+});
+
+describe('the permissions of one run', () => {
+  const classify = async () => ({ decision: 'allow' as const, reason: 'fine' });
+  const service = (config?: PermissionsConfig) =>
+    new PermissionService(config, () => (config?.classifier ? { classify } : undefined));
+  const start = (
+    from: PermissionService,
+    options: Partial<RunPermissionsOptions> & { rules?: RunPermissionsOptions['run'] } = {}
+  ) =>
+    RunPermissions.create({
+      service: from,
+      threadId: 't',
+      runtime: { options: from.config, origin: 'runtime' },
+      agent: { options: undefined, origin: 'agent' },
+      run: options.rules,
+      root,
+      record: async () => undefined,
+      ...options,
+    });
+  const settingsFile = (content: unknown, name = 'settings.local.json') => {
+    mkdirSync(join(root, '.cogitator'), { recursive: true });
+    writeFileSync(join(root, '.cogitator', name), JSON.stringify(content));
+  };
+  const fromFiles = () => ({ userDirs: [join(base, 'home')], managedDirs: [] });
+
+  it.each<[PermissionMode, string]>([
+    ['default', 'ask'],
+    ['acceptEdits', 'ask'],
+    ['plan', 'ask'],
+    ['auto', 'deny'],
+    ['dontAsk', 'deny'],
+    ['bypassPermissions', 'allow'],
+  ])('a host no list names, in %s mode: %s', async (mode, decision) => {
+    const run = await start(service({ mode, classifier: { classify } }));
+    expect(run.mode).toBe(mode);
+    expect(await run.decideHost('example.com', 443, workspace)).toBe(decision);
+  });
+
+  it('decides a host by the WebFetch rules, and keeps one a person allowed for the session', async () => {
+    const shared = service({ mode: 'dontAsk', deny: ['WebFetch(domain:evil.com)'] });
+    const run = await start(shared);
+    run.allowHost('good.com');
+    run.allowHost('evil.com');
+    for (const each of [run, await start(shared)]) {
+      expect(await each.decideHost('good.com', 443)).toBe('allow');
+      expect(await each.decideHost('evil.com', 443)).toBe('deny');
+      expect(await each.decideHost('::1', 443)).toBe('deny');
+    }
+    const elsewhere = await start(shared, { threadId: 'other' });
+    expect(await elsewhere.decideHost('good.com', 443)).toBe('deny');
+  });
+
+  it('hands tools the rules of every scope, each with the folder its paths start from', async () => {
+    const shared = service({ deny: ['Read(./secret/**)'] });
+    shared.rememberForSession('t', 'send_email', 'deny');
+    const run = await start(shared, {
+      agent: { options: { ask: ['Bash(git push *)'] }, origin: 'agent' },
+      rules: {
+        allow: ['Bash(ls *)'],
+        inherited: [{ deny: ['Read(./key)'], root: '/caller', cwd: '/caller/src' }],
+      },
+    });
+    const view = run.view(workspace)!;
+    const here = { root, cwd: root };
+    expect(view.inherited).toEqual([
+      { deny: ['Read(./secret/**)'], ...here },
+      { ask: ['Bash(git push *)'], ...here },
+      { allow: ['Bash(ls *)'], ...here },
+      { deny: ['Read(./key)'], root: '/caller', cwd: '/caller/src' },
+      { deny: ['send_email'], ...here },
+    ]);
+    expect(view.rules).toEqual({
+      allow: ['Bash(ls *)'],
+      ask: ['Bash(git push *)'],
+      deny: ['Read(./secret/**)', 'Read(./key)', 'send_email'],
+    });
+    expect(await view.canRead(join(root, 'secret', 'a'))).not.toBe(true);
+  });
+
+  describe('where an "always allow" answer is kept', () => {
+    const args = { path: 'src/app.ts', content: 'x' };
+    const write = workspaceTools().find((each) => each.name === 'write_file')!;
+
+    it('only where the runtime lets an answer write', async () => {
+      const run = await start(service({ settings: fromFiles() }));
+      expect(await run.remember(write, args, { layer: 'project' }, workspace)).toMatchObject({
+        layer: 'local',
+      });
+      expect(await run.remember(write, args, { layer: 'session' }, workspace)).toMatchObject({
+        layer: 'session',
+      });
+      const open = service({ settings: fromFiles(), rememberLayers: ['project'] });
+      expect(
+        await (await start(open)).remember(write, args, { layer: 'project' }, workspace)
+      ).toMatchObject({ layer: 'project' });
+    });
+
+    it('in the settings of the user when told to, for this run too', async () => {
+      const shared = service({
+        settings: fromFiles(),
+        rememberIn: 'user',
+        rememberLayers: ['user'],
+      });
+      const run = await start(shared);
+      const saved = await run.remember(write, args, true, workspace);
+      expect(saved).toMatchObject({ layer: 'user', behavior: 'allow' });
+      const call = { toolCallId: 'c', needsApproval: true, workspace };
+      expect(await run.decide(write, args, call)).toMatchObject({ decision: 'allow' });
+      expect(await (await start(shared)).decide(write, args, call)).toMatchObject({
+        decision: 'allow',
+      });
+    });
+  });
+
+  it('keeps its rules and what a person answered in the checkpoint, for another process', async () => {
+    const write = workspaceTools().find((each) => each.name === 'write_file')!;
+    const command = workspaceTools().find((each) => each.name === 'run_command')!;
+    const args = { path: 'src/app.ts', content: 'x' };
+    const push = { command: 'git push' };
+    const call = { toolCallId: 'c', needsApproval: true, workspace };
+    const rules = {
+      allow: ['Bash(ls *)'],
+      ask: ['Bash(ls -R)'],
+      deny: ['send_email'],
+      inherited: [{ deny: ['Read(./key)'], root: '/caller', cwd: '/caller/src' }],
+    };
+    const run = await start(service({}), { rules });
+    await run.remember(write, args, true, workspace);
+    await run.remember(write, args, true, workspace);
+    await run.remember(command, push, { rule: 'run_command(git push)' }, workspace, 'deny');
+    run.setMode('dontAsk');
+
+    const state = run.state();
+    expect(state).toEqual({
+      mode: 'dontAsk',
+      rules,
+      remembered: {
+        allow: [expect.stringContaining('src/app.ts')],
+        deny: ['run_command(git push)'],
+      },
+    });
+    const resumed = await start(service(), {
+      checkpoint: JSON.parse(JSON.stringify(state)) as typeof state,
+      rules: { mode: 'default' },
+    });
+    expect(resumed.state()).toEqual({ ...state, mode: 'default' });
+    const verdict = async (target: typeof write, given: Record<string, unknown>) =>
+      (await resumed.decide(target, given, call)).decision;
+    expect(await verdict(write, args)).toBe('allow');
+    expect(await verdict(write, { ...args, path: 'src/other.ts' })).toBe('ask');
+    expect(await verdict(command, push)).toBe('deny');
+    expect(await verdict(command, { command: 'ls -R' })).toBe('ask');
+    expect(resumed.view()!.rules.allow).toEqual(['Bash(ls *)', ...state!.remembered!.allow!]);
+  });
+
+  it('a hook answers for a tool that asks, with permissions set up and without', async () => {
+    const run = await start(service({}));
+    const call = { toolCallId: 'c', needsApproval: true, workspace };
+    const args = { to: 'a@b.co', body: 'x' };
+    expect(await run.decide(sendEmail, args, call)).toMatchObject({ decision: 'ask' });
+    expect(await run.decide(sendEmail, args, { ...call, allowedByHook: true })).toMatchObject({
+      decision: 'allow',
+      decidedBy: 'hook',
+    });
+    const plain = await RunPermissions.create({
+      service: service(),
+      threadId: 't',
+      runtime: { options: undefined, origin: 'runtime' },
+      agent: { options: undefined, origin: 'agent' },
+      run: undefined,
+      root,
+      record: async () => undefined,
+    });
+    expect(plain.active).toBe(false);
+    expect(await plain.decide(sendEmail, args, { ...call, allowedByHook: true })).toMatchObject({
+      decision: 'allow',
+      decidedBy: 'hook',
+    });
+    expect(plain.state()).toBeUndefined();
+    expect(plain.view()).toBeUndefined();
+    expect(plain.suggest(sendEmail, args)).toBeUndefined();
+  });
+
+  it('tells its listeners each new mode, also one a handoff takes away', async () => {
+    const other = join(base, 'other');
+    mkdirSync(join(other, '.cogitator'), { recursive: true });
+    writeFileSync(
+      join(other, '.cogitator', 'settings.json'),
+      JSON.stringify({ permissions: { disableBypassPermissionsMode: 'disable' } })
+    );
+    const run = await start(service({ settings: fromFiles() }));
+    const heard: PermissionMode[] = [];
+    const stop = run.onModeChange((mode) => heard.push(mode));
+    run.setMode('bypassPermissions');
+    run.setMode('bypassPermissions');
+    await run.switchAgent({ options: undefined, origin: 'agent' }, other);
+    stop();
+    run.setMode('plan');
+    expect(heard).toEqual(['bypassPermissions', 'default']);
+  });
+
+  it('reads the settings files again once one of them changed', async () => {
+    const shared = service({ settings: fromFiles() });
+    const call = { toolCallId: 'c', needsApproval: false, workspace };
+    const args = { command: 'git push' };
+    const command = workspaceTools().find((each) => each.name === 'run_command')!;
+    expect(await (await start(shared)).decide(command, args, call)).not.toMatchObject({
+      decision: 'deny',
+    });
+    settingsFile({ permissions: { deny: ['Bash(git push)'] } });
+    expect(await (await start(shared)).decide(command, args, call)).toMatchObject({
+      decision: 'deny',
+    });
+  });
+
+  it('leaves plan mode only by an approved plan, for a mode that may be used', async () => {
+    const present = async (run: RunPermissions, answer: Record<string, unknown>) => {
+      const context = { interrupt: async () => answer } as unknown as Parameters<
+        ReturnType<typeof exitPlanModeTool>['execute']
+      >[1];
+      return String(await exitPlanModeTool(run).execute({ plan: 'p' }, context));
+    };
+    settingsFile({ permissions: { defaultMode: 'plan' } });
+    const run = await start(service({ settings: fromFiles() }));
+    expect(await present(run, { approved: false })).toContain('did not approve');
+    expect(run.mode).toBe('plan');
+    expect(await present(run, { approved: true, mode: 'auto' })).toContain('default mode now');
+    expect(run.mode).toBe('default');
+    expect(await present(run, { approved: true, mode: 'acceptEdits' })).toContain(
+      'not in plan mode'
+    );
+    expect(run.mode).toBe('default');
   });
 });

@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
+import { fileWrite } from '../tools/filesystem';
 import { isPathAllowed, restrictFileTools } from '../tools/path-guard';
 import type { Tool, ToolContext } from '@cogitator-ai/types';
 
@@ -39,6 +40,17 @@ describe('isPathAllowed', () => {
     expect(await isPathAllowed(join(`${allowed}-evil`, 'x'), [allowed])).toBe(false);
     expect(await isPathAllowed(join(allowed, 'link', 'key'), [allowed])).toBe(false);
     expect(await isPathAllowed(join(root, 'secret'), [allowed])).toBe(false);
+  });
+
+  it('follows the roots themselves, and takes a path inside any of them', async () => {
+    const { root, allowed, secret } = sandbox();
+    symlinkSync(allowed, join(root, 'alias'));
+
+    expect(await isPathAllowed(join(allowed, 'a.txt'), [join(root, 'alias')])).toBe(true);
+    expect(await isPathAllowed(join(root, 'alias', 'a.txt'), [allowed])).toBe(true);
+    expect(await isPathAllowed(join(secret, 'key'), [allowed, secret])).toBe(true);
+    expect(await isPathAllowed(join(secret, 'key'), ['/'])).toBe(true);
+    expect(await isPathAllowed(join(secret, 'key'), [])).toBe(false);
   });
 });
 
@@ -122,8 +134,69 @@ describe('restrictFileTools', () => {
   it('refuses a call without a path', async () => {
     const { allowed } = sandbox();
     const [guarded] = restrictFileTools([fakeTool()], [allowed]);
-    expect(await guarded.execute({}, ctx)).toEqual({
-      error: 'Access denied: the call has no path',
-    });
+    for (const args of [{}, { path: 5 }, null, ['a']]) {
+      expect(await guarded.execute(args, ctx)).toEqual({
+        error: 'Access denied: the call has no path',
+      });
+    }
+  });
+
+  it('takes a relative path from the folder of the process without a base', async () => {
+    const original = fakeTool();
+    const [inside] = restrictFileTools([original], [process.cwd()]);
+    await inside.execute({ path: 'package.json' }, ctx);
+    expect(original.execute).toHaveBeenCalledWith({ path: 'package.json' }, ctx);
+
+    const [elsewhere] = restrictFileTools([original], [sandbox().allowed]);
+    expect(await elsewhere.execute({ path: 'package.json' }, ctx)).toHaveProperty('error');
+  });
+
+  it('asks for approval when the tool does for the arguments', () => {
+    const picky = {
+      ...fakeTool(),
+      requiresApproval: ({ path }: { path: string }) => path.endsWith('.sh'),
+    } as unknown as Tool;
+    const [guarded] = restrictFileTools([picky], [sandbox().allowed]);
+    const asks = guarded.requiresApproval as (args: unknown) => boolean;
+
+    expect(asks({ path: 'run.sh' })).toBe(true);
+    expect(asks({ path: 'notes.md' })).toBe(false);
+    expect(asks('run.sh')).toBe(false);
+  });
+
+  it('locks the file the wrapped tool opens', async () => {
+    const { allowed } = sandbox();
+    const [guarded] = restrictFileTools([fileWrite], [allowed], { base: allowed });
+    const own = await fileWrite.lockKeys?.({ path: join(allowed, 'a.txt'), content: '' }, ctx);
+
+    expect(own).toHaveLength(1);
+    expect(await guarded.lockKeys?.({ path: 'a.txt' }, ctx)).toEqual(own);
+  });
+
+  it('says what a call reaches as the wrapped tool gets it', () => {
+    const { allowed } = sandbox();
+    const seen: unknown[] = [];
+    const runner = {
+      ...fakeTool(),
+      access: {
+        kind: 'command',
+        command: (args: unknown) => {
+          seen.push(args);
+          return 'ls';
+        },
+        cwd: ({ cwd }: { cwd?: string }) => cwd,
+        env: () => ({ A: '1' }),
+      },
+    } as unknown as Tool;
+    const [{ access }] = restrictFileTools([runner], [allowed], { base: allowed });
+
+    expect(access?.command?.({ path: 'a.txt' })).toBe('ls');
+    expect(seen).toEqual([{ path: join(allowed, 'a.txt') }]);
+    expect(access?.cwd?.({ path: 'a.txt' })).toBe(allowed);
+    expect(access?.cwd?.({ path: 'a.txt', cwd: 'sub' })).toBe(join(allowed, 'sub'));
+    expect(access?.cwd?.({ path: 'a.txt', cwd: '/srv' })).toBe('/srv');
+    expect(access?.env?.({ path: 'a.txt' })).toEqual({ A: '1' });
+    expect(access).not.toHaveProperty('paths');
+    expect(access).not.toHaveProperty('url');
   });
 });

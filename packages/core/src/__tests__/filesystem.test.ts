@@ -1,191 +1,181 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileRead, fileWrite, fileList, fileExists, fileDelete } from '../tools/filesystem';
+import { fileDelete, fileExists, fileList, fileRead, fileWrite } from '../tools/filesystem';
+import { createToolContext } from './helpers/tool-context';
 
-const mockContext = {
-  agentId: 'agent_test',
-  runId: 'run_test',
-  signal: new AbortController().signal,
-};
+const context = createToolContext();
+let dir: string;
+const at = (...parts: string[]) => join(dir, ...parts);
 
-let TEST_DIR = '';
-
-beforeAll(async () => {
-  TEST_DIR = await mkdtemp(join(process.cwd(), '.test-temp-fs-'));
-  await writeFile(join(TEST_DIR, 'test.txt'), 'Hello, World!');
-  await mkdir(join(TEST_DIR, 'subdir'), { recursive: true });
-  await writeFile(join(TEST_DIR, 'subdir', 'nested.txt'), 'Nested file');
-  await writeFile(join(TEST_DIR, '.hidden'), 'Hidden file');
+beforeEach(() => {
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'file-tools-')));
+  writeFileSync(at('test.txt'), 'Hello, World!');
+  mkdirSync(at('subdir'));
+  writeFileSync(at('subdir', 'nested.txt'), 'Nested file');
+  writeFileSync(at('.hidden'), 'Hidden file');
 });
 
-afterAll(async () => {
-  await rm(TEST_DIR, { recursive: true, force: true });
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
 });
 
-describe('fileRead tool', () => {
-  it('reads file content', async () => {
-    const result = await fileRead.execute({ path: join(TEST_DIR, 'test.txt') }, mockContext);
-    expect(result).toHaveProperty('content', 'Hello, World!');
-    expect(result).toHaveProperty('encoding', 'utf-8');
-    expect(result).toHaveProperty('size', 13);
+describe('file_read', () => {
+  it('reads text, or bytes as base64', async () => {
+    const path = at('test.txt');
+    expect(await fileRead.execute({ path }, context)).toEqual({
+      content: 'Hello, World!',
+      path,
+      encoding: 'utf-8',
+      size: 13,
+    });
+    expect(await fileRead.execute({ path, encoding: 'base64' }, context)).toEqual({
+      content: Buffer.from('Hello, World!').toString('base64'),
+      path,
+      encoding: 'base64',
+      size: 13,
+    });
   });
 
-  it('reads file as base64', async () => {
-    const result = await fileRead.execute(
-      { path: join(TEST_DIR, 'test.txt'), encoding: 'base64' },
-      mockContext
-    );
-    expect((result as { content: string }).content).toBe(
-      Buffer.from('Hello, World!').toString('base64')
-    );
-  });
-
-  it('returns error for non-existent file', async () => {
-    const result = await fileRead.execute({ path: join(TEST_DIR, 'nope.txt') }, mockContext);
-    expect(result).toHaveProperty('error');
-    expect((result as { error: string }).error).toContain('not found');
-  });
-
-  it('has correct metadata', () => {
-    expect(fileRead.name).toBe('file_read');
+  it('answers with an error for a missing file and for a folder', async () => {
+    expect(await fileRead.execute({ path: at('nope') }, context)).toEqual({
+      error: `File not found: ${at('nope')}`,
+      path: at('nope'),
+    });
+    expect(await fileRead.execute({ path: dir }, context)).toMatchObject({
+      error: expect.stringContaining('EISDIR'),
+    });
   });
 });
 
-describe('fileWrite tool', () => {
-  it('writes file content', async () => {
-    const testPath = join(TEST_DIR, 'write-test.txt');
-    const result = await fileWrite.execute(
-      { path: testPath, content: 'Test content' },
-      mockContext
-    );
-    expect(result).toHaveProperty('success', true);
-    expect(result).toHaveProperty('size', 12);
-
-    const read = await fileRead.execute({ path: testPath }, mockContext);
-    expect((read as { content: string }).content).toBe('Test content');
+describe('file_write', () => {
+  it('writes text and makes the folders above it, unless told not to', async () => {
+    const path = at('new', 'deep', 'file.txt');
+    expect(
+      await fileWrite.execute({ path, content: 'text', createDirs: false }, context)
+    ).toMatchObject({ error: expect.stringContaining('ENOENT') });
+    expect(existsSync(at('new'))).toBe(false);
+    expect(await fileWrite.execute({ path, content: 'text' }, context)).toEqual({
+      success: true,
+      path,
+      size: 4,
+    });
+    expect(readFileSync(path, 'utf8')).toBe('text');
   });
 
-  it('creates parent directories', async () => {
-    const testPath = join(TEST_DIR, 'new-dir', 'deep', 'file.txt');
-    const result = await fileWrite.execute(
-      { path: testPath, content: 'Deep content' },
-      mockContext
-    );
-    expect(result).toHaveProperty('success', true);
-
-    const read = await fileRead.execute({ path: testPath }, mockContext);
-    expect((read as { content: string }).content).toBe('Deep content');
-  });
-
-  it('writes base64 content', async () => {
-    const testPath = join(TEST_DIR, 'binary.bin');
-    const content = Buffer.from([0x00, 0x01, 0x02, 0xff]).toString('base64');
-    await fileWrite.execute({ path: testPath, content, encoding: 'base64' }, mockContext);
-
-    const read = await fileRead.execute({ path: testPath, encoding: 'base64' }, mockContext);
-    expect((read as { content: string }).content).toBe(content);
-  });
-
-  it('has sideEffects declared', () => {
-    expect(fileWrite.sideEffects).toContain('filesystem');
+  it('writes the bytes a base64 content stands for', async () => {
+    const bytes = Buffer.from([0x00, 0x01, 0x02, 0xff]);
+    const path = at('binary.bin');
+    expect(
+      await fileWrite.execute(
+        { path, content: bytes.toString('base64'), encoding: 'base64' },
+        context
+      )
+    ).toMatchObject({ success: true, size: 4 });
+    expect(readFileSync(path).equals(bytes)).toBe(true);
   });
 });
 
-describe('fileList tool', () => {
-  it('lists directory contents', async () => {
-    const result = await fileList.execute({ path: TEST_DIR }, mockContext);
-    expect(result).toHaveProperty('entries');
-    const entries = (result as { entries: { name: string }[] }).entries;
-    const names = entries.map((e) => e.name);
-    expect(names).toContain('test.txt');
-    expect(names).toContain('subdir');
-    expect(names).not.toContain('.hidden');
+describe('file_list', () => {
+  const list = async (args: Omit<Parameters<typeof fileList.execute>[0], 'path'>) => {
+    const listed = await fileList.execute({ path: dir, ...args }, context);
+    if (!('entries' in listed)) throw new Error(listed.error);
+    return listed.entries?.map((entry) => [entry.path.slice(dir.length + 1), entry.type]).sort();
+  };
+
+  it('lists a folder without what is hidden or deeper, unless asked for them', async () => {
+    expect(await list({})).toEqual([
+      ['subdir', 'directory'],
+      ['test.txt', 'file'],
+    ]);
+    expect(await list({ includeHidden: true, recursive: true })).toEqual([
+      ['.hidden', 'file'],
+      ['subdir', 'directory'],
+      ['subdir/nested.txt', 'file'],
+      ['test.txt', 'file'],
+    ]);
   });
 
-  it('includes hidden files when requested', async () => {
-    const result = await fileList.execute({ path: TEST_DIR, includeHidden: true }, mockContext);
-    const names = (result as { entries: { name: string }[] }).entries.map((e) => e.name);
-    expect(names).toContain('.hidden');
-  });
-
-  it('lists recursively', async () => {
-    const result = await fileList.execute({ path: TEST_DIR, recursive: true }, mockContext);
-    const entries = (result as { entries: { name: string; path: string }[] }).entries;
-    const names = entries.map((e) => e.name);
-    expect(names).toContain('nested.txt');
-  });
-
-  it('returns error for non-existent directory', async () => {
-    const result = await fileList.execute({ path: join(TEST_DIR, 'nope') }, mockContext);
-    expect(result).toHaveProperty('error');
-  });
-
-  it('has correct metadata', () => {
-    expect(fileList.name).toBe('file_list');
+  it('answers with an error for a missing folder and for a file', async () => {
+    expect(await fileList.execute({ path: at('nope') }, context)).toMatchObject({
+      error: `Directory not found: ${at('nope')}`,
+    });
+    expect(await fileList.execute({ path: at('test.txt') }, context)).toMatchObject({
+      error: `Not a directory: ${at('test.txt')}`,
+    });
   });
 });
 
-describe('fileExists tool', () => {
-  it('returns true for existing file', async () => {
-    const result = await fileExists.execute({ path: join(TEST_DIR, 'test.txt') }, mockContext);
-    expect(result).toHaveProperty('exists', true);
-    expect(result).toHaveProperty('type', 'file');
+describe('file_exists', () => {
+  it('tells a file, a folder and nothing apart', async () => {
+    expect(await fileExists.execute({ path: at('test.txt') }, context)).toMatchObject({
+      exists: true,
+      type: 'file',
+      size: 13,
+    });
+    expect(await fileExists.execute({ path: at('subdir') }, context)).toMatchObject({
+      exists: true,
+      type: 'directory',
+    });
+    expect(await fileExists.execute({ path: at('nope') }, context)).toEqual({
+      exists: false,
+      path: at('nope'),
+    });
   });
 
-  it('returns true for existing directory', async () => {
-    const result = await fileExists.execute({ path: join(TEST_DIR, 'subdir') }, mockContext);
-    expect(result).toHaveProperty('exists', true);
-    expect(result).toHaveProperty('type', 'directory');
-  });
-
-  it('returns false for non-existent path', async () => {
-    const result = await fileExists.execute({ path: join(TEST_DIR, 'nope') }, mockContext);
-    expect(result).toHaveProperty('exists', false);
-  });
-
-  it('has correct metadata', () => {
-    expect(fileExists.name).toBe('file_exists');
+  it('says a path it cannot check is an error, not a missing file', async () => {
+    expect(await fileExists.execute({ path: at('test.txt', 'below') }, context)).toMatchObject({
+      error: expect.stringContaining('ENOTDIR'),
+    });
   });
 });
 
-describe('fileDelete tool', () => {
-  it('deletes a file', async () => {
-    const testPath = join(TEST_DIR, 'to-delete.txt');
-    await fileWrite.execute({ path: testPath, content: 'delete me' }, mockContext);
+describe('file_delete', () => {
+  it('deletes a file, and a folder with what it holds only when recursive', async () => {
+    expect(await fileDelete.execute({ path: at('test.txt') }, context)).toMatchObject({
+      success: true,
+      type: 'file',
+    });
+    expect(existsSync(at('test.txt'))).toBe(false);
 
-    const result = await fileDelete.execute({ path: testPath }, mockContext);
-    expect(result).toHaveProperty('success', true);
-    expect(result).toHaveProperty('type', 'file');
-
-    const exists = await fileExists.execute({ path: testPath }, mockContext);
-    expect(exists).toHaveProperty('exists', false);
+    expect(await fileDelete.execute({ path: at('subdir') }, context)).toHaveProperty('error');
+    expect(existsSync(at('subdir', 'nested.txt'))).toBe(true);
+    expect(
+      await fileDelete.execute({ path: at('subdir'), recursive: true }, context)
+    ).toMatchObject({ success: true, type: 'directory' });
+    expect(existsSync(at('subdir'))).toBe(false);
   });
 
-  it('deletes empty directory', async () => {
-    const testPath = join(TEST_DIR, 'empty-dir-2');
-    await mkdir(testPath, { recursive: true });
-
-    const result = await fileDelete.execute({ path: testPath, recursive: true }, mockContext);
-    expect(result).toHaveProperty('success', true);
-    expect(result).toHaveProperty('type', 'directory');
+  it('deletes a link to a folder and leaves the folder', async () => {
+    symlinkSync(at('subdir'), at('link'));
+    await fileDelete.execute({ path: at('link'), recursive: true }, context);
+    expect(existsSync(at('link'))).toBe(false);
+    expect(existsSync(at('subdir', 'nested.txt'))).toBe(true);
   });
 
-  it('deletes non-empty directory with recursive', async () => {
-    const testPath = join(TEST_DIR, 'full-dir');
-    await mkdir(testPath, { recursive: true });
-    await writeFile(join(testPath, 'file.txt'), 'content');
-
-    const result = await fileDelete.execute({ path: testPath, recursive: true }, mockContext);
-    expect(result).toHaveProperty('success', true);
+  it('answers with an error for a missing path', async () => {
+    expect(await fileDelete.execute({ path: at('nope') }, context)).toEqual({
+      error: `Path not found: ${at('nope')}`,
+      path: at('nope'),
+    });
   });
+});
 
-  it('returns error for non-existent path', async () => {
-    const result = await fileDelete.execute({ path: join(TEST_DIR, 'nope') }, mockContext);
-    expect(result).toHaveProperty('error');
-  });
-
-  it('has sideEffects declared', () => {
-    expect(fileDelete.sideEffects).toContain('filesystem');
-  });
+it('two spellings of one file share a lock, so writes to it go one after another', async () => {
+  symlinkSync(at('subdir'), at('alias'));
+  const key = (path: string) => fileWrite.lockKeys?.({ path, content: '' }, context);
+  const real = await key(at('subdir', 'new.txt'));
+  expect(real).toEqual([`file:${at('subdir', 'new.txt')}`]);
+  expect(await key(at('alias', 'new.txt'))).toEqual(real);
+  expect(await fileDelete.lockKeys?.({ path: at('alias', 'new.txt') }, context)).toEqual(real);
 });
