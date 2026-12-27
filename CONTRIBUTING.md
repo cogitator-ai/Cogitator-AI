@@ -250,6 +250,8 @@ describe('tool()', () => {
 });
 ```
 
+Unit tests share one setup, [`vitest.shared.ts`](./vitest.shared.ts): a connection past loopback fails and names the host, and a run gets an empty home folder of its own. A test that needs a provider or a database goes to `packages/e2e`, or to the integration suites of `core` (`pnpm --filter @cogitator-ai/core test:integration`).
+
 ```bash
 pnpm --filter @cogitator-ai/core test                       # one package
 pnpm --filter @cogitator-ai/e2e exec vitest run src/__tests__/memory   # one e2e area
