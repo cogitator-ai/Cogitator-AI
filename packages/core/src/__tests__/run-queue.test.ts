@@ -80,7 +80,61 @@ describe('RunQueue', () => {
 
   it('refuses an empty message and an unknown drain mode', () => {
     expect(() => new RunQueue().push('steer', '  ')).toThrow(/must not be empty/);
+    expect(() => new RunQueue().push('steer', [])).toThrow(/must not be empty/);
+    expect(new RunQueue().push('steer', [{ type: 'text', text: 'parts' }])).toBe(true);
     expect(() => new RunQueue({ steering: 'some' as 'all' })).toThrow(/queue.steering/);
+  });
+
+  it('wakes a stopping run for follow-ups with what is injected, never for that alone', () => {
+    const queue = new RunQueue();
+    queue.push('inject', 'note');
+    expect(queue.takeAtStop()).toEqual([]);
+    queue.push('followUp', 'one');
+    queue.push('followUp', 'two');
+    expect(queue.takeAtStop().map((m) => m.content)).toEqual(['note', 'one']);
+    expect(queue.takeAtStop().map((m) => m.content)).toEqual(['two']);
+  });
+
+  it('tells its watchers what still waits after each change, those being checked first', () => {
+    const queue = new RunQueue();
+    const seen: unknown[][] = [];
+    queue.watch((pending) => seen.push(pending.map((m) => m.content)));
+    queue.push('steer', 'a', 'id-a');
+    queue.push('steer', 'b');
+    const [a] = queue.takeForTurn();
+    queue.push('steer', 'c');
+    queue.refuse(a!, new Error('not allowed'));
+    expect(queue.claim(queue.pending[0]!)).toBe(true);
+    queue.cancel();
+    queue.cancel();
+
+    expect(seen).toEqual([['a'], ['a', 'b'], ['a', 'b', 'c'], ['b', 'c'], ['c'], []]);
+    expect(queue.idOf(a!)).toBe('id-a');
+  });
+
+  it('gives each message to one side only: the run that takes it or the caller that cancels', () => {
+    const queue = new RunQueue();
+    queue.push('steer', 'checked');
+    queue.push('steer', 'waiting');
+    const [checked] = queue.takeForTurn();
+    const waiting = queue.pending[1]!;
+
+    expect(queue.cancel().map((m) => m.content)).toEqual(['checked', 'waiting']);
+    expect(queue.settle(checked!)).toBe(false);
+    expect(queue.claim(waiting)).toBe(false);
+    expect(queue.open).toBe(false);
+    expect(queue.push('steer', 'too late')).toBe(false);
+    expect(queue.pending).toEqual([]);
+  });
+
+  it('drops a message refused before the run took it, and works without a listener', () => {
+    const queue = new RunQueue();
+    queue.push('followUp', 'refused');
+    queue.push('followUp', 'kept');
+    queue.refuse(queue.pending[0]!, new Error('not allowed'));
+
+    expect(queue.pending.map((m) => m.content)).toEqual(['kept']);
+    expect(queue.refused).toMatchObject([{ kind: 'followUp', content: 'refused' }]);
   });
 });
 

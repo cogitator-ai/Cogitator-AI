@@ -6,6 +6,9 @@ import { Agent } from '../agent';
 import { CostEstimator } from '../cost-routing/cost-estimator';
 import { TokenEstimator } from '../cost-routing/token-estimator';
 import { tool } from '../tool';
+import { stayOffline } from './helpers/offline-models';
+
+stayOffline();
 
 const PRICE = { input: 1, output: 10 };
 

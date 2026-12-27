@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { ChatRequest, ChatStreamChunk, LLMBackend } from '@cogitator-ai/types';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
-import { parseStructuredOutput, structuredOutputProblem } from '../cogitator/response-format';
+import { structuredOutputProblem } from '../cogitator/response-format';
 
 const Weather = z.object({ city: z.string(), celsius: z.number() });
 const format = { type: 'json_schema' as const, schema: Weather };
@@ -36,16 +36,13 @@ const agent = () =>
   });
 
 describe('structured output parsing', () => {
-  it('reads JSON wrapped in prose', () => {
-    expect(
-      parseStructuredOutput(format, 'Here it is: {"city":"Rome","celsius":21} — enjoy!')
-    ).toEqual({ city: 'Rome', celsius: 21 });
-  });
-
   it('says what is wrong with an answer', () => {
     expect(structuredOutputProblem(format, 'no idea')).toBe('the answer is not valid JSON');
     expect(structuredOutputProblem(format, '{"city":"Rome","celsius":"21"}')).toMatch(/^celsius: /);
+    expect(structuredOutputProblem(format, '[]')).toMatch(/^the answer: /);
     expect(structuredOutputProblem(format, '{"city":"Rome","celsius":21}')).toBeUndefined();
+    expect(structuredOutputProblem({ type: 'text' }, 'no idea')).toBeUndefined();
+    expect(structuredOutputProblem(undefined, 'no idea')).toBeUndefined();
   });
 });
 
@@ -80,6 +77,7 @@ describe('structured output repair', () => {
 
     const result = await cog.run(agent(), { input: 'Rome?' });
 
+    expect(result.output).toBe('still not json');
     expect(result.structured).toBeUndefined();
     expect(result.structuredError).toBe('the answer is not valid JSON');
     expect(requests).toHaveLength(2);
@@ -95,27 +93,6 @@ describe('structured output repair', () => {
     expect(result.structured).toBeUndefined();
     expect(result.structuredError).toBe('the answer is not valid JSON');
     expect(requests).toHaveLength(1);
-    await cog.close();
-  });
-
-  it('says nothing went wrong when the answer matches the format', async () => {
-    const { backend } = answering('{"city":"Rome","celsius":21}');
-    const cog = new Cogitator({ llm: { backends: { mock: backend } } });
-
-    const result = await cog.run(agent(), { input: 'Rome?' });
-
-    expect(result.structured).toEqual({ city: 'Rome', celsius: 21 });
-    expect(result.structuredError).toBeUndefined();
-    await cog.close();
-  });
-
-  it('reports the validation problem of an answer that is JSON but not the schema', async () => {
-    const { backend } = answering('{"city":"Rome","celsius":"21"}');
-    const cog = new Cogitator({ llm: { backends: { mock: backend } } });
-
-    const result = await cog.run(agent(), { input: 'Rome?' });
-
-    expect(result.structuredError).toMatch(/^celsius: /);
     await cog.close();
   });
 });

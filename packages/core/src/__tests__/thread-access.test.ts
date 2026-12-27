@@ -112,6 +112,24 @@ describe('thread ownership', () => {
     expect(
       (await denial(ensureThreadAccess(memory, 't1', { agentId: 'x', userId: 'bob' }))).code
     ).toBe(ErrorCode.THREAD_ACCESS_DENIED);
+    const again = await ensureThreadAccess(memory, 't1', { agentId: 'x', userId: 'alice' });
+    expect(again.metadata.agentId).toBe('support');
+  });
+
+  it('says so when a missing thread cannot be created', async () => {
+    const memory = new InMemoryAdapter();
+    vi.spyOn(memory, 'createThread').mockResolvedValue({ success: false, error: 'disk full' });
+
+    const error = await denial(ensureThreadAccess(memory, 't1', { agentId: 'support' }));
+
+    expect(error.code).toBe(ErrorCode.MEMORY_WRITE_FAILED);
+  });
+
+  it('takes an owner that is no text for none', async () => {
+    const memory = new InMemoryAdapter();
+    await memory.createThread('support', { userId: 7 }, 't1');
+
+    expect((await assertThreadAccess(memory, 't1', undefined))?.id).toBe('t1');
   });
 
   it("refuses a run on another user's thread", async () => {

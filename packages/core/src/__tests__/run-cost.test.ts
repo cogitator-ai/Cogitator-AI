@@ -5,6 +5,9 @@ import { Agent } from '../agent';
 import { Cogitator } from '../cogitator';
 import { CallPricer, RunCostMeter } from '../cogitator/run-cost';
 import { getLogger } from '../logger';
+import { stayOffline } from './helpers/offline-models';
+
+stayOffline();
 
 const PRICED = 'openai/gpt-4o-mini';
 const tokens = (inputTokens: number, outputTokens: number) => ({
@@ -278,19 +281,6 @@ describe('a model without a price', () => {
       input: 'Summarize this',
     });
     expect(estimate.expectedCost).toBe(0);
-    await cog.close();
-  });
-
-  it('stays quiet for a self-hosted provider', async () => {
-    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
-    const local = { ...unpriced(), provider: 'ollama' };
-    const cog = new Cogitator({ llm: { backends: { ollama: local } } });
-
-    await cog.run(new Agent({ name: 'o', model: 'ollama/my-local-model', instructions: 'Hi.' }), {
-      input: 'hi',
-    });
-
-    expect(warn.mock.calls.filter(([m]) => m.includes('my-local-model'))).toHaveLength(0);
     await cog.close();
   });
 

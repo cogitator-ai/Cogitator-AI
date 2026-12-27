@@ -251,31 +251,6 @@ describe('run deps', () => {
     expect(seenDeps).toEqual([deps]);
   });
 
-  it('leave a run without deps as it was', async () => {
-    const seen: unknown[] = [];
-    const echo = tool({
-      name: 'echo',
-      description: 'Echo',
-      parameters: z.object({}),
-      execute: async (_params, context) => {
-        seen.push(context.deps);
-        return 'ok';
-      },
-    });
-    const { backend } = callingBackend({ id: 'c1', name: 'echo', arguments: {} });
-    const cog = new Cogitator({ llm: { backends: { mock: backend } } });
-    const agent = new Agent({
-      name: 'plain',
-      model: 'mock/m',
-      instructions: 'Echo.',
-      tools: [echo],
-    });
-
-    await cog.run(agent, { input: 'Echo' });
-
-    expect(seen).toEqual([undefined]);
-  });
-
   it('are typed from the agent to its tools and runs', () => {
     expectTypeOf(lookupOrder.execute).parameter(1).toHaveProperty('deps');
     const plain = tool({

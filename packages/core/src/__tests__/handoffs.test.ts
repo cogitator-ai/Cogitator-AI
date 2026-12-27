@@ -103,6 +103,11 @@ describe('handoffs', () => {
       'assistant',
       'tool',
     ]);
+    expect(JSON.parse(String(requests[1].messages.at(-1)?.content))).toEqual({
+      transferred: true,
+      to: 'billing',
+      reason: 'refund request',
+    });
     expect(result.trace.spans.some((span) => span.name === 'agent.handoff')).toBe(true);
     await cog.close();
   });
@@ -140,10 +145,13 @@ describe('handoffs', () => {
   });
 
   it('finds agents across handoff cycles', () => {
-    const a = new Agent({ name: 'a', instructions: 'a' });
-    const b = new Agent({ name: 'b', instructions: 'b', handoffs: [a] });
-    const entry = a.clone({ id: a.id, handoffs: [b] });
+    const back: Agent[] = [];
+    const b = new Agent({ name: 'b', instructions: 'b', handoffs: back });
+    const leaf = new Agent({ name: 'leaf', instructions: 'leaf' });
+    const entry = new Agent({ name: 'a', instructions: 'a', handoffs: [b, leaf] });
+    back.push(entry);
 
+    expect(b.config.handoffs).toEqual([entry]);
     expect(findHandoffAgent(entry, 'b')).toBe(b);
     expect(findHandoffAgent(entry, 'missing')).toBeUndefined();
   });
@@ -176,20 +184,28 @@ describe('handoffs', () => {
       name: 'desk',
       model: 'mock/m',
       instructions: 'x',
-      handoffs: [named('Анна'), named('Олег'), named('Billing EU'), named('Billing/EU'), billing],
+      handoffs: [
+        named('Анна'),
+        named('Олег'),
+        named('Billing EU'),
+        named('Billing/EU'),
+        named('Billing__EU'),
+        billing,
+      ],
     });
 
     const { tools, targets } = handoffTools(desk);
     const names = tools.map((t) => t.name);
 
-    expect(new Set(names).size).toBe(5);
+    expect(new Set(names).size).toBe(6);
     expect(names.every(isProviderSafeToolName)).toBe(true);
-    expect(names[4]).toBe('transfer_to_billing');
+    expect(names[5]).toBe('transfer_to_billing');
     expect([...targets.values()].map((agent) => agent.name)).toEqual([
       'Анна',
       'Олег',
       'Billing EU',
       'Billing/EU',
+      'Billing__EU',
       'billing',
     ]);
   });
@@ -200,24 +216,16 @@ describe('handoffs', () => {
       name: 'desk',
       model: 'mock/m',
       instructions: 'x',
-      handoffs: [{ agent: named('Billing EU'), toolName: 'to_eu' }, named('Billing/EU')],
+      handoffs: [
+        { agent: named('Billing EU'), toolName: 'to_eu' },
+        named('Billing/EU'),
+        named('  (Returns) desk! '),
+      ],
     });
     expect(handoffTools(desk).tools.map((t) => t.name)).toEqual([
       'to_eu',
       'transfer_to_Billing_EU',
+      'transfer_to_Returns_desk',
     ]);
-  });
-
-  it('gives agents whose names differ only in spacing and underscores distinct names', () => {
-    const named = (name: string) => new Agent({ name, model: 'mock/m', instructions: 'x' });
-    const desk = new Agent({
-      name: 'desk',
-      model: 'mock/m',
-      instructions: 'x',
-      handoffs: [named('Billing EU'), named('Billing  EU'), named('Billing__EU')],
-    });
-    const { tools, targets } = handoffTools(desk);
-    expect(new Set(tools.map((t) => t.name)).size).toBe(3);
-    expect(targets.size).toBe(3);
   });
 });
