@@ -14,6 +14,19 @@ describe('Cogitator.getMemory', () => {
     await cog.close();
   });
 
+  it('connects again after the runtime was closed', async () => {
+    const cog = new Cogitator({ memory: { adapter: 'memory' } });
+    const first = await cog.getMemory();
+    await cog.close();
+    expect(cog.memory).toBeUndefined();
+
+    const second = await cog.getMemory();
+
+    expect(second).toBeDefined();
+    expect(second).not.toBe(first);
+    await cog.close();
+  });
+
   it('is undefined without memory in the config', async () => {
     const cog = new Cogitator();
 

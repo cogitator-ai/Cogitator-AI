@@ -72,7 +72,7 @@ describe('memory.compaction', () => {
     expect((summary?.event as unknown as CompactionEvent).levels?.chapters.length).toBeGreaterThan(
       0
     );
-    expect(afterCompact).toHaveBeenCalled();
+    expect(afterCompact).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 't' }));
     const chapter = llm.requests.find((r) =>
       String(r.messages[0]?.content).startsWith('You compact')
     );

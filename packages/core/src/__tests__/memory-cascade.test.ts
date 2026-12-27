@@ -187,6 +187,38 @@ describe('forget, redactEntries and rewind', () => {
     expect(report.items.purged).toHaveLength(1);
     const entry = await store.getEntry(card!);
     expect(entry.success && entry.data?.message.content).toBe('[redacted]');
+    expect(entry.success && entry.data?.metadata?.redacted).toMatchObject({ reason: 'asked' });
+  });
+
+  it('redacts and forgets what the user said alone with keepReplies', async () => {
+    const { llm } = backend();
+    const { cog, store } = await runtime(llm);
+    await store.createThread(agent.id, { userId: 'ana' }, 't');
+    const [card, noted, pin] = await said(store, 't', ['My card is 4111.', 'Noted.', 'PIN 12']);
+    const call = { agents: [agent], keepReplies: true };
+
+    const redacted = await cog.redactEntries([card!], call);
+    const forgotten = await cog.forget({ entryIds: [pin!] }, call);
+
+    expect(redacted.entries.redacted).toEqual([card]);
+    expect(forgotten.entries.deleted).toEqual([pin]);
+    const reply = await store.getEntry(noted!);
+    expect(reply.success && reply.data?.message.content).toBe('Noted.');
+  });
+
+  it('refuses to redact in a memory that cannot, changing nothing', async () => {
+    const { llm } = backend();
+    const { cog, store } = await runtime(llm);
+    await store.createThread(agent.id, { userId: 'ana' }, 't');
+    const [card] = await said(store, 't', ['My card is 4111.']);
+    Object.defineProperty(store, 'redactEntry', { value: undefined });
+
+    await expect(cog.redactEntries([card!], { agents: [agent] })).rejects.toThrow(
+      'The memory memory adapter cannot redact entries'
+    );
+
+    const entry = await store.getEntry(card!);
+    expect(entry.success && entry.data?.message.content).toBe('My card is 4111.');
   });
 
   it('rewinds a thread, leaving stale what stood only on the branch it left', async () => {

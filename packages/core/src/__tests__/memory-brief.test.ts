@@ -32,9 +32,20 @@ function backend(
 const lastUser = (request: ChatRequest | undefined) =>
   String([...(request?.messages ?? [])].reverse().find((m) => m.role === 'user')?.content ?? '');
 
+/** Makes the timeout of `ms` end when the function returned is called */
+function briefTime(ms: number): () => void {
+  const controller = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation((asked) =>
+    asked === ms ? controller.signal : timeout(asked)
+  );
+  return () => controller.abort(new DOMException('Time is up', 'TimeoutError'));
+}
+
 describe('memory.brief', () => {
   const cogs: Cogitator[] = [];
   afterEach(async () => {
+    vi.restoreAllMocks();
     for (const cog of cogs.splice(0)) await cog.close();
   });
 
@@ -92,33 +103,34 @@ describe('memory.brief', () => {
     expect(system).not.toContain('Answer in Portuguese.');
   });
 
-  it('leaves the turn as it was when the brief fails or takes too long', async () => {
-    const failing = backend(async () => {
-      throw new Error('brief model down');
-    });
-    const cog = await runtime(failing);
+  it.each<[string, (timeUp: () => void) => Promise<string>]>([
+    [
+      'fails',
+      async () => {
+        throw new Error('brief model down');
+      },
+    ],
+    [
+      'takes too long',
+      (timeUp) => {
+        timeUp();
+        return new Promise<string>(() => undefined);
+      },
+    ],
+  ])('leaves the turn as it was when the brief %s', async (_how, brief) => {
+    const llm = backend(() => brief(timeUp));
+    const cog = await runtime(llm, { timeoutMs: 4321 });
+    const timeUp = briefTime(4321);
+
     const result = await cog.run(agent, {
       input: 'Answer my Portuguese email',
       threadId: 't',
       userId: 'ana',
     });
-    expect(result.output).toBe('done');
-    expect(failing.requests.some(isBrief)).toBe(true);
-    expect(lastUser(failing.requests.at(-1))).not.toContain('A quick read of memory');
 
-    const slow = backend(() => new Promise<string>(() => undefined));
-    const late = await runtime(slow, { timeoutMs: 50 });
-    const second = await late.run(agent, {
-      input: 'Answer my Portuguese email',
-      threadId: 't',
-      userId: 'ana',
-    });
-    expect(second.output).toBe('done');
-    expect(slow.requests.some(isBrief)).toBe(true);
-    expect(lastUser(slow.requests.filter((request) => !isBrief(request)).at(-1))).not.toContain(
-      'A quick read of memory'
-    );
-    expect((late as unknown as { afterRunSpend: Map<string, unknown> }).afterRunSpend.size).toBe(0);
+    expect(result.output).toBe('done');
+    expect(llm.requests.map(isBrief)).toEqual([true, false]);
+    expect(lastUser(llm.requests.at(-1))).not.toContain('A quick read of memory');
   });
 
   it('writes no brief for a run the runtime let into no thread', async () => {
@@ -137,13 +149,16 @@ describe('memory.brief', () => {
 
   it('gives up on a slow read of memory once the brief runs out of time', async () => {
     const adapter = new InMemoryAdapter({ provider: 'memory' });
-    adapter.getPath = () => new Promise(() => undefined);
+    const timeUp = briefTime(4321);
+    adapter.getPath = () => {
+      timeUp();
+      return new Promise(() => undefined);
+    };
     const summarizer = vi.fn(() => async () => '[]');
     const layer = memoryBriefMiddleware(
-      { timeoutMs: 30 },
+      { timeoutMs: 4321 },
       { memory: () => adapter, summarizer, placeOf: () => ({ threadId: 't' }) }
     );
-    const started = Date.now();
 
     const update = await layer.beforeModel?.(
       { messages: [{ role: 'user', content: 'Answer my email' }], model: 'mock/m' } as never,
@@ -158,7 +173,6 @@ describe('memory.brief', () => {
     );
 
     expect(update).toBeUndefined();
-    expect(Date.now() - started).toBeLessThan(1000);
     expect(summarizer).not.toHaveBeenCalled();
   });
 });

@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   ErrorCode,
+  type CogitatorConfig,
   type DecisionBackend,
+  type DecisionQuestions,
   type DecisionRequest,
+  type DecisionResponse,
   type RunObserver,
   type Span,
 } from '@cogitator-ai/types';
@@ -101,6 +104,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+type LLMConfig = NonNullable<CogitatorConfig['llm']>;
+
 describe('OpenRouterDecisionBackend', () => {
   it('posts the state and the questions to the Decisions API and reads the answers', async () => {
     const { calls, fetch } = api([{ body: answerBody() }]);
@@ -155,6 +160,26 @@ describe('OpenRouterDecisionBackend', () => {
     await expect(backend(200, { answers: 'nope' })).rejects.toMatchObject({
       code: ErrorCode.LLM_INVALID_RESPONSE,
     });
+  });
+
+  it('can be asked again when it was not reached, and not when the caller gave up', async () => {
+    const controller = new AbortController();
+    const backend = new OpenRouterDecisionBackend({
+      apiKey: 'k',
+      fetch: async (_url, init) => {
+        init?.signal?.throwIfAborted();
+        throw new TypeError('fetch failed');
+      },
+    });
+    await expect(backend.decide({ model: 'm', state: 's', questions })).rejects.toMatchObject({
+      code: ErrorCode.LLM_UNAVAILABLE,
+      retryable: true,
+    });
+
+    controller.abort(new Error('the user left'));
+    await expect(
+      backend.decide({ model: 'm', state: 's', questions, signal: controller.signal })
+    ).rejects.toThrow('the user left');
   });
 
   it('finds the Decisions endpoint next to an OpenRouter base URL', () => {
@@ -232,7 +257,29 @@ describe('cog.decide', () => {
       { questions: { q: { type: 'noul', instructions: 'x', criteria: { true: '', false: 'n' } } } },
       'both true and false',
     ],
-    ['a threshold above 1', { questions, threshold: 2 }, 'between 0 and 1'],
+    [
+      'a yes or no question that says only what true means',
+      {
+        questions: { q: { type: 'noul', instructions: 'x', criteria: { true: 'y', false: ' ' } } },
+      },
+      'both true and false',
+    ],
+    ['a yes or no question with no criteria', { questions: { q: { type: 'noul' } } }, 'both true'],
+    [
+      'a score without levels',
+      { questions: { q: { type: 'score', instructions: 'x', criteria: [] } } },
+      'at least one level',
+    ],
+    [
+      'a score whose levels are no list',
+      { questions: { q: { type: 'score', instructions: 'x', criteria: 'low' } } },
+      'at least one level',
+    ],
+    ['a question of another type', { questions: { q: { type: 'text' } } }, 'unknown type'],
+    ['a question without an id', { questions: { ' ': questions.spam } }, 'cannot be empty'],
+    ['a blank model', { model: ' ' }, 'needs a model'],
+    ['a threshold above 1', { questions, threshold: 1.01 }, 'between 0 and 1'],
+    ['a threshold below 0', { questions, threshold: -0.01 }, 'between 0 and 1'],
   ])('refuses %s before calling the model', async (_name, overrides, message) => {
     const { calls, fetch } = api([]);
     await expect(
@@ -293,6 +340,169 @@ describe('cog.decide', () => {
     });
   });
 
+  /** A runtime whose decision model answers `answers`, and the requests it got */
+  function answering(
+    answers: Record<string, unknown>,
+    config: Omit<CogitatorConfig, 'llm'> & Pick<LLMConfig, 'retry' | 'pricing'> = {}
+  ) {
+    const requests: DecisionRequest[] = [];
+    const backend: DecisionBackend = {
+      provider: 'acme',
+      decide: async (request) => {
+        requests.push(request);
+        return {
+          model: request.model,
+          answers: answers as DecisionResponse['answers'],
+          usage: { inputTokens: 5, outputTokens: 2 },
+        };
+      },
+    };
+    const { retry, pricing, ...rest } = config;
+    const cog = new Cogitator({
+      llm: {
+        backends: {},
+        decisionBackends: { acme: backend },
+        ...(retry !== undefined && { retry }),
+        ...(pricing && { pricing }),
+      },
+      ...rest,
+    });
+    return { cog, requests };
+  }
+
+  it.each([
+    [undefined, 0.5, true],
+    [undefined, 0.49, false],
+    [0.8, 0.8, true],
+    [0.8, 0.79, false],
+    [0, 0, true],
+    [1, 1, true],
+    [1, 0.99, false],
+  ])('with threshold %s takes %s for %s', async (threshold, noul, value) => {
+    const { cog } = answering({ spam: { type: 'noul', noul } });
+
+    const { answers } = await cog.decide({
+      model: 'acme/judge-1',
+      state: 'x',
+      questions: { spam: questions.spam },
+      ...(threshold !== undefined && { threshold }),
+    });
+
+    expect(answers.spam).toEqual({ type: 'noul', probability: noul, value });
+  });
+
+  it('takes the word of the model for options as likely as each other', async () => {
+    const probabilities = { technical: 0.5, billing: 0.5 };
+    const { cog } = answering({ team: { type: 'choice', choice: 'billing', probabilities } });
+
+    const { answers } = await cog.decide({
+      model: 'acme/judge-1',
+      state: 'x',
+      questions: { team: questions.team },
+    });
+
+    expect(answers.team).toEqual({ type: 'choice', choice: 'billing', probabilities });
+  });
+
+  it('refuses a score that is not a number, and an option every object has', async () => {
+    const { cog } = answering(
+      {
+        urgency: { type: 'score', score: Number.NaN },
+        team: { type: 'choice', choice: 'constructor' },
+      },
+      { retry: false }
+    );
+    const ask = (asked: DecisionQuestions) =>
+      cog.decide({ model: 'acme/judge-1', state: 'x', questions: asked });
+
+    await expect(ask({ urgency: questions.urgency })).rejects.toThrow('got a score of NaN');
+    await expect(ask({ team: questions.team })).rejects.toThrow('not one of its options');
+  });
+
+  it('gives the backend the session, the user and a signal that stops with the caller', async () => {
+    const { cog, requests } = answering({ spam: { type: 'noul', noul: 1 } });
+    const controller = new AbortController();
+    await cog.decide({
+      model: 'acme/judge-1',
+      state: 'x',
+      questions: { spam: questions.spam },
+      sessionId: 'session-1',
+      user: 'reader-7',
+      signal: controller.signal,
+    });
+
+    expect(requests[0]).toMatchObject({ sessionId: 'session-1', user: 'reader-7' });
+    expect(requests[0].signal?.aborted).toBe(false);
+    controller.abort();
+    expect(requests[0].signal?.aborted).toBe(true);
+  });
+
+  it('stops when the caller gives up, without another try, and reports the run as failed', async () => {
+    const controller = new AbortController();
+    const failed: string[] = [];
+    let asked = 0;
+    const cog = new Cogitator({
+      llm: {
+        backends: {},
+        decisionBackends: {
+          acme: {
+            provider: 'acme',
+            decide: async () => {
+              asked++;
+              controller.abort();
+              throw new TypeError('fetch failed');
+            },
+          },
+        },
+      },
+      observers: [{ onRunError: (error) => void failed.push(error.message) }],
+    });
+
+    await expect(
+      cog.decide({
+        model: 'acme/judge-1',
+        state: 'x',
+        questions: { spam: questions.spam },
+        signal: controller.signal,
+      })
+    ).rejects.toThrow('fetch failed');
+
+    expect(asked).toBe(1);
+    expect(failed).toEqual(['fetch failed']);
+  });
+
+  it('decides all the same when an observer throws', async () => {
+    const seen: string[] = [];
+    const fail = () => {
+      throw new Error('observer down');
+    };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { cog } = answering(
+      { spam: { type: 'noul', noul: 1 } },
+      {
+        observers: [
+          { onRunStart: fail, onSpan: fail, onRunComplete: fail },
+          {},
+          {
+            onRunStart: ({ input }) => void seen.push(input),
+            onRunComplete: ({ output, usage }) => void seen.push(output, `${usage.totalTokens}`),
+          },
+        ],
+      }
+    );
+
+    const { answers } = await cog.decide({
+      model: 'acme/judge-1',
+      state: { from: 'ann' },
+      questions: { spam: questions.spam },
+    });
+
+    expect(answers.spam.value).toBe(true);
+    expect(seen).toEqual(['{"from":"ann"}', JSON.stringify(answers), '7']);
+    expect(warn).toHaveBeenCalledTimes(3);
+    warn.mockRestore();
+  });
+
   it('reports each decision to the observers as a run with one llm.decide span', async () => {
     const events: string[] = [];
     const spans: Span[] = [];
@@ -323,6 +533,7 @@ describe('cog.decide', () => {
         'llm.model': 'typesafe/jev-1.13',
         'llm.input_tokens': 1200,
         'decision.questions': 'team,spam,urgency',
+        'decision.id': 'gen-1',
       },
     });
   });
@@ -396,6 +607,25 @@ describe('cog.decide', () => {
     await ask();
     await expect(ask()).rejects.toMatchObject({ code: ErrorCode.BUDGET_EXCEEDED });
     expect(decide).toHaveBeenCalledOnce();
+  });
+
+  it('refuses a decision whose question alone would pass the budget', async () => {
+    const { cog, requests } = answering(
+      { spam: { type: 'noul', noul: 1 } },
+      {
+        pricing: { 'acme/judge-1': { input: 1, output: 1 } },
+        costRouting: { enabled: true, budget: { maxCostPerRun: 0.001 } },
+      }
+    );
+    const ask = (state: string) =>
+      cog.decide({ model: 'acme/judge-1', state, questions: { spam: questions.spam } });
+
+    await expect(ask('x'.repeat(4_000))).rejects.toMatchObject({
+      code: ErrorCode.BUDGET_EXCEEDED,
+    });
+    expect(requests).toEqual([]);
+    await ask('x'.repeat(3_000));
+    expect(requests).toHaveLength(1);
   });
 
   it('records what an answer cost even when the answer is invalid', async () => {
@@ -521,7 +751,34 @@ describe('decisionTool', () => {
     const result = await tool.execute({ state: 'A new chip' }, createToolContext());
     expect(result.answers.team.choice).toBe('technical');
     expect(result.cost).toBeCloseTo(0.0000504);
+    expect(result.answers.spam.value).toBe(false);
     expect(JSON.parse(String(calls[0].init.body)).state).toBe('A new chip');
     expectTypeOf(result.answers.team.choice).toEqualTypeOf<'technical' | 'billing'>();
+  });
+
+  it('keeps its own threshold and stops with the run that called it', async () => {
+    const signals: Array<AbortSignal | null | undefined> = [];
+    const { fetch } = api([{ body: answerBody() }]);
+    const recording: typeof globalThis.fetch = (url, init) => {
+      signals.push(init?.signal);
+      return fetch(url, init);
+    };
+    const tool = decisionTool(cogitator(recording), {
+      name: 'is_spam',
+      description: 'Decide whether a message is spam',
+      model: JEV,
+      questions,
+      threshold: 0.12,
+    });
+
+    const controller = new AbortController();
+    const { answers } = await tool.execute(
+      { state: 'x' },
+      createToolContext({ signal: controller.signal })
+    );
+    controller.abort();
+
+    expect(answers.spam.value).toBe(true);
+    expect(signals.map((signal) => signal?.aborted)).toEqual([true]);
   });
 });
