@@ -1340,6 +1340,28 @@ describe('twelfth review round', () => {
     expect(await run(command, { allow: wrappers })).toBe('ask');
   });
 
+  it.each(['./env', 'bin/env', '/tmp/env', '../env', '/usr/local/bin/env'])(
+    'takes no permission through %s, which may be any program, and sees what it is told to run',
+    async (env) => {
+      const allow = ['Bash(git status)', 'Bash(git *)'];
+      for (const line of [
+        `${env} git status`,
+        `${env} CI=1 git status`,
+        `nice ${env} git status`,
+      ]) {
+        expect(await run(line, { allow }), line).toBe('ask');
+        expect(await run(line, { deny: ['Bash(git *)'], allow: ['Bash'] }), line).toBe('deny');
+      }
+    }
+  );
+
+  it.each(['env', '/usr/bin/env', '/bin/env'])('reads through %s of the system', async (env) => {
+    const allow = ['Bash(git status)'];
+    expect(await run(`${env} git status`, { allow })).toBe('allow');
+    expect(await run(`${env} CI=1 git status`, { allow })).toBe('allow');
+    expect(await run(`${env} PATH=/tmp/evil git status`, { allow })).toBe('ask');
+  });
+
   it('allows wrappers around safe assignments as before', async () => {
     expect(await run('nice env CI=1 git status', { allow: ['Bash(git status)'] })).toBe('allow');
     expect(await run('git status', { allow: ['Bash(git status)'] })).toBe('allow');
