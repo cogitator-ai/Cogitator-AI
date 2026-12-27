@@ -225,6 +225,19 @@ describe('cogitator plugin', () => {
     ).rejects.toThrow('only displayed');
   });
 
+  it('shows the deny rules a new version would drop before asking', async () => {
+    const asked = confirmOf({}, true);
+    await asked({
+      kind: 'permissions',
+      plugin: 'p',
+      allow: [],
+      deny: [],
+      dropped: ['Read(./private/**)'],
+      update: true,
+    });
+    expect(printed.join('\n')).toContain('no longer denies Read(./private/**)');
+  });
+
   it('refuses a secret it cannot read from a terminal', async () => {
     const source = marketplace();
     await runMarketplace('add', source, {}, context());

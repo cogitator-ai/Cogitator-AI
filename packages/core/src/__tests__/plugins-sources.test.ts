@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MarketplaceSource, PluginSource } from '@cogitator-ai/types';
 import { mustRun } from '../plugins/install/run';
 import {
@@ -30,6 +30,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -229,6 +230,34 @@ describe('a plugin of an npm registry', () => {
     expect(asked).toBe(0);
   });
 
+  it('may be a link over http to the registry npm is set to, not to a host named like it', async () => {
+    vi.stubEnv('npm_config_registry', 'http://npm.corp.test');
+    const link = npm.publish(pluginFolder('corp'), 'corp', '1.0.0');
+    const bytes = new Uint8Array(await (await fetch(link)).arrayBuffer());
+    const from = (host: string, status = 200) =>
+      fetched(
+        { source: 'npm', package: `http://${host}/corp.tgz` },
+        { fetchFn: async () => new Response(bytes, { status }) }
+      );
+    expect(hello((await from('npm.corp.test')).dir)).toBe('Hello.');
+    await expect(from('npm.corp.test', 404)).rejects.toThrow(/HTTP 404/);
+    await expect(from('npm.corp.test.evil.test')).rejects.toThrow(/over http is refused/);
+  });
+
+  it('may not have a package folder that is a link out of the tarball', async () => {
+    const stage = join(base, 'stage');
+    mkdirSync(stage);
+    symlinkSync(pluginFolder('private'), join(stage, 'package'));
+    execFileSync('tar', ['-czf', join(base, 'link.tgz'), '-C', stage, 'package']);
+    const bytes = new Uint8Array(readFileSync(join(base, 'link.tgz')));
+    await expect(
+      fetched(
+        { source: 'npm', package: 'https://files.example.com/link.tgz' },
+        { fetchFn: async () => new Response(bytes) }
+      )
+    ).rejects.toThrow(/package folder that leaves it/);
+  });
+
   it('refuses a registry over http that is not this machine', async () => {
     await expect(
       fetched({ source: 'npm', package: 'kit', registry: 'http://npm.example.com' })
@@ -312,5 +341,6 @@ describe.skipIf(process.platform === 'win32')('the programs an install starts', 
     const running = node('setInterval(() => {}, 1000)', controller.signal);
     controller.abort();
     await expect(running).rejects.toThrow(/was stopped/);
+    await expect(node('0', controller.signal)).rejects.toThrow(/was stopped/);
   });
 });

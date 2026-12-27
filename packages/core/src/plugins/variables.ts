@@ -25,10 +25,9 @@ export interface PluginVariables {
 
 /**
  * How `${user_config.KEY}` of a secret is put in: `value` (MCP configs, the arguments of an
- * exec-form hook), `placeholder` (text the model reads: skills, agents, commands), `refuse` (a
- * shell-form hook command, where the substituted value would be parsed again)
+ * exec-form hook), `placeholder` (text the model reads: skills, agents, commands)
  */
-export type SecretUse = 'value' | 'placeholder' | 'refuse';
+export type SecretUse = 'value' | 'placeholder';
 
 const USER_CONFIG = /\$\{user_config\.([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
@@ -71,6 +70,18 @@ export function optionText(value: PluginOptionValue): string {
   return Array.isArray(value) ? value.join(',') : String(value);
 }
 
+/** How a text shows the secret option `key` */
+function secretName(key: string): string {
+  return `[sensitive option ${key}]`;
+}
+
+/** The secrets of `variables` by how a text shows each */
+export function shownSecrets(variables: PluginVariables): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(variables.secrets).map(([key, value]) => [secretName(key), value])
+  );
+}
+
 /** Whether `text` references an option, `${user_config.KEY}` */
 export function referencesOptions(text: string): boolean {
   return /\$\{user_config\.[A-Za-z_][A-Za-z0-9_]*\}/.test(text);
@@ -78,7 +89,7 @@ export function referencesOptions(text: string): boolean {
 
 /**
  * `text` with the path variables and option references of `variables` put in. A reference to an
- * option that is not set stays as written. With `secrets: 'refuse'` a reference to a secret throws
+ * option that is not set stays as written
  */
 export function substitute(text: string, variables: PluginVariables, secrets: SecretUse): string {
   const withPaths = text.replace(
@@ -87,15 +98,46 @@ export function substitute(text: string, variables: PluginVariables, secrets: Se
   );
   return withPaths.replace(USER_CONFIG, (all, key: string) => {
     if (Object.hasOwn(variables.secrets, key)) {
-      if (secrets === 'value') return variables.secrets[key] ?? all;
-      if (secrets === 'placeholder') return `[sensitive option ${key}]`;
-      throw new Error(
-        `\${user_config.${key}} names a sensitive option, which a shell command cannot take: pass it in args or read CLAUDE_PLUGIN_OPTION_${key.toUpperCase()}`
-      );
+      return secrets === 'value' ? (variables.secrets[key] ?? all) : secretName(key);
     }
     const value = Object.hasOwn(variables.options, key) ? variables.options[key] : undefined;
     return value === undefined ? all : optionText(value);
   });
+}
+
+/**
+ * A shell-form command with its path variables ready for a shell. They stay references to the
+ * environment, so a folder name is never read as code, but where single quotes keep the shell from
+ * filling them in: there the value goes in as text, its own quotes escaped
+ */
+export function shellCommand(
+  command: string,
+  variables: PluginVariables,
+  powershell: boolean
+): string {
+  const escape = powershell ? '`' : '\\';
+  let out = '';
+  let quote = '';
+  for (let at = 0; at < command.length; at++) {
+    const char = command[at] ?? '';
+    if (char === escape && quote !== "'") {
+      out += char + (command[++at] ?? '');
+      continue;
+    }
+    if (quote === "'" && char === '$') {
+      const [all, name] = /^\$\{([A-Z_][A-Z0-9_]*)\}/.exec(command.slice(at)) ?? [];
+      const value = name === undefined ? undefined : pathVariable(variables, name);
+      if (all !== undefined && value !== undefined) {
+        out += value.replaceAll("'", powershell ? "''" : "'\\''");
+        at += all.length - 1;
+        continue;
+      }
+    }
+    if (char === quote) quote = '';
+    else if (quote === '' && (char === "'" || char === '"')) quote = char;
+    out += char;
+  }
+  return out;
 }
 
 /**

@@ -3,8 +3,9 @@
  * `extraKnownMarketplaces`, in the layers and with the trust of the hooks
  */
 
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type {
   MarketplaceSource,
@@ -15,6 +16,7 @@ import type {
 import { defaultUserDirs, permissionSettingsPlaces } from '../permissions/settings';
 import { trustsProject } from '../hooks/settings';
 import { dictionary } from '../utils/own';
+import { unreadable, updateSettingsFile } from '../utils/settings-file';
 
 /** Where a plugin's `enabledPlugins` value came from */
 export interface EnabledEntry {
@@ -179,7 +181,10 @@ export async function loadPluginSettings(
         }
         marketplaces.push({
           name,
-          source: source.data,
+          source: located(
+            source.data,
+            layer === 'project' || layer === 'local' ? root : dirname(file)
+          ),
           ...(isRecord(entry) &&
             typeof entry.autoUpdate === 'boolean' && { autoUpdate: entry.autoUpdate }),
           layer,
@@ -194,6 +199,15 @@ export async function loadPluginSettings(
       merged[id] = { ...(merged[id] ?? {}), ...values };
   }
   return { enabled, options: merged, marketplaces, warnings };
+}
+
+/** A local marketplace with its path made absolute: `~/` is the home folder, a relative one starts at `base` */
+function located(source: MarketplaceSource, base: string): MarketplaceSource {
+  if (source.source !== 'file' && source.source !== 'directory') return source;
+  const path = /^~[/\\]/.test(source.path)
+    ? join(homedir(), source.path.slice(2))
+    : resolve(base, source.path);
+  return { ...source, path };
 }
 
 function readEnabled(
@@ -223,7 +237,9 @@ async function readJson(
   let text: string;
   try {
     text = await readFile(file, 'utf8');
-  } catch {
+  } catch (error) {
+    const problem = unreadable(file, error);
+    if (problem) warnings.push(problem);
     return undefined;
   }
   try {
@@ -254,44 +270,6 @@ export function pluginSettingsFile(
     );
   }
   return join(root, '.cogitator', scope === 'local' ? 'settings.local.json' : 'settings.json');
-}
-
-const writes = new Map<string, Promise<void>>();
-
-/**
- * Changes the settings file `file` with `change`, creating it when missing and keeping what else
- * it holds. Changes of one file go one after another, each written to a temporary file and moved
- * into place
- */
-export function updateSettingsFile(
-  file: string,
-  change: (json: Record<string, unknown>) => void
-): Promise<void> {
-  const previous = writes.get(file) ?? Promise.resolve();
-  const next = previous
-    .catch(() => undefined)
-    .then(async () => {
-      let json: Record<string, unknown> = {};
-      try {
-        const parsed: unknown = JSON.parse(await readFile(file, 'utf8'));
-        if (!isRecord(parsed)) throw new Error(`${file} does not hold a JSON object`);
-        json = { ...parsed };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-      change(json);
-      await mkdir(dirname(file), { recursive: true });
-      const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
-      await writeFile(temporary, `${JSON.stringify(json, null, 2)}\n`, 'utf8');
-      await rename(temporary, file);
-    });
-  writes.set(file, next);
-  void next
-    .finally(() => {
-      if (writes.get(file) === next) writes.delete(file);
-    })
-    .catch(() => undefined);
-  return next;
 }
 
 /** Sets (or with `undefined` removes) the `enabledPlugins` entry of `id` in `file` */

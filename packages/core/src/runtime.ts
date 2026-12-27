@@ -1896,6 +1896,7 @@ export class Cogitator implements ToolInvoker {
               layer: set.layer,
               source: `${set.plugin} ${set.source}`,
               env: set.env,
+              secrets: set.secrets,
             },
           }
         );

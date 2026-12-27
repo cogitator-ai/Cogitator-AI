@@ -43,6 +43,10 @@ export function runTool(
   options: ToolOptions = {}
 ): Promise<ToolResult> {
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(installFailure(`${file} was stopped`));
+      return;
+    }
     const windows = process.platform === 'win32';
     const child = spawn(file, [...args], {
       ...(options.cwd !== undefined && { cwd: options.cwd }),
@@ -109,10 +113,11 @@ export function runTool(
 /**
  * Kills the process `pid` and what it started: its process group on POSIX (it was spawned
  * detached, so it leads one), `taskkill /T` on Windows. `fallback` kills the process alone when
- * that fails
+ * that fails. A process that never started has no pid: killing it would reach this process's own
+ * group
  */
 function killTree(pid: number | undefined, fallback: () => void): void {
-  if (pid === undefined) return fallback();
+  if (pid === undefined) return;
   if (process.platform === 'win32') {
     const taskkill = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
       stdio: 'ignore',

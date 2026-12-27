@@ -262,6 +262,19 @@ const ENTRY_FIELDS = new Set([
 /** The component fields an entry may add to a manifest, as Claude Code's `strict` mode names them */
 const ENTRY_COMPONENTS = ['commands', 'agents', 'skills', 'hooks'] as const;
 
+/** The fields of an entry that stand over those of the plugin's manifest */
+const LISTED: ReadonlySet<string> = new Set([
+  'displayName',
+  'description',
+  'version',
+  'author',
+  'homepage',
+  'repository',
+  'license',
+  'keywords',
+  'defaultEnabled',
+]);
+
 /** A Markdown file of a component, with the name it gives */
 export interface ComponentFile {
   path: string;
@@ -385,22 +398,28 @@ export async function readPluginLayout(
   const manifest = manifestOf({ ...fields, name }, manifestReport);
   const paths = new PathChecker(root, report);
   const skillDirs: string[] = [];
-  const defaultSkills = join(root, 'skills');
+  const defaultSkills = paths.within(join(root, 'skills'));
   const listsOwnSkills =
     options.entry?.skills !== undefined &&
     typeof options.entry.source === 'string' &&
     /^\.\/?$/.test(options.entry.source.trim());
-  if (isDirectory(defaultSkills) && !listsOwnSkills) skillDirs.push(defaultSkills);
+  if (defaultSkills !== undefined && isDirectory(defaultSkills) && !listsOwnSkills) {
+    skillDirs.push(defaultSkills);
+  }
   for (const path of listOf(manifest.skills)) {
     const resolved = paths.check(path, 'skills', { dot: true, kind: 'directory' });
     if (resolved && !skillDirs.includes(resolved)) skillDirs.push(resolved);
   }
   const rootSkill =
-    skillDirs.length === 0 && manifest.skills === undefined && isFile(join(root, 'SKILL.md'));
+    skillDirs.length === 0 &&
+    manifest.skills === undefined &&
+    paths.within(join(root, 'SKILL.md')) !== undefined &&
+    isFile(join(root, 'SKILL.md'));
   const commandFiles: ComponentFile[] = [];
   const inlineCommands: InlineCommand[] = [];
   if (manifest.commands === undefined || added.keepDefault.has('commands')) {
-    commandFiles.push(...(await markdownUnder(join(root, 'commands'), report)));
+    const folder = paths.within(join(root, 'commands'));
+    if (folder !== undefined) commandFiles.push(...(await markdownUnder(folder, report)));
   }
   if (manifest.commands !== undefined && isPathList(manifest.commands)) {
     if (
@@ -439,7 +458,8 @@ export async function readPluginLayout(
   }
   const agentFiles: ComponentFile[] = [];
   if (manifest.agents === undefined || added.keepDefault.has('agents')) {
-    agentFiles.push(...(await markdownUnder(join(root, 'agents'), report)));
+    const folder = paths.within(join(root, 'agents'));
+    if (folder !== undefined) agentFiles.push(...(await markdownUnder(folder, report)));
   }
   if (manifest.agents !== undefined) {
     if (
@@ -460,8 +480,8 @@ export async function readPluginLayout(
     }
   }
   const hooks: HookSource[] = [];
-  const defaultHooks = join(root, 'hooks', 'hooks.json');
-  if (isFile(defaultHooks)) {
+  const defaultHooks = paths.within(join(root, 'hooks', 'hooks.json'));
+  if (defaultHooks !== undefined && isFile(defaultHooks)) {
     const read = await readHooksFile(defaultHooks, report);
     if (read) hooks.push({ hooks: read, source: defaultHooks });
   }
@@ -489,8 +509,10 @@ export async function readPluginLayout(
     hooks.push({ hooks: added.hooks, source: 'marketplace entry' });
   }
   const mcpServers: Record<string, PluginMcpServerConfig> = {};
-  const defaultMcp = join(root, '.mcp.json');
-  if (isFile(defaultMcp)) Object.assign(mcpServers, await readMcpFile(defaultMcp, report));
+  const defaultMcp = paths.within(join(root, '.mcp.json'));
+  if (defaultMcp !== undefined && isFile(defaultMcp)) {
+    Object.assign(mcpServers, await readMcpFile(defaultMcp, report));
+  }
   for (const value of listOf<string | Readonly<Record<string, PluginMcpServerConfig>>>(
     manifest.mcpServers
   )) {
@@ -712,10 +734,13 @@ async function readManifestFile(
   return fields;
 }
 
-/** The manifest fields of a marketplace entry, for a plugin without a `plugin.json` */
-function entryAsManifest(entry: MarketplacePluginEntry, report: Report): Record<string, unknown> {
+/** The manifest fields of a marketplace entry, the ones that do not fit the manifest reported */
+function entryFields(
+  entry: readonly (readonly [string, unknown])[],
+  report: Report
+): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(entry)) {
+  for (const [key, value] of entry) {
     if (ENTRY_FIELDS.has(key) || LISTING_FIELDS.has(key)) continue;
     const schema = Object.hasOwn(CLAUDE_FIELDS, key)
       ? CLAUDE_FIELDS[key as keyof typeof CLAUDE_FIELDS]
@@ -731,6 +756,12 @@ function entryAsManifest(entry: MarketplacePluginEntry, report: Report): Record<
     }
     fields[key] = parsed.data;
   }
+  return fields;
+}
+
+/** The manifest fields of a marketplace entry, for a plugin without a `plugin.json` */
+function entryAsManifest(entry: MarketplacePluginEntry, report: Report): Record<string, unknown> {
+  const fields = entryFields(Object.entries(entry), report);
   if (Array.isArray(fields.hooks) || typeof fields.hooks === 'string') {
     report(
       'error',
@@ -763,21 +794,25 @@ function withEntry(
 ): EntryAdditions {
   const keepDefault = new Set<'agents' | 'commands'>();
   let hooks: HookSettings | undefined;
-  const declared = ENTRY_COMPONENTS.filter((key) => entry[key] !== undefined);
+  const components: ReadonlySet<string> = new Set(ENTRY_COMPONENTS);
+  const used = Object.entries(entry).filter(([key]) => components.has(key) || LISTED.has(key));
+  const valid = {
+    ...entryFields(
+      used.filter(([key]) => components.has(key)),
+      report
+    ),
+    ...entryFields(
+      used.filter(([key]) => !components.has(key)),
+      (_level, message) => report('warning', message)
+    ),
+  };
+  const declared = ENTRY_COMPONENTS.filter((key) => valid[key] !== undefined);
   const merged: Record<string, unknown> = { ...fields };
-  for (const key of [
-    'displayName',
-    'description',
-    'author',
-    'homepage',
-    'repository',
-    'license',
-    'keywords',
-    'defaultEnabled',
-  ] as const) {
-    if (entry[key] !== undefined) merged[key] = entry[key];
+  for (const key of LISTED) {
+    if (key === 'version') continue;
+    if (valid[key] !== undefined) merged[key] = valid[key];
   }
-  if (merged.version === undefined && entry.version !== undefined) merged.version = entry.version;
+  if (merged.version === undefined && valid.version !== undefined) merged.version = valid.version;
   if (declared.length === 0) return { fields: merged, keepDefault };
   if (entry.strict === false) {
     report(
@@ -787,7 +822,7 @@ function withEntry(
     return { fields: merged, keepDefault };
   }
   for (const key of declared) {
-    const value = entry[key];
+    const value = valid[key];
     if (key === 'hooks') {
       if (!isRecord(value)) {
         report(
@@ -872,6 +907,25 @@ class PathChecker {
     private readonly root: string,
     private readonly report: Report
   ) {}
+
+  /**
+   * The real path of the default component at `absolute`, links followed: undefined for one that is
+   * not there, or that is a link out of the plugin, which is reported
+   */
+  within(absolute: string): string | undefined {
+    let real: string;
+    try {
+      real = realpathSync(absolute);
+    } catch {
+      return undefined;
+    }
+    if (isInside(this.root, real)) return real;
+    this.report(
+      'error',
+      `${relative(this.root, absolute)} is a link that leaves the plugin, it is skipped`
+    );
+    return undefined;
+  }
 
   /**
    * The absolute path of `path`, when it starts with `./` (or is `.` where `dot` allows it), holds

@@ -20,7 +20,7 @@ import {
 } from '@cogitator-ai/types';
 import { isInside, withoutTrailingSlashes } from '../manifest';
 import { compareVersions, isValidRange, maxSatisfying, parseVersion, satisfies } from '../semver';
-import { download, isLoopbackHost } from './fetch';
+import { download, downloadTrusted, isLoopbackHost } from './fetch';
 import { checkGitUrl, cloneAt, gitUrlOf } from './marketplace';
 import { mustRun, mustRunNpm, runAcceptedShellCommand, runNpm, runTool } from './run';
 import { archiveRootOf, MAX_ARCHIVE_ENTRIES, MAX_UNPACKED_BYTES, unzip } from './zip';
@@ -134,16 +134,21 @@ async function insideGit(dir: string): Promise<boolean> {
   return result?.code === 0 && result.stdout.trim() === 'true';
 }
 
+/** The git URL of a plugin's source: a `git-subdir` may name a GitHub repository as `owner/repo` */
+export function pluginGitUrl(
+  source: Extract<PluginSource, { source: 'github' | 'url' | 'git-subdir' }>
+): string {
+  if (source.source === 'github') return gitUrlOf(source);
+  return source.source === 'git-subdir' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(source.url)
+    ? `https://github.com/${source.url}.git`
+    : source.url;
+}
+
 async function fetchGit(
   source: Extract<PluginSource, { source: 'github' | 'url' | 'git-subdir' }>,
   context: FetchContext
 ): Promise<FetchedPlugin> {
-  const url =
-    source.source === 'github'
-      ? gitUrlOf(source)
-      : source.source === 'git-subdir' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(source.url)
-        ? `https://github.com/${source.url}.git`
-        : source.url;
+  const url = pluginGitUrl(source);
   checkGitUrl(url);
   const clone = join(context.staging, 'clone');
   const commit = await cloneAt(url, clone, {
@@ -244,9 +249,14 @@ export function npmNameProblem(name: string): string | undefined {
   return undefined;
 }
 
-/** The registry npm uses when none is given */
+/**
+ * The registry npm uses when none is given. `--no-workspaces`, as npm refuses to tell its config
+ * from a folder that is a workspace of a project
+ */
 async function defaultRegistry(): Promise<string | undefined> {
-  const result = await runNpm(['config', 'get', 'registry']).catch(() => undefined);
+  const result = await runNpm(['config', 'get', 'registry', '--no-workspaces']).catch(
+    () => undefined
+  );
   return result?.code === 0 ? withoutTrailingSlashes(result.stdout.trim()) : undefined;
 }
 
@@ -293,7 +303,7 @@ async function fetchNpm(
     }
     if (
       url.protocol === 'http:' &&
-      !(fallback && value.startsWith(fallback)) &&
+      !(fallback && url.href.startsWith(`${fallback}/`)) &&
       !isLoopbackHost(url.hostname)
     ) {
       throw failed(`npm source ${value}: a tarball link over http is refused`);
@@ -304,9 +314,10 @@ async function fetchNpm(
             ...(context.fetchFn && { fetchFn: context.fetchFn }),
             ...(context.signal && { signal: context.signal }),
           })
-        : Buffer.from(
-            await (await (context.fetchFn ?? fetch)(url, { redirect: 'error' })).arrayBuffer()
-          );
+        : await downloadTrusted(url, 'The npm tarball', {
+            ...(context.fetchFn && { fetchFn: context.fetchFn }),
+            ...(context.signal && { signal: context.signal }),
+          });
     const integrity = `sha512-${createHash('sha512').update(tarball).digest('base64')}`;
     return unpackTarball(tarball, integrity, { ...source, package: value }, context);
   }
@@ -383,8 +394,13 @@ async function unpackTarball(
   await writeFile(archive, tarball);
   const target = join(context.staging, 'unpacked');
   await mkdir(target, { recursive: true });
-  await mustRun('tar', ['-xzf', archive, '-C', target], { timeoutMs: 120_000 });
-  const dir = existsSync(join(target, 'package')) ? join(target, 'package') : target;
+  await mustRun('tar', ['-xzf', archive, '-C', target], {
+    timeoutMs: 120_000,
+    ...(context.signal && { signal: context.signal }),
+  });
+  const root = await realpath(target);
+  const dir = await realpath(join(target, 'package')).catch(() => root);
+  if (!isInside(root, dir)) throw failed('The npm tarball has a package folder that leaves it');
   let resolvedVersion = version;
   if (resolvedVersion === undefined) {
     const meta: unknown = JSON.parse(
@@ -521,14 +537,15 @@ async function fetchCommand(
 export async function resolveTag(
   url: string,
   name: string,
-  range: string | readonly string[]
+  range: string | readonly string[],
+  signal?: AbortSignal
 ): Promise<{ tag: string; version: string } | undefined> {
   const ranges = typeof range === 'string' ? [range] : range;
   checkGitUrl(url);
   const listed = await mustRun(
     'git',
     ['-c', 'protocol.file.allow=always', 'ls-remote', '--tags', url],
-    { timeoutMs: 60_000 }
+    { timeoutMs: 60_000, ...(signal && { signal }) }
   );
   const prefix = `refs/tags/${name}--v`;
   const versions = listed

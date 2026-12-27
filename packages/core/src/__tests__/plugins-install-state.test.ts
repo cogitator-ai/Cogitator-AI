@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -11,7 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ErrorCode, type PluginSecretStore } from '@cogitator-ai/types';
 import {
   experimental_PluginInstaller,
@@ -40,6 +41,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -161,7 +163,85 @@ describe('the permissions a person agreed to', () => {
   });
 });
 
+describe('the deny rules of a plugin', () => {
+  it('stay when a new version leaves them out, until a person agrees to that too', async () => {
+    const shop = zipMarket('guarded');
+    const rules = { allow: ['Read(./docs/**)'], deny: ['Read(./docs/private/**)'] };
+    shop.release('kit', '1.0.0', { permissions: rules });
+    let agree = true;
+    const tools = installer({
+      fetchFn: shop.fetchFn,
+      confirm: async (question) => {
+        questions.push(question);
+        return agree;
+      },
+    });
+    await tools.addMarketplace(shop.repo);
+    await tools.install('kit@guarded');
+    const granted = async () => (await records())[0]?.grantedPermissions;
+    agree = false;
+    shop.release('kit', '2.0.0', { permissions: { allow: rules.allow } });
+    const [kept] = await tools.update('kit@guarded');
+    expect(kept).toMatchObject({ updated: true, to: '2.0.0' });
+    expect(kept?.notes.join()).toMatch(/were not granted/);
+    expect(questions.at(-1)).toMatchObject({ allow: [], dropped: rules.deny, update: true });
+    expect(await granted()).toEqual(rules);
+    agree = true;
+    shop.release('kit', '3.0.0', { permissions: { allow: rules.allow } });
+    await tools.update('kit@guarded');
+    expect(await granted()).toEqual({ allow: rules.allow, deny: [] });
+  });
+});
+
 describe('installs and updates that fail', () => {
+  it('leaves nothing of an install whose settings file cannot be changed', async () => {
+    const shop = zipMarket('stuck');
+    shop.release('kit', '1.0.0');
+    const tools = installer({ fetchFn: shop.fetchFn });
+    await tools.addMarketplace(shop.repo);
+    mkdirSync(home);
+    writeFileSync(join(home, 'settings.json'), '{ not json');
+    await expect(tools.install('kit@stuck')).rejects.toThrow();
+    expect(await installedIds()).toEqual([]);
+    expect(existsSync(join(root, 'cache', 'stuck', 'kit', '1.0.0'))).toBe(false);
+    expect(readFileSync(join(home, 'settings.json'), 'utf8')).toBe('{ not json');
+  });
+
+  it('keeps a plugin whole when its settings file does not let it go', async () => {
+    const shop = zipMarket('held');
+    shop.release('kit', '1.0.0');
+    const tools = installer({ fetchFn: shop.fetchFn });
+    await tools.addMarketplace(shop.repo);
+    const { installPath } = await tools.install('kit@held');
+    const saved = readFileSync(join(home, 'settings.json'), 'utf8');
+    writeFileSync(join(home, 'settings.json'), '{ not json');
+    await expect(tools.uninstall('kit')).rejects.toThrow();
+    expect(await installedIds()).toEqual(['kit@held']);
+    expect(existsSync(installPath)).toBe(true);
+    writeFileSync(join(home, 'settings.json'), saved);
+    await tools.uninstall('kit');
+    expect([await installedIds(), existsSync(installPath)]).toEqual([[], false]);
+  });
+
+  it.each(['installed_plugins.json', 'known_marketplaces.json'])(
+    'changes nothing while %s is broken, and says which file it is',
+    async (name) => {
+      const tools = installer();
+      await tools.addMarketplace(folderMarket('whole', [{ name: 'a' }, { name: 'b' }]));
+      await tools.install('a@whole');
+      const broken = `${readFileSync(join(root, name), 'utf8')},`;
+      writeFileSync(join(root, name), broken);
+      const refused = {
+        code: ErrorCode.PLUGIN_INSTALL_FAILED,
+        message: expect.stringContaining(name),
+      };
+      await expect(tools.install('b@whole')).rejects.toMatchObject(refused);
+      await expect(tools.uninstall('a')).rejects.toMatchObject(refused);
+      await expect(tools.list()).rejects.toMatchObject(refused);
+      expect(readFileSync(join(root, name), 'utf8')).toBe(broken);
+    }
+  );
+
   it('takes back the dependencies of an install, leaving no file or record', async () => {
     const shop = zipMarket('partial');
     shop.release('app', '1.0.0', { dependencies: ['lib', 'nowhere'] });
@@ -483,6 +563,52 @@ describe('the marketplaces plugins come from', () => {
     expect((await tools.install('only')).id).toBe('only@one');
     await expect(tools.install('both')).rejects.toThrow(/in several marketplaces \(one, two\)/);
     await expect(tools.install('none')).rejects.toMatchObject({ code: ErrorCode.PLUGIN_NOT_FOUND });
+  });
+});
+
+describe('a dependency in a folder of a repository', () => {
+  it('is found by its tags when the repository is given as owner/repo', async () => {
+    const lib = join(base, 'repos', 'team', 'lib.git');
+    writeJson(join(lib, 'plugin', '.claude-plugin', 'plugin.json'), {
+      name: 'lib',
+      version: '1.0.0',
+    });
+    const git = (...args: string[]) =>
+      execFileSync(
+        'git',
+        [
+          ...[
+            'user.email=test@example.com',
+            'user.name=Test',
+            'commit.gpgsign=false',
+            'tag.gpgsign=false',
+          ].flatMap((setting) => ['-c', setting]),
+          ...args,
+        ],
+        { cwd: lib }
+      );
+    git('init', '--quiet', '--initial-branch=main');
+    git('add', '-A');
+    git('commit', '--quiet', '-m', 'one');
+    git('tag', 'lib--v1.0.0');
+    vi.stubEnv('GIT_CONFIG_COUNT', '1');
+    vi.stubEnv('GIT_CONFIG_KEY_0', `url.file://${join(base, 'repos')}/.insteadOf`);
+    vi.stubEnv('GIT_CONFIG_VALUE_0', 'https://github.com/');
+    const app = folderMarket('sub', [
+      { name: 'app', extra: { dependencies: [{ name: 'lib', version: '^1.0.0' }] } },
+    ]);
+    writeJson(join(app, '.claude-plugin', 'marketplace.json'), {
+      name: 'sub',
+      owner: { name: 'Team' },
+      plugins: [
+        { name: 'app', source: './plugins/app' },
+        { name: 'lib', source: { source: 'git-subdir', url: 'team/lib', path: 'plugin' } },
+      ],
+    });
+    const tools = installer();
+    await tools.addMarketplace(app);
+    await tools.install('app@sub');
+    expect(await installedIds()).toEqual(['app@sub', 'lib@sub']);
   });
 });
 

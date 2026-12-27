@@ -368,6 +368,18 @@ describe('loadHookSettings', () => {
   });
 });
 
+describe('settings files that do not open', () => {
+  it('tells of one that is there, a managed one first of all, and of none that is not', async () => {
+    const managed = join(base, 'managed');
+    const load = () => loadHookSettings(base, { userDirs: [], managedDirs: [managed] }, undefined);
+    expect((await load()).warnings).toEqual([]);
+    mkdirSync(join(managed, 'managed-settings.json'), { recursive: true });
+    expect((await load()).warnings).toEqual([
+      expect.stringMatching(/managed-settings\.json: could not be read/),
+    ]);
+  });
+});
+
 describe('readStdout', () => {
   it.each([
     ['', { kind: 'text', text: '' }],

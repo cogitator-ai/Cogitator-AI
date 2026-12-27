@@ -78,6 +78,8 @@ import { defaultPluginsRoot, pluginDataDir, pluginIdFolder, readInstalledPlugins
 import {
   dataFolder,
   pluginEnvironment,
+  shellCommand,
+  shownSecrets,
   referencesOptions,
   substitute,
   substituteServer,
@@ -1440,7 +1442,7 @@ export class experimental_PluginHost {
           : PluginPermissions.hostDenyOnly(id, this.config.permissions?.deny ?? [], this.root);
     const codeChecks =
       permissions === undefined && candidate.layout?.main !== undefined ? checks : fileChecks;
-    const capabilities = pluginCapabilities(checks, this.root, generation.signal);
+    const capabilities = pluginCapabilities(checks, this.root, generation.signal, generation.ended);
     const sensitive = new Set(
       Object.entries(state.manifest.userConfig ?? {})
         .filter(([, option]) => option.sensitive === true)
@@ -1494,6 +1496,7 @@ export class experimental_PluginHost {
         source,
         layer: state.enabledBy === 'default' ? ('session' as const) : state.enabledBy,
         env: pluginEnvironment(variables, true),
+        secrets: shownSecrets(variables),
       };
       let removed = false;
       void allowed.ready.then(() => {
@@ -1715,7 +1718,7 @@ export class experimental_PluginHost {
   /**
    * The hooks of a plugin as they will run: `${CLAUDE_PLUGIN_ROOT}` and the plugin's options put
    * into commands (an exec-form hook gets secrets in its arguments, a shell-form hook that names an
-   * option is refused), and, for a plugin with `permissions`, every command and URL checked
+   * option is refused and reads the folders from its environment), and, for a plugin with `permissions`, every command and URL checked
    * against them. A handler that may not run is left out with a diagnostic
    */
   private checkedHooks(
@@ -1742,17 +1745,21 @@ export class experimental_PluginHost {
           );
           continue;
         }
-        handler = {
-          ...handler,
-          command: substitute(
-            handler.command,
-            variables,
-            handler.args === undefined ? 'refuse' : 'value'
-          ),
-          ...(handler.args !== undefined && {
-            args: handler.args.map((arg) => substitute(arg, variables, 'value')),
-          }),
-        };
+        handler =
+          handler.args === undefined
+            ? {
+                ...handler,
+                command: shellCommand(
+                  handler.command,
+                  variables,
+                  handler.shell === 'powershell' || process.platform === 'win32'
+                ),
+              }
+            : {
+                ...handler,
+                command: substitute(handler.command, variables, 'value'),
+                args: handler.args.map((arg) => substitute(arg, variables, 'value')),
+              };
       } else if (handler.type === 'http') {
         handler = { ...handler, url: substitute(handler.url, variables, 'value') };
       }

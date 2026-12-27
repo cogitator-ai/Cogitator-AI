@@ -286,11 +286,16 @@ export class PluginPermissions {
   }
 }
 
-/** The capabilities of `permissions` for one plugin, paths relative to `projectRoot` */
+/**
+ * The capabilities of `permissions` for one plugin, paths relative to `projectRoot`. `signal` stops
+ * what runs when the plugin starts to unload, what its disposers start then goes on until `ended`,
+ * after which nothing is given any more
+ */
 export function pluginCapabilities(
   permissions: PluginPermissions,
   projectRoot: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  ended: AbortSignal = signal
 ): {
   files: PluginFiles;
   fetch: (
@@ -303,10 +308,15 @@ export function pluginCapabilities(
   ) => Promise<PluginExecResult>;
 } {
   const absolute = (path: string) => (isAbsolute(path) ? path : resolve(projectRoot, path));
+  const check = async (request: CapabilityRequest) => {
+    ended.throwIfAborted();
+    await permissions.check(request);
+    ended.throwIfAborted();
+  };
   return {
     files: {
       async readFile(path) {
-        await permissions.check({ kind: 'read', path });
+        await check({ kind: 'read', path });
         const content = await readFile(absolute(path));
         if (content.byteLength > MAX_PLUGIN_READ_BYTES) {
           throw new CogitatorError({
@@ -317,12 +327,12 @@ export function pluginCapabilities(
         return content.toString('utf8');
       },
       async writeFile(path, content) {
-        await permissions.check({ kind: 'edit', path });
+        await check({ kind: 'edit', path });
         await mkdir(dirname(absolute(path)), { recursive: true });
         await writeFile(absolute(path), content, 'utf8');
       },
       async list(path) {
-        await permissions.check({ kind: 'read', path });
+        await check({ kind: 'read', path });
         const entries = await readdir(absolute(path), { withFileTypes: true });
         return entries.map((entry) => ({
           name: entry.name,
@@ -346,7 +356,7 @@ export function pluginCapabilities(
           code: ErrorCode.PLUGIN_PERMISSION_DENIED,
         });
       }
-      await permissions.check({ kind: 'fetch', url });
+      await check({ kind: 'fetch', url });
       const response = await fetch(parsed, {
         ...(init?.method !== undefined && { method: init.method }),
         ...(init?.headers !== undefined && { headers: { ...init.headers } }),
@@ -363,8 +373,13 @@ export function pluginCapabilities(
     },
     async exec(command, options) {
       const cwd = absolute(options?.cwd ?? '.');
-      await permissions.check({ kind: 'command', command, cwd });
-      return runShell(command, cwd, options?.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS, signal);
+      await check({ kind: 'command', command, cwd });
+      return runShell(
+        command,
+        cwd,
+        options?.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
+        signal.aborted ? ended : signal
+      );
     },
   };
 }
@@ -442,8 +457,9 @@ function runShell(
     let stderr = '';
     let timedOut = false;
     const kill = () => {
+      if (child.pid === undefined) return;
       try {
-        if (!windows && child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
+        if (!windows) process.kill(-child.pid, 'SIGKILL');
         else child.kill('SIGKILL');
       } catch {
         child.kill('SIGKILL');

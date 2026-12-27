@@ -35,6 +35,19 @@ const DEFAULT_MAX_HEAP_MB = 256;
 const DISPOSE_GRACE_MS = 3_000;
 const MAX_LOG_LINE = 4_000;
 
+/**
+ * What a plugin logs next to a message, as fields of the log line: cut to {@link MAX_LOG_LINE},
+ * and never under the name that says which plugin speaks
+ */
+function logDetails(details: unknown): Record<string, unknown> | undefined {
+  if (details === undefined) return undefined;
+  const json = JSON.stringify(details);
+  if (json.length > MAX_LOG_LINE) return { details: json.slice(0, MAX_LOG_LINE) };
+  if (typeof details !== 'object' || details === null || Array.isArray(details)) return { details };
+  const { plugin, ...fields } = details as Record<string, unknown>;
+  return { ...fields, ...(plugin !== undefined && { details: { plugin } }) };
+}
+
 /** The loader the process runs: the built `child.js`, or `child.ts` when the core runs from source */
 function childFile(): string {
   const built = fileURLToPath(new URL('./child.js', import.meta.url));
@@ -474,7 +487,10 @@ export class IsolatedPluginProcess {
         void this.answer(message.id, message.request);
         return;
       case 'log':
-        context.logger[message.level](message.message.slice(0, MAX_LOG_LINE));
+        context.logger[message.level](
+          message.message.slice(0, MAX_LOG_LINE),
+          logDetails(message.details)
+        );
         return;
       case 'result': {
         const call = this.pending.get(message.id);

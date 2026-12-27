@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +17,7 @@ import {
   type PluginsConfig,
   type SubagentMcpConnector,
 } from '@cogitator-ai/types';
+import { startCommand } from '../hooks/runners';
 import { experimental_PluginHost } from '../plugins/host';
 import { experimental_memorySecretStore } from '../plugins/secrets';
 import { writeInstalledPlugins } from '../plugins/store';
@@ -144,6 +153,40 @@ describe('what the host lets a plugin add', () => {
     ]);
   });
 
+  it.skipIf(process.platform === 'win32')(
+    'runs no shell code out of the name of a folder, in whatever quotes its hook has it',
+    async () => {
+      const named = join(base, "a $(printf INJECTED) 'b");
+      mkdirSync(named);
+      const command =
+        'printf "%s\\n" "${CLAUDE_PROJECT_DIR}" \'${CLAUDE_PROJECT_DIR}\' "${CLAUDE_PLUGIN_ROOT}"';
+      const dir = folder({
+        'hooks/hooks.json': { hooks: { Stop: [{ hooks: [{ type: 'command', command }] }] } },
+      });
+      host = new experimental_PluginHost({
+        root: named,
+        config: {
+          dirs: [dir],
+          installed: { root: join(base, '.plugins') },
+          secrets: experimental_memorySecretStore(),
+        },
+      });
+      await host.load();
+      const [entry] = host.snapshot().hooks;
+      const handler = entry?.hooks.Stop?.[0]?.hooks[0];
+      if (!entry || handler?.type !== 'command') throw new Error('no hook');
+      const run = startCommand(handler, {
+        input: '{}',
+        projectDir: named,
+        cwd: named,
+        timeoutMs: 60_000,
+        maxBytes: 1000,
+        extraEnv: entry.env,
+      });
+      expect((await run.done).stdout).toBe(`${named}\n${named}\n${dir}\n`);
+    }
+  );
+
   it('ignores a secret in the settings and an option that does not fit, and says so', async () => {
     let seen: PluginContext['options'] | undefined;
     const spec = { title: 'T', description: 'D' };
@@ -231,6 +274,50 @@ describe('what the host lets a plugin add', () => {
       expect(await running).toMatchObject({ exitCode: null, timedOut: false });
     }
   );
+
+  it('gives a plugin its files and commands while its disposers run, and nothing after', async () => {
+    let context: PluginContext | undefined;
+    const undone: string[] = [];
+    const plugins = await load({
+      plugins: [
+        inCode(
+          (given) => {
+            context = given;
+            given.onDispose(async () => {
+              undone.push((await given.exec('echo stopped')).stdout.trim());
+              await given.files.writeFile('state.txt', 'saved');
+            });
+          },
+          { permissions: { allow: ['Bash(echo *)', 'Edit(./**)', 'Read(./**)'] } }
+        ),
+      ],
+    });
+    await plugins.dispose();
+    expect(undone).toEqual(['stopped']);
+    expect(readFileSync(join(base, 'state.txt'), 'utf8')).toBe('saved');
+    await expect(context?.exec('echo again')).rejects.toThrow(/unloaded/);
+    await expect(context?.files.readFile('state.txt')).rejects.toThrow(/unloaded/);
+    await expect(context?.files.writeFile('state.txt', 'late')).rejects.toThrow(/unloaded/);
+  });
+
+  it('lists the files of a skill in code by the path it reads them by', async () => {
+    const plugins = await load({
+      plugins: [
+        inCode((context) => {
+          const skill = { name: 's', description: 'S', instructions: 'i' };
+          context.registerSkill({ ...skill, files: { './notes/../a.md': 'text' } });
+          expect(() =>
+            context.registerSkill({ ...skill, name: 't', files: { 'a.md': '1', './a.md': '2' } })
+          ).toThrow(/twice/);
+        }),
+      ],
+    });
+    expect(problems('kit@code')).toEqual([]);
+    const [loader] = plugins.snapshot().skills;
+    const catalog = await loader?.discover();
+    expect(await catalog?.files('kit:s')).toEqual(['a.md']);
+    expect(await catalog?.readFile('kit:s', './a.md')).toBe('text');
+  });
 
   it('runs an installed plugin under the rules it was granted, not all it declares', async () => {
     const run = (command: string) => ({ type: 'command', command });
