@@ -1,4 +1,5 @@
 import { chunkId } from './chunk-id.js';
+import { trimSpan, windows, type Span } from './spans.js';
 import type { Chunker, DocumentChunk } from '@cogitator-ai/types';
 
 const DEFAULT_SEPARATORS = ['\n\n', '\n', '. ', ' ', ''];
@@ -30,7 +31,14 @@ export class RecursiveChunker implements Chunker {
   }
 
   get fingerprint(): string {
-    return JSON.stringify(['recursive', 1, this.chunkSize, this.chunkOverlap, this.separators]);
+    const version = this.chunkOverlap > 0 ? 2 : 1;
+    return JSON.stringify([
+      'recursive',
+      version,
+      this.chunkSize,
+      this.chunkOverlap,
+      this.separators,
+    ]);
   }
 
   chunk(text: string, documentId: string): DocumentChunk[] {
@@ -95,7 +103,7 @@ export class RecursiveChunker implements Chunker {
 
     const separator = this.separators[index];
     if (separator === undefined || separator === '') {
-      return this.charSplit(trimmed);
+      return windows(text, trimmed, this.chunkSize, this.chunkOverlap);
     }
 
     const kept = /^\S*/.exec(separator)![0].length;
@@ -111,6 +119,7 @@ export class RecursiveChunker implements Chunker {
       cursor = at + separator.length;
     }
 
+    const mergeable = this.chunkOverlap === 0;
     const merged: Span[] = [];
     let current: Span | null = null;
 
@@ -118,7 +127,7 @@ export class RecursiveChunker implements Chunker {
       const segment = trimSpan(text, raw);
       if (!segment) continue;
 
-      if (current && segment.end - current.start <= this.chunkSize) {
+      if (mergeable && current && segment.end - current.start <= this.chunkSize) {
         current = { start: current.start, end: segment.end };
         continue;
       }
@@ -136,24 +145,4 @@ export class RecursiveChunker implements Chunker {
     if (current) merged.push(current);
     return merged;
   }
-
-  private charSplit(span: Span): Span[] {
-    const result: Span[] = [];
-    for (let start = span.start; start < span.end; start += this.chunkSize) {
-      result.push({ start, end: Math.min(start + this.chunkSize, span.end) });
-    }
-    return result;
-  }
-}
-
-interface Span {
-  start: number;
-  end: number;
-}
-
-function trimSpan(text: string, span: Span): Span | null {
-  let { start, end } = span;
-  while (start < end && /\s/.test(text[start]!)) start++;
-  while (end > start && /\s/.test(text[end - 1]!)) end--;
-  return start < end ? { start, end } : null;
 }

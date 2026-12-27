@@ -1,6 +1,7 @@
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { DocumentLoader, RAGDocument } from '@cogitator-ai/types';
+import { readText } from './decode.js';
 import { documentId } from './document-id.js';
 
 const TEXT_EXTENSIONS = new Set(['txt', 'text']);
@@ -20,7 +21,7 @@ export class TextLoader implements DocumentLoader {
   }
 
   private async loadFile(filePath: string): Promise<RAGDocument> {
-    const content = await readFile(filePath, 'utf-8');
+    const content = await readText(filePath);
     return {
       id: documentId(filePath),
       content,

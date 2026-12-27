@@ -918,4 +918,49 @@ describe('AISDKBackend', () => {
       expect(chunks).toEqual([{ id: expect.any(String), delta: { content: 'v4' } }]);
     });
   });
+
+  describe('a stream that goes wrong', () => {
+    const streaming = (stream: ReadableStream<LanguageModelV4StreamPart>) =>
+      new AISDKBackend({ ...v4Model().model, doStream: async () => ({ stream }) }).chatStream(
+        req()
+      );
+    const delta: LanguageModelV4StreamPart = {
+      type: 'text-delta',
+      id: 't1',
+      delta: 'The dose is 5',
+    };
+
+    it.each([
+      [{ type: 'overloaded_error', message: 'Overloaded' }, 'Overloaded'],
+      [{ code: 529 }, '{"code":529}'],
+      [undefined, 'undefined'],
+    ])('tells what the error part %j says', async (error, message) => {
+      await expect(collectAsync(streaming(streamOf([{ type: 'error', error }])))).rejects.toThrow(
+        new Error(message)
+      );
+    });
+
+    it('does not pass for a whole answer when it ends without a finish part', async () => {
+      const chunks: ChatStreamChunk[] = [];
+      await expect(async () => {
+        for await (const chunk of streaming(streamOf([delta]))) chunks.push(chunk);
+      }).rejects.toMatchObject({ code: 'LLM_INVALID_RESPONSE' });
+      expect(chunks.map((chunk) => chunk.delta.content)).toEqual(['The dose is 5']);
+    });
+
+    it.each(['closes', 'fails to close'])(
+      'is cancelled when the reader stops early, also when it %s',
+      async (how) => {
+        const cancelled = vi.fn(() => {
+          if (how === 'fails to close') throw new Error('already gone');
+        });
+        const endless = new ReadableStream<LanguageModelV4StreamPart>({
+          pull: (controller) => controller.enqueue(delta),
+          cancel: cancelled,
+        });
+        for await (const _chunk of streaming(endless)) break;
+        expect(cancelled).toHaveBeenCalledOnce();
+      }
+    );
+  });
 });

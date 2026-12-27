@@ -179,7 +179,7 @@ When the PDF declares a title, it is added as `metadata.title`. In per-page mode
 
 ## WebLoader
 
-Fetches a URL and extracts text content. HTML is processed by `HTMLLoader` (requires `cheerio`); `text/*` and JSON responses are kept as raw text; other content types are rejected. Redirects are followed (max 5), responses are decompressed (gzip/deflate/br), decoded with the declared charset and capped at `maxResponseBytes`. Documents get `sourceType: 'web'`, `metadata.url` (final URL after redirects), `metadata.contentType` and, for HTML, `metadata.title`. Custom `headers` are merged over the defaults (`user-agent: cogitator-rag-webloader` and an HTML-first `accept`).
+Fetches a URL and extracts text content. HTML is processed by `HTMLLoader` (requires `cheerio`); `text/*` and JSON responses are kept as raw text; other content types are rejected. Redirects are followed (max 5), responses are decompressed (gzip/deflate/br), decoded with the charset of the `Content-Type` header, or of the page's `<meta>` when the header names none, and capped at `maxResponseBytes`. Documents get `sourceType: 'web'`, `metadata.url` (final URL after redirects), `metadata.contentType` and, for HTML, `metadata.title`. Custom `headers` are merged over the defaults (`user-agent: cogitator-rag-webloader` and an HTML-first `accept`). When a redirect leads to another site only `user-agent`, `cache-control` and the `accept*` headers go along, so an `Authorization`, a `Cookie` or an API key stays with the site it is for.
 
 ```bash
 pnpm add cheerio

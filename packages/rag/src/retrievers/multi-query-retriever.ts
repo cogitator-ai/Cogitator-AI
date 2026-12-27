@@ -35,6 +35,12 @@ export class MultiQueryRetriever implements Retriever, ChunkIndexer {
     }
   }
 
+  removeChunks(match: (chunk: IndexedChunk) => boolean): void {
+    if (isChunkIndexer(this.baseRetriever)) {
+      this.baseRetriever.removeChunks?.(match);
+    }
+  }
+
   async retrieve(query: string, options?: Partial<RetrievalConfig>): Promise<RetrievalResult[]> {
     const variants = await this.buildVariants(query, options?.multiQueryCount);
 

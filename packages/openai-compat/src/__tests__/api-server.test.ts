@@ -311,6 +311,16 @@ describe('a refused request', () => {
       expect(
         await call('POST', url, { assistant_id: assistant.id, max_prompt_tokens: 0 })
       ).toMatchObject({ status: 400, body: { error: { param: 'max_prompt_tokens' } } });
+      for (const additional_messages of [[{ role: 'user' }], [{ content: 'Hi' }], 'Hi']) {
+        expect(
+          await call('POST', url, { assistant_id: assistant.id, additional_messages })
+        ).toMatchObject({ status: 400, body: { error: { param: 'additional_messages' } } });
+      }
+    }
+    for (const messages of [[{ role: 'user' }], [null], {}]) {
+      expect(
+        await call('POST', '/v1/threads/runs', { assistant_id: assistant.id, thread: { messages } })
+      ).toMatchObject({ status: 400, body: { error: { param: 'thread.messages' } } });
     }
     const { threads } = await storage.listThreads();
     expect(threads.map((stored) => stored.thread.id)).toEqual([thread.id]);
@@ -346,7 +356,9 @@ describe('files', () => {
       filename: 'notes.txt',
       purpose: 'assistants',
     });
-    expect((await upload([['file', new Blob(['x'.repeat(101)])]])).statusCode).toBe(413);
+    const over = await upload([['file', new Blob(['x'.repeat(101)])]]);
+    expect(over.statusCode).toBe(413);
+    expect(over.json<OpenAIError>().error.type).toBe('invalid_request_error');
 
     const { body } = await call<List<{ id: string }>>('GET', '/v1/files');
     expect(body.data.map((file) => file.id)).toEqual([fits.json<{ id: string }>().id]);

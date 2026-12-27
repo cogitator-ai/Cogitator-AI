@@ -243,6 +243,77 @@ describe('StudioStore', () => {
     });
   });
 
+  it('has nothing waiting for an answer in a run it finds unfinished after a restart', () => {
+    const { store: s, dir } = store();
+    s.apply(started('r', 'r', 5));
+    s.apply({
+      type: 'run.approval',
+      runId: 'r',
+      approvalId: 'r:c',
+      callId: 'c',
+      toolName: 'publish',
+      arguments: {},
+      description: '',
+    });
+
+    s.apply({ ...started('swarm', 'swarm', 6), kind: 'swarm' } as HostEvent);
+
+    const restarted = new StudioStore(dir, () => null);
+    expect(restarted.getRun('swarm')).toMatchObject({ status: 'failed' });
+    expect(restarted.getRun('swarm')?.usage).toBeUndefined();
+    expect(restarted.getRun('r')).toMatchObject({
+      status: 'failed',
+      endedAt: 5,
+      toolCalls: [{ approval: { status: 'rejected' } }],
+    });
+  });
+
+  it('counts what a run spent before it failed, was stopped or lost its host', () => {
+    const { store: s } = store((model) => (model.endsWith('gpt-x') ? 0.5 : null));
+    const spend = (runId: string, model: string, id: string): HostEvent => ({
+      type: 'run.span',
+      runId,
+      span: {
+        id,
+        traceId: 't',
+        name: 'llm.chat',
+        status: 'ok',
+        startTime: 1,
+        endTime: 2,
+        duration: 1,
+        attributes: { 'llm.model': model, 'llm.input_tokens': 100, 'llm.output_tokens': 20 },
+      },
+    });
+    const end = (runId: string, stopped: boolean): HostEvent => ({
+      type: 'run.failed',
+      runId,
+      error: 'boom',
+      endedAt: 9,
+      stopped,
+    });
+    s.apply({ ...started('swarm', 'swarm', 0), kind: 'swarm' } as HostEvent);
+    for (const id of ['failed', 'stopped', 'unpriced', 'early']) s.apply(started(id, id, 4));
+    s.apply(started('worker', 'swarm', 1));
+    for (const id of ['failed', 'stopped', 'worker']) {
+      s.apply(spend(id, 'gpt-x', `${id}-1`));
+      s.apply(spend(id, 'gpt-x', `${id}-2`));
+    }
+    s.apply(spend('unpriced', 'local', 'l'));
+    s.apply(end('failed', false));
+    s.apply(end('stopped', true));
+    s.apply(end('unpriced', false));
+    s.apply(end('early', false));
+    s.abandonRunning('gone');
+
+    const spent = { inputTokens: 200, outputTokens: 40, cost: 1, priced: true };
+    expect(s.getRun('failed')?.usage).toEqual({ ...spent, duration: 5 });
+    expect(s.getRun('stopped')?.usage).toEqual({ ...spent, duration: 5 });
+    expect(s.getRun('worker')?.usage).toMatchObject(spent);
+    expect(s.getRun('swarm')?.usage).toMatchObject(spent);
+    expect(s.getRun('unpriced')?.usage).toMatchObject({ inputTokens: 100, cost: 0, priced: false });
+    expect(s.getRun('early')?.usage).toBeUndefined();
+  });
+
   it('goes on waiting until the last of several approvals is answered', () => {
     const { store: s } = store();
     s.apply(started('r', 'r', 0));

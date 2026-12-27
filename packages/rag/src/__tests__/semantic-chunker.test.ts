@@ -113,6 +113,16 @@ describe('SemanticChunker', () => {
     }
   });
 
+  it('keeps what stands between two equal sentences', async () => {
+    const { contents } = setup({}, () => [1, 0]);
+    expect(await contents('Yes. The fee is 5%. Yes.')).toEqual(['Yes. The fee is 5%. Yes.']);
+  });
+
+  it('counts the white space between sentences against maxChunkSize', async () => {
+    const { contents } = setup({ maxChunkSize: 12 }, () => [1, 0]);
+    expect(await contents('Cat a.     Cat b. Cat c.')).toEqual(['Cat a.', 'Cat b.', 'Cat c.']);
+  });
+
   it('embeds nothing for a text without two sentences to compare', async () => {
     const { contents, embedded } = setup();
 

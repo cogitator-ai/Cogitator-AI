@@ -32,6 +32,24 @@ describe('FixedSizeChunker', () => {
     expect(spans(chunker.chunk('abcdefghij', 'doc-1'))).toEqual([['abcdefghij', 0, 10]]);
   });
 
+  it('keeps characters of two code units whole', () => {
+    const cut = (chunkSize: number, chunkOverlap: number) =>
+      spans(new FixedSizeChunker({ chunkSize, chunkOverlap }).chunk('ab😀cd😀', 'doc-1'));
+
+    expect(cut(3, 0)).toEqual([
+      ['ab', 0, 2],
+      ['😀c', 2, 5],
+      ['d😀', 5, 8],
+    ]);
+    expect(cut(5, 2)).toEqual([
+      ['ab😀c', 0, 5],
+      ['😀cd', 2, 6],
+      ['cd😀', 4, 8],
+    ]);
+    expect(cut(1, 0).map(([content]) => content)).toEqual(['a', 'b', '😀', 'c', 'd', '😀']);
+    expect(cut(2, 1).map(([content]) => content)).toEqual(['ab', 'b', '😀', 'cd', 'd', '😀']);
+  });
+
   it('returns no chunks for an empty text', () => {
     expect(new FixedSizeChunker({ chunkSize: 10, chunkOverlap: 0 }).chunk('', 'doc-1')).toEqual([]);
   });

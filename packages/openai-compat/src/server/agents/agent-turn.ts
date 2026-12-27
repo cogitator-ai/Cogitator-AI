@@ -88,6 +88,8 @@ interface PausedTurn {
   /** Outputs the client functions return when the run resumes, by model tool call id */
   outputs: Map<string, string>;
   clientFunctions: ReadonlySet<string>;
+  /** What the run had used when it paused, which earlier requests reported */
+  usage: AgentTurnUsage;
   expiresAt: number;
 }
 
@@ -112,14 +114,24 @@ function emptyUsage(): AgentTurnUsage {
   };
 }
 
-function addUsage(total: AgentTurnUsage, result: RunResult): AgentTurnUsage {
-  const usage = result.usage;
+function usageOf({ usage }: RunResult): AgentTurnUsage {
   return {
-    inputTokens: total.inputTokens + usage.inputTokens,
-    outputTokens: total.outputTokens + usage.outputTokens,
-    totalTokens: total.totalTokens + usage.totalTokens,
-    cachedInputTokens: total.cachedInputTokens + (usage.cachedInputTokens ?? 0),
-    reasoningTokens: total.reasoningTokens + (usage.reasoningTokens ?? 0),
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    totalTokens: usage.totalTokens,
+    cachedInputTokens: usage.cachedInputTokens ?? 0,
+    reasoningTokens: usage.reasoningTokens ?? 0,
+  };
+}
+
+/** What one request used: a resumed run counts everything since it started. */
+function usageSince(earlier: AgentTurnUsage, total: AgentTurnUsage): AgentTurnUsage {
+  return {
+    inputTokens: total.inputTokens - earlier.inputTokens,
+    outputTokens: total.outputTokens - earlier.outputTokens,
+    totalTokens: total.totalTokens - earlier.totalTokens,
+    cachedInputTokens: total.cachedInputTokens - earlier.cachedInputTokens,
+    reasoningTokens: total.reasoningTokens - earlier.reasoningTokens,
   };
 }
 
@@ -170,10 +182,6 @@ export function renderConversation(items: readonly ConversationItem[]): {
 }
 
 /**
- * Refuses a `tool_choice` that names neither a tool of the agent nor a function of the client,
- * so the request fails before any output is sent.
- */
-/**
  * The run's `toolChoice` for a request's `tool_choice`, when it obliges the model to call a
  * function: `'required'` or one function by name. The run forces it until the model makes a
  * call. `'none'` and `'auto'` need none, the tools the turn offers already say it.
@@ -184,6 +192,10 @@ function mandatoryToolChoice(choice: TurnToolChoice): ToolChoice | undefined {
   return undefined;
 }
 
+/**
+ * Refuses a `tool_choice` that names neither a tool of the agent nor a function of the client,
+ * so the request fails before any output is sent.
+ */
 export function assertToolChoice(
   agent: Agent,
   functions: readonly ClientFunction[],
@@ -224,7 +236,14 @@ export class AgentTurnRunner {
   async run(request: AgentTurnRequest): Promise<AgentTurnResult> {
     this.evictExpired();
     const resumable = this.takePausedTurn(request.items);
-    if (resumable) return this.resume(resumable, request);
+    if (resumable) {
+      try {
+        return await this.resume(resumable, request);
+      } catch (error) {
+        this.keep(resumable);
+        throw error;
+      }
+    }
 
     const outputs = new Map<string, string>();
     const { agent, clientFunctions } = this.turnAgent(request, outputs);
@@ -266,14 +285,7 @@ export class AgentTurnRunner {
       onToken: request.onToken,
       onApproval: (approval) => this.decideApproval(approval, turn.clientFunctions),
     });
-    return this.settle(
-      turn.agent,
-      result,
-      turn.outputs,
-      turn.clientFunctions,
-      request,
-      emptyUsage()
-    );
+    return this.settle(turn.agent, result, turn.outputs, turn.clientFunctions, request, turn.usage);
   }
 
   /**
@@ -287,16 +299,15 @@ export class AgentTurnRunner {
     outputs: Map<string, string>,
     clientFunctions: ReadonlySet<string>,
     request: AgentTurnRequest,
-    initialUsage: AgentTurnUsage
+    earlierUsage: AgentTurnUsage
   ): Promise<AgentTurnResult> {
     let result = initial;
-    let usage = addUsage(initialUsage, result);
     while (isPausedRun(result)) {
       const questions = pendingQuestions(result);
       if (questions.length > 0) throw unansweredQuestionsError(questions, 'OpenAI-compatible API');
       const serverCalls = result.pendingApprovals.filter((p) => !clientFunctions.has(p.toolName));
       if (serverCalls.length === 0) {
-        return this.pause(agent, result, outputs, clientFunctions, usage);
+        return this.pause(agent, result, outputs, clientFunctions, earlierUsage);
       }
       if (!result.checkpoint) {
         throw new Error('The run paused without a checkpoint to resume from');
@@ -314,7 +325,6 @@ export class AgentTurnRunner {
         onToken: request.onToken,
         onApproval: (approval) => this.decideApproval(approval, clientFunctions),
       });
-      usage = addUsage(usage, result);
     }
 
     return {
@@ -326,7 +336,7 @@ export class AgentTurnRunner {
           ? 'content_filter'
           : 'stop',
       refusal: result.blocked === 'refusal',
-      usage,
+      usage: usageSince(earlierUsage, usageOf(result)),
     };
   }
 
@@ -335,7 +345,7 @@ export class AgentTurnRunner {
     result: RunResult & { pendingApprovals: readonly ToolApprovalRequest[] },
     outputs: Map<string, string>,
     clientFunctions: ReadonlySet<string>,
-    usage: AgentTurnUsage
+    earlierUsage: AgentTurnUsage
   ): AgentTurnResult {
     if (!result.checkpoint) {
       throw new Error('The run paused without a checkpoint to resume from');
@@ -350,12 +360,14 @@ export class AgentTurnRunner {
         arguments: JSON.stringify(approval.arguments),
       };
     });
+    const usage = usageOf(result);
     this.keep({
       agent,
       checkpoint: result.checkpoint,
       callIds,
       outputs,
       clientFunctions,
+      usage,
       expiresAt: Date.now() + this.ttlMs,
     });
     return {
@@ -363,7 +375,7 @@ export class AgentTurnRunner {
       functionCalls,
       finishReason: 'tool_calls',
       refusal: false,
-      usage,
+      usage: usageSince(earlierUsage, usage),
     };
   }
 
@@ -456,7 +468,7 @@ export class AgentTurnRunner {
 
   /**
    * The paused turn the conversation answers: its last items are the outputs of every call of a
-   * kept turn. The turn is taken out, so it resumes once.
+   * kept turn. The turn is taken out, so it resumes once, and put back when that fails.
    */
   private takePausedTurn(items: readonly ConversationItem[]): PausedTurn | undefined {
     const trailing: string[] = [];

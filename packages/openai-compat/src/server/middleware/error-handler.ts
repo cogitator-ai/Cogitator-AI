@@ -26,6 +26,13 @@ export function formatOpenAIError(
   };
 }
 
+const CLIENT_ERROR_CODES: Record<number, string> = {
+  401: 'invalid_api_key',
+  403: 'permission_denied',
+  404: 'not_found',
+  429: 'rate_limit_exceeded',
+};
+
 /**
  * Error handler for Fastify
  */
@@ -39,25 +46,8 @@ export function errorHandler(error: FastifyError, request: FastifyRequest, reply
       .send(formatOpenAIError('internal_error', 'Internal server error', 'server_error'));
   }
 
-  let errorType = 'server_error';
-  let errorCode = 'internal_error';
-
-  if (statusCode === 400) {
-    errorType = 'invalid_request_error';
-    errorCode = 'invalid_request';
-  } else if (statusCode === 401) {
-    errorType = 'invalid_request_error';
-    errorCode = 'invalid_api_key';
-  } else if (statusCode === 403) {
-    errorType = 'invalid_request_error';
-    errorCode = 'permission_denied';
-  } else if (statusCode === 404) {
-    errorType = 'invalid_request_error';
-    errorCode = 'not_found';
-  } else if (statusCode === 429) {
-    errorType = 'rate_limit_error';
-    errorCode = 'rate_limit_exceeded';
-  }
+  const errorType = statusCode === 429 ? 'rate_limit_error' : 'invalid_request_error';
+  const errorCode = CLIENT_ERROR_CODES[statusCode] ?? 'invalid_request';
 
   return reply.status(statusCode).send(formatOpenAIError(errorCode, error.message, errorType));
 }

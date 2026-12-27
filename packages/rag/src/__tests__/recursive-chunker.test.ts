@@ -72,6 +72,37 @@ describe('RecursiveChunker', () => {
     ]);
   });
 
+  it('repeats the whole words, sentences and paragraphs that fit in chunkOverlap', () => {
+    expect(contents('one two three four five', { chunkSize: 13, chunkOverlap: 6 })).toEqual([
+      'one two three',
+      'three four',
+      'four five',
+    ]);
+    expect(contents('One. Two. Three. Four.', { chunkSize: 16, chunkOverlap: 7 })).toEqual([
+      'One. Two. Three.',
+      'Three. Four.',
+    ]);
+    expect(contents('One.\n\nTwo.\n\nThree.', { chunkSize: 13, chunkOverlap: 5 })).toEqual([
+      'One.\n\nTwo.',
+      'Two.\n\nThree.',
+    ]);
+  });
+
+  it('repeats nothing when the last sentence is longer than chunkOverlap', () => {
+    expect(contents('One two. Three four. Five.', { chunkSize: 20, chunkOverlap: 5 })).toEqual([
+      'One two. Three four.',
+      'Five.',
+    ]);
+  });
+
+  it('repeats characters in a text without separators', () => {
+    expect(contents('吾輩は猫である名前はまだ無い', { chunkSize: 6, chunkOverlap: 2 })).toEqual([
+      '吾輩は猫であ',
+      'である名前は',
+      '前はまだ無い',
+    ]);
+  });
+
   it('splits on custom separators only, then by characters', () => {
     expect(contents('one two---three---four', { chunkSize: 10, separators: ['---'] })).toEqual([
       'one two---',

@@ -506,6 +506,54 @@ describe('a turn that waits for function outputs', () => {
     expect(roles()).toEqual(replayed);
   });
 
+  it('can be answered again when the model failed on the outputs', async () => {
+    const runner = new AgentTurnRunner(cogitator);
+    const [callId] = await paused(runner);
+    const answered = turn([ask, output(callId, 'sun')]);
+    onRequest = () => Promise.reject(new TypeError('connection reset'));
+    await expect(runner.run(answered)).rejects.toThrow();
+
+    onRequest = undefined;
+    asked = [];
+    await runner.run(answered);
+    expect(roles()).toEqual(resumed());
+  });
+
+  it('reports to each request the tokens of its own model calls', async () => {
+    const usage = (inputTokens: number, outputTokens: number) => ({
+      inputTokens,
+      outputTokens,
+      totalTokens: inputTokens + outputTokens,
+      cachedInputTokens: inputTokens / 10,
+      reasoningTokens: outputTokens / 5,
+    });
+    const runner = new AgentTurnRunner(cogitator);
+    const items = [ask];
+    const spent = [];
+    for (const [used, city] of [
+      [usage(10, 5), 'Rome'],
+      [usage(20, 10), 'Oslo'],
+      [usage(40, 20), undefined],
+    ] as const) {
+      const toolCalls = city && [call('get_weather', { city }, city)];
+      turns = [{ usage: used, ...(toolCalls ? { toolCalls } : { content: 'Sunny' }) }];
+      const result = await runner.run(turn(items));
+      spent.push(result.usage);
+      items.push(...result.functionCalls.map(({ callId }) => output(callId, 'sun')));
+    }
+    expect(spent).toEqual([usage(10, 5), usage(20, 10), usage(40, 20)]);
+  });
+
+  it('counts a model call once when the tool it asked for is declined', async () => {
+    turns = [{ toolCalls: [call('refund', { order: '7' })] }, { content: 'No' }];
+    const result = await new AgentTurnRunner(cogitator).run({
+      ...turn([ask]),
+      agent: agent({ tools: [refund] }),
+    });
+    expect(result.usage).toMatchObject({ inputTokens: 20, outputTokens: 10, totalTokens: 30 });
+    expect(refunded).toEqual([]);
+  });
+
   it('keeps waiting while the output of one call is missing', async () => {
     const runner = new AgentTurnRunner(cogitator);
     const [first, second] = await paused(runner, 2);

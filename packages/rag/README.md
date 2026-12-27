@@ -139,7 +139,7 @@ A pipeline has one loader; use `withChunker()` / `withRetriever()` on the builde
 
 ### Fixed-size
 
-Splits text into chunks of exactly `chunkSize` characters with optional overlap.
+Splits text into chunks of exactly `chunkSize` characters with optional overlap, one less where the cut would split a character of two code units such as an emoji.
 
 ```typescript
 import { FixedSizeChunker } from '@cogitator-ai/rag';
@@ -150,7 +150,7 @@ const chunks = chunker.chunk(text, documentId);
 
 ### Recursive
 
-Splits on configurable separators (`\n\n`, `\n`, `. `, ` `) trying to keep paragraphs and sentences intact. Chunk offsets always point into the original text, chunks never exceed `chunkSize`, sentence punctuation is kept and overlap never produces a chunk fully contained in the previous one.
+Splits on configurable separators (`\n\n`, `\n`, `. `, ` `) trying to keep paragraphs and sentences intact. Chunk offsets always point into the original text, chunks never exceed `chunkSize`, sentence punctuation is kept and overlap never produces a chunk fully contained in the previous one. The overlap is made of whole pieces: the last words, sentences or paragraphs that fit in `chunkOverlap`, so a chunk that ends with a longer sentence shares nothing with the next one. Text without separators overlaps by characters.
 
 ```typescript
 import { RecursiveChunker } from '@cogitator-ai/rag';
@@ -390,7 +390,7 @@ const agent = new Agent({
 
 `RAGTool` objects carry Zod parameter schemas and can be passed to `tool()` directly; `createSearchTool(pipeline)` and `createIngestTool(pipeline, options)` build them one at a time. `rag_search` falls back to the pipeline's configured `topK`/`threshold` when the model omits `limit`/`threshold`.
 
-**Security:** `rag_ingest` reads whatever source the model passes. When the tool is exposed to an LLM, restrict it with `allowedRoots` (paths are canonicalized, so `..` traversal and symlink escapes are rejected) and `allowUrls: false` if web ingestion is not needed. URL ingestion goes through the SSRF-protected `WebLoader` when the pipeline uses one.
+**Security:** `rag_ingest` reads whatever source the model passes. When the tool is exposed to an LLM, restrict it with `allowedRoots` (paths are canonicalized, so `..` traversal and symlink escapes are rejected, and so is any URL that is not http(s)) and `allowUrls: false` if web ingestion is not needed. URL ingestion goes through the SSRF-protected `WebLoader` when the pipeline uses one.
 
 ---
 

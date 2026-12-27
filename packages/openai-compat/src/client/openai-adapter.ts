@@ -1060,6 +1060,7 @@ export class OpenAIAdapter {
       } else if (typeof toolChoice === 'object') {
         tools = tools.filter((t) => t.name === toolChoice.function.name);
       }
+      const mandatory = toolChoice !== undefined && toolChoice !== 'auto' && tools.length > 0;
 
       const agent = new Agent({
         name: assistant.name ?? 'assistant',
@@ -1123,6 +1124,7 @@ export class OpenAIAdapter {
         images,
         threadId,
         ...(hasHistory && { loadHistory: false }),
+        ...(mandatory && { toolChoice }),
       });
 
       while (isPausedRun(result)) {

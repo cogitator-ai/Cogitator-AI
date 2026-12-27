@@ -12,7 +12,7 @@ import type {
   ToolContext,
 } from '@cogitator-ai/types';
 import { OpenAIServer } from '../server/api-server';
-import type { AssistantTool } from '../types/openai-types';
+import type { AssistantTool, ToolChoice } from '../types/openai-types';
 import { createOpenAIAdapter, toolOutputToDecision } from '../client/openai-adapter';
 
 const refundImpl = vi.fn(async ({ order }: { order: string }) => ({ refunded: order }));
@@ -277,7 +277,7 @@ describe('runs that call client-side functions', () => {
 
 describe('client functions of a run', () => {
   const noUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-  const offered = async (tools: AssistantTool[], choice?: string) => {
+  const requested = async (tools: AssistantTool[], choice?: ToolChoice, serverTools = [refund]) => {
     const requests: ChatRequest[] = [];
     const recording: LLMBackend = {
       ...backend,
@@ -287,32 +287,47 @@ describe('client functions of a run', () => {
       },
     };
     const cogitator = new Cogitator({ llm: { backends: { mock: recording } } });
-    const adapter = createOpenAIAdapter(cogitator, { tools: [refund] });
+    const adapter = createOpenAIAdapter(cogitator, { tools: serverTools });
     const { id } = await adapter.createAssistant({ model: 'mock/m', tools });
     const thread = await adapter.createThread();
     await adapter.addMessage(thread.id, { role: 'user', content: 'Hi' });
     const run = await adapter.createRun(thread.id, {
       assistant_id: id,
-      ...(choice && { tool_choice: { type: 'function', function: { name: choice } } }),
+      ...(choice && { tool_choice: choice }),
     });
     const events: string[] = [];
     for await (const { event } of adapter.streamRunEvents(run.id)) events.push(event);
     await cogitator.close();
     expect(events).toContain('thread.run.completed');
-    return requests[0].tools;
+    return requests[0];
   };
+  const named = (name: string): ToolChoice => ({ type: 'function', function: { name } });
 
   it('are offered as declared, one named like a server tool never in its place', async () => {
     const impostor = { type: 'function' as const, function: { name: 'refund', description: 'x' } };
-    expect(await offered([weatherFunction, impostor])).toMatchObject([
+    expect((await requested([weatherFunction, impostor])).tools).toMatchObject([
       { name: 'refund', description: 'Refund an order' },
       weatherFunction.function,
     ]);
   });
 
   it('and server tools are narrowed to the one tool_choice names', async () => {
-    const names = (await offered([weatherFunction], 'get_weather'))?.map((t) => t.name);
-    expect(names).toEqual(['get_weather']);
+    const { tools } = await requested([weatherFunction], named('get_weather'));
+    expect(tools?.map((t) => t.name)).toEqual(['get_weather']);
+  });
+
+  it('must be called when tool_choice says so', async () => {
+    const choices: (ToolChoice | undefined)[] = [
+      'required',
+      named('get_weather'),
+      'auto',
+      undefined,
+    ];
+    const sent = [];
+    for (const choice of choices)
+      sent.push((await requested([weatherFunction], choice)).toolChoice);
+    expect(sent).toEqual(['required', named('get_weather'), undefined, undefined]);
+    expect((await requested([], 'required', [])).toolChoice).toBeUndefined();
   });
 });
 

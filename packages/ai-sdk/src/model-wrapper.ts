@@ -498,6 +498,7 @@ export class AISDKBackend implements LLMBackend {
   async *chatStream(request: ChatRequest): AsyncGenerator<ChatStreamChunk> {
     const chunkId = `aisdk-stream-${Date.now()}`;
     let hasToolCalls = false;
+    let finished = false;
 
     for await (const event of this.streamEvents(request)) {
       switch (event.type) {
@@ -512,6 +513,7 @@ export class AISDKBackend implements LLMBackend {
           yield { id: chunkId, delta: { toolCalls: [event.toolCall] } };
           break;
         case 'finish':
+          finished = true;
           yield {
             id: chunkId,
             delta: {},
@@ -520,6 +522,14 @@ export class AISDKBackend implements LLMBackend {
           };
           break;
       }
+    }
+
+    if (!finished) {
+      throw new LLMError(
+        'The stream of the model ended before its finish part, so the answer is cut off',
+        ErrorCode.LLM_INVALID_RESPONSE,
+        { provider: this.model.provider, model: this.model.modelId }
+      );
     }
   }
 
@@ -914,19 +924,28 @@ type StreamEvent =
 
 async function* readStream<T>(stream: ReadableStream<T>): AsyncGenerator<T> {
   const reader = stream.getReader();
+  let ended = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) return;
+      if (done) {
+        ended = true;
+        return;
+      }
       yield value;
     }
   } finally {
+    if (!ended) reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }
 
+/** Providers put what their API sent into an error part: an Error, a text or a plain object. */
 function toError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
+  if (error instanceof Error) return error;
+  if (!isRecord(error)) return new Error(String(error));
+  const message = typeof error.message === 'string' ? error.message : JSON.stringify(error);
+  return new Error(message, { cause: error });
 }
 
 /** The reasoning of a v1 response as replay items for its first tool call. */

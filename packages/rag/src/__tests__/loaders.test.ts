@@ -61,6 +61,25 @@ describe('TextLoader and MarkdownLoader', () => {
   });
 });
 
+describe('a byte order mark at the start of a file', () => {
+  it.each([
+    ['text', new TextLoader(), 'bom.txt', 'hi', 'hi'],
+    [
+      'Markdown',
+      new MarkdownLoader({ stripFrontmatter: true }),
+      'bom.md',
+      '---\na: b\n---\nhi',
+      'hi',
+    ],
+    ['JSON', new JSONLoader(), 'bom.json', '{"text":"hi"}', 'hi'],
+    ['JSON lines', new JSONLLoader(), 'bom.jsonl', '{"text":"hi"}\n', 'hi'],
+    ['CSV', new CSVLoader({ contentColumn: 'text' }), 'bom.csv', 'text,x\nhi,1', 'hi'],
+    ['HTML', new HTMLLoader(), 'bom.html', 'hi', 'hi'],
+  ])('is not part of the %s', async (_type, loader, name, text, expected) => {
+    expect(await contents(loader, write(name, `\uFEFF${text}`))).toEqual([expected]);
+  });
+});
+
 describe('MarkdownLoader frontmatter', () => {
   const text = [
     '---',
@@ -145,6 +164,14 @@ describe('JSONLoader', () => {
     expect(await contents(new JSONLoader(), file)).toEqual(['42', 'hello', 'true', 'null']);
   });
 
+  it('loads an item that is a list as JSON', async () => {
+    const file = write('lists.json', JSON.stringify([[{ role: 'user', text: 'hi' }], ['a']]));
+    expect((await contents(new JSONLoader(), file)).map((text) => JSON.parse(text))).toEqual([
+      [{ role: 'user', text: 'hi' }],
+      ['a'],
+    ]);
+  });
+
   it('names the file it cannot parse', async () => {
     const file = write('broken.json', '{"a": ');
     await expect(new JSONLoader().load(file)).rejects.toThrow(`failed to parse "${file}"`);
@@ -205,6 +232,32 @@ describe('HTMLLoader', () => {
         sourceType: 'html',
       },
     ]);
+  });
+
+  it('takes the text once when the selector matches an element inside another', async () => {
+    const file = write(
+      'nested.html',
+      '<article>a <div class="x">b</div></article><p class="x">c</p>'
+    );
+    expect(await contents(new HTMLLoader({ selector: 'article, .x' }), file)).toEqual([
+      'a\nb\n\nc',
+    ]);
+  });
+
+  it.each([
+    ['<meta charset="windows-1251">', 'при'],
+    ['<meta http-equiv="Content-Type" content="text/html; charset=windows-1251">', 'при'],
+    ['<meta name="author" content="x"><meta charset=windows-1251>', 'при'],
+    ['<script charset="windows-1251"></script>', '\uFFFD\uFFFD\uFFFD'],
+  ])('reads the page in the charset it declares: %s', async (head, text) => {
+    const file = join(TEST_DIR, 'charset.html');
+    writeFileSync(file, Buffer.concat([Buffer.from(head), Buffer.from([0xef, 0xf0, 0xe8])]));
+    expect(await contents(new HTMLLoader(), file)).toEqual([text]);
+  });
+
+  it('reads UTF-8 in a page that says UTF-16, as browsers do', async () => {
+    const file = write('utf16.html', '<meta charset="utf-16"><p>при</p>');
+    expect(await contents(new HTMLLoader(), file)).toEqual(['при']);
   });
 });
 

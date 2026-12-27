@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,14 @@ const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
+
+function isAlive(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+}
 
 /** The host of a project whose registry is `registry`, and what it told the studio. */
 function host(registry: string, options: Partial<HostManagerOptions> = {}) {
@@ -41,7 +49,8 @@ function host(registry: string, options: Partial<HostManagerOptions> = {}) {
     () => manager.close()
   );
   manager.start();
-  return { manager, statuses, lost };
+  const pids = () => readFileSync(join(projectDir, 'pids'), 'utf-8').trim().split('\n').map(Number);
+  return { manager, statuses, lost, pids };
 }
 
 describe('HostManager', () => {
@@ -87,6 +96,25 @@ describe('HostManager', () => {
       'starting',
       'ready',
     ]);
+  });
+
+  it('leaves one process when the project changes again while it is stopping', async () => {
+    const { manager, pids } = host(
+      `import { appendFileSync } from 'node:fs';
+      appendFileSync('pids', process.pid + '\\n');
+      export * from ${JSON.stringify(FIXTURE)};`
+    );
+    await manager.ready();
+    await Promise.all(['a', 'b', 'c'].map((file) => manager.restart(`${file} changed`)));
+    await manager.ready();
+
+    expect(pids()).toHaveLength(2);
+    expect(pids().map(isAlive)).toEqual([false, true]);
+
+    const reload = manager.restart('d changed');
+    await manager.close();
+    await reload;
+    expect(pids().filter(isAlive)).toEqual([]);
   });
 
   it('starts nothing again once it is closed', async () => {

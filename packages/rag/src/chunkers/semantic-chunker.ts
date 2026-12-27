@@ -1,4 +1,5 @@
 import { chunkId } from './chunk-id.js';
+import { trimSpan, windows, type Span } from './spans.js';
 import type { AsyncChunker, DocumentChunk, EmbeddingService } from '@cogitator-ai/types';
 
 export interface SemanticChunkerOptions {
@@ -27,13 +28,21 @@ function cosineSimilarity(a: number[], b: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
-const SENTENCE_SPLIT_RE = /(?<=[.?!])\s+|\n\s*\n/;
+const SENTENCE_SPLIT_RE = /(?<=[.?!])\s+|\n\s*\n/g;
 
-function splitSentences(text: string): string[] {
-  return text
-    .split(SENTENCE_SPLIT_RE)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+function splitSentences(text: string): Span[] {
+  const sentences: Span[] = [];
+  let start = 0;
+  for (const gap of [...text.matchAll(SENTENCE_SPLIT_RE), undefined]) {
+    const sentence = trimSpan(text, { start, end: gap ? gap.index : text.length });
+    if (sentence) sentences.push(sentence);
+    if (gap) start = gap.index + gap[0].length;
+  }
+  return sentences;
+}
+
+function lengthOf(group: Span[]): number {
+  return group.at(-1)!.end - group[0]!.start;
 }
 
 export class SemanticChunker implements AsyncChunker {
@@ -66,7 +75,7 @@ export class SemanticChunker implements AsyncChunker {
   get fingerprint(): string {
     return JSON.stringify([
       'semantic',
-      1,
+      2,
       this.breakpointThreshold,
       this.minChunkSize,
       this.maxChunkSize,
@@ -76,8 +85,6 @@ export class SemanticChunker implements AsyncChunker {
   }
 
   async chunk(text: string, documentId: string): Promise<DocumentChunk[]> {
-    if (!text || text.trim().length === 0) return [];
-
     const sentences = splitSentences(text);
     if (sentences.length === 0) return [];
 
@@ -85,7 +92,9 @@ export class SemanticChunker implements AsyncChunker {
       return this.buildChunks([sentences], text, documentId);
     }
 
-    const embeddings = await this.embeddingService.embedBatch(sentences);
+    const embeddings = await this.embeddingService.embedBatch(
+      sentences.map(({ start, end }) => text.slice(start, end))
+    );
     if (embeddings.length !== sentences.length) {
       throw new Error(
         `Embedding count mismatch: got ${embeddings.length} vectors for ${sentences.length} sentences`
@@ -97,8 +106,8 @@ export class SemanticChunker implements AsyncChunker {
       similarities.push(cosineSimilarity(embeddings[i], embeddings[i + 1]));
     }
 
-    const groups: string[][] = [];
-    let currentGroup: string[] = [sentences[0]];
+    const groups: Span[][] = [];
+    let currentGroup = [sentences[0]];
 
     for (let i = 0; i < similarities.length; i++) {
       if (similarities[i] < this.breakpointThreshold) {
@@ -114,186 +123,65 @@ export class SemanticChunker implements AsyncChunker {
     return this.buildChunks(merged, text, documentId);
   }
 
-  private mergeSmallGroups(groups: string[][]): string[][] {
-    if (groups.length <= 1) return groups;
+  private mergeSmallGroups(groups: Span[][]): Span[][] {
+    const result: Span[][] = [];
+    let current = groups[0]!;
 
-    const result: string[][] = [];
-    let current = groups[0];
-
-    for (let i = 1; i < groups.length; i++) {
-      const currentText = current.join(' ');
-      const nextText = groups[i].join(' ');
-      const combinedLength = currentText.length + 1 + nextText.length;
-
-      if (currentText.length < this.minChunkSize && combinedLength <= this.maxChunkSize) {
-        current = [...current, ...groups[i]];
+    for (const group of groups.slice(1)) {
+      const combined = [...current, ...group];
+      if (lengthOf(current) < this.minChunkSize && lengthOf(combined) <= this.maxChunkSize) {
+        current = combined;
       } else {
         result.push(current);
-        current = groups[i];
+        current = group;
       }
     }
 
-    if (current.length > 0) {
-      const currentText = current.join(' ');
-      if (currentText.length < this.minChunkSize && result.length > 0) {
-        const last = result[result.length - 1];
-        const lastText = last.join(' ');
-        if (lastText.length + 1 + currentText.length <= this.maxChunkSize) {
-          result[result.length - 1] = [...last, ...current];
-        } else {
-          result.push(current);
-        }
-      } else {
-        result.push(current);
-      }
+    const last = result.at(-1);
+    if (
+      last &&
+      lengthOf(current) < this.minChunkSize &&
+      lengthOf([...last, ...current]) <= this.maxChunkSize
+    ) {
+      result[result.length - 1] = [...last, ...current];
+    } else {
+      result.push(current);
     }
-
     return result;
   }
 
-  private findSentenceOffset(sentence: string, originalText: string, searchFrom: number): number {
-    const idx = originalText.indexOf(sentence, searchFrom);
-    return idx >= 0 ? idx : searchFrom;
+  private buildChunks(groups: Span[][], text: string, documentId: string): DocumentChunk[] {
+    return groups
+      .flatMap((group) => this.fitGroup(group, text))
+      .map(({ start, end }, order) => ({
+        id: chunkId(documentId, order),
+        documentId,
+        content: text.slice(start, end),
+        startOffset: start,
+        endOffset: end,
+        order,
+      }));
   }
 
-  private buildChunks(
-    groups: string[][],
-    originalText: string,
-    documentId: string
-  ): DocumentChunk[] {
-    const chunks: DocumentChunk[] = [];
-    let searchFrom = 0;
-
-    for (const group of groups) {
-      const startOffset = this.findSentenceOffset(group[0], originalText, searchFrom);
-      const lastSentence = group[group.length - 1];
-      const lastStart = this.findSentenceOffset(lastSentence, originalText, startOffset);
-      const endOffset = lastStart + lastSentence.length;
-
-      const content = originalText.slice(startOffset, endOffset);
-
-      if (content.length <= this.maxChunkSize) {
-        chunks.push({
-          id: chunkId(documentId, chunks.length),
-          documentId,
-          content,
-          startOffset,
-          endOffset,
-          order: chunks.length,
-        });
-        searchFrom = endOffset;
-      } else {
-        const subChunks = this.splitLargeGroup(
-          group,
-          originalText,
-          documentId,
-          searchFrom,
-          chunks.length
-        );
-        chunks.push(...subChunks);
-        if (subChunks.length > 0) {
-          searchFrom = subChunks[subChunks.length - 1].endOffset;
-        }
-      }
-    }
-
-    return chunks;
-  }
-
-  private splitLargeGroup(
-    sentences: string[],
-    originalText: string,
-    documentId: string,
-    searchFrom: number,
-    startOrder: number
-  ): DocumentChunk[] {
-    const chunks: DocumentChunk[] = [];
-    let currentSentences: string[] = [];
-    let currentLength = 0;
-    let order = startOrder;
-    let offset = searchFrom;
+  private fitGroup(sentences: Span[], text: string): Span[] {
+    const spans: Span[] = [];
+    let current: Span | undefined;
 
     for (const sentence of sentences) {
-      if (sentence.length > this.maxChunkSize) {
-        if (currentSentences.length > 0) {
-          const chunk = this.emitSentenceGroup(
-            currentSentences,
-            originalText,
-            documentId,
-            offset,
-            order++
-          );
-          chunks.push(chunk);
-          offset = chunk.endOffset;
-          currentSentences = [];
-          currentLength = 0;
-        }
-
-        const sentenceStart = this.findSentenceOffset(sentence, originalText, offset);
-        for (let pos = 0; pos < sentence.length; pos += this.maxChunkSize) {
-          const sliceEnd = Math.min(pos + this.maxChunkSize, sentence.length);
-          const slice = sentence.slice(pos, sliceEnd);
-          chunks.push({
-            id: chunkId(documentId, order),
-            documentId,
-            content: slice,
-            startOffset: sentenceStart + pos,
-            endOffset: sentenceStart + sliceEnd,
-            order: order++,
-          });
-        }
-        offset = sentenceStart + sentence.length;
+      if (current && sentence.end - current.start <= this.maxChunkSize) {
+        current = { start: current.start, end: sentence.end };
         continue;
       }
-
-      const newLength = currentLength + (currentSentences.length > 0 ? 1 : 0) + sentence.length;
-
-      if (newLength > this.maxChunkSize && currentSentences.length > 0) {
-        const chunk = this.emitSentenceGroup(
-          currentSentences,
-          originalText,
-          documentId,
-          offset,
-          order++
-        );
-        chunks.push(chunk);
-        offset = chunk.endOffset;
-        currentSentences = [sentence];
-        currentLength = sentence.length;
+      if (current) spans.push(current);
+      current = undefined;
+      if (sentence.end - sentence.start > this.maxChunkSize) {
+        spans.push(...windows(text, sentence, this.maxChunkSize, 0));
       } else {
-        currentSentences.push(sentence);
-        currentLength = newLength;
+        current = sentence;
       }
     }
 
-    if (currentSentences.length > 0) {
-      chunks.push(
-        this.emitSentenceGroup(currentSentences, originalText, documentId, offset, order)
-      );
-    }
-
-    return chunks;
-  }
-
-  private emitSentenceGroup(
-    sentences: string[],
-    originalText: string,
-    documentId: string,
-    searchFrom: number,
-    order: number
-  ): DocumentChunk {
-    const startOffset = this.findSentenceOffset(sentences[0], originalText, searchFrom);
-    const lastSentence = sentences[sentences.length - 1];
-    const lastStart = this.findSentenceOffset(lastSentence, originalText, startOffset);
-    const endOffset = lastStart + lastSentence.length;
-
-    return {
-      id: chunkId(documentId, order),
-      documentId,
-      content: originalText.slice(startOffset, endOffset),
-      startOffset,
-      endOffset,
-      order,
-    };
+    if (current) spans.push(current);
+    return spans;
   }
 }
