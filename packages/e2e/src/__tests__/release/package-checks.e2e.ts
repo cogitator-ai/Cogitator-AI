@@ -111,6 +111,19 @@ describe('release: package checks', () => {
     expect(result.output).toContain('Internal resolution error');
   }, 120_000);
 
+  it('fails when a published file is empty', async () => {
+    const dir = fixture('fixture-empty-file', {
+      manifest: manifest('fixture-empty-file'),
+      files: { ...VALID_FILES, 'dist/wasm/calc.wasm': '', 'dist/wasm/hash.wasm': 'compiled' },
+    });
+
+    const result = await check(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.output).toContain('dist/wasm/calc.wasm is empty');
+    expect(result.output).not.toContain('hash.wasm');
+  }, 120_000);
+
   it('packs packages whose lifecycle scripts print to stdout', async () => {
     const dir = fixture('fixture-noisy-pack', {
       manifest: manifest('fixture-noisy-pack', {

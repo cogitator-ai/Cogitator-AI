@@ -67,6 +67,8 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - uses: ./.github/actions/setup-wasm
+
       - run: pnpm build
 
       - run: pnpm check:esm

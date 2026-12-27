@@ -69,6 +69,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - uses: ./.github/actions/setup-wasm
+
       - name: Build
         # After the version bump: create-cogitator-app bakes its own version,
         # the package versions it pins and the telemetry website id into its
