@@ -182,10 +182,17 @@ export class AutoOptimizer {
     return run;
   }
 
+  /**
+   * Rolls the agent back to its previous version. A running A/B test of the agent is cancelled: it
+   * would go on serving the instructions rolled back from
+   */
   async forceRollback(agentId: string, reason: string): Promise<boolean> {
     const result = await this.rollbackManager.rollbackToPrevious(agentId);
 
     if (result.success) {
+      const test = await this.abTesting.getActiveTest(agentId);
+      if (test) await this.abTesting.cancelTest(test.id);
+
       this.monitor.recordRollback(agentId);
       this.monitor.clearWindow(agentId);
 
@@ -310,13 +317,14 @@ export class AutoOptimizer {
   }
 
   private async handleAlerts(agentId: string, alerts: DegradationAlert[]): Promise<void> {
-    for (const alert of alerts) {
-      if (alert.severity === 'critical' && alert.autoAction === 'rollback') {
-        const rolled = await this.forceRollback(agentId, `Critical alert: ${alert.type}`);
-        if (rolled) {
-          alert.actionTaken = true;
-        }
-      }
+    const critical = alerts.filter(
+      (alert) => alert.severity === 'critical' && alert.autoAction === 'rollback'
+    );
+    if (critical.length === 0 || !this.monitor.canRollback(agentId)) return;
+
+    const reason = critical.map((alert) => alert.type).join(', ');
+    if (await this.forceRollback(agentId, `Critical alert: ${reason}`)) {
+      for (const alert of critical) alert.actionTaken = true;
     }
   }
 

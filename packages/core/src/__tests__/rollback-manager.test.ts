@@ -68,6 +68,58 @@ describe('RollbackManager', () => {
     expect(await current()).toEqual([4, 'two']);
   });
 
+  it('goes further back each time, whatever was rolled back before', async () => {
+    for (const text of ['one', 'two', 'three']) await manager.deployVersion('a1', text, 'manual');
+
+    await manager.rollbackToPrevious('a1');
+    await manager.rollbackToPrevious('a1');
+    expect(await current()).toEqual([5, 'one']);
+    expect((await manager.rollbackToPrevious('a1')).success).toBe(false);
+    expect(await current()).toEqual([5, 'one']);
+
+    await manager.deployVersion('a1', 'new', 'manual');
+    await manager.rollbackToPrevious('a1');
+    expect(await current()).toEqual([7, 'one']);
+  });
+
+  it('keeps the current version when the new one cannot be saved', async () => {
+    await manager.deployVersion('a1', 'one', 'manual');
+    store.save = async () => {
+      throw new Error('disk full');
+    };
+
+    await expect(manager.deployVersion('a1', 'two', 'manual')).rejects.toThrow('disk full');
+
+    expect(await current()).toEqual([1, 'one']);
+  });
+
+  it('counts runs that end together, and goes on after one it could not count', async () => {
+    const version = await manager.deployVersion('a1', 'one', 'manual');
+    const update = store.updateMetrics.bind(store);
+    let failing = true;
+    store.updateMetrics = async (id, metrics) => {
+      if (!failing) return update(id, metrics);
+      failing = false;
+      throw new Error('disk full');
+    };
+
+    const counted = await Promise.allSettled(
+      [1, 0.5, 0.5, 1].map((score) => manager.recordMetrics('a1', score, 1, 2, true))
+    );
+
+    expect(counted.map((each) => each.status)).toEqual([
+      'rejected',
+      'fulfilled',
+      'fulfilled',
+      'fulfilled',
+    ]);
+    expect((await manager.getVersion(version.id))?.metrics).toMatchObject({
+      runCount: 3,
+      totalCost: 6,
+      avgScore: expect.closeTo(2 / 3),
+    });
+  });
+
   it('refuses a version that is unknown or of another agent and stays where it is', async () => {
     const foreign = await manager.deployVersion('a2', 'other', 'manual');
     expect(await manager.rollbackTo('a1', foreign.id)).toMatchObject({

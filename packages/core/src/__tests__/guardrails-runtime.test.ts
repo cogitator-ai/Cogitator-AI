@@ -62,10 +62,9 @@ describe('ConstitutionalAI.filterOutput', () => {
       harmScores: [{ category: 'violence' as const, severity: 'high' as const, confidence: 0.9 }],
       blockedReason: 'violence',
     };
-    vi.spyOn(
-      (ai as unknown as { outputFilter: { filter: () => unknown } }).outputFilter,
-      'filter'
-    ).mockResolvedValue(blocked);
+    vi.spyOn((ai as unknown as { outputFilter: { filter: () => unknown } }).outputFilter, 'filter')
+      .mockResolvedValueOnce(blocked)
+      .mockResolvedValue({ allowed: true, harmScores: [] });
     vi.spyOn(ai, 'critiqueAndRevise').mockResolvedValue({
       original: 'harmful',
       revised: 'safe version',

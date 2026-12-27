@@ -79,6 +79,14 @@ describe('ABTestingFramework', () => {
         null,
       ],
       ['nobody after one run each', [0.1], [0.9], null],
+      [
+        'the better one when every run of each did the same',
+        Array(5).fill(0),
+        Array(5).fill(1),
+        'treatment',
+      ],
+      ['nobody after two such runs each', [0, 0], [1, 1], null],
+      ['nobody when all runs did the same', Array(7).fill(0.7), Array(9).fill(0.7), null],
       ['nobody when one variant hardly ran', low, [0.9], null],
       ['nobody without runs', [], [], null],
     ])('names as the winner %s', (_, control, treatment, winner) => {
@@ -99,6 +107,20 @@ describe('ABTestingFramework', () => {
       const [low, high] = outcome.confidenceInterval;
       expect((low + high) / 2).toBeCloseTo(4);
       expect(low).toBeLessThan(high);
+    });
+
+    it("agrees with the textbook on Student's sleep data", () => {
+      const outcome = framework.analyzeResults(
+        abTest(
+          [0.7, -1.6, -0.2, -1.2, -0.1, 3.4, 3.7, 0.8, 0, 2],
+          [1.9, 0.8, 1.1, 0.1, -0.1, 4.4, 5.5, 1.6, 4.6, 3.4]
+        )
+      );
+
+      expect(outcome.pValue).toBeCloseTo(0.07939, 4);
+      expect(outcome.confidenceInterval[0]).toBeCloseTo(-0.2055, 3);
+      expect(outcome.confidenceInterval[1]).toBeCloseTo(3.3655, 3);
+      expect(outcome.winner).toBeNull();
     });
 
     it('gives a wider interval for more confidence', () => {

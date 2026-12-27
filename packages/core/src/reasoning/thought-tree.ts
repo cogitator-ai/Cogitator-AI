@@ -14,10 +14,14 @@ import type {
 } from '@cogitator-ai/types';
 import { DEFAULT_TOT_CONFIG } from '@cogitator-ai/types';
 import type { Cogitator } from '../runtime';
+import { getLogger } from '../logger';
 import { BranchGenerator } from './branch-generator';
 import { BranchEvaluator } from './branch-evaluator';
 import { buildSynthesisPrompt } from './prompts';
 import { ReflectionEngine } from '../reflection/index';
+
+/** The longest a timer runs */
+const MAX_TIMEOUT = 2 ** 31 - 1;
 
 function generateId(): string {
   return `node_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
@@ -51,6 +55,7 @@ export class ThoughtTreeExecutor {
   private model = '';
   private modelString = '';
   private priceKey = '';
+  private signal?: AbortSignal;
 
   private nodes = new Map<string, ThoughtNode>();
   private open: ThoughtNode[] = [];
@@ -63,21 +68,27 @@ export class ThoughtTreeExecutor {
     this.config = { ...DEFAULT_TOT_CONFIG, ...config };
   }
 
-  async explore(agent: Agent, goal: string, options: ToTRunOptions = {}): Promise<ToTResult> {
+  /** Each search has a tree and stats of its own, so one executor can run several at once */
+  explore(agent: Agent, goal: string, options: ToTRunOptions = {}): Promise<ToTResult> {
+    return new ThoughtTreeExecutor(this.cogitator, this.config).search(agent, goal, options);
+  }
+
+  private async search(agent: Agent, goal: string, options: ToTRunOptions): Promise<ToTResult> {
     const runId = `tot_${nanoid(12)}`;
     const startTime = Date.now();
 
-    this.nodes.clear();
-    this.open = [];
-    this.queued.clear();
-    this.stats = this.createInitialStats();
-    this.cost = 0;
+    const timeout = options.timeout ?? this.config.timeout;
+    const stops = [
+      ...(options.abortSignal ? [options.abortSignal] : []),
+      ...(timeout ? [AbortSignal.timeout(Math.min(Math.ceil(timeout), MAX_TIMEOUT))] : []),
+    ];
+    if (stops.length > 0) this.signal = AbortSignal.any(stops);
 
     this.modelString = this.cogitator.resolveModel(agent);
     const route = this.cogitator.route(this.modelString, agent.config.provider);
     this.model = route.model;
     this.priceKey = this.cogitator.pricedModel(this.modelString, agent.config.provider);
-    this.llm = this.trackUsage(route.backend);
+    this.llm = this.trackUsage(route.backend, this.priceKey);
 
     this.branchGenerator = new BranchGenerator(this.llm, this.model);
     this.branchEvaluator = new BranchEvaluator({
@@ -95,15 +106,8 @@ export class ThoughtTreeExecutor {
 
     let bestNode: ThoughtNode | null = null;
 
-    const timeout = options.timeout ?? this.config.timeout;
-    const timeoutAt = timeout ? startTime + timeout : null;
-    const abortSignal = options.abortSignal;
-
     while (this.open.length > 0) {
-      if (abortSignal?.aborted) {
-        break;
-      }
-      if (timeoutAt && Date.now() > timeoutAt) {
+      if (this.signal?.aborted || (timeout && Date.now() > startTime + timeout)) {
         break;
       }
       if (this.stats.exploredNodes >= this.config.maxTotalNodes) {
@@ -121,6 +125,7 @@ export class ThoughtTreeExecutor {
         ) {
           bestNode = node;
         }
+        if (this.signal?.aborted) break;
 
         if (this.shouldTerminate(node)) {
           return this.createResult(runId, goal, agent.id, node, startTime);
@@ -132,7 +137,17 @@ export class ThoughtTreeExecutor {
           this.enqueue([node]);
         }
       } else {
-        await this.expandNode(node, goal, context);
+        try {
+          await this.expandNode(node, goal, context);
+        } catch (error) {
+          if (this.signal?.aborted) break;
+          if (node.parentId === null) throw error;
+          getLogger().warn('Could not go on from a thought, trying the others', {
+            thought: node.branch.thought,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          this.backtrack(node);
+        }
       }
 
       options.onProgress?.(this.stats);
@@ -245,6 +260,7 @@ export class ThoughtTreeExecutor {
         const result = await this.cogitator.run(agent, {
           input: this.buildNodePrompt(node.branch, goal),
           useMemory: false,
+          ...(this.signal && { signal: this.signal }),
         });
 
         this.stats.tokenUsage.input += result.usage.inputTokens;
@@ -322,7 +338,7 @@ export class ThoughtTreeExecutor {
   }
 
   private backtrack(from: ThoughtNode): void {
-    from.status = 'failed';
+    if (from.status !== 'completed') from.status = 'failed';
     this.stats.backtrackCount++;
 
     let current = from;
@@ -395,9 +411,10 @@ export class ThoughtTreeExecutor {
     if (bestNode?.result?.response) {
       output = bestNode.result.response;
     } else if (bestPath.length > 0) {
-      output = this.llm
-        ? await this.synthesizeOutput(this.llm, goal, bestPath)
-        : this.fallbackSynthesis(bestPath);
+      output =
+        this.llm && !this.signal?.aborted
+          ? await this.synthesizeOutput(this.llm, goal, bestPath)
+          : this.fallbackSynthesis(bestPath);
     }
 
     const root = this.nodes.values().next().value as ThoughtNode | undefined;
@@ -414,7 +431,7 @@ export class ThoughtTreeExecutor {
     };
 
     return {
-      success: bestNode !== null && bestNode.status === 'completed',
+      success: bestNode?.status === 'completed',
       output,
       tree,
       bestPath,
@@ -488,27 +505,33 @@ export class ThoughtTreeExecutor {
   }
 
   /** The executor's own model calls, counted into the stats, token usage and cost. */
-  private trackUsage(backend: LLMBackend): LLMBackend {
+  private trackUsage(backend: LLMBackend, priceKey: string): LLMBackend {
     return {
       provider: backend.provider,
       chat: async (request) => {
         this.stats.llmCalls++;
-        const response = await backend.chat(request);
-        this.recordUsage(response.usage);
+        const response = await backend.chat({
+          ...request,
+          ...(this.signal && { signal: this.signal }),
+        });
+        this.recordUsage(response.usage, priceKey);
         return response;
       },
       chatStream: (request) => backend.chatStream(request),
     };
   }
 
-  private recordUsage(usage: ChatUsage): void {
+  private recordUsage(usage: ChatUsage, priceKey: string): void {
     this.stats.tokenUsage.input += usage.inputTokens;
     this.stats.tokenUsage.output += usage.outputTokens;
-    this.cost += this.cogitator.pricer.callCost(this.priceKey, usage);
+    this.cost += this.cogitator.pricer.callCost(priceKey, usage);
   }
 
   private getReflectionEngine(): ReflectionEngine | undefined {
-    return this.cogitator.reflectionEngine;
+    const { reflectionEngine, reflectionModel } = this.cogitator;
+    if (!reflectionEngine || !reflectionModel) return reflectionEngine;
+    const priceKey = this.cogitator.pricedModel(reflectionModel);
+    return reflectionEngine.through((backend) => this.trackUsage(backend, priceKey));
   }
 
   private createInitialStats(): ToTStats {

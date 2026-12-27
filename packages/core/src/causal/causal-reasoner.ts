@@ -1,4 +1,5 @@
 import type {
+  CausalEdge,
   CausalGraph,
   CausalContext,
   CausalReasoningConfig,
@@ -243,10 +244,7 @@ export class CausalReasoner {
 
     let edgesAdded = 0;
     for (const edge of extracted.edges) {
-      if (!graph.getEdgeBetween(edge.source, edge.target)) {
-        graph.addEdge(edge);
-        edgesAdded++;
-      }
+      if (this.connect(graph, edge)) edgesAdded++;
     }
 
     const patterns = this.extractPatterns(trace, agentId);
@@ -349,30 +347,18 @@ export class CausalReasoner {
 
       const resolvedAgentId = agentId ?? context.originalTrace.agentId;
       const graph = await this.getOrCreateGraph(resolvedAgentId);
-      if (!graph.hasNode(hypothesis.cause)) {
-        graph.addNode({
-          id: hypothesis.cause,
-          name: hypothesis.cause,
-          variableType: 'observed',
-        });
+      for (const id of [hypothesis.cause, hypothesis.effect]) {
+        if (!graph.hasNode(id)) graph.addNode({ id, name: id, variableType: 'observed' });
       }
-      if (!graph.hasNode(hypothesis.effect)) {
-        graph.addNode({
-          id: hypothesis.effect,
-          name: hypothesis.effect,
-          variableType: 'observed',
-        });
-      }
-      if (!graph.getEdgeBetween(hypothesis.cause, hypothesis.effect)) {
-        graph.addEdge({
-          id: `edge-validated-${Date.now()}`,
-          source: hypothesis.cause,
-          target: hypothesis.effect,
-          relationType: hypothesis.relationType,
-          strength: result.adjustedStrength,
-          confidence: result.adjustedConfidence,
-        });
-      }
+      this.connect(graph, {
+        id: `edge-validated-${nanoid(8)}`,
+        source: hypothesis.cause,
+        target: hypothesis.effect,
+        relationType: hypothesis.relationType,
+        strength: result.adjustedStrength,
+        confidence: result.adjustedConfidence,
+      });
+      await this.saveGraph(resolvedAgentId);
     } else {
       this.stats.hypothesesRejected++;
       this.stats.hypothesesPending--;
@@ -429,6 +415,23 @@ export class CausalReasoner {
     }
 
     return graph;
+  }
+
+  /**
+   * Adds an edge a model or a check came up with, unless the two are connected already or it
+   * would make a variable a cause of itself: a graph with a cycle has no order to reason in
+   */
+  private connect(graph: CausalGraph, edge: CausalEdge): boolean {
+    const { source, target } = edge;
+    if (
+      source === target ||
+      graph.getEdgeBetween(source, target) ||
+      graph.getDescendants(target).some((node) => node.id === source)
+    ) {
+      return false;
+    }
+    graph.addEdge(graph.getEdge(edge.id) ? { ...edge, id: `edge-${nanoid(8)}` } : edge);
+    return true;
   }
 
   private buildContext(agentId: string, partial?: Partial<CausalContext>): CausalContext {

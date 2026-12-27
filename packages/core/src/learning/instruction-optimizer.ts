@@ -15,6 +15,7 @@ import {
   parseFailureAnalysisResponse,
   parseInstructionCandidatesResponse,
   parseInstructionEvaluationResponse,
+  type InstructionEvaluation,
   parseInstructionRefinementResponse,
 } from './prompts';
 
@@ -26,6 +27,8 @@ export interface InstructionOptimizerOptions {
   candidateCount?: number;
   refinementRounds?: number;
 }
+
+type Evaluation = Pick<InstructionEvaluation, 'score' | 'weaknesses'>;
 
 export class InstructionOptimizer {
   private llm: LLMBackend;
@@ -100,39 +103,39 @@ export class InstructionOptimizer {
 
     const evaluations = await this.evaluateCandidates(candidates, relevantTraces);
 
-    let bestCandidate = candidates[0];
-    let bestScore = 0;
-    let bestEvaluation = evaluations.get(candidates[0]) ?? { score: 0, weaknesses: [] };
+    let best: { instructions: string; evaluation: Evaluation } | undefined;
+    for (const [instructions, evaluation] of evaluations) {
+      if (!best || evaluation.score > best.evaluation.score) best = { instructions, evaluation };
+    }
+    const current = best && (await this.evaluate(currentInstructions, relevantTraces));
 
-    for (const [candidate, evaluation] of evaluations) {
-      if (evaluation.score > bestScore) {
-        bestScore = evaluation.score;
-        bestCandidate = candidate;
-        bestEvaluation = evaluation;
-      }
+    if (!best || !current) {
+      return {
+        originalInstructions: currentInstructions,
+        optimizedInstructions: currentInstructions,
+        improvement: 0,
+        gapsAddressed: gaps,
+        candidatesEvaluated: candidates.length,
+        reasoning: `Could not judge ${best ? 'the current instructions' : 'any candidate'}`,
+      };
     }
 
-    let finalInstructions = bestCandidate;
     for (let round = 0; round < this.refinementRounds; round++) {
-      if (bestEvaluation.weaknesses.length === 0) break;
+      if (best.evaluation.weaknesses.length === 0) break;
 
-      const refined = await this.refineInstructions(finalInstructions, bestEvaluation.weaknesses);
-
-      if (refined) {
-        finalInstructions = refined;
-      }
+      const refined = await this.refineInstructions(best.instructions, best.evaluation.weaknesses);
+      const evaluation = refined && (await this.evaluate(refined, relevantTraces));
+      if (!evaluation || evaluation.score < best.evaluation.score) break;
+      best = { instructions: refined, evaluation };
     }
-
-    const originalScore = await this.estimateInstructionScore(currentInstructions, relevantTraces);
-    const newScore = await this.estimateInstructionScore(finalInstructions, relevantTraces);
 
     return {
       originalInstructions: currentInstructions,
-      optimizedInstructions: finalInstructions,
-      improvement: newScore - originalScore,
+      optimizedInstructions: best.instructions,
+      improvement: best.evaluation.score - current.score,
       gapsAddressed: gaps,
       candidatesEvaluated: candidates.length,
-      reasoning: `Identified ${gaps.length} gaps, evaluated ${candidates.length} candidates, best score: ${bestScore.toFixed(2)}`,
+      reasoning: `Identified ${gaps.length} gaps, evaluated ${candidates.length} candidates, best score: ${best.evaluation.score.toFixed(2)}, current: ${current.score.toFixed(2)}`,
     };
   }
 
@@ -182,38 +185,37 @@ export class InstructionOptimizer {
     }
   }
 
+  /** The candidates the model could judge, in their order */
   private async evaluateCandidates(
     candidates: string[],
     traces: ExecutionTrace[]
-  ): Promise<Map<string, { score: number; weaknesses: string[] }>> {
-    const evaluations = new Map<string, { score: number; weaknesses: string[] }>();
-
+  ): Promise<Map<string, Evaluation>> {
+    const evaluations = new Map<string, Evaluation>();
     for (const candidate of candidates) {
-      const prompt = buildInstructionEvaluationPrompt(candidate, traces);
-
-      try {
-        const response = await this.llm.chat({
-          model: this.model,
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.3,
-          maxTokens: 500,
-        });
-
-        const parsed = parseInstructionEvaluationResponse(response.content);
-        if (parsed) {
-          evaluations.set(candidate, {
-            score: parsed.score,
-            weaknesses: parsed.weaknesses,
-          });
-        } else {
-          evaluations.set(candidate, { score: 0.5, weaknesses: [] });
-        }
-      } catch {
-        evaluations.set(candidate, { score: 0.5, weaknesses: [] });
-      }
+      const evaluation = await this.evaluate(candidate, traces);
+      if (evaluation) evaluations.set(candidate, evaluation);
     }
-
     return evaluations;
+  }
+
+  /** What the model thinks of the instructions, or null when it gave no score */
+  private async evaluate(
+    instructions: string,
+    traces: ExecutionTrace[]
+  ): Promise<Evaluation | null> {
+    try {
+      const response = await this.llm.chat({
+        model: this.model,
+        messages: [
+          { role: 'user', content: buildInstructionEvaluationPrompt(instructions, traces) },
+        ],
+        temperature: 0.3,
+        maxTokens: 500,
+      });
+      return parseInstructionEvaluationResponse(response.content);
+    } catch {
+      return null;
+    }
   }
 
   private async refineInstructions(
@@ -235,22 +237,5 @@ export class InstructionOptimizer {
     } catch {
       return null;
     }
-  }
-
-  private async estimateInstructionScore(
-    instructions: string,
-    traces: ExecutionTrace[]
-  ): Promise<number> {
-    const successfulTraces = traces.filter((t) => t.metrics.success);
-
-    const baseScore = traces.length > 0 ? successfulTraces.length / traces.length : 0.5;
-
-    const avgTraceScore =
-      traces.length > 0 ? traces.reduce((sum, t) => sum + t.score, 0) / traces.length : 0.5;
-
-    const instructionLength = instructions.length;
-    const conciseBonus = instructionLength < 500 ? 0.1 : instructionLength > 1500 ? -0.1 : 0;
-
-    return Math.max(0, Math.min(1, baseScore * 0.4 + avgTraceScore * 0.5 + 0.5 + conciseBonus));
   }
 }

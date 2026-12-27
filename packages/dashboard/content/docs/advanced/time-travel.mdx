@@ -89,7 +89,7 @@ console.log('Steps executed:', replay.stepsExecuted); // 0 in deterministic mode
 
 ### Live Replay
 
-Runs the agent again from the checkpoint with fresh model calls. The replayed agent is a copy named `<name>_replay` whose instructions (the checkpoint's system message, or the agent's own instructions when it has none) carry what the run did up to the checkpoint, and it answers the run's input again. Where it runs is described in [Replays on Branches](#replays-on-branches):
+Runs the agent again from the checkpoint with fresh model calls. The replayed agent is a copy named `<name>_replay` whose instructions (the checkpoint's system message, or the agent's own instructions when it has none) carry what the run did up to the checkpoint, and it answers the run's input again, with the images sent with it. A [prompt version](/docs/advanced/prompt-versions) deployed since does not replace these instructions. Where it runs is described in [Replays on Branches](#replays-on-branches):
 
 ```typescript
 const replay = await timeTravel.replayLive(agent, checkpoint.id);
@@ -211,7 +211,7 @@ for (const fork of forks) {
 }
 ```
 
-Variants run one after another. A variant with both `additionalContext` and `input` uses only the context; `mockToolResults` combines with either. `fork(agent, checkpointId, options)` runs a single variant.
+Variants run one after another, and each is recorded as soon as it is done, so the finished ones can be compared even when a later one fails. `additionalContext`, `input` and `mockToolResults` can be combined in a variant. `fork(agent, checkpointId, options)` runs a single variant.
 
 ## Comparing Runs
 

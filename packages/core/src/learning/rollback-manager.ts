@@ -19,6 +19,7 @@ export interface RollbackResult {
 export class RollbackManager {
   private store: InstructionVersionStore;
   private maxVersionsToKeep: number;
+  private recording = new Map<string, Promise<void>>();
 
   constructor(config: RollbackManagerConfig) {
     this.store = config.store;
@@ -45,10 +46,6 @@ export class RollbackManager {
   ): Promise<InstructionVersion> {
     const current = await this.store.getCurrent(agentId);
 
-    if (current) {
-      await this.store.retire(current.id);
-    }
-
     const nextVersion = current ? current.version + 1 : 1;
 
     const newVersion = await this.store.save({
@@ -67,6 +64,10 @@ export class RollbackManager {
       },
       parentVersionId: current?.id,
     });
+
+    if (current) {
+      await this.store.retire(current.id);
+    }
 
     await this.pruneOldVersions(agentId);
 
@@ -119,23 +120,70 @@ export class RollbackManager {
     };
   }
 
+  /**
+   * Goes back to the instructions deployed before the current ones. A rollback stands for the
+   * version it brought back, so rolling back again goes one version further into the past
+   */
   async rollbackToPrevious(agentId: string): Promise<RollbackResult> {
-    const history = await this.store.getHistory(agentId, 2);
+    const history = await this.store.getHistory(agentId, this.maxVersionsToKeep);
+    const current = history[0];
+    const deployed = current && (await this.broughtBack(current));
+    const previous =
+      deployed && (await this.versionBefore(deployed, history.slice(history.indexOf(current) + 1)));
 
-    if (history.length < 2) {
+    if (!previous) {
       return {
         success: false,
-        previousVersion: history[0] ?? null,
+        previousVersion: current ?? null,
         newVersion: null,
         message: 'No previous version available for rollback',
       };
     }
 
-    const previous = history[1];
     return this.rollbackTo(agentId, previous.id);
   }
 
-  async recordMetrics(
+  /** The version whose instructions `version` runs: its own, or the one it rolled back to */
+  private async broughtBack(version: InstructionVersion): Promise<InstructionVersion> {
+    let found = version;
+    while (found.source === 'rollback' && found.sourceId) {
+      const target = await this.store.get(found.sourceId);
+      if (!target || target.version >= found.version) break;
+      found = target;
+    }
+    return found;
+  }
+
+  private async versionBefore(
+    version: InstructionVersion,
+    history: InstructionVersion[]
+  ): Promise<InstructionVersion | undefined> {
+    const parent = version.parentVersionId
+      ? await this.store.get(version.parentVersionId)
+      : undefined;
+    return parent ?? history.find((older) => older.version < version.version);
+  }
+
+  /** Counts a run of the current version. Runs that end together are counted one after another */
+  recordMetrics(
+    agentId: string,
+    score: number,
+    latency: number,
+    cost: number,
+    success: boolean
+  ): Promise<void> {
+    const before = this.recording.get(agentId) ?? Promise.resolve();
+    const recorded = before.then(() => this.addRun(agentId, score, latency, cost, success));
+    const settled = recorded
+      .catch(() => undefined)
+      .then(() => {
+        if (this.recording.get(agentId) === settled) this.recording.delete(agentId);
+      });
+    this.recording.set(agentId, settled);
+    return recorded;
+  }
+
+  private async addRun(
     agentId: string,
     score: number,
     latency: number,

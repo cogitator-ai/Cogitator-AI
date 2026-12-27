@@ -157,6 +157,68 @@ describe('CausalReasoner', () => {
     });
   });
 
+  const relations = (...pairs: Array<[string, string]>) =>
+    answer(
+      JSON.stringify({
+        relationships: pairs.map(([cause, effect]) => ({
+          cause: { id: cause },
+          effect: { id: effect },
+          strength: 0.9,
+          confidence: 0.9,
+        })),
+      })
+    );
+
+  it('leaves out relations that would make a variable its own cause', async () => {
+    const { reasoner } = await reasonerWith([
+      relations(['a', 'b'], ['a', 'a'], ['b', 'c'], ['c', 'a']),
+    ]);
+
+    const { edgesAdded } = await reasoner.learnFromTrace(traceOf([toolStep('x')]), 'a1');
+
+    const graph = await reasoner.getGraph('a1');
+    expect(edgesAdded).toBe(2);
+    expect(graph.getEdges().map((edge) => [edge.source, edge.target])).toEqual([
+      ['a', 'b'],
+      ['b', 'c'],
+    ]);
+    expect(graph.hasCycle()).toBe(false);
+  });
+
+  it('stores every validated hypothesis, two of one moment and none that closes a cycle', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
+    const { reasoner, options } = await reasonerWith([
+      answer('{"verdict":"validated","confidence":0.9,"adjustedStrength":0.8}'),
+    ]);
+    const context = { originalTrace: traceOf([]), forkResults: [] };
+    const validate = (cause: string, effect: string) =>
+      reasoner.validateHypothesis(
+        {
+          id: `${cause}-${effect}`,
+          cause,
+          effect,
+          relationType: 'causes',
+          strength: 0.8,
+          confidence: 0.8,
+          source: 'extraction',
+          evidence: [],
+          status: 'pending',
+          createdAt: 0,
+        },
+        context
+      );
+
+    await validate('cache', 'speed');
+    await validate('index', 'speed');
+    await validate('speed', 'cache');
+
+    const stored = await options.graphStore.loadForAgent('a1');
+    expect(stored?.edges.map((edge) => [edge.source, edge.target])).toEqual([
+      ['cache', 'speed'],
+      ['index', 'speed'],
+    ]);
+  });
+
   it('makes hypotheses from the patterns it saw', async () => {
     const { reasoner, requests } = await reasonerWith([learned]);
     await reasoner.learnFromTrace(traceOf([toolStep('search'), toolStep('write')]), 'a1');

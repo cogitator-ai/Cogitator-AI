@@ -55,9 +55,27 @@ export function buildExecutionTrace(
   };
 }
 
-/** The input a run answered: its first user message, without the turn context sent with it. */
+/**
+ * Where a run's own messages begin, its input: the last user message, or an earlier one when the
+ * run called tools before it, as a run does that was given more to read on its way. The messages
+ * of a run that continues a thread start with the earlier turns.
+ */
+function inputIndex(runResult: RunResult): number {
+  const missing = new Set(runResult.toolCalls.map((call) => call.id));
+  let input = -1;
+  for (let i = runResult.messages.length - 1; i >= 0; i--) {
+    const message = runResult.messages[i];
+    if (message.role === 'tool' && message.toolCallId) missing.delete(message.toolCallId);
+    if (message.role !== 'user') continue;
+    if (input === -1) input = i;
+    if (missing.size === 0) return i;
+  }
+  return input;
+}
+
+/** The input a run answered, without the turn context sent with it. */
 export function runInput(runResult: RunResult): string {
-  const user = runResult.messages.find((message) => message.role === 'user');
+  const user = runResult.messages[inputIndex(runResult)];
   if (!user) return '';
   return typeof user.content === 'string'
     ? withoutTurnContext(user.content)
@@ -161,7 +179,26 @@ function extractSteps(runResult: RunResult): ExecutionStep[] {
   }
 
   steps.sort((a, b) => a.timestamp - b.timestamp);
+  addResponses(steps, runResult);
   return steps;
+}
+
+/**
+ * Gives the model calls what the model said: each its own answer when the run's messages hold one
+ * for every call, else only the last one, the run's output
+ */
+function addResponses(steps: ExecutionStep[], runResult: RunResult): void {
+  const calls = steps.filter((step) => step.type === 'llm_call');
+  if (calls.length === 0) return;
+  const answers = runResult.messages
+    .slice(inputIndex(runResult) + 1)
+    .filter((message) => message.role === 'assistant');
+  if (answers.length === calls.length) {
+    for (const [i, { content }] of answers.entries()) {
+      calls[i].response = typeof content === 'string' ? content : JSON.stringify(content);
+    }
+  }
+  calls[calls.length - 1].response = runResult.output;
 }
 
 function computeQuickMetrics(runResult: RunResult, steps: ExecutionStep[]): TraceMetrics {

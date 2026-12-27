@@ -86,6 +86,8 @@ export interface InitializerState {
   sandboxManager?: SandboxManager;
   sandboxInitialized: boolean;
   reflectionEngine?: ReflectionEngine;
+  /** The model string the reflection engine calls, as it is routed and priced */
+  reflectionModel?: string;
   insightStore?: InsightStore;
   reflectionInitialized: boolean;
   constitutionalAI?: ConstitutionalAI;
@@ -407,7 +409,8 @@ export async function initializeReflection(
 ): Promise<void> {
   if (state.reflectionInitialized || !config.reflection?.enabled) return;
 
-  const { backend, model } = route(config.reflection.reflectionModel ?? agentModel);
+  state.reflectionModel = config.reflection.reflectionModel ?? agentModel;
+  const { backend, model } = route(state.reflectionModel);
 
   state.insightStore = new InMemoryInsightStore();
   state.reflectionEngine = new ReflectionEngine({

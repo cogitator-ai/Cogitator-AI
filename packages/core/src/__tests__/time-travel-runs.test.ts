@@ -144,6 +144,26 @@ describe('TimeTravel on real runs', () => {
     });
   });
 
+  it('finds runs that said different things similar, not identical', async () => {
+    const said = ['yes', 'no', 'no'];
+    const { backend } = scriptedBackend(said.map((text) => answer(text)));
+    const talking = new Cogitator({ llm: { backends: { openai: backend } } });
+    const travel = new TimeTravel(talking);
+    const plain = new Agent({ name: 'a', model: 'openai/m', instructions: 'x' });
+    const ids: string[] = [];
+    for (const _ of said) {
+      const run = await talking.run(plain, { input: 'q' });
+      await travel.checkpoint(run, 0);
+      ids.push(run.runId);
+    }
+
+    const statuses = async (one: string, other: string) =>
+      (await travel.compare(one, other)).stepDiffs.map((step) => step.status);
+    expect(await statuses(ids[0], ids[1])).toEqual(['similar']);
+    expect(await statuses(ids[1], ids[2])).toEqual(['identical']);
+    await talking.close();
+  });
+
   it('compares a deterministic replay with the steps it replayed', async () => {
     const tt = new TimeTravel(cog);
     const run = await cog.run(agent(), { input: 'Research AI' });
@@ -407,7 +427,10 @@ describe('TimeTravel checkpoints anchored on tool calls', () => {
 });
 
 describe('forks', () => {
-  const image = { type: 'image_url' as const, image_url: { url: 'https://example.com/a.png' } };
+  const image = {
+    type: 'image_url' as const,
+    image_url: { url: 'https://example.com/a.png', detail: 'auto' as const },
+  };
   const conversation: Message[] = [
     { role: 'system', content: 'You help.' },
     { role: 'user', content: 'earlier question' },
@@ -491,7 +514,7 @@ describe('forks', () => {
     const { system, input } = sent();
     expect(system).toMatch(/^You help\./);
     expect(system).toContain('[assistant]: earlier answer');
-    expect(input).toBe('original question');
+    expect(input).toEqual([{ type: 'text', text: 'original question' }, image]);
   });
 
   it('take a new input and more context, one or both', async () => {
@@ -504,7 +527,7 @@ describe('forks', () => {
     const withContext = await tt.forkWithContext(agent, 'c1', 'free plan');
     expect(withContext.checkpoint.metadata).toMatchObject({ forkType: 'context' });
     expect(sent().system).toMatch(/^You help\.\n\n---\nAdditional Context:\nfree plan/);
-    expect(sent().input).toBe('original question');
+    expect(sent().input).toEqual([{ type: 'text', text: 'original question' }, image]);
 
     await tt.fork(agent, 'c1', { input: 'new question', additionalContext: 'free plan' });
     expect(sent().system).toContain('free plan');
@@ -524,6 +547,47 @@ describe('forks', () => {
     await saved({ messages: [{ role: 'user', content: 'q' }] });
     await tt.forkWithContext(agent, 'c1', 'free plan');
     expect(sent().system).toMatch(/^Context:\nfree plan/);
+  });
+
+  it('send an image given as data again', async () => {
+    const data = {
+      type: 'image_base64' as const,
+      image_base64: { data: 'aGk=', media_type: 'image/png' as const },
+    };
+    await saved({ messages: [{ role: 'user', content: [{ type: 'text', text: 'what?' }, data] }] });
+
+    await tt.fork(agent, 'c1');
+
+    expect(sent().input ?? sent().system).toEqual([{ type: 'text', text: 'what?' }, data]);
+  });
+
+  it('go by the instructions of the run, not by those deployed since', async () => {
+    await saved();
+    const known = new Agent({ ...agent.config, id: 'helper' });
+    await cog.prompts.deploy('helper', 'Deployed.');
+    await cog.run(known, { input: 'hi' });
+    expect(sent().system).toBe('Deployed.');
+
+    await tt.fork(known, 'c1');
+
+    expect(sent().system).toMatch(/^You help\./);
+    expect(sent().system).toContain('[assistant]: earlier answer');
+  });
+
+  it('are recorded when a later variant fails', async () => {
+    await saved();
+    const run = cog.run.bind(cog);
+    cog.run = (async (forked, options) => {
+      if (options.input === 'bad') throw new Error('overloaded');
+      return run(forked, options);
+    }) as typeof cog.run;
+
+    await expect(
+      tt.forkMultiple(agent, 'c1', [{ input: 'good' }, { input: 'bad' }])
+    ).rejects.toThrow('overloaded');
+
+    const traces = await tt.getTraceStore().query({});
+    expect(traces.map((trace) => trace.input)).toEqual(['good']);
   });
 
   it('run several variants of one checkpoint and record each', async () => {

@@ -353,6 +353,7 @@ import { toAbortError } from './utils/abort';
 import { RunHarness, todosRecall, touchedPaths } from './cogitator/harness';
 import { SubagentService } from './subagents/service';
 import { copyToolFilter, setToolFilter, toolFilterOf, workspaceSwapOf } from './subagents/marker';
+import { copyOwnInstructions, hasOwnInstructions } from './time-travel/own-instructions';
 import { reboundWorkspaceTool } from './tools/workspace-tools';
 import { resolveDefinitionModel } from './subagents/models';
 import { toolPolicy } from './subagents/tool-policy';
@@ -2459,6 +2460,7 @@ export class Cogitator implements ToolInvoker {
         }),
       });
       copyToolFilter(agent, runAgent);
+      copyOwnInstructions(agent, runAgent);
     }
     if (command.disallowedTools && command.disallowedTools.length > 0) {
       if (runAgent === agent) runAgent = agent.clone({ id: agent.id });
@@ -2824,7 +2826,11 @@ export class Cogitator implements ToolInvoker {
         runMemory.guard(() => watched.held());
       }
       prompt = checkpoint?.prompt;
-      if (!checkpoint && (this.config.prompts || this.promptRegistry)) {
+      if (
+        !checkpoint &&
+        (this.config.prompts || this.promptRegistry) &&
+        !hasOwnInstructions(agent)
+      ) {
         const resolution = await this.prompts.resolve(agent, threadId);
         prompt = resolution.prompt;
         if (resolution.instructions !== agent.instructions) {
@@ -9257,6 +9263,11 @@ export class Cogitator implements ToolInvoker {
 
   get reflectionEngine() {
     return this.state.reflectionEngine;
+  }
+
+  /** The model string {@link reflectionEngine} calls, once a run has set the engine up */
+  get reflectionModel(): string | undefined {
+    return this.state.reflectionModel;
   }
 
   /**

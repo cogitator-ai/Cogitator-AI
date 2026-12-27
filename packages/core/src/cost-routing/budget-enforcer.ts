@@ -6,6 +6,9 @@ export interface BudgetCheckResult {
   reason?: string;
 }
 
+/** Whether spending has used a limit up. Calls that cost nothing pass a limit of 0 */
+const reaches = (spent: number, limit: number): boolean => spent >= limit && spent > 0;
+
 export class BudgetEnforcer {
   private config: BudgetConfig;
   private tracker: CostTracker;
@@ -21,7 +24,7 @@ export class BudgetEnforcer {
 
   /** Whether a run estimated to cost this much may start, before it has spent anything. */
   checkBudget(estimatedCost: number): BudgetCheckResult {
-    if (this.config.maxCostPerRun && estimatedCost > this.config.maxCostPerRun) {
+    if (this.config.maxCostPerRun !== undefined && estimatedCost > this.config.maxCostPerRun) {
       this.triggerExceeded(estimatedCost, this.config.maxCostPerRun);
       return {
         allowed: false,
@@ -29,7 +32,7 @@ export class BudgetEnforcer {
       };
     }
 
-    if (this.config.maxCostPerHour) {
+    if (this.config.maxCostPerHour !== undefined) {
       const hourly = this.tracker.getHourlyCost();
       if (hourly + estimatedCost > this.config.maxCostPerHour) {
         this.triggerExceeded(hourly + estimatedCost, this.config.maxCostPerHour);
@@ -41,7 +44,7 @@ export class BudgetEnforcer {
       this.checkHourlyWarning(hourly);
     }
 
-    if (this.config.maxCostPerDay) {
+    if (this.config.maxCostPerDay !== undefined) {
       const daily = this.tracker.getDailyCost();
       if (daily + estimatedCost > this.config.maxCostPerDay) {
         this.triggerExceeded(daily + estimatedCost, this.config.maxCostPerDay);
@@ -63,7 +66,7 @@ export class BudgetEnforcer {
    * limit by its own cost, never further.
    */
   checkSpent(runCost: number): BudgetCheckResult {
-    if (this.config.maxCostPerRun && runCost >= this.config.maxCostPerRun) {
+    if (this.config.maxCostPerRun !== undefined && reaches(runCost, this.config.maxCostPerRun)) {
       this.triggerExceeded(runCost, this.config.maxCostPerRun);
       return {
         allowed: false,
@@ -71,9 +74,9 @@ export class BudgetEnforcer {
       };
     }
 
-    if (this.config.maxCostPerHour) {
+    if (this.config.maxCostPerHour !== undefined) {
       const hourly = this.tracker.getHourlyCost();
-      if (hourly >= this.config.maxCostPerHour) {
+      if (reaches(hourly, this.config.maxCostPerHour)) {
         this.triggerExceeded(hourly, this.config.maxCostPerHour);
         return {
           allowed: false,
@@ -83,9 +86,9 @@ export class BudgetEnforcer {
       this.checkHourlyWarning(hourly);
     }
 
-    if (this.config.maxCostPerDay) {
+    if (this.config.maxCostPerDay !== undefined) {
       const daily = this.tracker.getDailyCost();
-      if (daily >= this.config.maxCostPerDay) {
+      if (reaches(daily, this.config.maxCostPerDay)) {
         this.triggerExceeded(daily, this.config.maxCostPerDay);
         return {
           allowed: false,
@@ -101,30 +104,31 @@ export class BudgetEnforcer {
   /**
    * What has been spent against each limit that is set: the run's own cost against
    * `maxCostPerRun`, every run's in the last hour and day against the hourly and daily limits.
-   * Nothing is triggered, for a run that pauses at a limit instead of failing
+   * Nothing is triggered, for a run that pauses at a limit instead of failing. A limit of 0 is
+   * left out until something was spent, so calls that cost nothing go on
    */
   spentAgainstLimits(
     runCost: number
   ): Array<{ scope: 'run' | 'hour' | 'day'; used: number; limit: number }> {
     const limits: Array<{ scope: 'run' | 'hour' | 'day'; used: number; limit: number }> = [];
-    if (this.config.maxCostPerRun) {
+    if (this.config.maxCostPerRun !== undefined) {
       limits.push({ scope: 'run', used: runCost, limit: this.config.maxCostPerRun });
     }
-    if (this.config.maxCostPerHour) {
+    if (this.config.maxCostPerHour !== undefined) {
       limits.push({
         scope: 'hour',
         used: this.tracker.getHourlyCost(),
         limit: this.config.maxCostPerHour,
       });
     }
-    if (this.config.maxCostPerDay) {
+    if (this.config.maxCostPerDay !== undefined) {
       limits.push({
         scope: 'day',
         used: this.tracker.getDailyCost(),
         limit: this.config.maxCostPerDay,
       });
     }
-    return limits;
+    return limits.filter(({ used, limit }) => limit > 0 || used > 0);
   }
 
   getBudgetStatus(): {
@@ -143,12 +147,14 @@ export class BudgetEnforcer {
       hourlyLimit: this.config.maxCostPerHour,
       dailyUsed,
       dailyLimit: this.config.maxCostPerDay,
-      hourlyRemaining: this.config.maxCostPerHour
-        ? Math.max(0, this.config.maxCostPerHour - hourlyUsed)
-        : undefined,
-      dailyRemaining: this.config.maxCostPerDay
-        ? Math.max(0, this.config.maxCostPerDay - dailyUsed)
-        : undefined,
+      hourlyRemaining:
+        this.config.maxCostPerHour !== undefined
+          ? Math.max(0, this.config.maxCostPerHour - hourlyUsed)
+          : undefined,
+      dailyRemaining:
+        this.config.maxCostPerDay !== undefined
+          ? Math.max(0, this.config.maxCostPerDay - dailyUsed)
+          : undefined,
     };
   }
 

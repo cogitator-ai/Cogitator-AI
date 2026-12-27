@@ -191,7 +191,14 @@ export class ABTestingFramework {
       treatment.sampleSize
     );
 
-    const pValue = this.tDistributionPValue(Math.abs(tStatistic), degreesOfFreedom);
+    const spread = controlStd > 0 || treatmentStd > 0;
+    const pValue = spread
+      ? this.tDistributionPValue(Math.abs(tStatistic), degreesOfFreedom)
+      : this.separationPValue(
+          treatmentMean - controlMean,
+          control.sampleSize,
+          treatment.sampleSize
+        );
 
     const pooledStd = Math.sqrt(
       ((control.sampleSize - 1) * controlStd ** 2 +
@@ -249,6 +256,7 @@ export class ABTestingFramework {
 
   private calculateStd(values: number[], mean: number): number {
     if (values.length < 2) return 0;
+    if (values.every((value) => value === values[0])) return 0;
     const squaredDiffs = values.map((v) => (v - mean) ** 2);
     const variance = squaredDiffs.reduce((a, b) => a + b, 0) / (values.length - 1);
     return Math.sqrt(variance);
@@ -281,6 +289,16 @@ export class ABTestingFramework {
     return beta;
   }
 
+  /**
+   * The p-value of two groups without any spread, where a t-test has nothing to divide by: how
+   * often a random split of the results would set the groups apart as fully as they are
+   */
+  private separationPValue(meanDiff: number, n1: number, n2: number): number {
+    if (Math.abs(meanDiff) < 1e-9) return 1;
+    const lnSplits = this.lnGamma(n1 + n2 + 1) - this.lnGamma(n1 + 1) - this.lnGamma(n2 + 1);
+    return Math.min(1, 2 * Math.exp(-lnSplits));
+  }
+
   private incompleteBeta(x: number, a: number, b: number): number {
     if (x <= 0) return 0;
     if (x >= 1) return 1;
@@ -291,9 +309,9 @@ export class ABTestingFramework {
 
     const lnPrefix = a * Math.log(x) + b * Math.log(1 - x) - Math.log(a) - this.lnBeta(a, b);
 
-    let f = 1,
-      c = 1,
-      d = 1;
+    let c = 1;
+    let d = 1 / (1 - ((a + b) * x) / (a + 1));
+    let f = d;
     const maxIter = 200;
     const eps = 1e-14;
 

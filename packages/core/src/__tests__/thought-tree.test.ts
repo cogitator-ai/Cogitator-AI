@@ -101,6 +101,8 @@ function treeBackend(script: TreeScript) {
   return { backend, executorRequests, runs, runCalls: () => runCalls };
 }
 
+const json = (value: unknown): ScriptedTurn => answer(JSON.stringify(value));
+
 const probe = tool({
   name: 'probe',
   description: 'Probe',
@@ -196,6 +198,130 @@ describe('ThoughtTreeExecutor', () => {
     expect(await runsWith({})).toEqual([]);
     expect(await runsWith({ timeout: 120_000 })).toEqual(['A', 'B']);
     expect(await runsWith({ timeout: 120_000 }, 2)).toEqual([]);
+  });
+
+  it('aborts what is going on, a run as well as its own calls', async () => {
+    const abortedAt = async (turns: ScriptedTurn[], abortOn: number) => {
+      const controller = new AbortController();
+      const { backend, requests } = scriptedBackend(turns);
+      const chat = backend.chat.bind(backend);
+      backend.chat = async (request) => {
+        if (requests.length === abortOn) controller.abort();
+        request.signal?.throwIfAborted();
+        return chat(request);
+      };
+      const cog = new Cogitator({ llm: { backends: { openai: backend }, retry: false } });
+      const agent = new Agent({ name: 'a', model: 'openai/m', instructions: 'x' });
+      const result = await new ThoughtTreeExecutor(cog).explore(agent, 'goal', {
+        abortSignal: controller.signal,
+      });
+      await cog.close();
+      return { calls: requests.length, result };
+    };
+    const plan = json({ branches: [{ thought: 'A', action: { type: 'sub_goal', goal: 'A' } }] });
+    const turns = [plan, json({ confidence: 0.6, progress: 0.6, novelty: 0.6 }), answer('found')];
+
+    for (const calls of [0, 2]) {
+      expect(await abortedAt(turns, calls)).toMatchObject({ calls, result: { success: false } });
+    }
+    expect(await abortedAt(turns, 3)).toMatchObject({
+      calls: 3,
+      result: { success: true, output: 'found' },
+    });
+  });
+
+  it('keeps the answer it has when it cannot go on from it', async () => {
+    const plan = (thought: string) =>
+      json({ branches: [{ thought, action: { type: 'sub_goal', goal: thought } }] });
+    const judged = (confidence: number) =>
+      json({ confidence, progress: confidence, novelty: confidence });
+    const down: ScriptedTurn = async () => {
+      throw new Error('overloaded');
+    };
+    const explore = async (...turns: ScriptedTurn[]) => {
+      const { backend } = scriptedBackend(turns);
+      const cog = new Cogitator({ llm: { backends: { openai: backend }, retry: false } });
+      const agent = new Agent({ name: 'a', model: 'openai/m', instructions: 'x' });
+      return new ThoughtTreeExecutor(cog, { maxDepth: 2 })
+        .explore(agent, 'goal')
+        .finally(() => cog.close());
+    };
+    const found = [plan('A'), judged(0.6), answer('the answer')];
+
+    for (const after of [[down], [plan('A1'), judged(0.1)]]) {
+      expect(await explore(...found, ...after)).toMatchObject({
+        success: true,
+        output: 'the answer',
+        bestPath: [{}, { status: 'completed', branch: { thought: 'A' } }],
+      });
+    }
+    await expect(explore(down)).rejects.toThrow('overloaded');
+  });
+
+  it('runs the agent on the goal itself when the plan cannot be read', async () => {
+    const { backend } = scriptedBackend([
+      answer('let me think'),
+      json({ confidence: 0.9, progress: 0.9, novelty: 0.9 }),
+      answer('fixed'),
+    ]);
+    const cog = new Cogitator({ llm: { backends: { openai: backend }, retry: false } });
+    const agent = new Agent({ name: 'a', model: 'openai/m', instructions: 'x' });
+
+    const result = await new ThoughtTreeExecutor(cog).explore(agent, 'fix it');
+
+    expect(result).toMatchObject({ success: true, output: 'fixed' });
+    await cog.close();
+  });
+
+  it('counts what reflection spends on judging its branches', async () => {
+    const action = { type: 'tool_call', toolName: 'probe', arguments: {} };
+    const { backend, requests } = scriptedBackend([
+      answer('sets the engine up'),
+      json({ branches: [{ thought: 'A', action }] }),
+      json({ wasSuccessful: true, confidence: 0.6, reasoning: '', insights: [] }),
+      answer('done'),
+    ]);
+    const price = (input: number) => ({ input, output: 0 });
+    const cog = new Cogitator({
+      llm: {
+        backends: { openai: backend },
+        retry: false,
+        pricing: { 'openai/m': price(1e6), 'openai/r': price(1e7) },
+      },
+      reflection: { enabled: true, reflectionModel: 'openai/r', reflectAtEnd: false },
+    });
+    const agent = new Agent({ name: 'a', model: 'openai/m', instructions: 'x' });
+    await cog.run(agent, { input: 'hi' });
+    requests.length = 0;
+
+    const { usage, stats } = await new ThoughtTreeExecutor(cog, { maxDepth: 1 }).explore(
+      agent,
+      'goal'
+    );
+
+    expect(requests.map((request) => request.model)).toEqual(['m', 'r', 'm']);
+    expect(usage.inputTokens).toBe(30);
+    expect(usage.cost).toBeCloseTo(10 + 100 + 10);
+    expect(stats.llmCalls).toBe(2);
+    await cog.close();
+  });
+
+  it('searches for several goals at once', async () => {
+    const { cog, agent } = setup({
+      children: (thought) => (thought === 'root' ? ['A', 'B'] : []),
+      confidence: () => 0.6,
+    });
+    const executor = new ThoughtTreeExecutor(cog, { maxDepth: 1 });
+
+    const results = await Promise.all(['one', 'two'].map((goal) => executor.explore(agent, goal)));
+
+    expect(
+      results.map(({ tree, stats }) => [tree.goal, tree.nodes.size, stats.totalNodes])
+    ).toEqual([
+      ['one', 3, 2],
+      ['two', 3, 2],
+    ]);
+    await cog.close();
   });
 
   it('returns the best answer it has when it is aborted', async () => {

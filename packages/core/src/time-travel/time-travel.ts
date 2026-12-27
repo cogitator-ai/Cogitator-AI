@@ -224,8 +224,8 @@ export class TimeTravel {
     checkpointId: string,
     variants: Array<Partial<ForkOptions>>
   ): Promise<ForkResult[]> {
-    const forks = await this.forker.forkMultiple(this.cogitator, agent, checkpointId, variants);
-    for (const fork of forks) await this.recordFork(fork);
+    const forks: ForkResult[] = [];
+    for (const variant of variants) forks.push(await this.fork(agent, checkpointId, variant));
     return forks;
   }
 

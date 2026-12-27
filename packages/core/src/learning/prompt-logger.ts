@@ -7,6 +7,7 @@ import type {
   Message,
   CapturedPrompt,
   PromptStore,
+  ToolCall,
 } from '@cogitator-ai/types';
 
 export interface PromptLoggerContext {
@@ -21,6 +22,26 @@ export interface PromptLoggerConfig {
   enabled?: boolean;
   captureContent?: boolean;
   captureTools?: boolean;
+}
+
+/** `calls` with the calls of a chunk, the parts of one call put together by its id */
+function withToolCalls(
+  calls: ToolCall[] | undefined,
+  parts: ReadonlyArray<Partial<ToolCall>>
+): ToolCall[] {
+  const merged = [...(calls ?? [])];
+  for (const part of parts) {
+    if (!part.id || !part.name) continue;
+    const index = merged.findIndex((call) => call.id === part.id);
+    const { arguments: args = {}, ...rest } = part;
+    if (index === -1) {
+      merged.push({ ...rest, id: part.id, name: part.name, arguments: args });
+    } else {
+      const held = merged[index];
+      merged[index] = { ...held, ...rest, arguments: { ...held.arguments, ...args } };
+    }
+  }
+  return merged;
 }
 
 export class PromptLogger implements LLMBackend {
@@ -66,30 +87,7 @@ export class PromptLogger implements LLMBackend {
     const startTime = Date.now();
     const promptId = this.generateId();
 
-    const systemPrompt = this.extractSystemPrompt(request.messages);
-    const nonSystemMessages = request.messages.filter((m) => m.role !== 'system');
-
-    const captured: CapturedPrompt = {
-      id: promptId,
-      runId: this.context.runId,
-      agentId: this.context.agentId,
-      threadId: this.context.threadId,
-      model: request.model,
-      provider: this.provider,
-      timestamp: new Date(),
-
-      systemPrompt,
-      messages: this.config.captureContent ? nonSystemMessages : [],
-      tools: this.config.captureTools ? request.tools : undefined,
-      injectedDemos: this.context.injectedDemos,
-      injectedInsights: this.context.injectedInsights,
-
-      temperature: request.temperature,
-      topP: request.topP,
-      maxTokens: request.maxTokens,
-
-      promptTokens: 0,
-    };
+    const captured = this.captureOf(request, promptId, this.context);
 
     try {
       const response = await this.backend.chat(request);
@@ -98,7 +96,7 @@ export class PromptLogger implements LLMBackend {
       captured.promptTokens = response.usage.inputTokens;
       captured.response = {
         content: this.config.captureContent ? response.content : '',
-        toolCalls: response.toolCalls,
+        toolCalls: this.toolCallsToKeep(response.toolCalls),
         completionTokens: response.usage.outputTokens,
         finishReason: response.finishReason,
         latencyMs,
@@ -135,32 +133,10 @@ export class PromptLogger implements LLMBackend {
     const startTime = Date.now();
     const promptId = this.generateId();
 
-    const systemPrompt = this.extractSystemPrompt(request.messages);
-    const nonSystemMessages = request.messages.filter((m) => m.role !== 'system');
-
-    const captured: CapturedPrompt = {
-      id: promptId,
-      runId: this.context.runId,
-      agentId: this.context.agentId,
-      threadId: this.context.threadId,
-      model: request.model,
-      provider: this.provider,
-      timestamp: new Date(),
-
-      systemPrompt,
-      messages: this.config.captureContent ? nonSystemMessages : [],
-      tools: this.config.captureTools ? request.tools : undefined,
-      injectedDemos: this.context.injectedDemos,
-      injectedInsights: this.context.injectedInsights,
-
-      temperature: request.temperature,
-      topP: request.topP,
-      maxTokens: request.maxTokens,
-
-      promptTokens: 0,
-    };
+    const captured = this.captureOf(request, promptId, this.context);
 
     let fullContent = '';
+    let toolCalls: ToolCall[] | undefined;
     let finalUsage = { inputTokens: 0, outputTokens: 0 };
     let finishReason: string = 'stop';
     let hasError = false;
@@ -169,6 +145,9 @@ export class PromptLogger implements LLMBackend {
       for await (const chunk of this.backend.chatStream(request)) {
         if (chunk.delta.content) {
           fullContent += chunk.delta.content;
+        }
+        if (chunk.delta.toolCalls) {
+          toolCalls = withToolCalls(toolCalls, chunk.delta.toolCalls);
         }
         if (chunk.finishReason) {
           finishReason = chunk.finishReason;
@@ -194,6 +173,7 @@ export class PromptLogger implements LLMBackend {
       captured.promptTokens = finalUsage.inputTokens;
       captured.response = {
         content: this.config.captureContent ? fullContent : '',
+        toolCalls: this.toolCallsToKeep(toolCalls),
         completionTokens: finalUsage.outputTokens,
         finishReason: hasError ? 'error' : finishReason,
         latencyMs,
@@ -201,6 +181,41 @@ export class PromptLogger implements LLMBackend {
 
       await this.captureSafely(captured);
     }
+  }
+
+  /** What is captured of a request: without `captureContent` only its settings and its size */
+  private captureOf(
+    request: ChatRequest,
+    id: string,
+    context: PromptLoggerContext
+  ): CapturedPrompt {
+    const { captureContent, captureTools } = this.config;
+    return {
+      id,
+      runId: context.runId,
+      agentId: context.agentId,
+      threadId: context.threadId,
+      model: request.model,
+      provider: this.provider,
+      timestamp: new Date(),
+
+      systemPrompt: captureContent ? this.extractSystemPrompt(request.messages) : '',
+      messages: captureContent ? request.messages.filter((m) => m.role !== 'system') : [],
+      tools: captureTools ? request.tools : undefined,
+      injectedDemos: captureContent ? context.injectedDemos : undefined,
+      injectedInsights: captureContent ? context.injectedInsights : undefined,
+
+      temperature: request.temperature,
+      topP: request.topP,
+      maxTokens: request.maxTokens,
+
+      promptTokens: 0,
+    };
+  }
+
+  private toolCallsToKeep(toolCalls: ToolCall[] | undefined): ToolCall[] | undefined {
+    if (this.config.captureContent) return toolCalls;
+    return toolCalls?.map(({ id, name }) => ({ id, name, arguments: {} }));
   }
 
   private extractSystemPrompt(messages: Message[]): string {

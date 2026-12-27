@@ -7,6 +7,16 @@ import type {
 } from '@cogitator-ai/types';
 import { compileExpression, type CompiledExpression } from './expression';
 
+type Values = Record<string, number | string | boolean>;
+
+/** How close to 0 and 1 a probability counts, so that what was certain has a finite noise */
+const CERTAINTY = 1e-9;
+
+const logit = (probability: number): number => {
+  const p = Math.min(1 - CERTAINTY, Math.max(CERTAINTY, probability));
+  return Math.log(p / (1 - p));
+};
+
 export interface CounterfactualReasonerOptions {
   defaultNoiseMean?: number;
   defaultNoiseStd?: number;
@@ -32,7 +42,7 @@ export class CounterfactualReasoner {
 
     const actionResult = this.action(graph, query.intervention, abductionResult, query.factual);
 
-    const predictionResult = this.prediction(graph, query.target, actionResult);
+    const predictionResult = this.prediction(graph, query.target, actionResult, query.intervention);
 
     const factualValue =
       query.factual[query.target] ??
@@ -52,40 +62,51 @@ export class CounterfactualReasoner {
     };
   }
 
-  private abduction(
-    graph: CausalGraph,
-    factual: Record<string, number | string | boolean>
-  ): Record<string, number> {
+  /**
+   * The noise that explains what was observed. A variable nobody observed takes the value its
+   * equation gives with a noise of its own, and what depends on it is explained by that value
+   */
+  private abduction(graph: CausalGraph, factual: Values): Record<string, number> {
     const noiseTerms: Record<string, number> = {};
-    const sortedNodes = graph.topologicalSort();
+    const values: Values = { ...factual };
 
-    for (const nodeId of sortedNodes) {
+    for (const nodeId of graph.topologicalSort()) {
       const node = graph.getNode(nodeId);
       if (!node) continue;
 
-      if (factual[nodeId] !== undefined && node.equation) {
-        const observedValue = this.toNumber(factual[nodeId]);
-        const predictedValue = this.evaluateEquation(node.equation, graph, nodeId, factual, {});
-        noiseTerms[nodeId] = observedValue - predictedValue;
-      } else {
-        noiseTerms[nodeId] = this.sampleNoise(node);
+      const observed = factual[nodeId];
+      if (observed !== undefined && node.equation) {
+        noiseTerms[nodeId] = this.noiseOf(
+          node.equation,
+          this.toNumber(observed),
+          this.parentValues(graph, nodeId, values)
+        );
+        continue;
+      }
+
+      noiseTerms[nodeId] = this.sampleNoise(node);
+      if (observed === undefined) {
+        values[nodeId] = node.equation
+          ? this.evaluateEquation(
+              node.equation,
+              this.parentValues(graph, nodeId, values),
+              noiseTerms[nodeId]
+            )
+          : noiseTerms[nodeId];
       }
     }
 
     return noiseTerms;
   }
 
+  /** The state before the prediction: the noise of what has an equation, the value of the rest */
   private action(
     graph: CausalGraph,
-    intervention: Record<string, number | string | boolean>,
+    intervention: Values,
     noiseTerms: Record<string, number>,
-    factual: Record<string, number | string | boolean>
-  ): Record<string, number | string | boolean> {
-    const result: Record<string, number | string | boolean> = {};
-
-    for (const [key, value] of Object.entries(noiseTerms)) {
-      result[key] = value;
-    }
+    factual: Values
+  ): Values {
+    const result: Values = { ...noiseTerms };
 
     for (const [variable, value] of Object.entries(factual)) {
       if (!graph.getNode(variable)?.equation) {
@@ -93,81 +114,51 @@ export class CounterfactualReasoner {
       }
     }
 
-    for (const [variable, value] of Object.entries(intervention)) {
-      result[variable] = value;
-    }
-
-    return result;
+    return { ...result, ...intervention };
   }
 
+  /** An intervention replaces the equation of its variable, so its value stays as it was set */
   private prediction(
     graph: CausalGraph,
     target: string,
-    state: Record<string, number | string | boolean>
-  ): {
-    value: number | string | boolean;
-    probability: number;
-    values: Record<string, number | string | boolean>;
-  } {
-    const sortedNodes = graph.topologicalSort();
-    const computedValues: Record<string, number | string | boolean> = { ...state };
+    state: Values,
+    intervention: Values
+  ): { value: number | string | boolean; probability: number; values: Values } {
+    const values: Values = { ...state };
 
-    for (const nodeId of sortedNodes) {
-      if (computedValues[nodeId] !== undefined && typeof computedValues[nodeId] !== 'number') {
-        continue;
-      }
+    for (const nodeId of graph.topologicalSort()) {
+      const equation = graph.getNode(nodeId)?.equation;
+      if (!equation || Object.hasOwn(intervention, nodeId)) continue;
 
-      const node = graph.getNode(nodeId);
-      if (!node) continue;
-
-      if (node.equation) {
-        const noiseValue =
-          typeof computedValues[nodeId] === 'number' ? (computedValues[nodeId] as number) : 0;
-
-        const parentValues: Record<string, number | string | boolean> = {};
-        for (const parent of graph.getParents(nodeId)) {
-          if (computedValues[parent.id] !== undefined) {
-            parentValues[parent.id] = computedValues[parent.id];
-          }
-        }
-
-        computedValues[nodeId] = this.evaluateEquationWithNoise(
-          node.equation,
-          parentValues,
-          noiseValue
-        );
-      }
+      values[nodeId] = this.evaluateEquation(
+        equation,
+        this.parentValues(graph, nodeId, values),
+        this.toNumber(state[nodeId] ?? 0)
+      );
     }
 
-    return {
-      value: computedValues[target] ?? 0,
-      probability: 1.0,
-      values: computedValues,
-    };
+    return { value: values[target] ?? 0, probability: 1.0, values };
   }
 
-  private evaluateEquation(
-    equation: StructuralEquation,
-    graph: CausalGraph,
-    nodeId: string,
-    values: Record<string, number | string | boolean>,
-    _noiseTerms: Record<string, number>
-  ): number {
-    const parents = graph.getParents(nodeId);
-    const parentValues: Record<string, number | string | boolean> = {};
-
-    for (const parent of parents) {
+  private parentValues(graph: CausalGraph, nodeId: string, values: Values): Values {
+    const parentValues: Values = {};
+    for (const parent of graph.getParents(nodeId)) {
       if (values[parent.id] !== undefined) {
         parentValues[parent.id] = values[parent.id];
       }
     }
-
-    return this.evaluateEquationWithNoise(equation, parentValues, 0);
+    return parentValues;
   }
 
-  private evaluateEquationWithNoise(
+  /** The noise with which an equation gives `observed` */
+  private noiseOf(equation: StructuralEquation, observed: number, parentValues: Values): number {
+    const predicted = this.evaluateEquation(equation, parentValues, 0);
+    return equation.type === 'logistic' ? logit(observed) - logit(predicted) : observed - predicted;
+  }
+
+  private evaluateEquation(
     equation: StructuralEquation,
-    parentValues: Record<string, number | string | boolean>,
+    parentValues: Values,
     noise: number
   ): number {
     switch (equation.type) {
@@ -224,7 +215,7 @@ export class CounterfactualReasoner {
   private computeValue(
     graph: CausalGraph,
     target: string,
-    observed: Record<string, number | string | boolean>,
+    observed: Values,
     noiseTerms: Record<string, number>
   ): number | string | boolean {
     const node = graph.getNode(target);
@@ -232,12 +223,11 @@ export class CounterfactualReasoner {
       return observed[target] ?? 0;
     }
 
-    const parentValues: Record<string, number | string | boolean> = {};
-    for (const parent of graph.getParents(target)) {
-      parentValues[parent.id] = observed[parent.id] ?? 0;
-    }
-
-    return this.evaluateEquationWithNoise(node.equation, parentValues, noiseTerms[target] ?? 0);
+    return this.evaluateEquation(
+      node.equation,
+      this.parentValues(graph, target, observed),
+      noiseTerms[target] ?? 0
+    );
   }
 
   private sampleNoise(node: CausalNode): number {

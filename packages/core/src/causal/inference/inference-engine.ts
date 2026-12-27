@@ -8,11 +8,12 @@ import type {
   CausalReasoningConfig,
 } from '@cogitator-ai/types';
 import { DEFAULT_CAUSAL_CONFIG } from '@cogitator-ai/types';
-import { dSeparation } from './d-separation';
+import { dSeparation, isDSeparated } from './d-separation';
 import {
   findBackdoorAdjustment,
   findFrontdoorAdjustment,
   findAllAdjustmentSets,
+  withoutOutgoingEdges,
 } from './adjustment';
 import { CounterfactualReasoner, CounterfactualReasonerOptions } from './counterfactual';
 
@@ -91,7 +92,7 @@ export class CausalInferenceEngine {
       const effect = this.estimateEffectFromData(
         treatment,
         outcome,
-        adjustmentSet.variables,
+        adjustmentSet,
         observedData,
         query.interventions[treatment]
       );
@@ -117,24 +118,30 @@ export class CausalInferenceEngine {
   private estimateEffectFromData(
     treatment: string,
     outcome: string,
-    adjustmentVars: string[],
+    { variables: adjustmentVars, type }: Pick<AdjustmentSet, 'variables' | 'type'>,
     data: Record<string, number[]>,
     interventionValue: number | string | boolean
   ): { estimate: number; standardError: number; confidenceInterval: [number, number] } {
     const treatmentValues = data[treatment];
     const outcomeValues = data[outcome];
-
-    if (!treatmentValues || !outcomeValues) {
-      return { estimate: NaN, standardError: NaN, confidenceInterval: [NaN, NaN] };
-    }
-
-    const n = Math.min(treatmentValues.length, outcomeValues.length);
+    const n = this.completeRows(data, [treatment, outcome, ...adjustmentVars]);
     if (n === 0) {
       return { estimate: NaN, standardError: NaN, confidenceInterval: [NaN, NaN] };
     }
 
     const targetTreatment =
       typeof interventionValue === 'number' ? interventionValue : interventionValue ? 1 : 0;
+
+    if (type === 'frontdoor') {
+      const treated = treatmentValues
+        .slice(0, n)
+        .map((value) => Math.abs(value - targetTreatment) < 0.5);
+      return {
+        estimate: this.frontdoorEffect(treated, outcomeValues, adjustmentVars, data),
+        standardError: NaN,
+        confidenceInterval: [NaN, NaN],
+      };
+    }
 
     if (adjustmentVars.length === 0) {
       const treatedIndices: number[] = [];
@@ -223,6 +230,42 @@ export class CausalInferenceEngine {
     };
   }
 
+  /** How many rows have a value of every variable, none when the data lacks one of them */
+  private completeRows(data: Record<string, number[]>, variables: string[]): number {
+    return Math.min(...variables.map((variable) => data[variable]?.length ?? 0));
+  }
+
+  /**
+   * How much the treatment shifts the mediators, times what the mediators do to the outcome at
+   * the same treatment. The second part is averaged over everybody, or taken from the treated
+   * alone for the effect on them. NaN when the data has no such case to learn it from
+   */
+  private frontdoorEffect(
+    treated: boolean[],
+    outcomeValues: number[],
+    mediators: string[],
+    data: Record<string, number[]>,
+    onTreated = false
+  ): number {
+    const n = treated.length;
+    const treatedCount = treated.filter(Boolean).length;
+    if (treatedCount === 0 || treatedCount === n) return NaN;
+
+    let effect = 0;
+    for (const { indices } of this.stratifyData(data, mediators, n)) {
+      const groups = [true, false].map((group) => indices.filter((i) => treated[i] === group));
+      const shift = groups[0].length / treatedCount - groups[1].length / (n - treatedCount);
+      if (shift === 0) continue;
+
+      const means = groups.map(
+        (group) => group.reduce((sum, i) => sum + outcomeValues[i], 0) / group.length
+      );
+      const share = treatedCount / n;
+      effect += shift * (onTreated ? means[0] : means[0] * share + means[1] * (1 - share));
+    }
+    return effect;
+  }
+
   private stratifyData(
     data: Record<string, number[]>,
     adjustmentVars: string[],
@@ -231,12 +274,7 @@ export class CausalInferenceEngine {
     const strataMap = new Map<string, number[]>();
 
     for (let i = 0; i < n; i++) {
-      const key = adjustmentVars
-        .map((v) => {
-          const val = data[v]?.[i];
-          return val !== undefined ? Math.round(val).toString() : 'NA';
-        })
-        .join('|');
+      const key = adjustmentVars.map((v) => Math.round(data[v][i])).join('|');
 
       if (!strataMap.has(key)) {
         strataMap.set(key, []);
@@ -250,23 +288,28 @@ export class CausalInferenceEngine {
   private estimateATTFromData(
     treatment: string,
     outcome: string,
-    adjustmentVars: string[],
+    adjustmentSet: AdjustmentSet,
     data: Record<string, number[]>
   ): { estimate: number; standardError: number; confidenceInterval: [number, number] } {
+    const adjustmentVars = adjustmentSet.variables;
     const treatmentValues = data[treatment];
     const outcomeValues = data[outcome];
-
-    if (!treatmentValues || !outcomeValues) {
-      return { estimate: NaN, standardError: NaN, confidenceInterval: [NaN, NaN] };
-    }
-
-    const n = Math.min(treatmentValues.length, outcomeValues.length);
+    const n = this.completeRows(data, [treatment, outcome, ...adjustmentVars]);
     if (n === 0) {
       return { estimate: NaN, standardError: NaN, confidenceInterval: [NaN, NaN] };
     }
 
     if (adjustmentVars.length === 0) {
-      return this.estimateEffectFromData(treatment, outcome, [], data, 1);
+      return this.estimateEffectFromData(treatment, outcome, adjustmentSet, data, 1);
+    }
+
+    if (adjustmentSet.type === 'frontdoor') {
+      const treated = treatmentValues.slice(0, n).map((value) => value >= 0.5);
+      return {
+        estimate: this.frontdoorEffect(treated, outcomeValues, adjustmentVars, data, true),
+        standardError: NaN,
+        confidenceInterval: [NaN, NaN],
+      };
     }
 
     const strata = this.stratifyData(data, adjustmentVars, n);
@@ -365,7 +408,7 @@ export class CausalInferenceEngine {
     }
 
     const adjustmentSet = identifiability.adjustmentSet!;
-    const attResult = this.estimateATTFromData(treatment, outcome, adjustmentSet.variables, data);
+    const attResult = this.estimateATTFromData(treatment, outcome, adjustmentSet, data);
 
     return {
       effect: attResult.estimate,
@@ -390,26 +433,20 @@ export class CausalInferenceEngine {
     };
   }
 
+  /**
+   * What moves the treatment and is connected with the outcome through it alone, so it tells the
+   * effect even when a common cause of the two cannot be measured
+   */
   findInstrumentalVariables(treatment: string, outcome: string): string[] {
-    const instruments: string[] = [];
-    const allNodes = this.graph.getNodes();
+    const withoutEffect = withoutOutgoingEdges(this.graph, [treatment]);
 
-    for (const node of allNodes) {
-      if (node.id === treatment || node.id === outcome) continue;
-
-      const hasPathToTreatment = this.graph.findPaths(node.id, treatment).length > 0;
-      if (!hasPathToTreatment) continue;
-
-      const directPathToOutcome = this.graph.getEdgeBetween(node.id, outcome);
-      if (directPathToOutcome) continue;
-
-      const independenceResult = dSeparation(this.graph, node.id, outcome, [treatment]);
-      if (independenceResult.separated) {
-        instruments.push(node.id);
-      }
-    }
-
-    return instruments;
+    return this.graph
+      .getAncestors(treatment)
+      .filter(
+        ({ id, variableType }) =>
+          id !== outcome && variableType !== 'latent' && isDSeparated(withoutEffect, id, outcome)
+      )
+      .map(({ id }) => id);
   }
 
   getAllAdjustmentSets(treatment: string, outcome: string): AdjustmentSet[] {

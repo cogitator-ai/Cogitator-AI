@@ -2,6 +2,7 @@ import { nanoid } from 'nanoid';
 import { newTraceId } from '../observability/trace-context';
 import type {
   ExecutionCheckpoint,
+  ImageInput,
   ReplayOptions,
   ReplayResult,
   Message,
@@ -14,6 +15,7 @@ import type {
 } from '@cogitator-ai/types';
 import type { Agent } from '../agent';
 import type { Cogitator } from '../runtime';
+import { keepOwnInstructions } from './own-instructions';
 import { withoutTurnContext } from '@cogitator-ai/memory';
 import { threadOwner } from '../cogitator/threads';
 import { countToolCallSteps } from './checkpoint-store';
@@ -112,8 +114,11 @@ export class ExecutionReplayer {
       options
     );
 
+    const images = this.extractUserImages(initialMessages);
+
     const runResult = await cogitator.run(modifiedAgent, {
       input,
+      ...(images.length > 0 && { images }),
       ...(memory
         ? {
             threadId: memory.threadId,
@@ -221,9 +226,23 @@ export class ExecutionReplayer {
     return JSON.stringify(messages.slice(0, Math.max(input, 0)).filter((m) => m.role !== 'system'));
   }
 
+  private lastUserMessage(messages: Message[]): Message | undefined {
+    return messages.filter((m) => m.role === 'user').pop();
+  }
+
+  /** The images sent with the run's input */
+  private extractUserImages(messages: Message[]): ImageInput[] {
+    const content = this.lastUserMessage(messages)?.content;
+    if (content === undefined || typeof content === 'string') return [];
+    return content.flatMap((part): ImageInput[] => {
+      if (part.type === 'image_url') return [part.image_url.url];
+      if (part.type !== 'image_base64') return [];
+      return [{ data: part.image_base64.data, mimeType: part.image_base64.media_type }];
+    });
+  }
+
   private extractUserInput(messages: Message[]): string {
-    const userMessages = messages.filter((m) => m.role === 'user');
-    const lastUserMessage = userMessages[userMessages.length - 1];
+    const lastUserMessage = this.lastUserMessage(messages);
     return lastUserMessage ? withoutTurnContext(this.getTextContent(lastUserMessage.content)) : '';
   }
 
@@ -250,12 +269,14 @@ export class ExecutionReplayer {
       ? `${baseInstructions}\n\n---\nReplay Context (conversation history up to checkpoint):\n${contextFromHistory}`
       : baseInstructions;
 
-    return new (agent.constructor as typeof Agent)({
-      ...agent.config,
-      name: `${agent.name}_replay`,
-      instructions: newInstructions,
-      tools: replayTools(agent.tools, options),
-    });
+    return keepOwnInstructions(
+      new (agent.constructor as typeof Agent)({
+        ...agent.config,
+        name: `${agent.name}_replay`,
+        instructions: newInstructions,
+        tools: replayTools(agent.tools, options),
+      })
+    );
   }
 
   private findDivergencePoint(

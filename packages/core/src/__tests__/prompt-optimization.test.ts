@@ -270,6 +270,27 @@ describe('PromptLogger', () => {
     ]);
   });
 
+  it('captures the tool calls of a stream, each put together from its parts', async () => {
+    const { logger, captured } = logging({
+      chunks: [
+        { id: 's', delta: { toolCalls: [{ id: 'c1', name: 'search', arguments: { q: 'x' } }] } },
+        { id: 's', delta: { toolCalls: [{ id: 'c2', name: 'open' }, { arguments: { lost: 1 } }] } },
+        {
+          id: 's',
+          delta: { toolCalls: [{ id: 'c1', name: 'search', arguments: { page: 2 } }] },
+          finishReason: 'tool_calls',
+        },
+      ],
+    });
+
+    await streamed(logger);
+
+    expect(captured[0].response?.toolCalls).toEqual([
+      { id: 'c1', name: 'search', arguments: { q: 'x', page: 2 } },
+      { id: 'c2', name: 'open', arguments: {} },
+    ]);
+  });
+
   it('captures what a reader took who left the stream early', async () => {
     const { logger, captured } = logging({
       chunks: [
@@ -311,17 +332,24 @@ describe('PromptLogger', () => {
   });
 
   it('leaves messages, answers and tools out when told to', async () => {
-    const { logger, captured } = logging(answer('secret'), {
-      captureContent: false,
-      captureTools: false,
-    });
+    const { logger, captured } = logging(
+      callTools([{ id: 'c1', name: 'search', arguments: { q: 'secret' } }], 'secret'),
+      { captureContent: false, captureTools: false }
+    );
 
     await logger.chat(request);
     await streamed(logger);
 
     for (const prompt of captured) {
-      expect(prompt).toMatchObject({ messages: [], response: { content: '' }, promptTokens: 10 });
+      expect(prompt).toMatchObject({
+        systemPrompt: '',
+        messages: [],
+        response: { content: '', toolCalls: [{ id: 'c1', name: 'search', arguments: {} }] },
+        promptTokens: 10,
+      });
       expect(prompt.tools).toBeUndefined();
+      expect(prompt.injectedDemos).toBeUndefined();
+      expect(prompt.injectedInsights).toBeUndefined();
     }
     expect(captured).toHaveLength(2);
   });

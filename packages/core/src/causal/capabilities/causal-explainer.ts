@@ -8,6 +8,8 @@ import type {
   ExecutionStep,
   LLMBackend,
 } from '@cogitator-ai/types';
+import { isOff, promotes } from '../graph/direction';
+import { mentionedNodes } from '../graph/mentions';
 import { CounterfactualReasoner } from '../inference/counterfactual';
 import { buildErrorCausalAnalysisPrompt, parseRootCauseResponse } from '../discovery/prompts';
 
@@ -16,6 +18,17 @@ export interface CausalExplainerOptions {
   model?: string;
   maxRootCauses?: number;
   maxCounterfactuals?: number;
+}
+
+/** From this strength on, an edge without an equation is taken to decide its effect */
+const DECISIVE_STRENGTH = 0.5;
+
+const DIRECT = { totalStrength: 1, isBlocked: false, blockingNodes: [] };
+
+/** Whether a counterfactual outcome is another one, yes or no for an effect that is a boolean */
+function changed(actual: number | boolean, counterfactual: unknown): boolean {
+  const value = Number(counterfactual);
+  return typeof actual === 'boolean' ? value >= 0.5 !== actual : Math.abs(value - actual) > 1e-6;
 }
 
 export class CausalExplainer {
@@ -37,7 +50,7 @@ export class CausalExplainer {
     graph: CausalGraph,
     context: CausalContext
   ): Promise<CausalExplanation> {
-    const rootCauses = this.findRootCauses(effect, graph, context);
+    const rootCauses = this.findRootCauses(effect, effectValue, graph, context);
 
     const contributingFactors = this.findContributingFactors(effect, graph);
 
@@ -137,7 +150,7 @@ export class CausalExplainer {
 
     for (const step of successfulSteps.slice(-5)) {
       const stepDesc = this.describeStep(step);
-      const relevantNodes = this.findRelevantNodes(stepDesc, graph);
+      const relevantNodes = mentionedNodes(stepDesc, graph);
 
       for (const nodeId of relevantNodes) {
         const paths = graph.findPaths(nodeId, outcome);
@@ -169,7 +182,12 @@ export class CausalExplainer {
     };
   }
 
-  private findRootCauses(effect: string, graph: CausalGraph, context: CausalContext): RootCause[] {
+  private findRootCauses(
+    effect: string,
+    effectValue: number | string | boolean,
+    graph: CausalGraph,
+    context: CausalContext
+  ): RootCause[] {
     const rootCauses: RootCause[] = [];
 
     const effectNode = graph.getNode(effect);
@@ -185,12 +203,15 @@ export class CausalExplainer {
     });
 
     for (const root of rootNodes) {
-      const paths = graph.findPaths(root.id, effect);
+      const value = context.observedVariables[root.id];
+      const paths = graph
+        .findPaths(root.id, effect)
+        .filter((path) => this.explains(path, value, effectValue));
       if (paths.length === 0) continue;
 
       const bestPath = paths.reduce((a, b) => (a.totalStrength > b.totalStrength ? a : b));
 
-      const isObserved = context.observedVariables[root.id] !== undefined;
+      const isObserved = value !== undefined;
 
       rootCauses.push({
         variable: root.id,
@@ -206,6 +227,17 @@ export class CausalExplainer {
     rootCauses.sort((a, b) => b.contribution - a.contribution);
 
     return rootCauses.slice(0, this.maxRootCauses);
+  }
+
+  /**
+   * Whether a cause with this value pushes the effect to where it is: what prevents an effect
+   * explains why it is absent, or why it is there when the cause itself was off. A cause nobody
+   * observed was there when the effect is, and may be what was missing when it is not
+   */
+  private explains(path: CausalPath, value: unknown, effectValue: unknown): boolean {
+    const effectOff = isOff(effectValue);
+    if (value === undefined && effectOff) return true;
+    return (promotes(path.edges) !== isOff(value)) === !effectOff;
   }
 
   private findContributingFactors(
@@ -267,14 +299,23 @@ export class CausalExplainer {
       const currentValue = context.observedVariables[parent.id];
       const alternativeValue = this.getAlternativeValue(currentValue);
 
-      const result = reasoner.evaluate(graph, {
-        target: effect,
-        intervention: { [parent.id]: alternativeValue },
-        factual: context.observedVariables,
-        question: `What if ${parent.id} was ${alternativeValue}?`,
-      });
-
-      const wouldPrevent = result.counterfactualValue !== effectValue;
+      const wouldPrevent =
+        graph.getNode(effect)?.equation && typeof effectValue !== 'string'
+          ? changed(
+              effectValue,
+              reasoner.evaluate(graph, {
+                target: effect,
+                intervention: { [parent.id]: alternativeValue },
+                factual: { ...context.observedVariables, [effect]: effectValue },
+                question: `What if ${parent.id} was ${alternativeValue}?`,
+              }).counterfactualValue
+            )
+          : edge.strength >= DECISIVE_STRENGTH &&
+            this.explains(
+              { ...DIRECT, nodes: [parent.id, effect], edges: [edge] },
+              currentValue,
+              effectValue
+            );
 
       counterfactuals.push({
         change: `If ${parent.id} was ${alternativeValue} instead of ${currentValue}`,
@@ -378,23 +419,6 @@ export class CausalExplainer {
       return currentValue === 0 ? 1 : 0;
     }
     return 'alternative';
-  }
-
-  private findRelevantNodes(description: string, graph: CausalGraph): string[] {
-    const nodes = graph.getNodes();
-    const relevant: string[] = [];
-    const descLower = description.toLowerCase();
-
-    for (const node of nodes) {
-      if (
-        descLower.includes(node.id.toLowerCase()) ||
-        descLower.includes(node.name.toLowerCase())
-      ) {
-        relevant.push(node.id);
-      }
-    }
-
-    return relevant;
   }
 
   private describeStep(step: ExecutionStep): string {

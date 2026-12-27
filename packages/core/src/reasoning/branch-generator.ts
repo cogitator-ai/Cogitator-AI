@@ -49,7 +49,7 @@ export class BranchGenerator {
     const parsed = parseBranchResponse(response.content);
 
     if (!parsed || parsed.branches.length === 0) {
-      return this.createFallbackBranches(goal, k, currentNode);
+      return this.createFallbackBranches(goal, currentNode);
     }
 
     const parentId = currentNode?.id ?? null;
@@ -64,11 +64,8 @@ export class BranchGenerator {
     }));
   }
 
-  private createFallbackBranches(
-    goal: string,
-    _k: number,
-    currentNode: ThoughtNode | null
-  ): ThoughtBranch[] {
+  /** Without a plan to follow, the agent works on the goal itself */
+  private createFallbackBranches(goal: string, currentNode: ThoughtNode | null): ThoughtBranch[] {
     const parentId = currentNode?.id ?? null;
     const messagesSnapshot = currentNode?.messages ?? [];
 
@@ -77,10 +74,7 @@ export class BranchGenerator {
         id: generateId(),
         parentId,
         thought: `Attempting to directly address: ${goal}`,
-        proposedAction: {
-          type: 'response',
-          content: `Let me work on: ${goal}`,
-        },
+        proposedAction: { type: 'sub_goal', goal },
         messagesSnapshot: [...messagesSnapshot],
       },
     ];

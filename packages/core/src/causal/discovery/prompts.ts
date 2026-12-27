@@ -278,23 +278,32 @@ export function parseHypothesisResponse(response: string): HypothesisGenerationR
     const jsonMatch = /\{[\s\S]*\}/.exec(response);
     if (!jsonMatch) return null;
 
-    const parsed = JSON.parse(jsonMatch[0]);
+    const parsed = JSON.parse(jsonMatch[0]) as unknown;
 
-    if (!parsed.hypotheses || !Array.isArray(parsed.hypotheses)) {
+    if (!isRecord(parsed) || !Array.isArray(parsed.hypotheses)) {
       return null;
     }
 
-    return {
-      hypotheses: parsed.hypotheses.map((h: Record<string, unknown>) => ({
-        cause: h.cause as string,
-        effect: h.effect as string,
-        relationType: (h.relationType as string) || 'causes',
-        expectedStrength: typeof h.expectedStrength === 'number' ? h.expectedStrength : 0.5,
-        rationale: (h.rationale as string) || '',
-        testable: h.testable !== false,
-        testStrategy: (h.testStrategy as string) || '',
-      })),
-    };
+    const hypotheses: GeneratedHypothesis[] = [];
+    for (const item of parsed.hypotheses) {
+      if (!isRecord(item)) continue;
+
+      const cause = readNonEmptyString(item.cause);
+      const effect = readNonEmptyString(item.effect);
+      if (!cause || !effect) continue;
+
+      hypotheses.push({
+        cause,
+        effect,
+        relationType: readNonEmptyString(item.relationType) ?? 'causes',
+        expectedStrength: readUnitNumber(item.expectedStrength, 0.5),
+        rationale: readNonEmptyString(item.rationale) ?? '',
+        testable: item.testable !== false,
+        testStrategy: readNonEmptyString(item.testStrategy) ?? '',
+      });
+    }
+
+    return { hypotheses };
   } catch {
     return null;
   }

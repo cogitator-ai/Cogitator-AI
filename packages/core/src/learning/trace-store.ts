@@ -241,7 +241,8 @@ export class InMemoryTraceStore implements TraceStore {
 
     const buckets = new Map<string, number>();
     for (const trace of traces) {
-      const bucket = `${Math.floor(trace.score * 10) / 10}-${Math.ceil(trace.score * 10) / 10}`;
+      const from = Math.max(0, Math.min(9, Math.floor(trace.score * 10 + 1e-9)));
+      const bucket = `${from / 10}-${(from + 1) / 10}`;
       buckets.set(bucket, (buckets.get(bucket) ?? 0) + 1);
     }
 
