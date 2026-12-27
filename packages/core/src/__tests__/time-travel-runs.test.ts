@@ -4,17 +4,18 @@ import type {
   ChatRequest,
   ChatResponse,
   ChatStreamChunk,
+  ExecutionCheckpoint,
   LLMBackend,
   Message,
-  RunResult,
 } from '@cogitator-ai/types';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
 import { tool } from '../tool';
-import { InMemoryCheckpointStore, TimeTravel } from '../time-travel/index';
+import { TimeTravel } from '../time-travel/index';
 import { InMemoryTraceStore } from '../learning/trace-store';
 import { buildExecutionTrace } from '../learning/trace-builder';
 import { newSpanId, newTraceId } from '../observability/trace-context';
+import { answer, scriptedBackend } from './helpers/scripted-backend';
 
 vi.mock('../llm/index', async (importOriginal) => {
   const original = await importOriginal<typeof import('../llm/index')>();
@@ -87,6 +88,7 @@ describe('TimeTravel on real runs', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await cog.close();
   });
 
@@ -211,13 +213,42 @@ describe('TimeTravel on real runs', () => {
     const tt = new TimeTravel(cog, { config: { maxCheckpointsPerTrace: 2 } });
     const run = await cog.run(agent(), { input: 'Research AI' });
 
+    vi.useFakeTimers({ toFake: ['Date'] });
     for (let step = 0; step < 4; step++) {
+      vi.setSystemTime(step);
       await tt.checkpoint(run, step % 2, `cp${step}`);
-      await new Promise((resolve) => setTimeout(resolve, 3));
     }
 
     const kept = await tt.getCheckpoints(run.trace.traceId);
     expect(kept.map((c) => c.label).sort()).toEqual(['cp2', 'cp3']);
+  });
+
+  it('keeps every checkpoint when its limits are zero', async () => {
+    const tt = new TimeTravel(cog, {
+      config: { maxCheckpointsPerTrace: 0, checkpointRetention: 0 },
+    });
+    const run = await cog.run(agent(), { input: 'Research AI' });
+
+    vi.useFakeTimers({ toFake: ['Date'], now: 0 });
+    await tt.checkpoint(run, 0);
+    vi.setSystemTime(1000);
+    await tt.checkpoint(run, 1);
+
+    expect(await tt.getCheckpoints(run.runId)).toHaveLength(2);
+  });
+
+  it('does not replace the trace of a finished run by what it was when it paused', async () => {
+    const tt = new TimeTravel(cog);
+    const run = await cog.run(agent(), { input: 'Research AI' });
+    const paused = { ...run, status: 'paused' as const, output: '' };
+    const recorded = async () => (await tt.getTraceStore().get(run.runId))?.output;
+
+    await tt.checkpoint(paused, 0);
+    expect(await recorded()).toBe('');
+    await tt.checkpoint(run, 1);
+    await tt.checkpoint(paused, 0);
+
+    expect(await recorded()).toBe(run.output);
   });
 
   it('deletes checkpoints older than checkpointRetention', async () => {
@@ -314,9 +345,29 @@ describe('TimeTravel checkpoints anchored on tool calls', () => {
 
     const all = await tt.checkpointAll(run);
     const every = await tt.checkpointEvery(run, 1);
+    const sparse = await tt.checkpointEvery(run, 2, 'sparse');
 
     expect(all.map((c) => c.pendingToolCalls[0]?.id)).toEqual(['call_ai', 'call_ml']);
     expect(every).toHaveLength(2);
+    expect(sparse.map((c) => [c.stepIndex, c.label])).toEqual([[0, 'sparse_step_0']]);
+    expect(await tt.getCheckpoints(run.runId)).toHaveLength(5);
+    expect(await tt.deleteCheckpoint(sparse[0].id)).toBe(true);
+    expect(await tt.getCheckpoints(run.runId)).toHaveLength(4);
+  });
+
+  it('records a deterministic replay with the steps before its checkpoint', async () => {
+    const tt = new TimeTravel(cog);
+    const run = await cog.run(agent(), { input: 'Research AI' });
+    const calls = async (stepIndex: number) => {
+      const { id } = await tt.checkpoint(run, stepIndex);
+      const replay = await tt.replayDeterministic(agent(), id);
+      const trace = await tt.getTraceStore().get(replay.runId);
+      return trace?.steps.flatMap((step) => (step.toolCall ? [step.toolCall.id] : []));
+    };
+
+    expect(await calls(0)).toEqual([]);
+    expect(await calls(1)).toEqual(['call_ai']);
+    expect(await calls(2)).toEqual(['call_ai', 'call_ml']);
   });
 
   it('reports the step a live replay diverged at and the steps it replayed', async () => {
@@ -329,6 +380,13 @@ describe('TimeTravel checkpoints anchored on tool calls', () => {
     expect(replay.stepsReplayed).toBe(1);
     expect(replay.stepsExecuted).toBe(2);
     expect(replay.divergedAt).toBe(1);
+
+    const fromStart = await tt.replayLive(agent(), (await tt.checkpoint(run, 0)).id);
+    expect(fromStart.divergedAt).toBe(1);
+    const past = await tt.replayLive(agent(), (await tt.checkpoint(run, 2)).id, {
+      skipTools: ['search'],
+    });
+    expect(past.stepsReplayed).toBe(2);
   });
 
   it('keeps the history in a live replay of messages without a system message', async () => {
@@ -348,80 +406,184 @@ describe('TimeTravel checkpoints anchored on tool calls', () => {
   });
 });
 
-describe('checkpoints of a run that continues a thread', () => {
-  const span = (name: string, callId?: string) => ({
-    id: `span_${name}`,
-    traceId: 'trace_1',
-    name,
-    kind: 'internal' as const,
-    status: 'ok' as const,
-    startTime: 0,
-    endTime: 1,
-    duration: 1,
-    attributes: callId ? { 'tool.call_id': callId } : {},
-  });
-  const result = (messages: RunResult['messages'], toolCallIds: string[]): RunResult => ({
-    output: 'final',
-    runId: 'run_2',
-    agentId: 'agent',
-    threadId: 'thread',
-    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cost: 0, duration: 0 },
-    toolCalls: toolCallIds.map((id) => ({ id, name: 'search', arguments: {} })),
-    messages,
-    trace: {
-      traceId: 'trace_1',
-      spans: [span('agent.run'), ...toolCallIds.map((id) => span('tool.search', id))],
-    },
+describe('forks', () => {
+  const image = { type: 'image_url' as const, image_url: { url: 'https://example.com/a.png' } };
+  const conversation: Message[] = [
+    { role: 'system', content: 'You help.' },
+    { role: 'user', content: 'earlier question' },
+    { role: 'assistant', content: 'earlier answer' },
+    { role: 'user', content: [image, { type: 'text', text: 'original question' }] },
+  ];
+
+  let cog: Cogitator;
+  let requests: ChatRequest[];
+  let tt: TimeTravel;
+  const agent = new Agent({ name: 'helper', model: 'openai/gpt-6-luna', instructions: 'Own.' });
+
+  const saved = async (overrides: Partial<ExecutionCheckpoint> = {}) => {
+    const checkpoint: ExecutionCheckpoint = {
+      id: 'c1',
+      traceId: 'tr1',
+      runId: 'r1',
+      agentId: agent.id,
+      stepIndex: 2,
+      messages: conversation,
+      toolResults: { call_1: 'kept' },
+      pendingToolCalls: [],
+      createdAt: new Date(0),
+      metadata: { by: 'me' },
+      ...overrides,
+    };
+    await tt.getCheckpointStore().save(checkpoint);
+    return checkpoint;
+  };
+  const sent = () => {
+    const [system, ...rest] = requests.at(-1)!.messages.map((message) => message.content);
+    return { system, input: rest.at(-1) };
+  };
+
+  beforeEach(async () => {
+    const scripted = scriptedBackend([answer('done')]);
+    requests = scripted.requests;
+    const { createLLMBackend } = await import('../llm/index');
+    vi.mocked(createLLMBackend).mockReturnValue(scripted.backend);
+    cog = new Cogitator();
+    tt = new TimeTravel(cog);
   });
 
-  it('counts only the steps of the run, not the tool calls of earlier turns', () => {
-    const store = new InMemoryCheckpointStore();
-    const run = result(
-      [
-        { role: 'user', content: 'first question' },
-        {
-          role: 'assistant',
-          content: '',
-          toolCalls: [{ id: 'old_1', name: 'search', arguments: {} }],
-        } as Message,
-        { role: 'tool', content: 'old result', toolCallId: 'old_1', name: 'search' },
-        { role: 'assistant', content: 'first answer' },
-        { role: 'user', content: 'second question' },
-        {
-          role: 'assistant',
-          content: '',
-          toolCalls: [{ id: 'new_1', name: 'search', arguments: {} }],
-        } as Message,
-        { role: 'tool', content: 'new result', toolCallId: 'new_1', name: 'search' },
-        { role: 'assistant', content: 'final' },
+  afterEach(async () => {
+    await cog.close();
+  });
+
+  it('run a copy of the checkpoint and leave the original as it was', async () => {
+    const original = await saved();
+    const before = structuredClone(original);
+
+    const { forkId, checkpoint, result } = await tt.fork(agent, 'c1');
+
+    expect(checkpoint).toMatchObject({
+      id: forkId,
+      runId: 'r1',
+      stepIndex: 2,
+      messages: conversation,
+      toolResults: { call_1: 'kept' },
+      label: 'fork_of_c1',
+      metadata: { by: 'me', forkedFrom: 'c1', forkType: 'plain' },
+    });
+    expect(result).toMatchObject({
+      output: 'done',
+      replayedFrom: forkId,
+      originalRunId: 'r1',
+      originalTraceId: 'tr1',
+      stepsReplayed: 2,
+      stepsExecuted: 0,
+    });
+    expect(result.divergedAt).toBeUndefined();
+    expect(await tt.getCheckpoint('c1')).toEqual(before);
+    expect(await tt.getCheckpoint(forkId)).toEqual(checkpoint);
+  });
+
+  it('go on with the conversation in the instructions and the last input', async () => {
+    await saved();
+
+    await tt.fork(agent, 'c1');
+
+    const { system, input } = sent();
+    expect(system).toMatch(/^You help\./);
+    expect(system).toContain('[assistant]: earlier answer');
+    expect(input).toBe('original question');
+  });
+
+  it('take a new input and more context, one or both', async () => {
+    await saved();
+
+    const withInput = await tt.forkWithNewInput(agent, 'c1', 'new question', 'mine');
+    expect(withInput.checkpoint).toMatchObject({ label: 'mine', metadata: { forkType: 'input' } });
+    expect(sent()).toMatchObject({ input: 'new question' });
+
+    const withContext = await tt.forkWithContext(agent, 'c1', 'free plan');
+    expect(withContext.checkpoint.metadata).toMatchObject({ forkType: 'context' });
+    expect(sent().system).toMatch(/^You help\.\n\n---\nAdditional Context:\nfree plan/);
+    expect(sent().input).toBe('original question');
+
+    await tt.fork(agent, 'c1', { input: 'new question', additionalContext: 'free plan' });
+    expect(sent().system).toContain('free plan');
+    expect(sent().input).toBe('new question');
+  });
+
+  it('add context to instructions of several parts or to none', async () => {
+    await saved({
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'In parts.' }, image] },
+        { role: 'user', content: 'q' },
       ],
-      ['new_1']
-    );
+    });
+    await tt.forkWithContext(agent, 'c1', 'free plan');
+    expect(sent().system).toMatch(/^In parts\.\s+---\nAdditional Context:\nfree plan/);
 
-    const before = store.createFromRunResult(run, 0);
-    expect(before.messages.map((m) => m.content)).toEqual([
-      'first question',
-      '',
-      'old result',
-      'first answer',
-      'second question',
-      '',
-    ]);
-    const answer = store.createFromRunResult(run, 1);
-    expect(answer.messages.at(-1)?.content).toBe('new result');
+    await saved({ messages: [{ role: 'user', content: 'q' }] });
+    await tt.forkWithContext(agent, 'c1', 'free plan');
+    expect(sent().system).toMatch(/^Context:\nfree plan/);
   });
 
-  it('starts a run without tool calls before its answer', () => {
-    const store = new InMemoryCheckpointStore();
-    const run = result(
-      [
-        { role: 'user', content: 'hello' },
-        { role: 'assistant', content: 'hi there' },
-      ],
-      []
-    );
-    expect(store.createFromRunResult(run, 0).messages).toEqual([
-      { role: 'user', content: 'hello' },
+  it('run several variants of one checkpoint and record each', async () => {
+    await saved();
+
+    const forks = await tt.forkMultiple(agent, 'c1', [
+      { input: 'one' },
+      { input: 'two', label: 'second' },
+      { mockToolResults: { search: 1 } },
     ]);
+
+    expect(forks.map((fork) => fork.checkpoint.metadata?.forkType)).toEqual([
+      'input',
+      'input',
+      'mocked',
+    ]);
+    expect(forks[1].checkpoint.label).toBe('second');
+    const inputs = await Promise.all(
+      forks.map(async (fork) => (await tt.getTraceStore().get(fork.result.runId))?.input)
+    );
+    expect(inputs).toEqual(['one', 'two', 'original question']);
+  });
+
+  it('and replays need a checkpoint that exists', async () => {
+    await expect(tt.fork(agent, 'gone')).rejects.toThrow('Checkpoint not found: gone');
+    await expect(tt.replay(agent, 'gone')).rejects.toThrow('Checkpoint not found: gone');
+    expect(requests).toEqual([]);
+  });
+
+  it('leave no model call to a deterministic replay, which gives the checkpoint back', async () => {
+    await saved({
+      messages: [
+        ...conversation.slice(0, 3),
+        { role: 'tool', content: 'old', toolCallId: 'call_1', name: 'search' },
+        { role: 'tool', content: 'untouched', toolCallId: 'call_2', name: 'read' },
+      ],
+      toolResults: { call_1: { cached: true } },
+      pendingToolCalls: [{ id: 'call_3', name: 'search', arguments: {} }],
+    });
+    const toolTexts = async (modifiedToolResults?: Record<string, unknown>) =>
+      (
+        await tt.replay(agent, 'c1', { mode: 'deterministic', modifiedToolResults })
+      ).messages.flatMap((message) => (message.role === 'tool' ? [message.content] : []));
+
+    expect(await tt.replayDeterministic(agent, 'c1')).toMatchObject({
+      output: 'earlier answer',
+      toolCalls: [{ id: 'call_3' }],
+      usage: { totalTokens: 0, cost: 0 },
+      stepsReplayed: 2,
+      stepsExecuted: 0,
+    });
+    expect(await toolTexts()).toEqual(['{"cached":true}', 'untouched']);
+    expect(await toolTexts({ search: 'by name' })).toEqual(['by name', 'untouched']);
+    expect(await toolTexts({ search: 'by name', call_1: 'by id' })).toEqual(['by id', 'untouched']);
+    expect(requests).toEqual([]);
+  });
+
+  it.each([0, -1, 1.5, NaN])('refuse checkpoints every %d steps', async (interval) => {
+    const run = await cog.run(agent, { input: 'q' });
+
+    await expect(tt.checkpointEvery(run, interval)).rejects.toThrow('positive integer');
   });
 });

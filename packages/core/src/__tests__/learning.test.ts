@@ -1,124 +1,39 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import {
-  InMemoryTraceStore,
-  MetricEvaluator,
-  DemoSelector,
-  InstructionOptimizer,
-  AgentOptimizer,
-  createSuccessMetric,
-  createExactMatchMetric,
-  createContainsMetric,
-} from '../learning/index';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   ExecutionTrace,
-  TraceMetrics,
-  LLMBackend,
-  ChatResponse,
-  RunResult,
-  Span,
+  MetricEvaluatorConfig,
   MetricFn,
-  MetricResult,
-  Demo,
+  Reflection,
+  RunResult,
+  TraceQuery,
 } from '@cogitator-ai/types';
+import {
+  AgentOptimizer,
+  createContainsMetric,
+  createExactMatchMetric,
+  createSuccessMetric,
+  DemoSelector,
+  InMemoryTraceStore,
+  InstructionOptimizer,
+  MetricEvaluator,
+} from '../learning/index';
+import { InMemoryInsightStore } from '../reflection/insight-store';
+import { toolStep, traceOf } from './helpers/causal';
+import { answer, scriptedBackend, userTexts, type ScriptedTurn } from './helpers/scripted-backend';
 
-function chatResponse(content: string): ChatResponse {
-  return {
-    id: 'test-response',
-    content,
-    usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
-    finishReason: 'stop',
-  };
-}
+const DAY = 24 * 60 * 60 * 1000;
 
-function syncMetric(metric: MetricFn): (trace: ExecutionTrace, expected?: unknown) => MetricResult {
-  return (trace, expected) => {
-    const result = metric(trace, expected);
-    if (result instanceof Promise) throw new Error('Expected a synchronous metric result');
-    return result;
-  };
-}
+const trace = (id: string, overrides: Partial<ExecutionTrace> = {}): ExecutionTrace =>
+  traceOf([], { id, runId: `run_${id}`, ...overrides });
+const idsOf = (traces: ExecutionTrace[]): string[] => traces.map((each) => each.id);
+const json = (value: unknown) => answer(JSON.stringify(value));
+const down: ScriptedTurn = async () => {
+  throw new Error('model is down');
+};
 
-function createMockTrace(overrides: Partial<ExecutionTrace> = {}): ExecutionTrace {
-  return {
-    id: `trace_${Math.random().toString(36).slice(2, 8)}`,
-    runId: `run_${Math.random().toString(36).slice(2, 8)}`,
-    agentId: 'test-agent',
-    threadId: 'thread_123',
-    input: 'test input',
-    output: 'test output',
-    steps: [],
-    toolCalls: [],
-    reflections: [],
-    metrics: {
-      success: true,
-      toolAccuracy: 1,
-      efficiency: 0.8,
-      completeness: 0.9,
-      coherence: 0.7,
-    },
-    score: 0.85,
-    model: 'test-model',
-    createdAt: new Date(),
-    duration: 1000,
-    usage: {
-      inputTokens: 100,
-      outputTokens: 50,
-      cost: 0.01,
-    },
-    isDemo: false,
-    ...overrides,
-  };
-}
-
-function createMockLLM(): LLMBackend {
-  return {
-    provider: 'openai',
-    chat: vi
-      .fn()
-      .mockResolvedValue(
-        chatResponse(
-          '{"score": 0.85, "strengths": ["good"], "weaknesses": [], "reasoning": "test"}'
-        )
-      ),
-    chatStream: vi.fn(),
-  };
-}
-
-function createMockRunResult(overrides: Partial<RunResult> = {}): RunResult {
-  const span: Span = {
-    id: 'span_123',
-    traceId: 'trace_123',
-    name: 'test-span',
-    kind: 'internal',
-    startTime: Date.now(),
-    endTime: Date.now() + 100,
-    duration: 100,
-    status: 'ok',
-    attributes: {},
-  };
-
-  return {
-    runId: `run_${Math.random().toString(36).slice(2, 8)}`,
-    agentId: 'test-agent',
-    threadId: 'thread_123',
-    output: 'test output',
-    toolCalls: [],
-    messages: [],
-    usage: {
-      inputTokens: 100,
-      outputTokens: 50,
-      totalTokens: 150,
-      cost: 0.01,
-      duration: 1000,
-    },
-    modelUsed: 'test-model',
-    trace: {
-      traceId: 'trace_123',
-      spans: [span],
-    },
-    ...overrides,
-  };
-}
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe('InMemoryTraceStore', () => {
   let store: InMemoryTraceStore;
@@ -127,773 +42,753 @@ describe('InMemoryTraceStore', () => {
     store = new InMemoryTraceStore();
   });
 
-  it('should store and retrieve a trace', async () => {
-    const trace = createMockTrace();
-    await store.store(trace);
+  it.each<[string, TraceQuery, string[]]>([
+    ['everything', {}, ['c', 'other', 'a', 'b']],
+    ['an agent', { agentId: 'a1' }, ['c', 'a', 'b']],
+    ['an unknown agent', { agentId: 'nobody' }, []],
+    ['a score', { agentId: 'a1', minScore: 0.6 }, ['c', 'a']],
+    ['demos', { isDemo: true }, ['c']],
+    ['no demos', { agentId: 'a1', isDemo: false }, ['a', 'b']],
+    ['one of some labels', { labels: ['x', 'z'] }, ['a']],
+    ['a distributed trace', { traceId: 'tr' }, ['b']],
+    ['a time', { fromDate: new Date(2), toDate: new Date(3) }, ['c', 'b']],
+    ['a number of traces', { limit: 2 }, ['c', 'other']],
+  ])('finds traces by %s, the best first', async (_, query, ids) => {
+    await store.storeMany([
+      trace('a', { score: 0.6, createdAt: new Date(1), labels: ['x', 'y'] }),
+      trace('b', { score: 0.5, createdAt: new Date(2), traceId: 'tr' }),
+      trace('c', { score: 0.9, createdAt: new Date(3), isDemo: true }),
+      trace('other', { score: 0.7, createdAt: new Date(4), agentId: 'a2' }),
+    ]);
 
-    const retrieved = await store.get(trace.id);
-    expect(retrieved).toEqual(trace);
+    expect(idsOf(await store.query(query))).toEqual(ids);
   });
 
-  it('should return null for non-existent trace', async () => {
-    const retrieved = await store.get('non-existent');
-    expect(retrieved).toBeNull();
+  it('gives the traces of an agent, the latest first, and one by its run', async () => {
+    await store.store(trace('old', { createdAt: new Date(1) }));
+    await store.store(trace('new', { createdAt: new Date(2) }));
+    await store.store(trace('other', { agentId: 'a2' }));
+
+    expect(idsOf(await store.getAll('a1'))).toEqual(['new', 'old']);
+    expect((await store.getByRunId('run_old'))?.id).toBe('old');
+    expect((await store.get('new'))?.runId).toBe('run_new');
+    expect(await store.getByRunId('gone')).toBeNull();
+    expect(await store.get('gone')).toBeNull();
   });
 
-  it('should get trace by runId', async () => {
-    const trace = createMockTrace();
-    await store.store(trace);
+  it('forgets what a replaced trace was found by', async () => {
+    await store.store(trace('same', { runId: 'before', isDemo: true }));
+    await store.store(trace('same', { runId: 'after', agentId: 'a2' }));
 
-    const retrieved = await store.getByRunId(trace.runId);
-    expect(retrieved).toEqual(trace);
+    expect(await store.getByRunId('before')).toBeNull();
+    expect(await store.getAll('a1')).toEqual([]);
+    expect(await store.getDemos('a1')).toEqual([]);
+    expect((await store.getByRunId('after'))?.id).toBe('same');
+    expect(idsOf(await store.getAll('a2'))).toEqual(['same']);
   });
 
-  it('should get all traces for an agent', async () => {
-    const trace1 = createMockTrace({ agentId: 'agent1' });
-    const trace2 = createMockTrace({ agentId: 'agent1' });
-    const trace3 = createMockTrace({ agentId: 'agent2' });
+  it('gives the best demos', async () => {
+    await store.storeMany([
+      trace('a', { score: 0.8 }),
+      trace('b', { score: 0.9 }),
+      trace('c', { score: 0.7 }),
+      trace('d', { score: 1 }),
+    ]);
+    for (const id of ['a', 'b', 'c', 'gone']) await store.markAsDemo(id);
+    await store.unmarkAsDemo('c');
 
-    await store.storeMany([trace1, trace2, trace3]);
-
-    const agent1Traces = await store.getAll('agent1');
-    expect(agent1Traces).toHaveLength(2);
-
-    const agent2Traces = await store.getAll('agent2');
-    expect(agent2Traces).toHaveLength(1);
+    expect(idsOf(await store.getDemos('a1'))).toEqual(['b', 'a']);
+    expect(idsOf(await store.getDemos('a1', 1))).toEqual(['b']);
+    expect((await store.get('c'))?.isDemo).toBe(false);
+    expect((await store.get('a'))?.isDemo).toBe(true);
   });
 
-  it('should query traces with filters', async () => {
-    const highScore = createMockTrace({ score: 0.9, agentId: 'agent1' });
-    const lowScore = createMockTrace({ score: 0.5, agentId: 'agent1' });
-    const demo = createMockTrace({ score: 0.95, isDemo: true, agentId: 'agent1' });
+  it('prunes the weakest and oldest traces but never a demo first', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 100 * DAY });
+    const now = new Date();
+    await store.storeMany([
+      trace('weak', { score: 0.3, createdAt: now }),
+      trace('demo', { score: 0.1, createdAt: new Date(0), isDemo: true }),
+      trace('good', { score: 0.8, createdAt: new Date(90 * DAY) }),
+      trace('good but old', { score: 0.9, createdAt: new Date(50 * DAY) }),
+      trace('fair', { score: 0.5, createdAt: now }),
+      trace('other', { score: 0, agentId: 'a2' }),
+    ]);
 
-    await store.storeMany([highScore, lowScore, demo]);
+    expect(await store.prune('a1', 5)).toBe(0);
+    expect(await store.prune('a1', 3)).toBe(2);
 
-    const highScoreTraces = await store.query({ agentId: 'agent1', minScore: 0.8 });
-    expect(highScoreTraces).toHaveLength(2);
-
-    const demoTraces = await store.query({ agentId: 'agent1', isDemo: true });
-    expect(demoTraces).toHaveLength(1);
-    expect(demoTraces[0].id).toBe(demo.id);
+    expect(idsOf(await store.getAll('a1')).sort()).toEqual(['demo', 'fair', 'good']);
+    expect(await store.getByRunId('run_weak')).toBeNull();
+    expect(await store.getAll('a2')).toHaveLength(1);
   });
 
-  it('should mark and unmark traces as demos', async () => {
-    const trace = createMockTrace({ isDemo: false });
-    await store.store(trace);
+  it('counts the traces of an agent and of all', async () => {
+    await store.storeMany([
+      trace('a', { score: 0.95, isDemo: true }),
+      trace('b', { score: 0.25 }),
+      trace('c', { score: 0.92 }),
+      trace('d', { score: 0.88 }),
+      trace('other', { agentId: 'a2' }),
+    ]);
 
-    await store.markAsDemo(trace.id);
-    const demos = await store.getDemos(trace.agentId);
-    expect(demos).toHaveLength(1);
-    expect(demos[0].isDemo).toBe(true);
-
-    await store.unmarkAsDemo(trace.id);
-    const noDemos = await store.getDemos(trace.agentId);
-    expect(noDemos).toHaveLength(0);
-  });
-
-  it('should prune traces keeping highest scored', async () => {
-    const traces = [
-      createMockTrace({ score: 0.9, agentId: 'agent1' }),
-      createMockTrace({ score: 0.5, agentId: 'agent1' }),
-      createMockTrace({ score: 0.7, agentId: 'agent1' }),
-      createMockTrace({ score: 0.3, agentId: 'agent1' }),
-    ];
-
-    await store.storeMany(traces);
-
-    const pruned = await store.prune('agent1', 2);
-    expect(pruned).toBe(2);
-
-    const remaining = await store.getAll('agent1');
-    expect(remaining).toHaveLength(2);
-    expect(remaining.every((t) => t.score >= 0.7)).toBe(true);
-  });
-
-  it('should clear all traces for an agent', async () => {
-    const trace1 = createMockTrace({ agentId: 'agent1' });
-    const trace2 = createMockTrace({ agentId: 'agent1' });
-
-    await store.storeMany([trace1, trace2]);
-    expect(await store.getAll('agent1')).toHaveLength(2);
-
-    await store.clear('agent1');
-    expect(await store.getAll('agent1')).toHaveLength(0);
-  });
-
-  it('should get stats for an agent', async () => {
-    const traces = [
-      createMockTrace({ score: 0.9, isDemo: true, agentId: 'agent1' }),
-      createMockTrace({ score: 0.8, isDemo: false, agentId: 'agent1' }),
-      createMockTrace({ score: 0.7, isDemo: false, agentId: 'agent1' }),
-    ];
-
-    await store.storeMany(traces);
-
-    const stats = await store.getStats('agent1');
-    expect(stats.totalTraces).toBe(3);
-    expect(stats.demoCount).toBe(1);
-    expect(stats.averageScore).toBeCloseTo(0.8, 1);
-    expect(stats.topPerformers).toHaveLength(3);
-  });
-
-  it('should update indexes when replacing a trace with the same id', async () => {
-    const original = createMockTrace({
-      id: 'trace_same',
-      runId: 'run_old',
-      agentId: 'agent_old',
-      isDemo: true,
+    expect(await store.getStats('a1')).toEqual({
+      totalTraces: 4,
+      demoCount: 1,
+      averageScore: expect.closeTo(0.75),
+      scoreDistribution: [
+        { bucket: '0.9-1', count: 2 },
+        { bucket: '0.8-0.9', count: 1 },
+        { bucket: '0.2-0.3', count: 1 },
+      ],
+      topPerformers: ['a', 'c', 'd', 'b'],
     });
-    const replacement = createMockTrace({
-      id: 'trace_same',
-      runId: 'run_new',
-      agentId: 'agent_new',
-      isDemo: false,
-    });
+    expect(store.getGlobalStats()).toEqual({ totalTraces: 5, agentCount: 2, demoCount: 1 });
 
-    await store.store(original);
-    await store.store(replacement);
-
-    expect(await store.getByRunId('run_old')).toBeNull();
-    expect(await store.getAll('agent_old')).toHaveLength(0);
-    expect(await store.getDemos('agent_old')).toHaveLength(0);
-    expect(await store.getByRunId('run_new')).toEqual(replacement);
-    expect(await store.getAll('agent_new')).toEqual([replacement]);
+    await store.clear('a1');
+    expect((await store.getStats('a1')).totalTraces).toBe(0);
+    expect(store.getGlobalStats()).toEqual({ totalTraces: 1, agentCount: 1, demoCount: 0 });
+    expect(await store.delete('other')).toBe(true);
+    expect(await store.delete('other')).toBe(false);
   });
 });
 
 describe('MetricEvaluator', () => {
-  let evaluator: MetricEvaluator;
-  let mockLLM: LLMBackend;
+  const failedReflection = {
+    analysis: { wasSuccessful: false },
+  } as Reflection;
 
-  beforeEach(() => {
-    mockLLM = createMockLLM();
-    evaluator = new MetricEvaluator({ llm: mockLLM, model: 'test-model' });
+  it.each<[string, ExecutionTrace, number]>([
+    ['nothing went wrong', traceOf([toolStep('a')]), 1],
+    ['a tool failed', traceOf([toolStep('a'), toolStep('b', null, 'boom')]), 0],
+    [
+      'the run judged itself a failure',
+      traceOf([
+        { index: 0, type: 'reflection', timestamp: 0, duration: 0, reflection: failedReflection },
+      ]),
+      0,
+    ],
+  ])('measures success when %s', (_, run, value) => {
+    expect(new MetricEvaluator().successMetric(run)).toMatchObject({ value, passed: value === 1 });
   });
 
-  describe('built-in metrics', () => {
-    it('should evaluate success metric', () => {
-      const successMetric = syncMetric(createSuccessMetric());
+  const halfFailed = traceOf([toolStep('a'), toolStep('b', null, 'boom')], {
+    output: 'It is Paris',
+  });
+  it.each<[string, ExecutionTrace, unknown, number, boolean]>([
+    ['no tool was called', traceOf([]), 'Rome', 1, true],
+    ['half of the calls worked', halfFailed, undefined, 0.5, false],
+    ['the output has the expected text', halfFailed, 'paris', 0.7, true],
+    ['the output lacks the expected text', halfFailed, 'Rome', 0.3, false],
+    ['the expected value is not text', halfFailed, { city: 'Rome' }, 0.5, false],
+    ['all worked and the text is there', traceOf([toolStep('a')], { output: 'ok' }), 'ok', 1, true],
+    [
+      'a call has no result',
+      traceOf([{ ...toolStep('a'), toolResult: undefined }]),
+      undefined,
+      0,
+      false,
+    ],
+  ])('measures tool accuracy when %s', (_, run, expected, value, passed) => {
+    const result = new MetricEvaluator().toolAccuracyMetric(run, expected);
 
-      const successTrace = createMockTrace({ steps: [] });
-      const failTrace = createMockTrace({
-        steps: [
-          {
-            index: 0,
-            type: 'tool_call',
-            timestamp: Date.now(),
-            duration: 100,
-            toolResult: { callId: '1', name: 'test', result: null, error: 'something failed' },
-          },
+    expect(result.value).toBeCloseTo(value);
+    expect(result.passed).toBe(passed);
+  });
+
+  it.each([
+    [10_000, 30_000, 1],
+    [20_000, 30_000, 0.7],
+    [0, 60_000, 0.8],
+    [100_000, 300_000, 0.1],
+  ])('measures the efficiency of %d tokens in %d ms', (tokens, duration, value) => {
+    const run = traceOf([], {
+      duration,
+      usage: { inputTokens: tokens / 2, outputTokens: tokens / 2, cost: 0 },
+    });
+
+    expect(new MetricEvaluator().efficiencyMetric(run).value).toBeCloseTo(value);
+  });
+
+  it.each<[string, ScriptedTurn, number, boolean, boolean]>([
+    ['a score', json({ score: 0.65, reasoning: 'x' }), 0.65, false, true],
+    ['a score in a code block', answer('```json\n{"score": 0.9}\n```'), 0.9, true, true],
+    ['zero', json({ score: 0 }), 0, false, false],
+    ['too much', json({ score: 5 }), 1, true, true],
+    ['less than nothing', json({ score: -1 }), 0, false, false],
+    ['no number', json({ score: 'high' }), 0.5, false, false],
+    ['no JSON', answer('great!'), 0.5, false, false],
+  ])('takes %s from the judge', async (_, turn, value, complete, coherent) => {
+    const evaluator = new MetricEvaluator({ llm: scriptedBackend([turn]).backend, model: 'm' });
+
+    expect(await evaluator.completenessMetric(traceOf([]))).toMatchObject({
+      value,
+      passed: complete,
+    });
+    expect(await evaluator.coherenceMetric(traceOf([]))).toMatchObject({ value, passed: coherent });
+  });
+
+  it('gives the reasons of the judge', async () => {
+    const turns = [json({ score: 1, reasoning: 'covers it all' })];
+    const evaluator = new MetricEvaluator({ llm: scriptedBackend(turns).backend, model: 'm' });
+
+    expect((await evaluator.completenessMetric(traceOf([]))).reasoning).toBe('covers it all');
+  });
+
+  it('has a neutral score when the judge is down or there is none', async () => {
+    const without = new MetricEvaluator();
+    const broken = new MetricEvaluator({ llm: scriptedBackend([down]).backend, model: 'm' });
+
+    expect((await broken.completenessMetric(traceOf([]))).value).toBe(0.5);
+    expect((await broken.coherenceMetric(traceOf([]))).value).toBe(0.6);
+    expect((await without.coherenceMetric(traceOf([]))).value).toBe(0.7);
+    expect((await without.completenessMetric(trace('a', { output: 'short' }))).passed).toBe(false);
+    expect((await without.completenessMetric(trace('a', { output: 'long enough' }))).passed).toBe(
+      true
+    );
+  });
+
+  const metric = (name: string, value: number): [string, MetricFn] => [
+    name,
+    () => ({ name, value, passed: true }),
+  ];
+  it.each<[MetricEvaluatorConfig['aggregation'], number]>([
+    ['weighted-average', 0.65],
+    ['average', 0.5],
+    ['min', 0.2],
+    ['product', 0.16],
+  ])('aggregates scores by %s', async (aggregation, score) => {
+    const config: MetricEvaluatorConfig = {
+      metrics: [
+        { name: 'a', type: 'numeric', description: '', weight: 1 },
+        { name: 'b', type: 'numeric', description: '', weight: 3 },
+      ],
+      aggregation,
+      passThreshold: 0.5,
+    };
+    const evaluator = new MetricEvaluator({ config });
+    evaluator.registerMetric(...metric('a', 0.2));
+    evaluator.registerMetric(...metric('b', 0.8));
+
+    const evaluation = await evaluator.evaluate(traceOf([]));
+
+    expect(evaluation.score).toBeCloseTo(score);
+    expect(evaluation.passed).toBe(score >= 0.5);
+  });
+
+  it('adds a registered metric to the configured ones and lets it replace a built-in one', async () => {
+    const evaluator = new MetricEvaluator({
+      config: {
+        metrics: [
+          { name: 'success', type: 'boolean', description: '' },
+          { name: 'unheard_of', type: 'numeric', description: '' },
         ],
-      });
-
-      expect(successMetric(successTrace).value).toBe(1);
-      expect(successMetric(successTrace).passed).toBe(true);
-
-      expect(successMetric(failTrace).value).toBe(0);
-      expect(successMetric(failTrace).passed).toBe(false);
+        aggregation: 'average',
+      },
     });
+    evaluator.registerMetric(...metric('success', 0.1));
+    evaluator.registerMetric(...metric('extra', 0.3));
 
-    it('should evaluate exact match metric', () => {
-      const exactMatch = syncMetric(createExactMatchMetric());
+    const { results } = await evaluator.evaluate(traceOf([]));
 
-      const matchTrace = createMockTrace({ output: 'Paris' });
-      const noMatchTrace = createMockTrace({ output: 'London' });
+    expect(results.map((result) => [result.name, result.value])).toEqual([
+      ['success', 0.1],
+      ['unheard_of', 0.5],
+      ['extra', 0.3],
+    ]);
+  });
 
-      expect(exactMatch(matchTrace, 'Paris').value).toBe(1);
-      expect(exactMatch(matchTrace, 'Paris').passed).toBe(true);
+  it('judges every trace of a batch by its own expected value', async () => {
+    const evaluator = new MetricEvaluator({ config: { metrics: [], passThreshold: 1 } });
+    evaluator.registerMetric('exact_match', createExactMatchMetric());
 
-      expect(exactMatch(noMatchTrace, 'Paris').value).toBe(0);
-      expect(exactMatch(noMatchTrace, 'Paris').passed).toBe(false);
-    });
+    const batch = await evaluator.evaluateBatch(
+      [trace('a', { output: 'Rome' }), trace('b', { output: 'Rome' })],
+      ['Rome', 'Paris']
+    );
 
-    it('should evaluate exact match with fieldPath on JSON output', () => {
-      const metric = syncMetric(createExactMatchMetric('result.answer'));
-      const trace = createMockTrace({
-        output: JSON.stringify({ result: { answer: 'Paris' } }),
-      });
+    expect([...batch].map(([id, evaluation]) => [id, evaluation.passed])).toEqual([
+      ['a', true],
+      ['b', false],
+    ]);
+  });
 
-      const result = metric(trace, 'Paris');
-      expect(result.value).toBe(1);
-      expect(result.passed).toBe(true);
-    });
-
-    it('should evaluate exact match with fieldPath — mismatch', () => {
-      const metric = syncMetric(createExactMatchMetric('result.answer'));
-      const trace = createMockTrace({
-        output: JSON.stringify({ result: { answer: 'London' } }),
-      });
-
-      const result = metric(trace, 'Paris');
-      expect(result.value).toBe(0);
-      expect(result.passed).toBe(false);
-    });
-
-    it('should handle missing fieldPath gracefully', () => {
-      const metric = syncMetric(createExactMatchMetric('nonexistent.path'));
-      const trace = createMockTrace({
-        output: JSON.stringify({ data: 'hello' }),
-      });
-
-      const result = metric(trace, 'hello');
-      expect(result.value).toBe(0);
-    });
-
-    it('should handle non-JSON output with fieldPath', () => {
-      const metric = syncMetric(createExactMatchMetric('field'));
-      const trace = createMockTrace({ output: 'plain text' });
-
-      const result = metric(trace, 'plain text');
-      expect(result.value).toBe(1);
-    });
-
-    it('should return value=1 when no expected value provided', () => {
-      const metric = syncMetric(createExactMatchMetric('field'));
-      const trace = createMockTrace({ output: 'anything' });
-
-      const result = metric(trace);
-      expect(result.value).toBe(1);
-      expect(result.passed).toBe(true);
-    });
-
-    it('should evaluate contains metric', () => {
-      const containsMetric = syncMetric(createContainsMetric(['Paris', 'France']));
-
-      const containsTrace = createMockTrace({ output: 'The capital is Paris, France' });
-      const partialTrace = createMockTrace({ output: 'I love Paris' });
-      const noMatchTrace = createMockTrace({ output: 'Hello world' });
-
-      expect(containsMetric(containsTrace).value).toBe(1);
-      expect(containsMetric(containsTrace).passed).toBe(true);
-
-      expect(containsMetric(partialTrace).value).toBe(0.5);
-      expect(containsMetric(partialTrace).passed).toBe(true);
-
-      expect(containsMetric(noMatchTrace).value).toBe(0);
-      expect(containsMetric(noMatchTrace).passed).toBe(false);
+  it.each<[string, string | undefined, string, unknown, number]>([
+    ['the same text', undefined, ' PARIS\n', 'Paris', 1],
+    ['another text', undefined, 'London', 'Paris', 0],
+    ['nothing expected', undefined, 'London', undefined, 1],
+    ['a field', 'result.answer', '{"result":{"answer":"Paris"}}', 'Paris', 1],
+    ['a field with another value', 'result.answer', '{"result":{"answer":"Rome"}}', 'Paris', 0],
+    ['a missing field', 'no.such', '{"data":"hello"}', 'hello', 0],
+    ['a field of plain text', 'answer', 'Paris', 'Paris', 1],
+    ['a number', 'n', '{"n":4}', 4, 1],
+  ])('matches exactly with %s', async (_, path, output, expected, value) => {
+    expect(await createExactMatchMetric(path)(trace('a', { output }), expected)).toMatchObject({
+      value,
+      passed: value === 1,
     });
   });
 
-  describe('evaluate', () => {
-    it('should evaluate trace with default metrics', async () => {
-      const trace = createMockTrace({
-        output: 'Paris',
-        metrics: {
-          success: true,
-          toolAccuracy: 1,
-          efficiency: 0.8,
-          completeness: 0.9,
-          coherence: 0.7,
-        },
-      });
+  it.each([
+    [['Paris', 'France'], 1, true],
+    [['paris', 'Rome'], 0.5, true],
+    [['Rome', 'Oslo', 'Paris'], 1 / 3, false],
+    [[], 1, true],
+  ])('looks for the keywords %j', async (keywords, value, passed) => {
+    const result = await createContainsMetric(keywords)(trace('a', { output: 'Paris, France' }));
 
-      const result = await evaluator.evaluate(trace, 'Paris');
+    expect(result.value).toBeCloseTo(value);
+    expect(result.passed).toBe(passed);
+  });
 
-      expect(result.results.length).toBeGreaterThan(0);
-      expect(result.score).toBeGreaterThan(0);
-      expect(typeof result.passed).toBe('boolean');
-    });
+  it('has a success metric to register', async () => {
+    const success = createSuccessMetric();
 
-    it('should use registered custom metrics', async () => {
-      const customMetric = vi.fn().mockReturnValue({ name: 'custom', value: 0.5, passed: true });
-
-      const customEvaluator = new MetricEvaluator({
-        llm: mockLLM,
-        model: 'test-model',
-        config: {
-          metrics: [{ name: 'custom', type: 'numeric', description: 'Custom metric', weight: 1 }],
-          aggregation: 'average',
-          passThreshold: 0.5,
-        },
-      });
-
-      customEvaluator.registerMetric('custom', customMetric);
-
-      const trace = createMockTrace();
-      await customEvaluator.evaluate(trace);
-
-      expect(customMetric).toHaveBeenCalledWith(trace, undefined);
-    });
-
-    it('should preserve zero scores returned by LLM metrics', async () => {
-      vi.mocked(mockLLM.chat).mockResolvedValue(
-        chatResponse(JSON.stringify({ score: 0, reasoning: 'failed completely' }))
-      );
-
-      const zeroEvaluator = new MetricEvaluator({
-        llm: mockLLM,
-        model: 'test-model',
-        config: {
-          metrics: [{ name: 'completeness', type: 'numeric', description: 'Completeness' }],
-          aggregation: 'average',
-          passThreshold: 0.5,
-        },
-      });
-
-      const result = await zeroEvaluator.evaluate(createMockTrace());
-
-      expect(result.score).toBe(0);
-      expect(result.passed).toBe(false);
-      expect(result.results[0].reasoning).toBe('failed completely');
+    expect(await success(traceOf([toolStep('a')]))).toMatchObject({ value: 1, passed: true });
+    expect(await success(traceOf([toolStep('a'), toolStep('b', null, 'boom')]))).toMatchObject({
+      value: 0,
+      passed: false,
     });
   });
 });
 
 describe('DemoSelector', () => {
-  let selector: DemoSelector;
   let store: InMemoryTraceStore;
 
   beforeEach(() => {
     store = new InMemoryTraceStore();
-    selector = new DemoSelector({
-      traceStore: store,
-      maxDemos: 5,
-      minScore: 0.8,
-    });
   });
 
-  it('should add a demo from high-quality trace', async () => {
-    const trace = createMockTrace({ score: 0.9, agentId: 'agent1' });
-    await store.store(trace);
+  const selecting = async (
+    demos: Array<Partial<ExecutionTrace>>,
+    options: { maxDemos?: number; diversityWeight?: number } = {}
+  ) => {
+    const selector = new DemoSelector({ traceStore: store, minScore: 0.5, ...options });
+    for (const [i, overrides] of demos.entries()) {
+      const demo = trace(`t${i}`, overrides);
+      await store.store(demo);
+      await selector.addDemo(demo);
+    }
+    return selector;
+  };
+  const inputs = (demos: Array<{ input: string }>) => demos.map((demo) => demo.input);
 
-    const demo = await selector.addDemo(trace);
+  it('prefers demos about the same thing, then better ones', async () => {
+    const selector = await selecting(
+      [
+        { input: 'weather in Oslo', score: 0.9 },
+        { input: 'explain neural networks', score: 0.8 },
+        { input: 'a poem', score: 1 },
+      ],
+      { diversityWeight: 0 }
+    );
 
-    expect(demo.traceId).toBe(trace.id);
-    expect(demo.agentId).toBe(trace.agentId);
-    expect(demo.input).toBe(trace.input);
-    expect(demo.output).toBe(trace.output);
+    expect(inputs(await selector.selectDemos('a1', 'How do neural networks learn?', 2))).toEqual([
+      'explain neural networks',
+      'a poem',
+    ]);
+    expect(await selector.selectDemos('a1', 'anything', 0)).toEqual([]);
+    expect(await selector.selectDemos('a2', 'anything', 3)).toEqual([]);
   });
 
-  it('should reject low-quality traces', async () => {
-    const trace = createMockTrace({ score: 0.5 });
-    await store.store(trace);
-
-    await expect(selector.addDemo(trace)).rejects.toThrow('below minimum');
-  });
-
-  it('should select demos for new input', async () => {
-    const traces = [
-      createMockTrace({ input: 'What is AI?', score: 0.9, agentId: 'agent1' }),
-      createMockTrace({ input: 'Explain machine learning', score: 0.85, agentId: 'agent1' }),
-      createMockTrace({ input: 'Weather today?', score: 0.8, agentId: 'agent1' }),
+  it('prefers a demo that differs from the first one', async () => {
+    const demos = [
+      { input: 'sum two numbers', score: 1 },
+      { input: 'sum two numbers', score: 0.95 },
+      { input: 'write a poem', score: 0.9 },
     ];
 
-    for (const trace of traces) {
-      await store.store(trace);
-      await selector.addDemo(trace);
-    }
-
-    const demos = await selector.selectDemos('agent1', 'What is deep learning?', 2);
-    expect(demos.length).toBeLessThanOrEqual(2);
+    expect(
+      inputs(await (await selecting(demos, { diversityWeight: 0.5 })).selectDemos('a1', 'x', 2))
+    ).toEqual(['sum two numbers', 'write a poem']);
+    expect(
+      inputs(await (await selecting(demos, { diversityWeight: 0 })).selectDemos('a1', 'x', 2))
+    ).toEqual(['sum two numbers', 'sum two numbers']);
   });
 
-  it('should return no demos for non-positive limits', async () => {
-    const trace = createMockTrace({ input: 'What is AI?', score: 0.9, agentId: 'agent1' });
-    await store.store(trace);
-    await selector.addDemo(trace);
+  it('refuses a weak trace', async () => {
+    const selector = await selecting([{ input: 'just enough', score: 0.5 }]);
+    expect(inputs(await selector.selectDemos('a1', 'x', 5))).toEqual(['just enough']);
+    await store.store(trace('weak', { score: 0.49 }));
 
-    await expect(selector.selectDemos('agent1', 'What is AI?', 0)).resolves.toEqual([]);
+    await expect(selector.addDemo(trace('weak', { score: 0.49 }))).rejects.toThrow('below minimum');
+
+    expect((await store.get('weak'))?.isDemo).toBe(false);
   });
 
-  it('should remove a demo', async () => {
-    const trace = createMockTrace({ score: 0.9, agentId: 'agent1' });
-    await store.store(trace);
-    const demo = await selector.addDemo(trace);
+  it('keeps the best demos and gives the trace of a dropped one back', async () => {
+    const selector = await selecting(
+      [{ score: 0.8 }, { score: 0.6 }, { score: 0.9 }].map((demo) => demo),
+      { maxDemos: 2 }
+    );
 
-    await selector.removeDemo(demo.id);
+    expect(selector.getAllDemos('a1').map((demo) => demo.traceId)).toEqual(['t2', 't0']);
+    expect(idsOf(await store.getDemos('a1'))).toEqual(['t2', 't0']);
 
-    const allDemos = selector.getAllDemos('agent1');
-    expect(allDemos.find((d) => d.id === demo.id)).toBeUndefined();
+    await selector.removeDemo(selector.getAllDemos('a1')[0].id);
+    await selector.removeDemo('gone');
+    expect(selector.getAllDemos('a1').map((demo) => demo.traceId)).toEqual(['t0']);
+    expect(idsOf(await store.getDemos('a1'))).toEqual(['t0']);
   });
 
-  it('should format demos for prompt', async () => {
-    const trace = createMockTrace({
-      input: 'What is 2+2?',
-      output: '4',
-      score: 0.9,
-      agentId: 'agent1',
+  it('counts how demos are used', async () => {
+    const selector = await selecting([
+      { input: 'neural networks', score: 0.8 },
+      { input: 'a poem', score: 0.6 },
+    ]);
+    await selector.selectDemos('a1', 'neural networks', 1);
+
+    const [first, second] = selector.getAllDemos('a1');
+    expect(await selector.getDemoStats('a1')).toMatchObject({
+      totalDemos: 2,
+      averageScore: expect.closeTo(0.7),
+      usageDistribution: [
+        { demoId: first.id, count: 1 },
+        { demoId: second.id, count: 0 },
+      ],
+      coverageGaps: [expect.any(String)],
     });
-    await store.store(trace);
-    const demo = await selector.addDemo(trace);
-
-    const formatted = selector.formatDemosForPrompt([demo]);
-
-    expect(formatted).toContain('Example');
-    expect(formatted).toContain('What is 2+2?');
-    expect(formatted).toContain('4');
+    expect(selector.getDemo(first.id)?.traceId).toBe('t0');
+    expect(await selector.getDemoStats('a2')).toMatchObject({ totalDemos: 0, averageScore: 0 });
   });
 
-  it('should get demo stats', async () => {
-    const traces = [
-      createMockTrace({ score: 0.9, agentId: 'agent1' }),
-      createMockTrace({ score: 0.85, agentId: 'agent1' }),
-    ];
+  it('writes demos with their first five tool calls into a prompt', async () => {
+    const steps = ['a', 'b', 'c', 'd', 'e', 'f'].map((name) => toolStep(name));
+    const selector = await selecting([
+      { input: '2+2?', output: '4', score: 1, steps },
+      { input: 'hi', output: 'hello', score: 0.9 },
+    ]);
 
-    for (const trace of traces) {
-      await store.store(trace);
-      await selector.addDemo(trace);
-    }
-
-    const stats = await selector.getDemoStats('agent1');
-    expect(stats.totalDemos).toBe(2);
-    expect(stats.averageScore).toBeCloseTo(0.875, 2);
+    expect(selector.formatDemosForPrompt(selector.getAllDemos('a1'))).toBe(
+      '\n\nHere are some examples of successful executions:\n\n' +
+        'Example 1:\nInput: 2+2?\nOutput: 4\n' +
+        'Steps: Used a tool → Used b tool → Used c tool → Used d tool → Used e tool\n\n' +
+        'Example 2:\nInput: hi\nOutput: hello'
+    );
+    expect(selector.formatDemosForPrompt([])).toBe('');
   });
 });
 
 describe('InstructionOptimizer', () => {
-  let optimizer: InstructionOptimizer;
-  let store: InMemoryTraceStore;
-  let mockLLM: LLMBackend;
-
-  beforeEach(() => {
-    store = new InMemoryTraceStore();
-    mockLLM = createMockLLM();
-    optimizer = new InstructionOptimizer({
-      llm: mockLLM,
-      model: 'test-model',
-      traceStore: store,
+  const gaps = json({ gaps: [{ description: 'vague', frequency: 9, suggestedFix: 'be exact' }] });
+  const candidates = (...instructions: string[]) =>
+    json({ candidates: [...instructions.map((text) => ({ instructions: text })), null, {}] });
+  const optimizing = (turns: ScriptedTurn[], insightStore?: InMemoryInsightStore) => {
+    const { backend, requests } = scriptedBackend(turns);
+    const optimizer = new InstructionOptimizer({
+      llm: backend,
+      model: 'm',
+      traceStore: new InMemoryTraceStore(),
+      insightStore,
+      candidateCount: 2,
     });
+    const optimize = (traces = [trace('a', { score: 0.2, input: 'question' })]) =>
+      optimizer.optimize('a1', 'Answer.', { traces });
+    return { optimize, requests };
+  };
+
+  it('takes the candidate judged best and works its weaknesses in', async () => {
+    const { optimize, requests } = optimizing([
+      gaps,
+      candidates('first', 'second', 'one too many'),
+      json({ score: 0.6, weaknesses: ['long'] }),
+      json({ score: 0.9, weaknesses: ['no examples'] }),
+      json({ instructions: 'second, with examples' }),
+    ]);
+
+    const result = await optimize();
+
+    expect(result).toMatchObject({
+      originalInstructions: 'Answer.',
+      optimizedInstructions: 'second, with examples',
+      candidatesEvaluated: 2,
+      gapsAddressed: [{ description: 'vague', frequency: 5, suggestedFix: 'be exact' }],
+    });
+    expect(requests).toHaveLength(5);
+    const texts = requests.map((request) => userTexts(request)[0]);
+    expect(texts[0]).toContain('question');
+    expect(texts[1]).toContain('vague');
+    expect(texts[4]).toContain('1. no examples');
+    expect(texts[4]).not.toContain('long');
   });
 
-  it('should return original instructions when no traces', async () => {
-    const result = await optimizer.optimize('agent1', 'Be helpful');
+  it('keeps the best candidate when it has no weaknesses or cannot be refined', async () => {
+    const perfect = optimizing([gaps, candidates('better'), answer('```json\n{"score":1}\n```')]);
+    expect((await perfect.optimize()).optimizedInstructions).toBe('better');
+    expect(perfect.requests).toHaveLength(3);
 
-    expect(result.originalInstructions).toBe('Be helpful');
-    expect(result.optimizedInstructions).toBe('Be helpful');
-    expect(result.improvement).toBe(0);
-    expect(result.reasoning).toContain('No traces');
+    const unrefined = optimizing([
+      gaps,
+      candidates('better'),
+      json({ score: 1, weaknesses: ['long'] }),
+      answer('sorry'),
+    ]);
+    expect((await unrefined.optimize()).optimizedInstructions).toBe('better');
   });
 
-  it('should analyze failures and generate candidates', async () => {
-    const failedTrace = createMockTrace({
-      agentId: 'agent1',
-      metrics: { success: false, toolAccuracy: 0.5 } as TraceMetrics,
-      score: 0.4,
+  it('tells the model what the agent learned before', async () => {
+    const insightStore = new InMemoryInsightStore();
+    await insightStore.store({
+      id: 'i1',
+      type: 'tip',
+      content: 'quote the source',
+      context: 'answers',
+      confidence: 1,
+      usageCount: 0,
+      createdAt: new Date(),
+      lastUsedAt: new Date(),
+      agentId: 'a1',
+      source: { runId: 'r', reflectionId: 'r' },
     });
-    await store.store(failedTrace);
+    const { optimize, requests } = optimizing([gaps, candidates()], insightStore);
 
-    vi.mocked(mockLLM.chat)
-      .mockResolvedValueOnce(
-        chatResponse(
-          JSON.stringify({
-            gaps: [
-              {
-                description: 'Missing error handling',
-                frequency: 3,
-                suggestedFix: 'Add error handling',
-              },
-            ],
-            overallAnalysis: 'Needs improvement',
-          })
-        )
-      )
-      .mockResolvedValueOnce(
-        chatResponse(
-          JSON.stringify({
-            candidates: [
-              { instructions: 'Be helpful and handle errors', reasoning: 'Added error handling' },
-            ],
-          })
-        )
-      )
-      .mockResolvedValue(
-        chatResponse(
-          JSON.stringify({
-            score: 0.8,
-            strengths: ['good'],
-            weaknesses: [],
-            reasoning: 'improved',
-          })
-        )
+    await optimize();
+
+    expect(userTexts(requests[1])[0]).toContain('quote the source');
+  });
+
+  it.each<[string, ScriptedTurn[], number]>([
+    ['the model finds nothing to improve', [json({ gaps: [] })], 1],
+    ['the analysis is not JSON', [answer('all good')], 1],
+    ['the model is down', [down], 1],
+    ['there are no candidates', [gaps, json({ candidates: [] })], 2],
+    ['the candidates are not JSON', [gaps, answer('try harder')], 2],
+    ['the model goes down after the analysis', [gaps, down], 2],
+  ])('keeps the instructions when %s', async (_, turns, calls) => {
+    const { optimize, requests } = optimizing(turns);
+
+    expect(await optimize()).toMatchObject({
+      optimizedInstructions: 'Answer.',
+      improvement: 0,
+      candidatesEvaluated: 0,
+    });
+    expect(requests).toHaveLength(calls);
+  });
+
+  it('goes by the stored traces of the agent, twenty at most', async () => {
+    const { backend, requests } = scriptedBackend([json({ gaps: [] })]);
+    const traceStore = new InMemoryTraceStore();
+    for (let i = 1; i <= 21; i++) {
+      await traceStore.store(
+        trace(`t${i}`, { score: 0.2, input: `question ${i}.`, createdAt: new Date(i) })
       );
+    }
 
-    const result = await optimizer.optimize('agent1', 'Be helpful');
+    await new InstructionOptimizer({ llm: backend, model: 'm', traceStore }).optimize('a1', 'x');
 
-    expect(result.gapsAddressed.length).toBeGreaterThan(0);
-    expect(result.candidatesEvaluated).toBeGreaterThan(0);
+    const [prompt] = userTexts(requests[0]);
+    expect(prompt).toContain('question 21.');
+    expect(prompt).not.toContain('question 1.');
+  });
+
+  it('asks nothing when there are no traces', async () => {
+    const { optimize, requests } = optimizing([gaps]);
+
+    expect(await optimize([])).toMatchObject({ optimizedInstructions: 'Answer.', improvement: 0 });
+    expect(requests).toEqual([]);
   });
 });
 
 describe('AgentOptimizer', () => {
-  let optimizer: AgentOptimizer;
-  let mockLLM: LLMBackend;
-
-  beforeEach(() => {
-    mockLLM = createMockLLM();
-    optimizer = new AgentOptimizer({
-      llm: mockLLM,
-      model: 'test-model',
+  const runResult = (runId: string, overrides: Partial<RunResult> = {}): RunResult => ({
+    runId,
+    agentId: 'a1',
+    threadId: 'th1',
+    output: 'Paris',
+    toolCalls: [],
+    messages: [],
+    usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, cost: 0.01, duration: 25 },
+    trace: { traceId: `trace_${runId}`, spans: [] },
+    ...overrides,
+  });
+  const optimizer = (options: Partial<ConstructorParameters<typeof AgentOptimizer>[0]> = {}) =>
+    new AgentOptimizer({
+      llm: scriptedBackend([json({ score: 0.4 })]).backend,
+      model: 'm',
+      ...options,
     });
-  });
 
-  it('should capture trace from run result', async () => {
-    const runResult = createMockRunResult();
-
-    const trace = await optimizer.captureTrace(runResult, 'test input');
-
-    expect(trace.runId).toBe(runResult.runId);
-    expect(trace.agentId).toBe(runResult.agentId);
-    expect(trace.input).toBe('test input');
-    expect(trace.output).toBe(runResult.output);
-    expect(trace.score).toBeGreaterThanOrEqual(0);
-    expect(trace.score).toBeLessThanOrEqual(1);
-  });
-
-  it('should extract runtime span attributes into trace steps', async () => {
-    const runResult: RunResult = {
-      runId: 'run_runtime',
-      agentId: 'agent_runtime',
-      threadId: 'thread_runtime',
-      output: 'failed',
-      toolCalls: [{ id: 'call_1', name: 'calculator', arguments: { expr: '2+2' } }],
-      messages: [{ role: 'user', content: 'Calculate 2+2' }],
-      modelUsed: 'google/gemini-test',
-      usage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        totalTokens: 15,
-        cost: 0.01,
-        duration: 25,
-      },
+  it('records the model and tool calls of a run as steps of its trace', async () => {
+    const span = { traceId: 'tr', kind: 'internal' as const, endTime: 0 };
+    const calls = [
+      { id: 'c1', name: 'calculator', arguments: { expr: '2+2' } },
+      { id: 'c2', name: 'calculator', arguments: { expr: '1/0' } },
+    ];
+    const result = runResult('r1', {
+      toolCalls: calls,
+      messages: [
+        { role: 'user', content: 'q' },
+        { role: 'tool', content: '{"value":4}', toolCallId: 'c1', name: 'calculator' },
+        { role: 'tool', content: 'not JSON', toolCallId: 'c2', name: 'calculator' },
+      ],
+      modelUsed: 'google/gemini',
       trace: {
-        traceId: 'trace_runtime',
+        traceId: 'tr',
         spans: [
           {
-            id: 'span_llm',
-            traceId: 'trace_runtime',
-            name: 'llm.chat',
-            kind: 'client',
-            status: 'ok',
-            startTime: 1,
-            endTime: 11,
-            duration: 10,
-            attributes: { 'llm.input_tokens': 10, 'llm.output_tokens': 5 },
+            ...span,
+            id: 's3',
+            name: 'tool.calculator',
+            status: 'error',
+            startTime: 30,
+            duration: 7,
+            attributes: { 'tool.name': 'calculator', 'tool.call_id': 'c2', 'tool.error': 'boom' },
           },
           {
-            id: 'span_tool',
-            traceId: 'trace_runtime',
+            ...span,
+            id: 's2',
             name: 'tool.calculator',
-            kind: 'internal',
-            status: 'error',
-            startTime: 12,
-            endTime: 25,
-            duration: 13,
-            attributes: {
-              'tool.name': 'calculator',
-              'tool.call_id': 'call_1',
-              'tool.success': false,
-              'tool.error': 'boom',
-            },
+            status: 'ok',
+            startTime: 20,
+            duration: 5,
+            attributes: { 'tool.name': 'calculator', 'tool.call_id': 'c1' },
+          },
+          {
+            ...span,
+            id: 's1',
+            name: 'llm.chat',
+            status: 'ok',
+            startTime: 10,
+            duration: 9,
+            attributes: { 'llm.input_tokens': 10, 'llm.output_tokens': '5' },
+          },
+          {
+            ...span,
+            id: 's0',
+            name: 'agent.run',
+            status: 'ok',
+            startTime: 1,
+            duration: 9,
+            attributes: {},
           },
         ],
       },
-    };
+    });
+    const traceStore = new InMemoryTraceStore();
 
-    const trace = await optimizer.captureTrace(runResult, 'Calculate 2+2');
-
-    expect(trace.model).toBe('google/gemini-test');
-    expect(trace.steps).toHaveLength(2);
-    expect(trace.steps[0].tokensUsed).toEqual({ input: 10, output: 5 });
-    expect(trace.steps[1].toolCall?.id).toBe('call_1');
-    expect(trace.steps[1].toolResult?.error).toBe('boom');
-    expect(trace.metrics.success).toBe(false);
-    expect(trace.metrics.toolAccuracy).toBe(0);
-  });
-
-  it('should capture trace with expected output', async () => {
-    const runResult = createMockRunResult({ output: 'Paris' });
-
-    vi.mocked(mockLLM.chat).mockResolvedValue(
-      chatResponse(
-        JSON.stringify({
-          score: 0.9,
-          strengths: ['correct'],
-          weaknesses: [],
-          reasoning: 'good',
-        })
-      )
-    );
-
-    const trace = await optimizer.captureTrace(runResult, 'What is the capital of France?', {
-      expected: 'Paris',
+    const captured = await optimizer({ traceStore }).captureTrace(result, 'What is 2+2?', {
+      expected: '4',
+      labels: ['math'],
     });
 
-    expect(trace.expected).toBe('Paris');
+    expect(captured).toMatchObject({
+      id: 'r1',
+      runId: 'r1',
+      traceId: 'tr',
+      input: 'What is 2+2?',
+      output: 'Paris',
+      expected: '4',
+      labels: ['math'],
+      model: 'google/gemini',
+      duration: 25,
+      usage: { inputTokens: 10, outputTokens: 5, cost: 0.01 },
+      metrics: { success: false, toolAccuracy: 0.5 },
+    });
+    expect(captured.steps).toMatchObject([
+      { type: 'llm_call', duration: 9, tokensUsed: { input: 10, output: 5 } },
+      { type: 'tool_call', toolCall: calls[0], toolResult: { result: { value: 4 } } },
+      { type: 'tool_call', toolCall: calls[1], toolResult: { result: 'not JSON', error: 'boom' } },
+    ]);
+    expect(captured.steps[1].toolResult?.error).toBeUndefined();
+    expect(await traceStore.get('r1')).toEqual(captured);
   });
 
-  it('should bootstrap demos from high-quality traces', async () => {
-    const runResults = [
-      createMockRunResult({ agentId: 'agent1' }),
-      createMockRunResult({ agentId: 'agent1' }),
-    ];
+  it('counts the share of tool calls that worked', async () => {
+    const spans = ['c1', 'c2', 'c3'].map((id, i) => ({
+      id,
+      traceId: 'tr',
+      name: 'tool.search',
+      kind: 'internal' as const,
+      status: id === 'c3' ? ('error' as const) : ('ok' as const),
+      startTime: i,
+      endTime: i,
+      duration: 0,
+      attributes: { 'tool.call_id': id, ...(id === 'c3' && { 'tool.error': 'boom' }) },
+    }));
+    const toolCalls = spans.map(({ id }) => ({ id, name: 'search', arguments: {} }));
 
-    vi.mocked(mockLLM.chat).mockResolvedValue(
-      chatResponse(
-        JSON.stringify({
-          score: 0.9,
-          strengths: ['good'],
-          weaknesses: [],
-          reasoning: 'good',
-        })
-      )
+    const { metrics } = await optimizer().captureTrace(
+      runResult('r1', { toolCalls, trace: { traceId: 'tr', spans } }),
+      'q'
     );
 
-    for (const result of runResults) {
-      await optimizer.captureTrace(result, 'test input');
-    }
-
-    const demos = await optimizer.bootstrapDemos('agent1');
-    expect(demos.length).toBeGreaterThanOrEqual(0);
+    expect(metrics.toolAccuracy).toBeCloseTo(2 / 3);
   });
 
-  it('should get demos for prompt', async () => {
-    const runResult = createMockRunResult({ agentId: 'agent1' });
-
-    vi.mocked(mockLLM.chat).mockResolvedValue(
-      chatResponse(
-        JSON.stringify({
-          score: 0.95,
-          strengths: ['excellent'],
-          weaknesses: [],
-          reasoning: 'great',
-        })
-      )
-    );
-
-    await optimizer.captureTrace(runResult, 'What is AI?');
-    await optimizer.bootstrapDemos('agent1');
-
-    const demos = await optimizer.getDemosForPrompt('agent1', 'What is ML?', 3);
-    expect(Array.isArray(demos)).toBe(true);
-  });
-
-  it('should format demos for prompt', () => {
-    const demos: Demo[] = [
-      {
-        id: 'demo1',
-        agentId: 'agent1',
-        traceId: 'trace1',
-        input: 'What is 2+2?',
-        output: '4',
-        keySteps: [],
-        score: 0.9,
-        metrics: {
-          success: true,
-          toolAccuracy: 1,
-          efficiency: 1,
-          completeness: 1,
-          coherence: 1,
-        },
-        usageCount: 0,
-        lastUsedAt: new Date(),
-        createdAt: new Date(),
-      },
-    ];
-
-    const formatted = optimizer.formatDemosForPrompt(demos);
-    expect(formatted).toContain('What is 2+2?');
-    expect(formatted).toContain('4');
-  });
-
-  it('should get learning stats', async () => {
-    const stats = await optimizer.getStats('agent1');
-
-    expect(stats).toHaveProperty('traces');
-    expect(stats).toHaveProperty('demos');
-    expect(stats).toHaveProperty('optimization');
-  });
-
-  it('should expose internal components', () => {
-    expect(optimizer.getTraceStore()).toBeDefined();
-    expect(optimizer.getMetricEvaluator()).toBeDefined();
-    expect(optimizer.getDemoSelector()).toBeDefined();
-    expect(optimizer.getInstructionOptimizer()).toBeDefined();
-  });
-});
-
-describe('learning config', () => {
-  const runResult = (traceId: string) => createMockRunResult({ trace: { traceId, spans: [] } });
-
-  it('evaluates a registered metric that is not in the configured metrics', async () => {
-    const evaluator = new MetricEvaluator({
+  it('scores traces with its default and custom metrics', async () => {
+    const learning = optimizer({
       config: {
-        metrics: [{ name: 'success', type: 'boolean', description: 'Success' }],
-        aggregation: 'average',
-        passThreshold: 0.5,
+        defaultMetrics: ['success', 'completeness'],
+        customMetrics: [
+          { name: 'tone', type: 'numeric', description: 'Tone', weight: 3 },
+          { name: 'success', type: 'boolean', description: 'No errors', weight: 0.7 },
+        ],
       },
     });
-    const custom = vi.fn().mockReturnValue({ name: 'custom', value: 0, passed: false });
-    evaluator.registerMetric('custom', custom);
-
-    const evaluation = await evaluator.evaluate(createMockTrace());
-
-    expect(custom).toHaveBeenCalledTimes(1);
-    expect(evaluation.results.map((r) => r.name)).toEqual(['success', 'custom']);
-    expect(evaluation.score).toBe(0.5);
-  });
-
-  it('scores traces with defaultMetrics and customMetrics', async () => {
-    const optimizer = new AgentOptimizer({
-      llm: createMockLLM(),
-      model: 'test-model',
-      config: {
-        defaultMetrics: ['success'],
-        customMetrics: [{ name: 'tone', type: 'numeric', description: 'Tone', weight: 3 }],
-      },
-    });
-    optimizer
+    learning
       .getMetricEvaluator()
       .registerMetric('tone', () => ({ name: 'tone', value: 0, passed: false }));
 
-    const trace = await optimizer.captureTrace(runResult('t1'), 'input');
+    const captured = await learning.captureTrace(runResult('r1'), 'q');
 
-    expect(
-      optimizer
-        .getMetricEvaluator()
-        .getConfig()
-        .metrics.map((m) => m.name)
-    ).toEqual(['success', 'tone']);
-    expect(trace.score).toBeCloseTo(0.4 / 3.4);
+    expect(captured.metrics.completeness).toBe(0.4);
+    expect(captured.score).toBeCloseTo((0.7 * 1 + 0.3 * 0.4) / (0.7 + 0.3 + 3));
   });
 
-  it('only scores captured traces with captureTraces: false', async () => {
+  it('only scores a trace when it must not store it', async () => {
     const traceStore = new InMemoryTraceStore();
-    const optimizer = new AgentOptimizer({
-      llm: createMockLLM(),
-      model: 'test-model',
-      traceStore,
-      config: { captureTraces: false },
-    });
 
-    const trace = await optimizer.captureTrace(runResult('t1'), 'input');
+    const captured = await optimizer({ traceStore, config: { captureTraces: false } }).captureTrace(
+      runResult('r1'),
+      'q'
+    );
 
-    expect(trace.score).toBeGreaterThan(0);
-    expect(await traceStore.getAll('test-agent')).toEqual([]);
+    expect(captured.score).toBe(1);
+    expect(await traceStore.getAll('a1')).toEqual([]);
   });
 
-  it('prunes each agent to traceRetention traces', async () => {
+  it('keeps as many traces of an agent as it is told to', async () => {
     const traceStore = new InMemoryTraceStore();
-    const optimizer = new AgentOptimizer({
-      llm: createMockLLM(),
-      model: 'test-model',
-      traceStore,
-      config: { traceRetention: 2 },
-    });
+    const learning = optimizer({ traceStore, config: { traceRetention: 2 } });
 
-    for (const id of ['t1', 't2', 't3']) await optimizer.captureTrace(runResult(id), 'input');
+    for (const id of ['r1', 'r2', 'r3']) await learning.captureTrace(runResult(id), 'q');
 
-    expect(await traceStore.getAll('test-agent')).toHaveLength(2);
+    expect(await traceStore.getAll('a1')).toHaveLength(2);
   });
 
   it('keeps the versioned instructions a run used on its trace', async () => {
-    const optimizer = new AgentOptimizer({ llm: createMockLLM(), model: 'test-model' });
-    const prompt = { key: 'test-agent', abTest: { id: 'ab_1', variant: 'treatment' as const } };
+    const prompt = { key: 'a1', abTest: { id: 'ab_1', variant: 'treatment' as const } };
 
-    const trace = await optimizer.captureTrace(
-      createMockRunResult({ prompt, trace: { traceId: 't1', spans: [] } }),
-      'input'
-    );
+    const captured = await optimizer().captureTrace(runResult('r1', { prompt }), 'q');
 
-    expect(trace.prompt).toEqual(prompt);
+    expect(captured.prompt).toEqual(prompt);
+  });
+
+  it('makes its best traces demos, up to its limit', async () => {
+    const traceStore = new InMemoryTraceStore();
+    await traceStore.storeMany([
+      trace('good', { score: 0.85, input: 'neural networks' }),
+      trace('best', { score: 0.99, input: 'a poem' }),
+      trace('better', { score: 0.9, input: 'the weather' }),
+      trace('weak', { score: 0.79 }),
+    ]);
+    const learning = optimizer({ traceStore, config: { maxDemosPerAgent: 2 } });
+
+    const demos = await learning.bootstrapDemos('a1');
+
+    expect(demos.map((demo) => demo.traceId)).toEqual(['best', 'better']);
+    expect((await learning.bootstrapDemos('a1')).map((demo) => demo.traceId)).toEqual([
+      'best',
+      'better',
+    ]);
+    expect(
+      (await learning.getDemosForPrompt('a1', 'will the weather change', 1)).map((d) => d.traceId)
+    ).toEqual(['better']);
+    expect(learning.formatDemosForPrompt(demos)).toContain('Input: a poem');
+    expect(await learning.getStats('a1')).toMatchObject({
+      traces: { totalTraces: 4, demoCount: 2 },
+      demos: { totalDemos: 2 },
+      optimization: { runsOptimized: 0, averageImprovement: 0 },
+    });
   });
 });

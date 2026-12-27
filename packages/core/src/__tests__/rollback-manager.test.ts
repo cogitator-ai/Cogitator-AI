@@ -1,358 +1,170 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { InstructionVersionMetrics } from '@cogitator-ai/types';
+import { InMemoryInstructionVersionStore } from '../learning/prompt-stores';
 import { RollbackManager } from '../learning/rollback-manager';
-import type {
-  InstructionVersionStore,
-  InstructionVersion,
-  InstructionVersionMetrics,
-} from '@cogitator-ai/types';
-
-function makeVersion(overrides: Partial<InstructionVersion> = {}): InstructionVersion {
-  return {
-    id: `ver_${Math.random().toString(36).slice(2, 8)}`,
-    agentId: 'agent-1',
-    version: 1,
-    instructions: 'Be helpful',
-    source: 'manual',
-    deployedAt: new Date(),
-    metrics: {
-      runCount: 0,
-      avgScore: 0,
-      successRate: 0,
-      avgLatency: 0,
-      totalCost: 0,
-    },
-    ...overrides,
-  };
-}
-
-function createMockStore(): InstructionVersionStore & {
-  _versions: Map<string, InstructionVersion>;
-} {
-  const versions = new Map<string, InstructionVersion>();
-
-  return {
-    _versions: versions,
-
-    get: vi.fn(async (id: string) => versions.get(id) ?? null),
-
-    getCurrent: vi.fn(async (agentId: string) => {
-      const agentVersions = [...versions.values()]
-        .filter((v) => v.agentId === agentId && !v.retiredAt)
-        .sort((a, b) => b.version - a.version);
-      return agentVersions[0] ?? null;
-    }),
-
-    getHistory: vi.fn(async (agentId: string, limit: number) => {
-      return [...versions.values()]
-        .filter((v) => v.agentId === agentId)
-        .sort((a, b) => b.version - a.version)
-        .slice(0, limit);
-    }),
-
-    save: vi.fn(async (data: Omit<InstructionVersion, 'id'>) => {
-      const id = `ver_${Math.random().toString(36).slice(2, 8)}`;
-      const ver: InstructionVersion = { ...data, id };
-      versions.set(id, ver);
-      return ver;
-    }),
-
-    retire: vi.fn(async (id: string) => {
-      const ver = versions.get(id);
-      if (ver) ver.retiredAt = new Date();
-    }),
-
-    updateMetrics: vi.fn(async (id: string, metrics: Partial<InstructionVersionMetrics>) => {
-      const ver = versions.get(id);
-      if (ver) ver.metrics = { ...ver.metrics, ...metrics };
-    }),
-  };
-}
 
 describe('RollbackManager', () => {
-  let store: ReturnType<typeof createMockStore>;
+  let store: InMemoryInstructionVersionStore;
   let manager: RollbackManager;
 
   beforeEach(() => {
-    store = createMockStore();
-    manager = new RollbackManager({ store, maxVersionsToKeep: 5 });
+    store = new InMemoryInstructionVersionStore();
+    manager = new RollbackManager({ store, maxVersionsToKeep: 3 });
   });
 
-  describe('deployVersion', () => {
-    it('deploys first version with version=1', async () => {
-      const ver = await manager.deployVersion('agent-1', 'Be helpful', 'manual');
+  const measured = async (
+    instructions: string,
+    metrics: Partial<InstructionVersionMetrics> = {}
+  ) => {
+    const version = await manager.deployVersion('a1', instructions, 'manual');
+    await store.updateMetrics(version.id, { runCount: 10, ...metrics });
+    return version;
+  };
+  const current = async (agentId = 'a1') => {
+    const version = await manager.getCurrentVersion(agentId);
+    return version && [version.version, version.instructions];
+  };
 
-      expect(ver.agentId).toBe('agent-1');
-      expect(ver.version).toBe(1);
-      expect(ver.instructions).toBe('Be helpful');
-      expect(ver.source).toBe('manual');
-      expect(ver.metrics.runCount).toBe(0);
+  it('numbers the versions of each agent and retires the one before', async () => {
+    const first = await manager.deployVersion('a1', 'one', 'manual');
+    const second = await manager.deployVersion('a1', 'two', 'optimization', 'opt_1');
+    await manager.deployVersion('a2', 'other', 'manual');
+
+    expect(second).toMatchObject({
+      version: 2,
+      source: 'optimization',
+      sourceId: 'opt_1',
+      parentVersionId: first.id,
+      metrics: { runCount: 0, totalCost: 0 },
     });
-
-    it('increments version number', async () => {
-      await manager.deployVersion('agent-1', 'v1 instructions', 'manual');
-      const v2 = await manager.deployVersion('agent-1', 'v2 instructions', 'optimization');
-
-      expect(v2.version).toBe(2);
-      expect(v2.instructions).toBe('v2 instructions');
-    });
-
-    it('retires current version on deploy', async () => {
-      await manager.deployVersion('agent-1', 'v1', 'manual');
-      await manager.deployVersion('agent-1', 'v2', 'manual');
-
-      expect(store.retire).toHaveBeenCalledTimes(1);
-    });
-
-    it('sets parentVersionId', async () => {
-      const v1 = await manager.deployVersion('agent-1', 'v1', 'manual');
-      await manager.deployVersion('agent-1', 'v2', 'manual');
-
-      const savedCalls = vi.mocked(store.save).mock.calls;
-      const v2SaveArg = savedCalls[1][0];
-      expect(v2SaveArg.parentVersionId).toBe(v1.id);
-    });
+    expect(await current()).toEqual([2, 'two']);
+    expect(await current('a2')).toEqual([1, 'other']);
+    expect((await manager.getVersion(first.id))?.retiredAt).toBeInstanceOf(Date);
+    expect((await manager.getVersion(second.id))?.retiredAt).toBeUndefined();
   });
 
-  describe('rollbackTo', () => {
-    it('rolls back to a target version', async () => {
-      const v1 = await manager.deployVersion('agent-1', 'v1 instructions', 'manual');
-      await manager.deployVersion('agent-1', 'v2 instructions', 'optimization');
+  it('goes back to a version by deploying its instructions again', async () => {
+    const first = await manager.deployVersion('a1', 'one', 'manual');
+    await manager.deployVersion('a1', 'two', 'manual');
+    await manager.deployVersion('a1', 'three', 'manual');
 
-      const result = await manager.rollbackTo('agent-1', v1.id);
+    const result = await manager.rollbackTo('a1', first.id);
 
-      expect(result.success).toBe(true);
-      expect(result.previousVersion).toBeTruthy();
-      expect(result.newVersion).toBeTruthy();
-      expect(result.newVersion!.instructions).toBe('v1 instructions');
-      expect(result.newVersion!.source).toBe('rollback');
-      expect(result.message).toContain('Successfully rolled back');
+    expect(result).toMatchObject({
+      success: true,
+      previousVersion: { version: 3 },
+      newVersion: { version: 4, instructions: 'one', source: 'rollback', sourceId: first.id },
     });
-
-    it('fails if no current version', async () => {
-      const result = await manager.rollbackTo('agent-1', 'nonexistent');
-
-      expect(result.success).toBe(false);
-      expect(result.previousVersion).toBeNull();
-      expect(result.newVersion).toBeNull();
-      expect(result.message).toBe('No current version found');
-    });
-
-    it('fails if target version not found', async () => {
-      await manager.deployVersion('agent-1', 'v1', 'manual');
-
-      const result = await manager.rollbackTo('agent-1', 'nonexistent');
-
-      expect(result.success).toBe(false);
-      expect(result.newVersion).toBeNull();
-      expect(result.message).toContain('not found');
-    });
-
-    it('fails if target belongs to different agent', async () => {
-      await manager.deployVersion('agent-1', 'v1', 'manual');
-      const otherVer = makeVersion({ agentId: 'agent-2' });
-      store._versions.set(otherVer.id, otherVer);
-
-      const result = await manager.rollbackTo('agent-1', otherVer.id);
-
-      expect(result.success).toBe(false);
-      expect(result.message).toContain('different agent');
-    });
+    expect(await current()).toEqual([4, 'one']);
   });
 
-  describe('rollbackToPrevious', () => {
-    it('rolls back to previous version', async () => {
-      await manager.deployVersion('agent-1', 'v1 instructions', 'manual');
-      await manager.deployVersion('agent-1', 'v2 instructions', 'optimization');
+  it('goes back one version', async () => {
+    await manager.deployVersion('a1', 'one', 'manual');
+    await manager.deployVersion('a1', 'two', 'manual');
+    await manager.deployVersion('a1', 'three', 'manual');
 
-      const result = await manager.rollbackToPrevious('agent-1');
+    expect((await manager.rollbackToPrevious('a1')).success).toBe(true);
 
-      expect(result.success).toBe(true);
-      expect(result.newVersion!.instructions).toBe('v1 instructions');
+    expect(await current()).toEqual([4, 'two']);
+  });
+
+  it('refuses a version that is unknown or of another agent and stays where it is', async () => {
+    const foreign = await manager.deployVersion('a2', 'other', 'manual');
+    expect(await manager.rollbackTo('a1', foreign.id)).toMatchObject({
+      success: false,
+      message: 'No current version found',
     });
+    await manager.deployVersion('a1', 'one', 'manual');
 
-    it('fails when no previous version exists', async () => {
-      await manager.deployVersion('agent-1', 'v1', 'manual');
-
-      const result = await manager.rollbackToPrevious('agent-1');
-
-      expect(result.success).toBe(false);
-      expect(result.message).toContain('No previous version');
+    expect(await manager.rollbackTo('a1', 'gone')).toMatchObject({
+      success: false,
+      newVersion: null,
+      message: 'Target version gone not found',
     });
+    expect(await manager.rollbackTo('a1', foreign.id)).toMatchObject({
+      success: false,
+      newVersion: null,
+      message: 'Target version belongs to a different agent',
+    });
+    expect(await manager.rollbackToPrevious('a1')).toMatchObject({
+      success: false,
+      previousVersion: { instructions: 'one' },
+    });
+    expect((await manager.rollbackToPrevious('a3')).previousVersion).toBeNull();
+    expect(await current()).toEqual([1, 'one']);
+  });
 
-    it('fails with empty history', async () => {
-      const result = await manager.rollbackToPrevious('agent-1');
+  it('averages the runs of the current version only', async () => {
+    const first = await manager.deployVersion('a1', 'one', 'manual');
+    await manager.recordMetrics('a1', 0.9, 100, 0.01, true);
+    await manager.recordMetrics('a1', 0.6, 200, 0.02, false);
+    await manager.recordMetrics('a1', 0.6, 300, 0.03, true);
+    const second = await manager.deployVersion('a1', 'two', 'manual');
+    await manager.recordMetrics('a1', 0.1, 1, 1, false);
+    await manager.recordMetrics('a3', 1, 1, 1, true);
 
-      expect(result.success).toBe(false);
-      expect(result.previousVersion).toBeNull();
+    expect((await manager.getVersion(first.id))?.metrics).toEqual({
+      runCount: 3,
+      avgScore: expect.closeTo(0.7),
+      successRate: expect.closeTo(2 / 3),
+      avgLatency: expect.closeTo(200),
+      totalCost: expect.closeTo(0.06),
+    });
+    expect((await manager.getVersion(second.id))?.metrics).toMatchObject({
+      runCount: 1,
+      avgScore: 0.1,
+      successRate: 0,
     });
   });
 
-  describe('recordMetrics', () => {
-    it('updates running averages correctly', async () => {
-      await manager.deployVersion('agent-1', 'v1', 'manual');
+  it('shows the latest versions, as many as it is set to', async () => {
+    for (const text of ['one', 'two', 'three', 'four']) {
+      await manager.deployVersion('a1', text, 'manual');
+    }
+    const versions = async (limit?: number) =>
+      (await manager.getVersionHistory('a1', limit)).map((version) => version.instructions);
 
-      await manager.recordMetrics('agent-1', 0.8, 100, 0.01, true);
-      await manager.recordMetrics('agent-1', 0.6, 200, 0.02, false);
-
-      expect(store.updateMetrics).toHaveBeenCalledTimes(2);
-
-      const lastCall = vi.mocked(store.updateMetrics).mock.calls[1][1];
-      expect(lastCall.runCount).toBe(2);
-      expect(lastCall.avgScore).toBeCloseTo(0.7, 5);
-      expect(lastCall.avgLatency).toBeCloseTo(150, 5);
-      expect(lastCall.successRate).toBeCloseTo(0.5, 5);
-      expect(lastCall.totalCost).toBeCloseTo(0.03, 5);
-    });
-
-    it('does nothing if no current version', async () => {
-      await manager.recordMetrics('agent-1', 0.8, 100, 0.01, true);
-
-      expect(store.updateMetrics).not.toHaveBeenCalled();
-    });
+    expect(await versions()).toEqual(['four', 'three', 'two']);
+    expect(await versions(10)).toEqual(['four', 'three', 'two', 'one']);
   });
 
-  describe('compareVersions', () => {
-    it('compares two versions with sufficient data', async () => {
-      const v1 = makeVersion({
-        version: 1,
-        metrics: { runCount: 20, avgScore: 0.7, successRate: 0.8, avgLatency: 200, totalCost: 1 },
-      });
-      const v2 = makeVersion({
-        version: 2,
-        metrics: { runCount: 20, avgScore: 0.9, successRate: 0.9, avgLatency: 150, totalCost: 1.5 },
-      });
-      store._versions.set(v1.id, v1);
-      store._versions.set(v2.id, v2);
+  const same = { avgScore: 0.8, successRate: 0.9, avgLatency: 200 };
+  it.each<[string, Partial<InstructionVersionMetrics>, Partial<InstructionVersionMetrics>, string]>(
+    [
+      ['a better one', same, { ...same, avgScore: 0.9 }, 'v2 performs better with 10.0% higher'],
+      ['a worse one', same, { ...same, avgScore: 0.7 }, 'v1 performs better with 10.0% higher'],
+      [
+        'a better one that fails more',
+        same,
+        { ...same, avgScore: 0.9, successRate: 0.8 },
+        'comparable',
+      ],
+      ['a slightly better one', same, { ...same, avgScore: 0.84 }, 'comparable'],
+      ['a faster one', same, { ...same, avgLatency: 100 }, 'v2 is faster'],
+      ['a slower one', same, { ...same, avgLatency: 300 }, 'v1 is faster'],
+      ['one with too few runs', same, { ...same, avgScore: 1, runCount: 9 }, 'Insufficient data'],
+    ]
+  )('compares a version with %s', async (_, first, second, recommendation) => {
+    const [v1, v2] = [await measured('one', first), await measured('two', second)];
 
-      const result = await manager.compareVersions(v1.id, v2.id);
+    const compared = await manager.compareVersions(v1.id, v2.id);
 
-      expect(result).not.toBeNull();
-      expect(result!.comparison.scoreDiff).toBeCloseTo(0.2, 5);
-      expect(result!.comparison.latencyDiff).toBeCloseTo(-50, 5);
-      expect(result!.comparison.recommendation).toContain('v2 performs better');
-    });
-
-    it('returns insufficient data recommendation', async () => {
-      const v1 = makeVersion({
-        version: 1,
-        metrics: { runCount: 5, avgScore: 0.7, successRate: 0.8, avgLatency: 200, totalCost: 0.5 },
-      });
-      const v2 = makeVersion({
-        version: 2,
-        metrics: { runCount: 5, avgScore: 0.9, successRate: 0.9, avgLatency: 150, totalCost: 0.5 },
-      });
-      store._versions.set(v1.id, v1);
-      store._versions.set(v2.id, v2);
-
-      const result = await manager.compareVersions(v1.id, v2.id);
-
-      expect(result!.comparison.recommendation).toContain('Insufficient data');
-    });
-
-    it('returns null if version not found', async () => {
-      const result = await manager.compareVersions('no-id', 'no-id-2');
-
-      expect(result).toBeNull();
-    });
-
-    it('recommends v1 when it has higher score', async () => {
-      const v1 = makeVersion({
-        version: 1,
-        metrics: { runCount: 20, avgScore: 0.9, successRate: 0.9, avgLatency: 200, totalCost: 1 },
-      });
-      const v2 = makeVersion({
-        version: 2,
-        metrics: { runCount: 20, avgScore: 0.7, successRate: 0.8, avgLatency: 200, totalCost: 1 },
-      });
-      store._versions.set(v1.id, v1);
-      store._versions.set(v2.id, v2);
-
-      const result = await manager.compareVersions(v1.id, v2.id);
-
-      expect(result!.comparison.recommendation).toContain('v1 performs better');
-    });
-
-    it('recommends faster version when scores are similar', async () => {
-      const v1 = makeVersion({
-        version: 1,
-        metrics: { runCount: 20, avgScore: 0.8, successRate: 0.9, avgLatency: 300, totalCost: 1 },
-      });
-      const v2 = makeVersion({
-        version: 2,
-        metrics: { runCount: 20, avgScore: 0.8, successRate: 0.9, avgLatency: 150, totalCost: 1 },
-      });
-      store._versions.set(v1.id, v1);
-      store._versions.set(v2.id, v2);
-
-      const result = await manager.compareVersions(v1.id, v2.id);
-
-      expect(result!.comparison.recommendation).toContain('faster');
-    });
+    expect(compared?.comparison.recommendation).toContain(recommendation);
+    expect(compared?.comparison.scoreDiff).toBeCloseTo(
+      (second.avgScore ?? 0) - (first.avgScore ?? 0)
+    );
+    expect(await manager.compareVersions(v1.id, 'gone')).toBeNull();
   });
 
-  describe('findBestVersion', () => {
-    it('returns best version by weighted score', async () => {
-      const v1 = makeVersion({
-        agentId: 'agent-1',
-        version: 1,
-        metrics: { runCount: 20, avgScore: 0.7, successRate: 0.8, avgLatency: 200, totalCost: 1 },
-      });
-      const v2 = makeVersion({
-        agentId: 'agent-1',
-        version: 2,
-        metrics: {
-          runCount: 20,
-          avgScore: 0.9,
-          successRate: 0.95,
-          avgLatency: 150,
-          totalCost: 1.5,
-        },
-      });
-      store._versions.set(v1.id, v1);
-      store._versions.set(v2.id, v2);
+  it('finds the best version by score and success among those with enough runs', async () => {
+    expect(await manager.findBestVersion('a1')).toBeNull();
+    await measured('unproven', { runCount: 9, avgScore: 1, successRate: 1 });
+    await measured('young', { runCount: 1, avgScore: 0.1, successRate: 0.1 });
+    expect((await manager.findBestVersion('a1'))?.instructions).toBe('young');
 
-      const best = await manager.findBestVersion('agent-1');
-
-      expect(best).not.toBeNull();
-      expect(best!.version).toBe(2);
-    });
-
-    it('returns first version when none have enough data', async () => {
-      const v1 = makeVersion({
-        agentId: 'agent-1',
-        version: 1,
-        metrics: { runCount: 3, avgScore: 0.5, successRate: 0.5, avgLatency: 200, totalCost: 0.1 },
-      });
-      store._versions.set(v1.id, v1);
-
-      const best = await manager.findBestVersion('agent-1');
-
-      expect(best).not.toBeNull();
-      expect(best!.version).toBe(1);
-    });
-
-    it('returns null for empty history', async () => {
-      const best = await manager.findBestVersion('agent-1');
-
-      expect(best).toBeNull();
-    });
-  });
-
-  describe('getCurrentVersion / getVersionHistory / getVersion', () => {
-    it('delegates to store', async () => {
-      await manager.getCurrentVersion('agent-1');
-      expect(store.getCurrent).toHaveBeenCalledWith('agent-1');
-
-      await manager.getVersionHistory('agent-1', 10);
-      expect(store.getHistory).toHaveBeenCalledWith('agent-1', 10);
-
-      await manager.getVersion('ver-123');
-      expect(store.get).toHaveBeenCalledWith('ver-123');
-    });
-
-    it('uses maxVersionsToKeep as default limit', async () => {
-      await manager.getVersionHistory('agent-1');
-      expect(store.getHistory).toHaveBeenCalledWith('agent-1', 5);
-    });
+    await measured('fails often', { avgScore: 0.9, successRate: 0.5 });
+    await measured('steady', { avgScore: 0.7, successRate: 0.9 });
+    await measured('weak', { avgScore: 0.5, successRate: 1 });
+    expect((await manager.findBestVersion('a1'))?.instructions).toBe('steady');
   });
 });

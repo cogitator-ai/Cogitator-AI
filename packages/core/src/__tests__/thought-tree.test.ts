@@ -1,10 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import type {
   ChatRequest,
   ChatResponse,
   ChatStreamChunk,
   ExplorationStrategy,
   LLMBackend,
+  ToTRunOptions,
 } from '@cogitator-ai/types';
 import { calculateCost } from '@cogitator-ai/models';
 import { z } from 'zod';
@@ -12,6 +13,7 @@ import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
 import { tool } from '../tool';
 import { ThoughtTreeExecutor } from '../reasoning/thought-tree';
+import { answer, scriptedBackend, userTexts, type ScriptedTurn } from './helpers/scripted-backend';
 
 const USAGE = { inputTokens: 1000, outputTokens: 100, totalTokens: 1100 };
 
@@ -114,6 +116,10 @@ function setup(script: TreeScript, model = 'anthropic/claude-opus-5-5') {
 }
 
 describe('ThoughtTreeExecutor', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('sends the routed model name, not the provider/model id, to the backend', async () => {
     const { cog, agent, executorRequests } = setup({
       children: (thought) => (thought === 'root' ? ['A', 'B'] : []),
@@ -130,7 +136,7 @@ describe('ThoughtTreeExecutor', () => {
 
   it('backtracks to the best alternative left out of the beam when a branch fails', async () => {
     const { cog, agent, runs } = setup({
-      children: (thought) => (thought === 'root' ? ['A', 'B', 'C'] : []),
+      children: (thought) => (thought === 'root' ? ['C', 'A', 'B'] : []),
       confidence: (thought) => ({ A: 0.7, B: 0.6, C: 0.5 })[thought] ?? 0.5,
       failing: ['A'],
     });
@@ -169,36 +175,233 @@ describe('ThoughtTreeExecutor', () => {
     await cog.close();
   });
 
-  it('stops exploring at the configured timeout unless explore() sets its own', async () => {
+  it('stops at the timeout it is configured with unless explore() sets its own', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 0 });
     const script: TreeScript = {
       children: (thought) => (thought === 'root' ? ['A', 'B'] : []),
       confidence: () => 0.6,
     };
-    const slowRoot = () => {
-      const until = Date.now() + 10;
-      while (Date.now() < until);
+    const runsWith = async (options: ToTRunOptions, minutes = 1) => {
+      const { cog, agent, runs } = setup(script);
+      const executor = new ThoughtTreeExecutor(cog, {
+        maxDepth: 1,
+        timeout: 60_000,
+        onBranchGenerated: () => vi.setSystemTime(Date.now() + minutes * 60_000 + 1),
+      });
+      await executor.explore(agent, 'goal', options);
+      await cog.close();
+      return runs;
     };
 
-    const configured = setup(script);
-    const timedOut = await new ThoughtTreeExecutor(configured.cog, {
+    expect(await runsWith({})).toEqual([]);
+    expect(await runsWith({ timeout: 120_000 })).toEqual(['A', 'B']);
+    expect(await runsWith({ timeout: 120_000 }, 2)).toEqual([]);
+  });
+
+  it('returns the best answer it has when it is aborted', async () => {
+    const { cog, agent, runs } = setup({
+      children: (thought) => (thought === 'root' ? ['A', 'B'] : [`${thought}1`]),
+      confidence: () => 0.6,
+    });
+    const controller = new AbortController();
+    const executor = new ThoughtTreeExecutor(cog, { onNodeExplored: () => controller.abort() });
+
+    const result = await executor.explore(agent, 'goal', { abortSignal: controller.signal });
+
+    expect(runs).toEqual(['A']);
+    expect(result).toMatchObject({ success: true, output: 'done A' });
+    await cog.close();
+  });
+
+  it('does not run more nodes than it may', async () => {
+    const { cog, agent, runs } = setup({
+      children: (thought) => ['1', '2'].map((n) => `${thought}${n}`),
+      confidence: () => 0.6,
+    });
+
+    const { stats } = await new ThoughtTreeExecutor(cog, { maxTotalNodes: 3 }).explore(
+      agent,
+      'goal'
+    );
+
+    expect(runs).toEqual(['root1', 'root2', 'root11']);
+    expect(stats).toMatchObject({ exploredNodes: 3, totalNodes: 6, maxDepthReached: 2 });
+    await cog.close();
+  });
+
+  it('goes no deeper than it may and returns the best path', async () => {
+    const { cog, agent, runs } = setup({
+      children: (thought) => (thought === 'root' ? ['A', 'B'] : [`${thought}1`]),
+      confidence: (thought) => ({ A: 0.7, B: 0.6, A1: 0.3, B1: 0.75 })[thought] ?? 0.5,
+    });
+
+    const result = await new ThoughtTreeExecutor(cog, { maxDepth: 2 }).explore(agent, 'goal');
+
+    expect(runs).toEqual(['A', 'B', 'B1', 'A1']);
+    expect(result.output).toBe('done B1');
+    expect(result.bestPath.map((node) => node.branch.thought).slice(1)).toEqual(['B', 'B1']);
+    expect(result.tree.bestPath).toEqual(result.bestPath.map((node) => node.id));
+    expect(result.tree.root).toBe(result.bestPath[0]);
+    expect(result.tree.bestScore).toBeCloseTo(0.5 * (0.6 + 0.75) + 2 * 0.25);
+    await cog.close();
+  });
+
+  it('stops at the first answer it is confident enough about', async () => {
+    const { cog, agent, runs } = setup({
+      children: (thought) => (thought === 'root' ? ['A', 'B', 'C'] : []),
+      confidence: (thought) => ({ A: 0.8, B: 0.79, C: 0.7 })[thought] ?? 0,
+    });
+
+    const result = await new ThoughtTreeExecutor(cog, { beamWidth: 3 }).explore(agent, 'goal');
+
+    expect(runs).toEqual(['A']);
+    expect(result).toMatchObject({ success: true, output: 'done A' });
+    await cog.close();
+  });
+
+  it('does not stop at a confident branch whose run failed', async () => {
+    const { cog, agent, runs } = setup({
+      children: (thought) => (thought === 'root' ? ['A', 'B'] : []),
+      confidence: (thought) => ({ A: 0.9, B: 0.6 })[thought] ?? 0,
+      failing: ['A'],
+    });
+
+    const result = await new ThoughtTreeExecutor(cog, { maxDepth: 1 }).explore(agent, 'goal');
+
+    expect(runs).toEqual(['A', 'B']);
+    expect(result.output).toBe('done B');
+    const failed = [...result.tree.nodes.values()].find((node) => node.branch.thought === 'A');
+    expect(failed).toMatchObject({ status: 'failed', result: { error: expect.any(String) } });
+    await cog.close();
+  });
+
+  it('runs no branch that scores below the threshold', async () => {
+    const { cog, agent, runs } = setup({
+      children: (thought) => (thought === 'root' ? ['A', 'B', 'C'] : []),
+      confidence: (thought) => ({ A: 0.7, B: 0.5, C: 0.48 })[thought] ?? 0,
+    });
+    const scored: string[] = [];
+    const executor = new ThoughtTreeExecutor(cog, {
       maxDepth: 1,
-      timeout: 5,
-      onBranchGenerated: slowRoot,
-    }).explore(configured.agent, 'goal');
+      beamWidth: 3,
+      confidenceThreshold: 0.5,
+      onBranchEvaluated: (branch, score) => scored.push(`${branch.thought} ${score.confidence}`),
+    });
 
-    expect(configured.runs).toEqual([]);
-    expect(timedOut.stats.exploredNodes).toBe(0);
-    await configured.cog.close();
+    const { stats } = await executor.explore(agent, 'goal');
 
-    const overridden = setup(script);
-    await new ThoughtTreeExecutor(overridden.cog, {
-      maxDepth: 1,
-      timeout: 5,
-      onBranchGenerated: slowRoot,
-    }).explore(overridden.agent, 'goal', { timeout: 60_000 });
+    expect(runs).toEqual(['A', 'B']);
+    expect(scored).toEqual(['A 0.7', 'B 0.5', 'C 0.48']);
+    expect(stats).toMatchObject({ totalNodes: 2, prunedNodes: 1, backtrackCount: 0 });
+    await cog.close();
+  });
 
-    expect(overridden.runs).toEqual(['A', 'B']);
-    await overridden.cog.close();
+  it('fails when every branch is too weak or its run fails', async () => {
+    const weak = setup({ children: () => ['A'], confidence: () => 0 });
+    const backtracks: unknown[] = [];
+    const nothing = await new ThoughtTreeExecutor(weak.cog, {
+      confidenceThreshold: 0.9,
+      onBacktrack: (_, to) => backtracks.push(to),
+    }).explore(weak.agent, 'goal');
+    expect(weak.runs).toEqual([]);
+    expect(nothing).toMatchObject({ success: false, output: '', bestPath: [] });
+    expect(backtracks).toEqual([null]);
+    await weak.cog.close();
+
+    const failing = setup({
+      children: (thought) => (thought === 'root' ? ['A', 'B'] : []),
+      confidence: () => 0.6,
+      failing: ['A', 'B'],
+    });
+    expect(await new ThoughtTreeExecutor(failing.cog).explore(failing.agent, 'goal')).toMatchObject(
+      {
+        success: false,
+        output: '',
+      }
+    );
+    await failing.cog.close();
+  });
+
+  it('starts afresh on every call and tells its progress', async () => {
+    const { cog, agent, runs } = setup({
+      children: (thought) => (thought === 'root' ? ['A', 'B'] : []),
+      confidence: () => 0.6,
+    });
+    const executor = new ThoughtTreeExecutor(cog, { maxDepth: 1 });
+    const explored: number[] = [];
+
+    const first = await executor.explore(agent, 'goal', {
+      onProgress: (stats) => explored.push(stats.exploredNodes),
+    });
+    const second = await executor.explore(agent, 'goal');
+
+    expect(explored).toEqual([0, 1, 2]);
+    expect(runs).toEqual(['A', 'B', 'A', 'B']);
+    expect(second.stats).toMatchObject({ exploredNodes: 2, totalNodes: 2, llmCalls: 3 });
+    expect(second.tree.nodes.size).toBe(first.tree.nodes.size);
+    expect(second.runId).not.toBe(first.runId);
+    await cog.close();
+  });
+
+  it.each<[string, ScriptedTurn, string]>([
+    ['writes one', answer('put together'), 'put together'],
+    [
+      'fails to',
+      async () => {
+        throw new Error('model is down');
+      },
+      '',
+    ],
+  ])('asks for an answer when the best run gave none and the model %s', async (_, last, output) => {
+    const { backend, requests } = scriptedBackend([
+      answer(
+        JSON.stringify({
+          branches: [
+            { thought: 'A', action: { type: 'tool_call', toolName: 'probe', arguments: { n: 1 } } },
+          ],
+        })
+      ),
+      answer('{"confidence":0.9}'),
+      answer(''),
+      last,
+    ]);
+    const cog = new Cogitator({ llm: { backends: { openai: backend }, retry: false } });
+    const agent = new Agent({ name: 'a', model: 'openai/m', instructions: 'x', tools: [probe] });
+
+    const result = await new ThoughtTreeExecutor(cog, { maxIterationsPerBranch: 1 }).explore(
+      agent,
+      'goal'
+    );
+
+    expect(userTexts(requests[2])[0]).toContain('using the probe tool with arguments: {"n":1}');
+    expect(result).toMatchObject({ success: true, output });
+    expect(requests).toHaveLength(4);
+    await cog.close();
+  });
+
+  it('works on a smaller goal and takes a proposed answer without another run', async () => {
+    const branches = (thought: string, action: object) =>
+      answer(JSON.stringify({ branches: [{ thought, action }] }));
+    const { backend, requests } = scriptedBackend([
+      branches('split it', { type: 'sub_goal', goal: 'the first part' }),
+      answer('{"confidence":0.5}'),
+      answer('half of it'),
+      branches('finish it', { type: 'response', content: 'all of it' }),
+      answer('{"confidence":0.9}'),
+    ]);
+    const cog = new Cogitator({ llm: { backends: { openai: backend }, retry: false } });
+    const agent = new Agent({ name: 'a', model: 'openai/m', instructions: 'x', tools: [probe] });
+
+    const result = await new ThoughtTreeExecutor(cog).explore(agent, 'the goal');
+
+    expect(result).toMatchObject({ success: true, output: 'all of it' });
+    expect(requests).toHaveLength(5);
+    expect(userTexts(requests[2])[0]).toContain('Work on this sub-goal: the first part');
+    const [next] = userTexts(requests[3]);
+    expect(next).toContain('half of it');
+    expect(next).toMatch(/^(\d+\.|-) .*split it/m);
+    expect(next).toContain('probe');
+    await cog.close();
   });
 
   it('caps the tool turns of each branch run at maxIterationsPerBranch, then lets it answer', async () => {

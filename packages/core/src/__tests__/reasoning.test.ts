@@ -1,641 +1,325 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import type { AgentContext, ThoughtBranch, ThoughtNode } from '@cogitator-ai/types';
 import {
+  BranchEvaluator,
+  BranchGenerator,
+  buildSynthesisPrompt,
   parseBranchResponse,
   parseEvaluationResponse,
-  buildBranchGenerationPrompt,
-  buildBranchEvaluationPrompt,
-  buildSynthesisPrompt,
-} from '../reasoning/prompts';
-import { BranchGenerator } from '../reasoning/branch-generator';
-import { BranchEvaluator } from '../reasoning/branch-evaluator';
-import type {
-  ThoughtNode,
-  ThoughtBranch,
-  AgentContext,
-  LLMBackend,
-  ChatResponse,
-  ChatStreamChunk,
-} from '@cogitator-ai/types';
+} from '../reasoning';
+import { InMemoryInsightStore } from '../reflection/insight-store';
+import { ReflectionEngine } from '../reflection/reflection-engine';
+import { answer, scriptedBackend, userTexts, type ScriptedTurn } from './helpers/scripted-backend';
 
-async function* emptyStream(): AsyncGenerator<ChatStreamChunk> {
-  yield* [];
-}
+const json = (value: unknown) => answer(JSON.stringify(value));
+const down: ScriptedTurn = async () => {
+  throw new Error('model is down');
+};
 
-function chatResponse(content: string): ChatResponse {
-  return {
-    id: 'test-response',
-    content,
-    finishReason: 'stop',
-    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-  };
-}
+const context: AgentContext = {
+  agentId: 'a1',
+  agentName: 'Test',
+  runId: 'r1',
+  threadId: 't1',
+  goal: 'goal',
+  iterationIndex: 0,
+  previousActions: [],
+  availableTools: ['search', 'calc'],
+};
+
+const branch = (
+  thought: string,
+  proposedAction: ThoughtBranch['proposedAction'] = { type: 'response', content: 'x' }
+): ThoughtBranch => ({
+  id: thought,
+  parentId: null,
+  thought,
+  proposedAction,
+  messagesSnapshot: [],
+});
+const call = (toolName: string): ThoughtBranch['proposedAction'] => ({
+  type: 'tool_call',
+  toolName,
+  arguments: {},
+});
+const node = (thought: string, result: ThoughtNode['result']): ThoughtNode => ({
+  id: `node of ${thought}`,
+  parentId: null,
+  depth: 2,
+  branch: branch(thought),
+  messages: [{ role: 'user', content: 'before' }],
+  status: 'completed',
+  cumulativeScore: 0,
+  children: [],
+  createdAt: 0,
+  result,
+});
 
 describe('parseBranchResponse', () => {
-  it('parses valid JSON response', () => {
-    const response = JSON.stringify({
-      branches: [
-        {
-          thought: 'Use calculator to compute the result',
-          action: { type: 'tool_call', toolName: 'calculator', arguments: { expr: '2+2' } },
-        },
-        {
-          thought: 'Provide direct answer',
-          action: { type: 'response', content: 'The answer is 4' },
-        },
-      ],
-    });
+  it.each([
+    ['a tool call', { type: 'tool_call', toolName: 'calc', arguments: { expr: '2+2' } }],
+    ['an answer', { type: 'response', content: '' }],
+    ['a smaller goal', { type: 'sub_goal', goal: 'first part' }],
+  ])('takes %s', (_, action) => {
+    const branches = [{ thought: 'try it', action }];
 
-    const parsed = parseBranchResponse(response);
-    expect(parsed).not.toBeNull();
-    expect(parsed?.branches).toHaveLength(2);
-    expect(parsed?.branches[0].thought).toBe('Use calculator to compute the result');
-    expect(parsed?.branches[0].action.type).toBe('tool_call');
+    expect(parseBranchResponse(JSON.stringify({ branches }))).toEqual({ branches });
   });
 
-  it('handles markdown code blocks', () => {
-    const response =
-      '```json\n{"branches": [{"thought": "test", "action": {"type": "response", "content": "ok"}}]}\n```';
+  it.each([
+    ['no thought', { action: { type: 'response', content: 'x' } }],
+    ['an empty thought', { thought: '', action: { type: 'response', content: 'x' } }],
+    ['a thought that is not text', { thought: 1, action: { type: 'response', content: 'x' } }],
+    ['no action', { thought: 't' }],
+    ['an action that is text', { thought: 't', action: 'response' }],
+    ['an unknown action', { thought: 't', action: { type: 'shell', content: 'x' } }],
+    ['a call of no tool', { thought: 't', action: { type: 'tool_call', arguments: {} } }],
+    [
+      'a call of an unnamed tool',
+      { thought: 't', action: { type: 'tool_call', toolName: '', arguments: {} } },
+    ],
+    ['a call without arguments', { thought: 't', action: { type: 'tool_call', toolName: 'calc' } }],
+    [
+      'a call with text arguments',
+      { thought: 't', action: { type: 'tool_call', toolName: 'calc', arguments: '2+2' } },
+    ],
+    [
+      'a call with a list of arguments',
+      { thought: 't', action: { type: 'tool_call', toolName: 'calc', arguments: [] } },
+    ],
+    ['an answer without text', { thought: 't', action: { type: 'response' } }],
+    ['a smaller goal without text', { thought: 't', action: { type: 'sub_goal' } }],
+    ['an empty smaller goal', { thought: 't', action: { type: 'sub_goal', goal: '' } }],
+    ['nothing', null],
+    ['text', 'just try'],
+  ])('leaves out a branch with %s', (_, broken) => {
+    const good = { thought: 'good', action: { type: 'response', content: 'x' } };
 
-    const parsed = parseBranchResponse(response);
-    expect(parsed).not.toBeNull();
-    expect(parsed?.branches).toHaveLength(1);
+    expect(parseBranchResponse(JSON.stringify({ branches: [broken, good] }))?.branches).toEqual([
+      good,
+    ]);
   });
 
-  it('handles plain code blocks', () => {
-    const response =
-      '```\n{"branches": [{"thought": "analyze", "action": {"type": "sub_goal", "goal": "break down problem"}}]}\n```';
+  it.each(['```json\n{"branches":[]}\n```', '```\n{"branches":[]}\n```', ' {"branches":[]} '])(
+    'reads %j',
+    (text) => {
+      expect(parseBranchResponse(text)).toEqual({ branches: [] });
+    }
+  );
 
-    const parsed = parseBranchResponse(response);
-    expect(parsed).not.toBeNull();
-    expect(parsed?.branches[0].action.type).toBe('sub_goal');
-  });
-
-  it('returns null for invalid JSON', () => {
-    const response = 'Not valid JSON at all';
-    const parsed = parseBranchResponse(response);
-    expect(parsed).toBeNull();
-  });
-
-  it('returns null for missing branches array', () => {
-    const response = JSON.stringify({ data: [] });
-    const parsed = parseBranchResponse(response);
-    expect(parsed).toBeNull();
-  });
-
-  it('filters invalid branches', () => {
-    const response = JSON.stringify({
-      branches: [
-        { thought: 'valid', action: { type: 'response', content: 'ok' } },
-        { thought: '', action: { type: 'response', content: 'empty thought' } },
-        { action: { type: 'response', content: 'no thought' } },
-        { thought: 'no action' },
-        { thought: 'invalid action type', action: { type: 'invalid' } },
-        null,
-        'not an object',
-      ],
-    });
-
-    const parsed = parseBranchResponse(response);
-    expect(parsed?.branches).toHaveLength(1);
-    expect(parsed?.branches[0].thought).toBe('valid');
-  });
-
-  it('filters branches with malformed action payloads', () => {
-    const response = JSON.stringify({
-      branches: [
-        { thought: 'missing tool name', action: { type: 'tool_call', arguments: {} } },
-        {
-          thought: 'array arguments',
-          action: { type: 'tool_call', toolName: 'calc', arguments: [] },
-        },
-        { thought: 'missing response content', action: { type: 'response' } },
-        { thought: 'missing sub goal', action: { type: 'sub_goal' } },
-        { thought: 'valid tool', action: { type: 'tool_call', toolName: 'calc', arguments: {} } },
-      ],
-    });
-
-    const parsed = parseBranchResponse(response);
-
-    expect(parsed?.branches).toHaveLength(1);
-    expect(parsed?.branches[0].thought).toBe('valid tool');
-  });
+  it.each(['Let me think', '{"data":[]}', '{"branches":{}}', 'null'])(
+    'finds no branches in %s',
+    (text) => {
+      expect(parseBranchResponse(text)).toBeNull();
+    }
+  );
 });
 
 describe('parseEvaluationResponse', () => {
-  it('parses valid evaluation response', () => {
-    const response = JSON.stringify({
-      confidence: 0.85,
-      progress: 0.4,
-      novelty: 0.7,
-      reasoning: 'This approach is promising',
-    });
-
-    const parsed = parseEvaluationResponse(response);
-    expect(parsed).not.toBeNull();
-    expect(parsed?.confidence).toBe(0.85);
-    expect(parsed?.progress).toBe(0.4);
-    expect(parsed?.novelty).toBe(0.7);
-    expect(parsed?.reasoning).toBe('This approach is promising');
+  it.each([
+    [
+      'all its fields',
+      { confidence: 0.85, progress: 0.4, novelty: 0.7, reasoning: 'good' },
+      { confidence: 0.85, progress: 0.4, novelty: 0.7, reasoning: 'good' },
+    ],
+    [
+      'numbers out of range',
+      { confidence: 1.5, progress: -0.3, novelty: 2 },
+      { confidence: 1, progress: 0, novelty: 1, reasoning: '' },
+    ],
+    [
+      'numbers as text',
+      { confidence: '0.9', progress: '1', novelty: null, reasoning: 5 },
+      { confidence: 0.5, progress: 0.3, novelty: 0.5, reasoning: '' },
+    ],
+  ])('reads an evaluation with %s', (_, response, parsed) => {
+    expect(parseEvaluationResponse(JSON.stringify(response))).toEqual(parsed);
   });
 
-  it('handles markdown code blocks', () => {
-    const response =
-      '```json\n{"confidence": 0.9, "progress": 0.5, "novelty": 0.6, "reasoning": "good"}\n```';
-
-    const parsed = parseEvaluationResponse(response);
-    expect(parsed?.confidence).toBe(0.9);
+  it.each([
+    '```json\n{"confidence":0.9}\n```',
+    '```\n{"confidence":0.9}\n```',
+    ' {"confidence":0.9} ',
+  ])('reads %j', (text) => {
+    expect(parseEvaluationResponse(text)?.confidence).toBe(0.9);
   });
 
-  it('clamps values to valid range', () => {
-    const response = JSON.stringify({
-      confidence: 1.5,
-      progress: -0.3,
-      novelty: 2.0,
-      reasoning: 'test',
-    });
-
-    const parsed = parseEvaluationResponse(response);
-    expect(parsed?.confidence).toBe(1);
-    expect(parsed?.progress).toBe(0);
-    expect(parsed?.novelty).toBe(1);
-  });
-
-  it('provides defaults for missing numeric fields', () => {
-    const response = JSON.stringify({
-      reasoning: 'minimal response',
-    });
-
-    const parsed = parseEvaluationResponse(response);
-    expect(parsed?.confidence).toBe(0.5);
-    expect(parsed?.progress).toBe(0.3);
-    expect(parsed?.novelty).toBe(0.5);
-  });
-
-  it('provides empty string for missing reasoning', () => {
-    const response = JSON.stringify({
-      confidence: 0.8,
-      progress: 0.5,
-      novelty: 0.6,
-    });
-
-    const parsed = parseEvaluationResponse(response);
-    expect(parsed?.reasoning).toBe('');
-  });
-
-  it('returns null for invalid JSON', () => {
-    const response = 'garbage';
-    const parsed = parseEvaluationResponse(response);
-    expect(parsed).toBeNull();
-  });
-});
-
-describe('Reasoning Prompts', () => {
-  const createNode = (): ThoughtNode => ({
-    id: 'node_1',
-    parentId: null,
-    depth: 1,
-    branch: {
-      id: 'branch_1',
-      parentId: null,
-      thought: 'Calculate the first part',
-      proposedAction: { type: 'tool_call', toolName: 'calculator', arguments: { expr: '10*5' } },
-      messagesSnapshot: [],
-    },
-    messages: [],
-    status: 'completed',
-    cumulativeScore: 0.7,
-    children: [],
-    createdAt: Date.now(),
-    result: { response: '50' },
-  });
-
-  describe('buildBranchGenerationPrompt', () => {
-    it('includes goal in prompt', () => {
-      const prompt = buildBranchGenerationPrompt(
-        'Solve equation x^2 = 4',
-        null,
-        ['calculator'],
-        3,
-        []
-      );
-
-      expect(prompt).toContain('Solve equation x^2 = 4');
-      expect(prompt).toContain('calculator');
-      expect(prompt).toContain('3');
-    });
-
-    it('includes current state from node', () => {
-      const node = createNode();
-      const prompt = buildBranchGenerationPrompt('Solve problem', node, ['calculator'], 2, []);
-
-      expect(prompt).toContain('Calculate the first part');
-      expect(prompt).toContain('50');
-      expect(prompt).toContain('Depth: 1');
-    });
-
-    it('includes explored thoughts to avoid', () => {
-      const explored = ['Already tried approach A', 'Already tried approach B'];
-      const prompt = buildBranchGenerationPrompt('Goal', null, [], 2, explored);
-
-      expect(prompt).toContain('ALREADY EXPLORED');
-      expect(prompt).toContain('Already tried approach A');
-      expect(prompt).toContain('Already tried approach B');
-    });
-
-    it('shows starting fresh for null node', () => {
-      const prompt = buildBranchGenerationPrompt('Goal', null, ['tool1'], 2, []);
-
-      expect(prompt).toContain('Starting fresh');
-    });
-  });
-
-  describe('buildBranchEvaluationPrompt', () => {
-    it('includes branch details', () => {
-      const branch: ThoughtBranch = {
-        id: 'b1',
-        parentId: null,
-        thought: 'Use systematic approach',
-        proposedAction: { type: 'tool_call', toolName: 'analyzer', arguments: {} },
-        messagesSnapshot: [],
-      };
-
-      const prompt = buildBranchEvaluationPrompt(branch, 'Analyze data', []);
-
-      expect(prompt).toContain('Use systematic approach');
-      expect(prompt).toContain('analyzer');
-      expect(prompt).toContain('Analyze data');
-      expect(prompt).toContain('CONFIDENCE');
-      expect(prompt).toContain('PROGRESS');
-      expect(prompt).toContain('NOVELTY');
-    });
-
-    it('includes sibling approaches', () => {
-      const branch: ThoughtBranch = {
-        id: 'b1',
-        parentId: null,
-        thought: 'Main approach',
-        proposedAction: { type: 'response', content: 'answer' },
-        messagesSnapshot: [],
-      };
-
-      const siblings: ThoughtBranch[] = [
-        {
-          id: 'b2',
-          parentId: null,
-          thought: 'Alternative approach 1',
-          proposedAction: { type: 'response', content: 'alt1' },
-          messagesSnapshot: [],
-        },
-        {
-          id: 'b3',
-          parentId: null,
-          thought: 'Alternative approach 2',
-          proposedAction: { type: 'sub_goal', goal: 'sub' },
-          messagesSnapshot: [],
-        },
-      ];
-
-      const prompt = buildBranchEvaluationPrompt(branch, 'Goal', siblings);
-
-      expect(prompt).toContain('OTHER APPROACHES');
-      expect(prompt).toContain('Alternative approach 1');
-      expect(prompt).toContain('Alternative approach 2');
-    });
-  });
-
-  describe('buildSynthesisPrompt', () => {
-    it('builds synthesis from path', () => {
-      const path: ThoughtNode[] = [
-        {
-          ...createNode(),
-          id: 'n1',
-          branch: {
-            ...createNode().branch,
-            thought: 'First calculate base value',
-          },
-          result: { response: 'Base value is 10' },
-        },
-        {
-          ...createNode(),
-          id: 'n2',
-          branch: {
-            ...createNode().branch,
-            thought: 'Then apply formula',
-          },
-          result: { response: 'Result is 42' },
-        },
-      ];
-
-      const prompt = buildSynthesisPrompt('Calculate final answer', path);
-
-      expect(prompt).toContain('Calculate final answer');
-      expect(prompt).toContain('Step 1');
-      expect(prompt).toContain('Step 2');
-      expect(prompt).toContain('First calculate base value');
-      expect(prompt).toContain('Then apply formula');
-      expect(prompt).toContain('Base value is 10');
-      expect(prompt).toContain('Result is 42');
-    });
+  it.each(['great idea', 'null'])('finds no evaluation in %s', (text) => {
+    expect(parseEvaluationResponse(text)).toBeNull();
   });
 });
 
 describe('BranchGenerator', () => {
-  const createMockLLM = (response: string): LLMBackend => ({
-    provider: 'openai',
-    chat: vi.fn().mockResolvedValue(chatResponse(response)),
-    chatStream: vi.fn(emptyStream),
-  });
-
-  it('generates branches from LLM response', async () => {
-    const mockResponse = JSON.stringify({
-      branches: [
-        { thought: 'Approach A', action: { type: 'response', content: 'Answer A' } },
-        { thought: 'Approach B', action: { type: 'tool_call', toolName: 'calc', arguments: {} } },
-      ],
+  const generating = (turn: ScriptedTurn) => {
+    const { backend, requests } = scriptedBackend([turn]);
+    return { generator: new BranchGenerator(backend, 'm'), requests };
+  };
+  const answers = (...thoughts: string[]) =>
+    json({
+      branches: thoughts.map((thought) => ({ thought, action: { type: 'response', content: '' } })),
     });
 
-    const llm = createMockLLM(mockResponse);
-    const generator = new BranchGenerator(llm, 'gpt-4');
+  it('goes on from a node with as many branches as asked for', async () => {
+    const { generator, requests } = generating(answers('a', 'b', 'c'));
+    const parent = node('parent', { response: 'half of it' });
 
-    const context: AgentContext = {
-      agentId: 'a1',
-      agentName: 'Test',
-      runId: 'r1',
-      threadId: 't1',
-      goal: 'Test goal',
-      iterationIndex: 0,
-      previousActions: [],
-      availableTools: ['calc'],
-    };
+    const branches = await generator.generate(parent, 'the goal', 2, context, ['tried before']);
 
-    const branches = await generator.generate(null, 'Test goal', 2, context, []);
-
-    expect(branches).toHaveLength(2);
-    expect(branches[0].thought).toBe('Approach A');
-    expect(branches[1].thought).toBe('Approach B');
-    expect(branches[0].id).toBeDefined();
-    expect(branches[0].parentId).toBeNull();
+    expect(branches.map((each) => [each.thought, each.parentId])).toEqual([
+      ['a', parent.id],
+      ['b', parent.id],
+    ]);
+    expect(new Set(branches.map((each) => each.id)).size).toBe(2);
+    branches[0].messagesSnapshot.pop();
+    expect(branches[1].messagesSnapshot).toEqual(parent.messages);
+    const [prompt] = userTexts(requests[0]);
+    for (const part of ['the goal', 'parent', 'half of it', 'tried before', 'search, calc']) {
+      expect(prompt).toContain(part);
+    }
   });
 
-  it('limits branches to requested count', async () => {
-    const mockResponse = JSON.stringify({
-      branches: [
-        { thought: 'A', action: { type: 'response', content: '1' } },
-        { thought: 'B', action: { type: 'response', content: '2' } },
-        { thought: 'C', action: { type: 'response', content: '3' } },
-        { thought: 'D', action: { type: 'response', content: '4' } },
-      ],
-    });
+  it('starts from the goal alone, or from a node that was not run yet', async () => {
+    const { generator, requests } = generating(answers('a'));
 
-    const llm = createMockLLM(mockResponse);
-    const generator = new BranchGenerator(llm, 'gpt-4');
-
-    const context: AgentContext = {
-      agentId: 'a1',
-      agentName: 'Test',
-      runId: 'r1',
-      threadId: 't1',
-      goal: 'Goal',
-      iterationIndex: 0,
-      previousActions: [],
-      availableTools: [],
-    };
-
-    const branches = await generator.generate(null, 'Goal', 2, context, []);
-
-    expect(branches).toHaveLength(2);
+    expect(await generator.generate(null, 'the goal', 1, context)).toMatchObject([
+      { parentId: null, messagesSnapshot: [] },
+    ]);
+    await generator.generate(node('parent', undefined), 'the goal', 1, context);
+    expect(userTexts(requests[1])[0]).toContain('Result: pending');
   });
 
-  it('creates fallback branch on parse failure', async () => {
-    const llm = createMockLLM('invalid json');
-    const generator = new BranchGenerator(llm, 'gpt-4');
+  it.each([
+    ['is not JSON', answer('let me think')],
+    ['has no usable branch', json({ branches: [{ thought: 'x' }] })],
+  ])('has one generic branch when the answer %s', async (_, turn) => {
+    const { generator } = generating(turn);
+    const parent = node('parent', { error: 'boom' });
 
-    const context: AgentContext = {
-      agentId: 'a1',
-      agentName: 'Test',
-      runId: 'r1',
-      threadId: 't1',
-      goal: 'Fallback goal',
-      iterationIndex: 0,
-      previousActions: [],
-      availableTools: [],
-    };
+    const branches = await generator.generate(parent, 'the goal', 3, context);
 
-    const branches = await generator.generate(null, 'Fallback goal', 3, context, []);
-
-    expect(branches).toHaveLength(1);
-    expect(branches[0].thought).toContain('Fallback goal');
-    expect(branches[0].proposedAction.type).toBe('response');
-  });
-
-  it('preserves parent id from current node', async () => {
-    const mockResponse = JSON.stringify({
-      branches: [{ thought: 'Child branch', action: { type: 'response', content: 'ok' } }],
-    });
-
-    const llm = createMockLLM(mockResponse);
-    const generator = new BranchGenerator(llm, 'gpt-4');
-
-    const parentNode: ThoughtNode = {
-      id: 'parent_node_123',
-      parentId: null,
-      depth: 1,
-      branch: {
-        id: 'parent_branch',
-        parentId: null,
-        thought: 'Parent thought',
-        proposedAction: { type: 'response', content: 'parent' },
-        messagesSnapshot: [],
-      },
-      messages: [{ role: 'user', content: 'test' }],
-      status: 'completed',
-      cumulativeScore: 0.5,
-      children: [],
-      createdAt: Date.now(),
-    };
-
-    const context: AgentContext = {
-      agentId: 'a1',
-      agentName: 'Test',
-      runId: 'r1',
-      threadId: 't1',
-      goal: 'Goal',
-      iterationIndex: 0,
-      previousActions: [],
-      availableTools: [],
-    };
-
-    const branches = await generator.generate(parentNode, 'Goal', 1, context, []);
-
-    expect(branches[0].parentId).toBe('parent_node_123');
-    expect(branches[0].messagesSnapshot).toHaveLength(1);
+    expect(branches).toMatchObject([{ parentId: parent.id, messagesSnapshot: parent.messages }]);
+    expect(branches[0].thought).toContain('the goal');
+    expect(await generator.generate(null, 'the goal', 3, context)).toMatchObject([
+      { parentId: null, messagesSnapshot: [] },
+    ]);
   });
 });
 
 describe('BranchEvaluator', () => {
-  const createMockLLM = (response: string): LLMBackend => ({
-    provider: 'openai',
-    chat: vi.fn().mockResolvedValue(chatResponse(response)),
-    chatStream: vi.fn(emptyStream),
-  });
-
-  const createContext = (): AgentContext => ({
-    agentId: 'a1',
-    agentName: 'Test',
-    runId: 'r1',
-    threadId: 't1',
-    goal: 'Evaluate branches',
-    iterationIndex: 0,
-    previousActions: [],
-    availableTools: ['calc'],
-  });
-
-  const createBranch = (overrides: Partial<ThoughtBranch> = {}): ThoughtBranch => ({
-    id: 'branch_1',
-    parentId: null,
-    thought: 'Test thought',
-    proposedAction: { type: 'response', content: 'answer' },
-    messagesSnapshot: [],
-    ...overrides,
-  });
-
-  it('evaluates branch with LLM', async () => {
-    const mockResponse = JSON.stringify({
-      confidence: 0.8,
-      progress: 0.5,
-      novelty: 0.7,
-      reasoning: 'Good approach',
+  const scoring = (turns: ScriptedTurn[], reflect = false, weights = {}) => {
+    const { backend, requests } = scriptedBackend(turns);
+    const insightStore = new InMemoryInsightStore();
+    const reflectionEngine = new ReflectionEngine({
+      llm: backend,
+      insightStore,
+      config: { enabled: true, reflectionModel: 'm' },
     });
-
-    const llm = createMockLLM(mockResponse);
-    const evaluator = new BranchEvaluator({ llm, model: 'gpt-4' });
-
-    const score = await evaluator.evaluate(createBranch(), 'Test goal', createContext(), []);
-
-    expect(score.confidence).toBe(0.8);
-    expect(score.progress).toBe(0.5);
-    expect(score.novelty).toBe(0.7);
-    expect(score.reasoning).toBe('Good approach');
-    expect(score.composite).toBeGreaterThan(0);
-  });
-
-  it('calculates composite score with weights', async () => {
-    const mockResponse = JSON.stringify({
-      confidence: 1.0,
-      progress: 1.0,
-      novelty: 1.0,
-      reasoning: 'Perfect',
-    });
-
-    const llm = createMockLLM(mockResponse);
     const evaluator = new BranchEvaluator({
-      llm,
-      model: 'gpt-4',
-      confidenceWeight: 0.5,
-      progressWeight: 0.3,
-      noveltyWeight: 0.2,
+      llm: backend,
+      model: 'm',
+      ...(reflect && { reflectionEngine }),
+      ...weights,
     });
+    return { evaluator, requests };
+  };
+  const judged = { confidence: 0.8, progress: 0.5, novelty: 0.1, reasoning: 'fine' };
 
-    const score = await evaluator.evaluate(createBranch(), 'Goal', createContext(), []);
+  it.each([
+    ['its own weights', {}, 0.5 * 0.8 + 0.3 * 0.5 + 0.2 * 0.1],
+    ['given weights', { confidenceWeight: 0, progressWeight: 1, noveltyWeight: 2 }, 0.7],
+  ])('puts the marks together by %s', async (_, weights, composite) => {
+    const { evaluator, requests } = scoring([json(judged)], false, weights);
 
-    expect(score.composite).toBeCloseTo(1.0);
+    const score = await evaluator.evaluate(branch('main'), 'the goal', context, [branch('other')]);
+
+    expect(score).toEqual({ ...judged, composite: expect.closeTo(composite) });
+    expect(userTexts(requests[0])[0]).toContain('OTHER APPROACHES BEING CONSIDERED:\n- other');
   });
 
-  it('creates fallback score on parse failure', async () => {
-    const llm = createMockLLM('invalid');
-    const evaluator = new BranchEvaluator({ llm, model: 'gpt-4' });
+  const searchWeb = branch('search the whole internet', call('search'));
+  it.each<[string, ThoughtBranch[], number]>([
+    ['nothing else is tried', [], 1],
+    ['another tool is used for another reason', [branch('compute numbers', call('calc'))], 1],
+    ['the same tool is used for another reason', [branch('look around', call('search'))], 0.5],
+    [
+      'another tool is used for the same reason',
+      [branch('search whole internet', call('calc'))],
+      0.5,
+    ],
+    ['the same is tried twice', [searchWeb, searchWeb], 0],
+    ['one of two is the same', [searchWeb, branch('compute numbers', call('calc'))], 0.5],
+    ['only half of the words are shared', [branch('search numbers', call('calc'))], 1],
+    ['only short words are shared', [branch('the a of', call('calc'))], 1],
+  ])('without a judge counts how new a branch is when %s', async (_, siblings, novelty) => {
+    const { evaluator } = scoring([down]);
 
-    const score = await evaluator.evaluate(createBranch(), 'Goal', createContext(), []);
+    const score = await evaluator.evaluate(searchWeb, 'goal', context, siblings);
 
-    expect(score.confidence).toBe(0.5);
-    expect(score.progress).toBe(0.3);
-    expect(score.reasoning).toContain('Fallback');
+    expect(score).toMatchObject({ confidence: 0.5, progress: 0.3, novelty });
+    expect(score.composite).toBeCloseTo(0.5 * 0.5 + 0.3 * 0.3 + 0.2 * novelty);
   });
 
-  it('creates fallback score when LLM evaluation throws', async () => {
-    const llm: LLMBackend = {
-      provider: 'openai',
-      chat: vi.fn().mockRejectedValue(new Error('provider unavailable')),
-      chatStream: vi.fn(emptyStream),
-    };
-    const evaluator = new BranchEvaluator({ llm, model: 'gpt-4' });
+  it('scores every branch of a batch against the others', async () => {
+    const { evaluator, requests } = scoring([
+      json({ ...judged, confidence: 0.1 }),
+      answer('no idea'),
+      json({ ...judged, confidence: 0.3 }),
+    ]);
 
-    const score = await evaluator.evaluate(createBranch(), 'Goal', createContext(), []);
+    const scores = await evaluator.evaluateBatch(
+      [branch('a'), branch('b'), branch('c')],
+      'goal',
+      context
+    );
 
-    expect(score.confidence).toBe(0.5);
-    expect(score.progress).toBe(0.3);
-    expect(score.reasoning).toContain('Fallback');
+    expect([...scores].map(([id, score]) => [id, score.confidence])).toEqual([
+      ['a', 0.1],
+      ['b', 0.5],
+      ['c', 0.3],
+    ]);
+    expect(userTexts(requests[1])[0]).toContain('CONSIDERED:\n- a\n- c\n');
   });
 
-  it('evaluates batch of branches', async () => {
-    let callCount = 0;
-    const llm: LLMBackend = {
-      provider: 'openai',
-      chat: vi.fn().mockImplementation(() => {
-        callCount++;
-        return Promise.resolve(
-          chatResponse(
-            JSON.stringify({
-              confidence: 0.5 + callCount * 0.1,
-              progress: 0.5,
-              novelty: 0.5,
-              reasoning: `Response ${callCount}`,
-            })
-          )
-        );
-      }),
-      chatStream: vi.fn(emptyStream),
-    };
+  it('lets reflection judge a tool call and the model anything else', async () => {
+    const { evaluator, requests } = scoring(
+      [json({ wasSuccessful: true, confidence: 0.9, reasoning: 'worked before' })],
+      true
+    );
 
-    const evaluator = new BranchEvaluator({ llm, model: 'gpt-4' });
+    const score = await evaluator.evaluate(searchWeb, 'the goal', context);
 
-    const branches = [
-      createBranch({ id: 'b1' }),
-      createBranch({ id: 'b2' }),
-      createBranch({ id: 'b3' }),
-    ];
-
-    const results = await evaluator.evaluateBatch(branches, 'Goal', createContext());
-
-    expect(results.size).toBe(3);
-    expect(results.get('b1')).toBeDefined();
-    expect(results.get('b2')).toBeDefined();
-    expect(results.get('b3')).toBeDefined();
-  });
-
-  it('calculates novelty based on siblings', async () => {
-    const mockResponse = JSON.stringify({
-      confidence: 0.7,
+    expect(score).toMatchObject({
+      confidence: 0.9,
       progress: 0.5,
-      novelty: 0.8,
-      reasoning: 'Evaluated',
+      novelty: 1,
+      reasoning: 'worked before',
+      composite: expect.closeTo(0.45 + 0.15 + 0.2),
     });
+    expect(userTexts(requests[0])[0]).toContain('Tool: search');
+    expect(userTexts(requests[0])[0]).toContain('is a good approach for: the goal');
 
-    const llm = createMockLLM(mockResponse);
-    const evaluator = new BranchEvaluator({ llm, model: 'gpt-4' });
-
-    const mainBranch = createBranch({
-      id: 'main',
-      thought: 'Unique approach using machine learning',
-      proposedAction: { type: 'tool_call', toolName: 'ml_tool', arguments: {} },
-    });
-
-    const siblings = [
-      createBranch({
-        id: 's1',
-        thought: 'Similar approach using machine learning',
-        proposedAction: { type: 'tool_call', toolName: 'ml_tool', arguments: {} },
-      }),
-      createBranch({
-        id: 's2',
-        thought: 'Different statistical method',
-        proposedAction: { type: 'tool_call', toolName: 'stats_tool', arguments: {} },
-      }),
-    ];
-
-    const score = await evaluator.evaluate(mainBranch, 'Analyze data', createContext(), siblings);
-
-    expect(score).toBeDefined();
-    expect(score.composite).toBeGreaterThan(0);
+    await evaluator.evaluate(branch('answer'), 'the goal', context);
+    expect(userTexts(requests[1])[0]).toContain('PROPOSED APPROACH');
   });
+});
+
+it('asks for a final answer from what each step of a path gave', () => {
+  const prompt = buildSynthesisPrompt('the goal', [
+    node('first', { response: 'ten' }),
+    node('second', { error: 'boom' }),
+    node('third', undefined),
+  ]);
+
+  expect(prompt).toContain('ORIGINAL GOAL: the goal');
+  expect(prompt.match(/Step \d|Thought: .*|Result: .*/g)).toEqual([
+    'Step 1',
+    'Thought: first',
+    'Result: ten',
+    'Step 2',
+    'Thought: second',
+    'Result: boom',
+    'Step 3',
+    'Thought: third',
+    'Result: no result',
+  ]);
 });
