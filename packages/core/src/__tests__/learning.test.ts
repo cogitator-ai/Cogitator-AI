@@ -126,22 +126,22 @@ describe('InMemoryTraceStore', () => {
   it('counts the traces of an agent and of all', async () => {
     await store.storeMany([
       trace('a', { score: 0.95, isDemo: true }),
-      trace('b', { score: 0.25 }),
-      trace('c', { score: 0.92 }),
-      trace('d', { score: 0.88 }),
+      trace('b', { score: 0.2 }),
+      trace('c', { score: 1 }),
+      trace('d', { score: 0.7 }),
       trace('other', { agentId: 'a2' }),
     ]);
 
     expect(await store.getStats('a1')).toEqual({
       totalTraces: 4,
       demoCount: 1,
-      averageScore: expect.closeTo(0.75),
+      averageScore: expect.closeTo(0.7125),
       scoreDistribution: [
         { bucket: '0.9-1', count: 2 },
-        { bucket: '0.8-0.9', count: 1 },
+        { bucket: '0.7-0.8', count: 1 },
         { bucket: '0.2-0.3', count: 1 },
       ],
-      topPerformers: ['a', 'c', 'd', 'b'],
+      topPerformers: ['c', 'a', 'd', 'b'],
     });
     expect(store.getGlobalStats()).toEqual({ totalTraces: 5, agentCount: 2, demoCount: 1 });
 
@@ -276,6 +276,20 @@ describe('MetricEvaluator', () => {
     expect(evaluation.passed).toBe(score >= 0.5);
   });
 
+  it('weighs a metric by the entry it is registered under, whatever name it returns', async () => {
+    const evaluator = new MetricEvaluator({
+      config: {
+        metrics: [
+          { name: 'mine', type: 'numeric', description: '', weight: 3 },
+          { name: 'success', type: 'boolean', description: '', weight: 1 },
+        ],
+      },
+    });
+    evaluator.registerMetric('mine', () => ({ name: 'exact_match', value: 0, passed: false }));
+
+    expect((await evaluator.evaluate(traceOf([]))).score).toBe(0.25);
+  });
+
   it('adds a registered metric to the configured ones and lets it replace a built-in one', async () => {
     const evaluator = new MetricEvaluator({
       config: {
@@ -406,6 +420,27 @@ describe('DemoSelector', () => {
     ).toEqual(['sum two numbers', 'sum two numbers']);
   });
 
+  it('does not take a copy of any demo it already picked', async () => {
+    const selector = await selecting(
+      ['alpha beta', 'gamma delta', 'alpha beta', 'epsilon zeta'].map((input, i) => ({
+        input,
+        score: 1 - i / 20,
+      })),
+      { diversityWeight: 1 }
+    );
+
+    expect(new Set(inputs(await selector.selectDemos('a1', 'x', 3))).size).toBe(3);
+  });
+
+  it('knows the demos an earlier process marked', async () => {
+    await selecting([{ input: 'sum two numbers', score: 0.9 }]);
+    const later = new DemoSelector({ traceStore: store });
+
+    expect(inputs(await later.selectDemos('a1', 'x', 5))).toEqual(['sum two numbers']);
+    expect((await later.getDemoStats('a1')).totalDemos).toBe(1);
+    expect(later.getAllDemos('a1')).toHaveLength(1);
+  });
+
   it('refuses a weak trace', async () => {
     const selector = await selecting([{ input: 'just enough', score: 0.5 }]);
     expect(inputs(await selector.selectDemos('a1', 'x', 5))).toEqual(['just enough']);
@@ -493,7 +528,9 @@ describe('InstructionOptimizer', () => {
       candidates('first', 'second', 'one too many'),
       json({ score: 0.6, weaknesses: ['long'] }),
       json({ score: 0.9, weaknesses: ['no examples'] }),
+      json({ score: 0.3 }),
       json({ instructions: 'second, with examples' }),
+      json({ score: 0.95 }),
     ]);
 
     const result = await optimize();
@@ -501,26 +538,72 @@ describe('InstructionOptimizer', () => {
     expect(result).toMatchObject({
       originalInstructions: 'Answer.',
       optimizedInstructions: 'second, with examples',
+      improvement: expect.closeTo(0.65),
       candidatesEvaluated: 2,
       gapsAddressed: [{ description: 'vague', frequency: 5, suggestedFix: 'be exact' }],
     });
-    expect(requests).toHaveLength(5);
+    expect(requests).toHaveLength(7);
     const texts = requests.map((request) => userTexts(request)[0]);
     expect(texts[0]).toContain('question');
     expect(texts[1]).toContain('vague');
-    expect(texts[4]).toContain('1. no examples');
-    expect(texts[4]).not.toContain('long');
+    expect(texts[4]).toContain('Answer.');
+    expect(texts[5]).toContain('1. no examples');
+    expect(texts[5]).not.toContain('long');
+    expect(texts[6]).toContain('second, with examples');
+  });
+
+  it.each<[string, ScriptedTurn[], string, number]>([
+    [
+      'they are judged worse than the current ones',
+      [json({ score: 0.2 }), json({ score: 0.7 })],
+      'better',
+      -0.5,
+    ],
+    ['nobody could judge a candidate', [answer('sorry'), json({ score: 0.1 })], 'Answer.', 0],
+    ['a candidate got no number', [json({ score: 'high' }), json({ score: 0.1 })], 'Answer.', 0],
+    ['the current ones could not be judged', [json({ score: 0.9 }), down], 'Answer.', 0],
+    [
+      'the refined ones are worse',
+      [
+        json({ score: 0.9, weaknesses: ['long'] }),
+        json({ score: 0.4 }),
+        json({ instructions: 'ruined' }),
+        json({ score: 0.5 }),
+      ],
+      'better',
+      0.5,
+    ],
+  ])('does not claim an improvement it did not see when %s', async (_, turns, kept, gain) => {
+    const { optimize } = optimizing([gaps, candidates('better'), ...turns]);
+
+    expect(await optimize()).toMatchObject({
+      optimizedInstructions: kept,
+      improvement: expect.closeTo(gain),
+    });
+  });
+
+  it('takes a judged candidate before one nobody could judge', async () => {
+    const { optimize } = optimizing([
+      gaps,
+      candidates('unjudged', 'judged'),
+      answer('sorry'),
+      json({ score: 0.45 }),
+      json({ score: 0.1 }),
+    ]);
+
+    expect((await optimize()).optimizedInstructions).toBe('judged');
   });
 
   it('keeps the best candidate when it has no weaknesses or cannot be refined', async () => {
     const perfect = optimizing([gaps, candidates('better'), answer('```json\n{"score":1}\n```')]);
     expect((await perfect.optimize()).optimizedInstructions).toBe('better');
-    expect(perfect.requests).toHaveLength(3);
+    expect(perfect.requests).toHaveLength(4);
 
     const unrefined = optimizing([
       gaps,
       candidates('better'),
       json({ score: 1, weaknesses: ['long'] }),
+      json({ score: 0 }),
       answer('sorry'),
     ]);
     expect((await unrefined.optimize()).optimizedInstructions).toBe('better');

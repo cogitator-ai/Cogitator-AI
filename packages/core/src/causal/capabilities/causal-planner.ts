@@ -4,7 +4,9 @@ import type {
   CausalPlan,
   CausalPlanStep,
   LLMBackend,
+  PredictedEffect,
 } from '@cogitator-ai/types';
+import { promotes } from '../graph/direction';
 import { CausalEffectPredictor } from './effect-predictor';
 
 export interface CausalPlannerOptions {
@@ -13,6 +15,12 @@ export interface CausalPlannerOptions {
   maxPlanSteps?: number;
   maxAlternatives?: number;
   robustnessThreshold?: number;
+}
+
+/** The level of a cause that brings the target to its value: on, or off when it works against it */
+function levelOf(targetValue: unknown, towards: boolean): number | boolean {
+  if (typeof targetValue === 'boolean') return towards === targetValue;
+  return towards ? 1 : 0;
 }
 
 export class CausalPlanner {
@@ -26,7 +34,10 @@ export class CausalPlanner {
   constructor(options: CausalPlannerOptions) {
     this.llm = options.llmBackend;
     this.model = options.model ?? 'gpt-6.1-sol';
-    this.effectPredictor = new CausalEffectPredictor({ llmBackend: options.llmBackend });
+    this.effectPredictor = new CausalEffectPredictor({
+      llmBackend: options.llmBackend,
+      model: this.model,
+    });
     this.maxPlanSteps = options.maxPlanSteps ?? 10;
     this.maxAlternatives = options.maxAlternatives ?? 2;
     this.robustnessThreshold = options.robustnessThreshold ?? 0.6;
@@ -43,7 +54,13 @@ export class CausalPlanner {
 
     const filteredInterventions = this.applyConstraints(interventions, constraints);
 
-    const steps = await this.buildPlanSteps(filteredInterventions, graph, context);
+    const steps = await this.buildPlanSteps(
+      goal,
+      filteredInterventions,
+      graph,
+      context,
+      constraints?.forbidden
+    );
 
     const robustness = await this.analyzeRobustness(steps, graph, context);
 
@@ -108,7 +125,7 @@ export class CausalPlanner {
       if (bestPath.totalStrength > 0.3) {
         interventions.push({
           variable: ancestor.id,
-          value: 1,
+          value: levelOf(targetValue, promotes(bestPath.edges)),
           effectiveness: bestPath.totalStrength * 0.8,
         });
       }
@@ -236,23 +253,36 @@ export class CausalPlanner {
   }
 
   private async buildPlanSteps(
+    goal: string,
     interventions: Array<{ variable: string; value: unknown; effectiveness: number }>,
     graph: CausalGraph,
-    context: CausalContext
+    context: CausalContext,
+    forbidden: string[] = []
   ): Promise<CausalPlanStep[]> {
     const steps: CausalPlanStep[] = [];
 
     const sortedInterventions = this.topologicalSortInterventions(interventions, graph);
 
+    const intended = new Set([goal, ...interventions.map((i) => i.variable)]);
+    const predict = async (action: string): Promise<PredictedEffect> => {
+      const effect = await this.effectPredictor.predictEffect(action, graph, context);
+      return {
+        ...effect,
+        sideEffects: effect.sideEffects.map((each) =>
+          intended.has(each.variable) ? { ...each, unintended: false } : each
+        ),
+      };
+    };
+
     for (let i = 0; i < Math.min(sortedInterventions.length, this.maxPlanSteps); i++) {
       const intervention = sortedInterventions[i];
 
       const action = `Set ${intervention.variable} to ${intervention.value}`;
-      const expectedEffect = await this.effectPredictor.predictEffect(action, graph, context);
+      const expectedEffect = await predict(action);
 
       const preconditions = this.findPreconditions(intervention.variable, graph);
 
-      const alternatives = await this.findAlternativeSteps(intervention, graph, context);
+      const alternatives = await this.findAlternativeSteps(intervention, graph, forbidden, predict);
 
       steps.push({
         order: i + 1,
@@ -317,15 +347,18 @@ export class CausalPlanner {
   private async findAlternativeSteps(
     intervention: { variable: string; value: unknown; effectiveness: number },
     graph: CausalGraph,
-    context: CausalContext
+    forbidden: string[],
+    predict: (action: string) => Promise<PredictedEffect>
   ): Promise<CausalPlanStep[]> {
     const alternatives: CausalPlanStep[] = [];
 
-    const siblings = graph.getParents(intervention.variable);
+    const siblings = graph
+      .getParents(intervention.variable)
+      .filter((sibling) => !forbidden.includes(sibling.id));
     for (const sibling of siblings.slice(0, this.maxAlternatives)) {
       if (sibling.variableType === 'treatment') {
         const action = `Use ${sibling.id} instead of ${intervention.variable}`;
-        const expectedEffect = await this.effectPredictor.predictEffect(action, graph, context);
+        const expectedEffect = await predict(action);
 
         alternatives.push({
           order: 0,

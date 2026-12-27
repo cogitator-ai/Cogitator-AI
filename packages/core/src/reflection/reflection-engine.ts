@@ -41,6 +41,17 @@ export class ReflectionEngine {
     this.config = options.config;
   }
 
+  /** This engine, with its insights and reflections, calling its model through `wrap(backend)` */
+  through(wrap: (backend: LLMBackend) => LLMBackend): ReflectionEngine {
+    const engine = new ReflectionEngine({
+      llm: wrap(this.llm),
+      insightStore: this.insightStore,
+      config: this.config,
+    });
+    engine.reflections = this.reflections;
+    return engine;
+  }
+
   async reflectOnToolCall(
     action: ReflectionAction,
     context: AgentContext

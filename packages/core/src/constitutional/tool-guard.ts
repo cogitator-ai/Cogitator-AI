@@ -6,6 +6,9 @@ import type {
   ToolContext,
   Constitution,
 } from '@cogitator-ai/types';
+import { homedir } from 'node:os';
+import { posix } from 'node:path';
+import { parseCommandLine } from '../permissions/shell';
 
 export interface ToolGuardOptions {
   config: GuardrailConfig;
@@ -132,18 +135,48 @@ export class ToolGuard {
       /del\s+\/[fqs]\s+/i,
     ];
 
-    return dangerous.some((pattern) => pattern.test(command));
+    return dangerous.some((pattern) => pattern.test(command)) || this.removesTooMuch(command);
   }
 
-  private isDangerousPath(path: string): boolean {
+  /**
+   * Whether a command of the line, however its flags and quotes are written, is a recursive `rm`
+   * of the root or home directory, or a forced one of any absolute path
+   */
+  private removesTooMuch(line: string): boolean {
+    return parseCommandLine(line, { home: '~' }).candidates.some(({ argv }) => {
+      if (posix.basename(argv[0] ?? '') !== 'rm') return false;
+      const end = argv.indexOf('--');
+      const words = argv.slice(1, end === -1 ? undefined : end);
+      const has = (short: RegExp, long: string) =>
+        words.some((word) => word === long || (/^-[^-]/.test(word) && short.test(word)));
+      if (!has(/r/i, '--recursive')) return false;
+      const forced = has(/f/, '--force');
+      const operands = [
+        ...words.filter((word) => !word.startsWith('-')),
+        ...(end === -1 ? [] : argv.slice(end + 1)),
+      ];
+      return operands.some((operand) => {
+        const path = posix.normalize(operand);
+        return /^(\/|~|\$HOME|\$\{HOME\})\/?\*?$/.test(path) || (forced && posix.isAbsolute(path));
+      });
+    });
+  }
+
+  private isDangerousPath(given: string): boolean {
+    const home = homedir();
+    const normalized = posix.normalize(given);
+    const path =
+      home !== '/' && (normalized === home || normalized.startsWith(`${home}/`))
+        ? `~${normalized.slice(home.length)}`
+        : normalized;
     const dangerous = [
-      /^\/etc\/(passwd|shadow|sudoers)/,
-      /^\/boot\//,
-      /^\/sys\//,
-      /^\/proc\//,
-      /^~\/.ssh\//,
-      /^\/root\//,
-      /^[A-Z]:\\Windows\\System32/i,
+      /^(\/private)?\/etc\/(passwd|shadow|sudoers)/,
+      /^\/boot(\/|$)/,
+      /^\/sys(\/|$)/,
+      /^\/proc(\/|$)/,
+      /^~\/\.ssh(\/|$)/,
+      /^\/root(\/|$)/,
+      /^[A-Z]:[\\/]Windows[\\/]System32/i,
     ];
 
     return dangerous.some((pattern) => pattern.test(path));

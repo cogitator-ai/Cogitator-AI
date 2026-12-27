@@ -290,8 +290,8 @@ export class AgentOptimizer {
   }
 
   async bootstrapDemos(agentId: string): Promise<Demo[]> {
-    const traces = await this.traceStore.getDemos(agentId);
-    const existingDemoCount = traces.length;
+    await this.demoSelector.loadDemos(agentId);
+    const existingDemoCount = this.demoSelector.getAllDemos(agentId).length;
 
     if (existingDemoCount >= (this.config.maxDemosPerAgent ?? 5)) {
       return this.demoSelector.getAllDemos(agentId);

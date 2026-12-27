@@ -206,7 +206,7 @@ Three budget levels are enforced independently:
 | Hourly  | `maxCostPerHour` | Rolling 1-hour window limit               |
 | Daily   | `maxCostPerDay`  | Rolling 24-hour window limit              |
 
-When tracked spending reaches `warningThreshold` (default 0.8) of the hourly or daily limit, `onBudgetWarning` fires once (until `clearCostHistory()`). When a limit would be exceeded, `onBudgetExceeded` fires and the check returns `allowed: false`.
+When tracked spending reaches `warningThreshold` (default 0.8) of the hourly or daily limit, `onBudgetWarning` fires once (until `clearCostHistory()`). When a limit would be exceeded, `onBudgetExceeded` fires and the check returns `allowed: false`. A limit of 0 given to `BudgetEnforcer` or `CostAwareRouter` lets only calls through that cost nothing, the config of a Cogitator takes limits above 0.
 
 `checkSpent(runCost)` is the check the runtime makes before every model call: `runCost` is what the run has really spent so far, and the hourly and daily limits are checked against the recorded spending. It refuses once a limit is reached, where `checkBudget` refuses an estimate that would go over one.
 

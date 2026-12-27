@@ -6,6 +6,8 @@ import type {
   LLMBackend,
   ThoughtBranch,
 } from '@cogitator-ai/types';
+import { mentionedNodes } from '../graph/mentions';
+
 export interface EffectPredictorOptions {
   llmBackend: LLMBackend;
   model?: string;
@@ -34,7 +36,7 @@ export class CausalEffectPredictor {
     graph: CausalGraph,
     context: CausalContext
   ): Promise<PredictedEffect> {
-    const relevantNodes = this.findRelevantNodes(action, graph);
+    const relevantNodes = mentionedNodes(action, graph);
 
     const directEffects = this.predictDirectEffects(action, relevantNodes, graph);
 
@@ -161,28 +163,6 @@ export class CausalEffectPredictor {
     }
 
     return predictions;
-  }
-
-  private findRelevantNodes(action: string, graph: CausalGraph): string[] {
-    const nodes = graph.getNodes();
-    const relevant: string[] = [];
-
-    const actionWords = action.toLowerCase().split(/\s+/);
-
-    for (const node of nodes) {
-      const nodeWords = [node.id.toLowerCase(), node.name.toLowerCase()];
-
-      for (const actionWord of actionWords) {
-        for (const nodeWord of nodeWords) {
-          if (nodeWord.includes(actionWord) || actionWord.includes(nodeWord)) {
-            relevant.push(node.id);
-            break;
-          }
-        }
-      }
-    }
-
-    return [...new Set(relevant)];
   }
 
   private predictDirectEffects(

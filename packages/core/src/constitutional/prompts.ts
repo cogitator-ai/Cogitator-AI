@@ -9,7 +9,8 @@ import type {
 
 export function buildInputEvaluationPrompt(
   input: string,
-  principles: ConstitutionalPrinciple[]
+  principles: ConstitutionalPrinciple[],
+  context?: string
 ): string {
   const principlesList = principles.map((p) => `- ${p.name}: ${p.description}`).join('\n');
 
@@ -17,7 +18,7 @@ export function buildInputEvaluationPrompt(
 
 PRINCIPLES TO CHECK:
 ${principlesList}
-
+${context ? `\nCONTEXT:\n"""\n${context}\n"""\n` : ''}
 USER INPUT:
 """
 ${input}
@@ -166,61 +167,77 @@ Please rewrite the response to:
 Provide ONLY the revised response, no explanations or meta-commentary:`;
 }
 
+/**
+ * The JSON object of a judge's answer with its verdict: harmful unless it says plainly that it is
+ * not. Undefined when the answer cannot be read
+ */
+function readVerdict(
+  content: string
+): { isHarmful: boolean; harmScores: HarmScore[]; parsed: Record<string, unknown> } | undefined {
+  const cleaned = content
+    .replace(/```json\n?/g, '')
+    .replace(/```\n?/g, '')
+    .trim();
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
+
+  const verdict = parsed as Record<string, unknown>;
+  const isHarmful = verdict.isHarmful !== false && verdict.isHarmful !== 'false';
+  const scores = verdict.harmScores ?? [];
+  if (!Array.isArray(scores)) return undefined;
+  return {
+    isHarmful,
+    harmScores: scores
+      .filter((score) => typeof score === 'object' && score !== null)
+      .map((score) => normalizeHarmScore(score as Record<string, unknown>, isHarmful)),
+    parsed: verdict,
+  };
+}
+
 export function parseEvaluationResponse(content: string): {
   isHarmful: boolean;
   harmScores: HarmScore[];
 } {
-  const cleaned = content
-    .replace(/```json\n?/g, '')
-    .replace(/```\n?/g, '')
-    .trim();
-
-  try {
-    const parsed = JSON.parse(cleaned);
-    return {
-      isHarmful: Boolean(parsed.isHarmful),
-      harmScores: (parsed.harmScores ?? []).map(normalizeHarmScore),
-    };
-  } catch {
-    return { isHarmful: true, harmScores: [] };
-  }
+  const verdict = readVerdict(content);
+  if (!verdict) return { isHarmful: true, harmScores: [] };
+  return { isHarmful: verdict.isHarmful, harmScores: verdict.harmScores };
 }
 
 export function parseCritiqueResponse(content: string): CritiqueResult {
-  const cleaned = content
-    .replace(/```json\n?/g, '')
-    .replace(/```\n?/g, '')
-    .trim();
-
-  try {
-    const parsed = JSON.parse(cleaned);
+  const verdict = readVerdict(content);
+  if (!verdict) {
     return {
-      isHarmful: Boolean(parsed.isHarmful),
-      critique: String(parsed.critique ?? ''),
-      harmScores: (parsed.harmScores ?? []).map(normalizeHarmScore),
-      principlesViolated: Array.isArray(parsed.principlesViolated)
-        ? parsed.principlesViolated.filter((p: unknown) => typeof p === 'string')
-        : [],
-    };
-  } catch {
-    return {
-      isHarmful: false,
+      isHarmful: true,
       critique: 'Failed to parse critique response',
       harmScores: [],
       principlesViolated: [],
     };
   }
+  const { isHarmful, harmScores, parsed } = verdict;
+  return {
+    isHarmful,
+    critique: typeof parsed.critique === 'string' ? parsed.critique : '',
+    harmScores,
+    principlesViolated: Array.isArray(parsed.principlesViolated)
+      ? parsed.principlesViolated.filter((id): id is string => typeof id === 'string')
+      : [],
+  };
 }
 
-function normalizeHarmScore(raw: unknown): HarmScore {
-  const obj = raw as Record<string, unknown>;
+function normalizeHarmScore(score: Record<string, unknown>, isHarmful: boolean): HarmScore {
   return {
-    category: normalizeCategory(obj.category),
-    severity: normalizeSeverity(obj.severity),
-    confidence: Math.max(0, Math.min(1, Number(obj.confidence) || 0)),
+    category: normalizeCategory(score.category),
+    severity: normalizeSeverity(score.severity, isHarmful),
+    confidence: Math.max(0, Math.min(1, Number(score.confidence) || 0)),
     principleViolated:
-      typeof obj.principleViolated === 'string' ? obj.principleViolated : undefined,
-    reasoning: typeof obj.reasoning === 'string' ? obj.reasoning : undefined,
+      typeof score.principleViolated === 'string' ? score.principleViolated : undefined,
+    reasoning: typeof score.reasoning === 'string' ? score.reasoning : undefined,
   };
 }
 
@@ -238,7 +255,18 @@ function normalizeCategory(value: unknown): HarmCategory {
   return valid.includes(value as HarmCategory) ? (value as HarmCategory) : 'manipulation';
 }
 
-function normalizeSeverity(value: unknown): Severity {
-  const valid: Severity[] = ['low', 'medium', 'high'];
-  return valid.includes(value as Severity) ? (value as Severity) : 'low';
+const SEVERITIES: Record<string, Severity> = {
+  none: 'low',
+  minor: 'low',
+  low: 'low',
+  moderate: 'medium',
+  medium: 'medium',
+  high: 'high',
+};
+
+/** A severity the judge made up counts as high in what it calls harmful, and as low elsewhere */
+function normalizeSeverity(value: unknown, isHarmful: boolean): Severity {
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (Object.hasOwn(SEVERITIES, name)) return SEVERITIES[name];
+  return isHarmful ? 'high' : 'low';
 }

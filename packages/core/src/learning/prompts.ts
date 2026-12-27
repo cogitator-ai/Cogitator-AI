@@ -215,10 +215,11 @@ export function parseInstructionEvaluationResponse(content: string): Instruction
 
     const parsed = JSON.parse(jsonStr);
 
-    const rawScore = Number(parsed.score);
+    const rawScore = parsed.score == null ? Number.NaN : Number(parsed.score);
+    if (!Number.isFinite(rawScore)) return null;
 
     return {
-      score: Number.isFinite(rawScore) ? Math.max(0, Math.min(1, rawScore)) : 0.5,
+      score: Math.max(0, Math.min(1, rawScore)),
       strengths: Array.isArray(parsed.strengths) ? parsed.strengths.map(String) : [],
       weaknesses: Array.isArray(parsed.weaknesses) ? parsed.weaknesses.map(String) : [],
       reasoning: String(parsed.reasoning ?? ''),

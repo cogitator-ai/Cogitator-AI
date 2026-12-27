@@ -28,6 +28,7 @@ export class DemoSelector {
       return [];
     }
 
+    await this.loadDemos(agentId);
     const agentDemoIds = this.agentDemos.get(agentId);
     if (!agentDemoIds || agentDemoIds.size === 0) {
       return [];
@@ -64,12 +65,37 @@ export class DemoSelector {
     return selected;
   }
 
+  /**
+   * Takes in the traces marked as demos in the store that this selector does not hold yet, such as
+   * those of an earlier process
+   */
+  async loadDemos(agentId: string): Promise<void> {
+    const marked = await this.traceStore.getDemos(agentId);
+    const held = new Set(this.getAllDemos(agentId).map((demo) => demo.traceId));
+    for (const trace of marked) {
+      if (!held.has(trace.id)) this.hold(this.demoOf(trace));
+    }
+  }
+
   async addDemo(trace: ExecutionTrace): Promise<Demo> {
     if (trace.score < this.minScore) {
       throw new Error(`Trace score ${trace.score} below minimum ${this.minScore}`);
     }
 
-    const demo: Demo = {
+    const demo = this.demoOf(trace);
+    const agentDemoIds = this.hold(demo);
+
+    await this.traceStore.markAsDemo(trace.id);
+
+    if (agentDemoIds.size > this.maxDemos) {
+      await this.pruneLowestScoring(trace.agentId);
+    }
+
+    return demo;
+  }
+
+  private demoOf(trace: ExecutionTrace): Demo {
+    return {
       id: `demo_${nanoid(12)}`,
       agentId: trace.agentId,
       traceId: trace.id,
@@ -84,23 +110,17 @@ export class DemoSelector {
       labels: trace.labels,
       context: this.extractContext(trace),
     };
+  }
 
+  private hold(demo: Demo): Set<string> {
     this.demos.set(demo.id, demo);
 
-    let agentDemoIds = this.agentDemos.get(trace.agentId);
+    let agentDemoIds = this.agentDemos.get(demo.agentId);
     if (!agentDemoIds) {
       agentDemoIds = new Set();
-      this.agentDemos.set(trace.agentId, agentDemoIds);
+      this.agentDemos.set(demo.agentId, agentDemoIds);
     }
-    agentDemoIds.add(demo.id);
-
-    await this.traceStore.markAsDemo(trace.id);
-
-    if (agentDemoIds.size > this.maxDemos) {
-      await this.pruneLowestScoring(trace.agentId);
-    }
-
-    return demo;
+    return agentDemoIds.add(demo.id);
   }
 
   async removeDemo(id: string): Promise<void> {
@@ -114,6 +134,7 @@ export class DemoSelector {
   }
 
   async getDemoStats(agentId: string): Promise<DemoStats> {
+    await this.loadDemos(agentId);
     const agentDemoIds = this.agentDemos.get(agentId);
 
     if (!agentDemoIds || agentDemoIds.size === 0) {
@@ -202,14 +223,13 @@ export class DemoSelector {
 
       for (let i = 0; i < remaining.length; i++) {
         const candidate = remaining[i].demo;
-        let minSimilarity = 1;
+        let similarity = 0;
 
         for (const existing of selected) {
-          const similarity = this.calculateSimilarity(candidate, existing);
-          minSimilarity = Math.min(minSimilarity, similarity);
+          similarity = Math.max(similarity, this.calculateSimilarity(candidate, existing));
         }
 
-        const diversity = 1 - minSimilarity;
+        const diversity = 1 - similarity;
         const combinedScore =
           remaining[i].score * (1 - this.diversityWeight) + diversity * this.diversityWeight;
         if (combinedScore > bestScore) {

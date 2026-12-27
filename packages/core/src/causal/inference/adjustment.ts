@@ -1,5 +1,5 @@
 import type { CausalGraph, AdjustmentSet } from '@cogitator-ai/types';
-import { dSeparation } from './d-separation';
+import { isDSeparated } from './d-separation';
 
 export function findBackdoorAdjustment(
   graph: CausalGraph,
@@ -13,8 +13,7 @@ export function findBackdoorAdjustment(
   const treatmentDescendants = new Set(graph.getDescendants(treatment).map((n) => n.id));
   treatmentDescendants.add(treatment);
 
-  const allNodes = graph.getNodes().map((n) => n.id);
-  const candidates = allNodes.filter(
+  const candidates = observable(graph).filter(
     (n) => n !== treatment && n !== outcome && !treatmentDescendants.has(n)
   );
 
@@ -61,23 +60,23 @@ function isValidBackdoorSet(
     }
   }
 
-  const modifiedGraph = createGraphWithoutOutgoingEdges(graph, treatment);
-  const result = dSeparation(modifiedGraph, treatment, outcome, adjustmentSet);
-
-  return result.separated;
+  return isDSeparated(withoutOutgoingEdges(graph, [treatment]), treatment, outcome, adjustmentSet);
 }
 
-function createGraphWithoutOutgoingEdges(graph: CausalGraph, nodeId: string): CausalGraph {
+/** What can be measured, and so adjusted for */
+function observable(graph: CausalGraph): string[] {
+  return graph
+    .getNodes()
+    .filter((node) => node.variableType !== 'latent')
+    .map((node) => node.id);
+}
+
+/** A copy of the graph in which `nodeIds` affect nothing */
+export function withoutOutgoingEdges(graph: CausalGraph, nodeIds: string[]): CausalGraph {
   const cloned = graph.clone();
-  const children = graph.getChildren(nodeId);
-
-  for (const child of children) {
-    const edge = cloned.getEdgeBetween(nodeId, child.id);
-    if (edge) {
-      cloned.removeEdge(edge.id);
-    }
+  for (const edge of graph.getEdges()) {
+    if (nodeIds.includes(edge.source)) cloned.removeEdge(edge.id);
   }
-
   return cloned;
 }
 
@@ -90,13 +89,11 @@ export function findFrontdoorAdjustment(
     return null;
   }
 
-  const paths = graph.findPaths(treatment, outcome);
-  if (paths.length === 0) {
+  if (!isAncestor(graph, treatment, outcome)) {
     return null;
   }
 
-  const allNodes = graph.getNodes().map((n) => n.id);
-  const candidates = allNodes.filter((n) => n !== treatment && n !== outcome);
+  const candidates = observable(graph).filter((n) => n !== treatment && n !== outcome);
 
   for (let size = 1; size <= candidates.length; size++) {
     for (const subset of combinations(candidates, size)) {
@@ -115,70 +112,27 @@ export function findFrontdoorAdjustment(
   return null;
 }
 
+/**
+ * The front door criterion: the mediators carry the whole effect, nothing else connects the
+ * treatment with them, and the treatment blocks what else connects them with the outcome
+ */
 function isValidFrontdoorSet(
   graph: CausalGraph,
   treatment: string,
   outcome: string,
   mediators: string[]
 ): boolean {
-  const mediatorSet = new Set(mediators);
-
-  const paths = graph.findPaths(treatment, outcome);
-  for (const path of paths) {
-    let intercepted = false;
-    for (let i = 1; i < path.nodes.length - 1; i++) {
-      if (mediatorSet.has(path.nodes[i])) {
-        intercepted = true;
-        break;
-      }
-    }
-    if (!intercepted) return false;
-  }
-
-  for (const m of mediators) {
-    const treatmentParents = graph.getParents(treatment);
-    for (const parent of treatmentParents) {
-      if (graph.getEdgeBetween(parent.id, m) || isAncestor(graph, parent.id, m)) {
-        return false;
-      }
-    }
-  }
-
-  for (const m of mediators) {
-    const confounders = findConfounders(graph, m, outcome);
-    const backdoorSet = [treatment, ...confounders.filter((c) => c !== treatment)];
-
-    const separated = dSeparation(
-      createGraphWithoutOutgoingEdges(graph, m),
-      m,
-      outcome,
-      backdoorSet
-    );
-    if (!separated.separated) {
-      return false;
-    }
-  }
-
-  return true;
+  const withoutEffectsOfMediators = withoutOutgoingEdges(graph, mediators);
+  return (
+    !isAncestor(withoutEffectsOfMediators, treatment, outcome) &&
+    isDSeparated(withoutOutgoingEdges(graph, [treatment]), treatment, mediators) &&
+    isDSeparated(withoutEffectsOfMediators, mediators, outcome, [treatment])
+  );
 }
 
 function isAncestor(graph: CausalGraph, potential: string, of: string): boolean {
   const ancestors = graph.getAncestors(of);
   return ancestors.some((a) => a.id === potential);
-}
-
-function findConfounders(graph: CausalGraph, node1: string, node2: string): string[] {
-  const ancestors1 = new Set(graph.getAncestors(node1).map((n) => n.id));
-  const ancestors2 = new Set(graph.getAncestors(node2).map((n) => n.id));
-
-  const confounders: string[] = [];
-  for (const a of ancestors1) {
-    if (ancestors2.has(a)) {
-      confounders.push(a);
-    }
-  }
-
-  return confounders;
 }
 
 function generateBackdoorFormula(
@@ -219,8 +173,7 @@ export function findAllAdjustmentSets(
 
   const treatmentDescendants = new Set(graph.getDescendants(treatment).map((n) => n.id));
 
-  const allNodes = graph.getNodes().map((n) => n.id);
-  const candidates = allNodes.filter(
+  const candidates = observable(graph).filter(
     (n) => n !== treatment && n !== outcome && !treatmentDescendants.has(n)
   );
 

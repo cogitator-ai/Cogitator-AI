@@ -1,5 +1,48 @@
 import type { CausalGraph, CausalPath, DSeparationResult, TripleType } from '@cogitator-ai/types';
 
+/**
+ * Whether `z` separates `x` from `y`, by reachability, so paths of any length count and none is
+ * listed. Use {@link dSeparation} to see the paths
+ */
+export function isDSeparated(
+  graph: CausalGraph,
+  x: string | string[],
+  y: string | string[],
+  z: string[] = []
+): boolean {
+  const sources = new Set(Array.isArray(x) ? x : [x]);
+  const targets = new Set(Array.isArray(y) ? y : [y]);
+  const given = new Set(z);
+  const opensColliders = new Set(z);
+  for (const node of z) {
+    for (const ancestor of graph.getAncestors(node)) opensColliders.add(ancestor.id);
+  }
+
+  const seen = new Set<string>();
+  const queue: Array<{ id: string; from: 'start' | 'child' | 'parent' }> = [...sources].map(
+    (id) => ({ id, from: 'start' })
+  );
+
+  for (let next = queue.pop(); next; next = queue.pop()) {
+    const { id, from } = next;
+    const key = `${from}:${id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (targets.has(id) && !sources.has(id)) return false;
+
+    const passes = from === 'start' || !given.has(id);
+    if (passes) {
+      for (const child of graph.getChildren(id)) queue.push({ id: child.id, from: 'parent' });
+    }
+    if (from === 'parent' ? opensColliders.has(id) : passes) {
+      for (const parent of graph.getParents(id)) queue.push({ id: parent.id, from: 'child' });
+    }
+  }
+
+  return true;
+}
+
+/** Whether `z` separates `x` from `y`, with the paths of up to ten edges between them */
 export function dSeparation(
   graph: CausalGraph,
   x: string | string[],
@@ -34,7 +77,7 @@ export function dSeparation(
   }
 
   return {
-    separated: openPaths.length === 0,
+    separated: isDSeparated(graph, x, y, z),
     paths: allPaths,
     blockedPaths,
     openPaths,
@@ -182,10 +225,7 @@ export function findMinimalSeparatingSet(
 
   for (let size = 0; size <= candidates.length; size++) {
     for (const subset of combinations(candidates, size)) {
-      const result = dSeparation(graph, x, y, subset);
-      if (result.separated) {
-        return subset;
-      }
+      if (isDSeparated(graph, x, y, subset)) return subset;
     }
   }
 

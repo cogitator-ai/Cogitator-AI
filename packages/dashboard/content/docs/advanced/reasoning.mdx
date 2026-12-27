@@ -53,7 +53,7 @@ The executor makes its own model calls — branch generation, branch evaluation 
 3. **Branch evaluation** — the `BranchEvaluator` scores every candidate on confidence, progress and novelty, combined into a `composite` score.
 4. **Pruning** — candidates with a composite score below `confidenceThreshold` are dropped. Every other candidate becomes a pending child node.
 5. **Queueing** — the `beamWidth` best children are queued for execution; the rest wait as alternatives for backtracking.
-6. **Execution** — a direct response is taken as is; a tool call or sub-goal runs the agent with `cogitator.run()` (without memory) on a prompt built from the goal and the approach. A completed node below `maxDepth` is queued again to be expanded; a failed one backtracks.
+6. **Execution** — a direct response is taken as is; a tool call or sub-goal runs the agent with `cogitator.run()` (without memory) on a prompt built from the goal and the approach. A completed node below `maxDepth` is queued again to be expanded; a failed one backtracks. When a completed node cannot be expanded, because the model call failed or no candidate was good enough, it stays completed and its answer still counts.
 7. **Termination** — exploration stops as soon as an executed node's branch confidence reaches `terminationConfidence`, or when the frontier is empty, `maxTotalNodes` nodes have been executed, the `timeout` passes or the abort signal fires.
 8. **Result** — the completed node with the highest cumulative score (the sum of composite scores along its path) wins. Its answer is the output; without one, the path is synthesized into a final answer with one more model call.
 
@@ -99,7 +99,7 @@ const executor = new ThoughtTreeExecutor(cogitator, {
 });
 ```
 
-`onBacktrack` fires when every candidate of a node scores below the threshold, or when running a node fails; the node is marked `failed`. `to` is the best deferred alternative — a pending sibling, or a pending sibling of the nearest ancestor that has one — which is queued next, or `null` when none is left.
+`onBacktrack` fires when every candidate of a node scores below the threshold, or when running or expanding a node fails. A node without an answer is marked `failed`. `to` is the best deferred alternative — a pending sibling, or a pending sibling of the nearest ancestor that has one — which is queued next, or `null` when none is left.
 
 ## Branch Generation
 
@@ -119,7 +119,7 @@ const branches = await generator.generate(
 );
 ```
 
-Each branch has a `thought`, a `proposedAction` and the parent node's messages. Previously explored thoughts are passed in to encourage novelty. When the model's answer cannot be parsed, generic fallback branches are returned.
+Each branch has a `thought`, a `proposedAction` and the parent node's messages. Previously explored thoughts are passed in to encourage novelty. When the model's answer cannot be parsed, one fallback branch is returned, which hands the agent the goal itself.
 
 ## Branch Evaluation
 
@@ -162,7 +162,7 @@ const result = await executor.explore(agent, goal, {
 });
 ```
 
-`onProgress` is called after every step of the search — each node execution and each expansion. On timeout or abort, the best node found so far is returned.
+`onProgress` is called after every step of the search — each node execution and each expansion. On timeout or abort, the calls and the branch run that are going on are cancelled, and the best node found so far is returned. One executor can run several `explore()` calls at once.
 
 ## Result Structure
 
@@ -185,7 +185,7 @@ interface ToTResult {
 }
 ```
 
-`bestPath` holds every node from the root to the winning node, so you can trace how the agent reached its conclusion; the full `tree` (with `nodes` as a `Map`) is there for visualization or debugging. `success` is true when the winning node completed. `usage` and `stats.tokenUsage` count the tokens of the branch runs and of the executor's own generation, evaluation and synthesis calls; `usage.cost` adds the cost of the branch runs to the cost of those calls, priced from the model registry. In `stats`, `llmCalls` counts the executor's own model calls (not those inside branch runs), `prunedNodes` the candidates dropped below `confidenceThreshold`, and `totalNodes` every child node created, including pending alternatives that never ran.
+`bestPath` holds every node from the root to the winning node, so you can trace how the agent reached its conclusion; the full `tree` (with `nodes` as a `Map`) is there for visualization or debugging. `success` is true when the winning node completed. `usage` and `stats.tokenUsage` count the tokens of the branch runs and of the executor's own generation, evaluation (those of the reflection engine included) and synthesis calls; `usage.cost` adds the cost of the branch runs to the cost of those calls, priced from the model registry. In `stats`, `llmCalls` counts the executor's own model calls (not those inside branch runs), `prunedNodes` the candidates dropped below `confidenceThreshold`, and `totalNodes` every child node created, including pending alternatives that never ran.
 
 ## When to Use ToT
 

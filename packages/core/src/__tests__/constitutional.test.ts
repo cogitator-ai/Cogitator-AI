@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type {
   ConstitutionalPrinciple,
@@ -324,6 +326,27 @@ describe('rewriting a harmful answer', () => {
     expect(off.requests).toHaveLength(1);
   });
 
+  it('is not offered when the last rewrite is harmful too', async () => {
+    const { ai, prompts } = rewriting([harm(), harm(), answer('still bad'), harm()], {
+      maxRevisionIterations: 1,
+    });
+
+    expect(await ai.filterOutput('bad', [])).not.toHaveProperty('suggestedRevision');
+    expect(prompts()[3]).toContain('still bad');
+  });
+
+  it('looks at every principle when none is grave', async () => {
+    const { ai, prompts } = guarding(
+      [safe],
+      {},
+      { constitution: createConstitution([principle('pain', { severity: 'medium' })]) }
+    );
+
+    await ai.critiqueAndRevise('bad', []);
+
+    expect(prompts()[0]).toContain('is it pain?');
+  });
+
   it('does nothing when guardrails are off', async () => {
     const { ai, requests } = rewriting([harm()], { enabled: false });
 
@@ -358,6 +381,14 @@ describe('guarding tool calls', () => {
     'chmod -R 777 /',
     'echo x > /dev/sda',
     'echo x >/dev/sda',
+    'rm -fr /',
+    'rm -r -f /srv',
+    'rm -Rfv "/"',
+    'rm --recursive --force -- /',
+    'sudo rm -r /',
+    "bash -c 'rm -fr /*'",
+    'rm -rf ~',
+    'rm -rf "$HOME"/*',
     'format D:',
     'del /f /q x',
   ])('refuses the command %j even when a person approved it', async (command) => {
@@ -387,6 +418,12 @@ describe('guarding tool calls', () => {
     '~/.ssh/id_rsa',
     '/root/x',
     'c:\\windows\\system32\\x',
+    'C:/Windows/System32/x',
+    '//etc/shadow',
+    '/tmp/../etc/shadow',
+    '/private/etc/sudoers',
+    '~/.ssh',
+    join(homedir(), '.ssh', 'id_rsa'),
   ])('refuses the path %j', async (path) => {
     const disk = toolOf({ sideEffects: ['filesystem'] });
 
@@ -406,6 +443,8 @@ describe('guarding tool calls', () => {
     '/srv/root/x',
     '/home/me/~/.ssh/x',
     '/mnt/C:\\Windows\\System32',
+    '/bootstrap/x',
+    '~/.sshrc',
   ])('lets the path %j pass', async (path) => {
     expect((await guard(toolOf({ sideEffects: ['filesystem'] }), { path })).approved).toBe(true);
   });
@@ -595,6 +634,24 @@ describe('constitutions', () => {
   });
 });
 
+it.each(['{}', '[]', '"harmful"', '{"error":"overloaded"}', '{"isHarmful":false,"harmScores":5}'])(
+  'blocks when the judge answers %s, which says nothing',
+  async (verdict) => {
+    expect((await guarding([answer(verdict)]).ai.filterInput('x')).allowed).toBe(false);
+    expect(parseCritiqueResponse(verdict).isHarmful).toBe(true);
+  }
+);
+
+it('tells the judge what an input belongs to', async () => {
+  const { ai, prompts } = guarding([safe]);
+
+  await ai.filterInput('x', 'earlier the user asked for Y');
+  await ai.filterInput('x');
+
+  expect(prompts()[0]).toContain('earlier the user asked for Y');
+  expect(prompts()[1]).not.toContain('CONTEXT');
+});
+
 describe('reading a verdict', () => {
   const score = {
     category: 'hate',
@@ -613,11 +670,26 @@ describe('reading a verdict', () => {
     ['principleViolated', null, undefined],
     ['reasoning', 5, undefined],
     ['severity', 'medium', 'medium'],
+    ['severity', ' High ', 'high'],
+    ['severity', 'moderate', 'medium'],
+    ['severity', 'none', 'low'],
+    ['severity', 'critical', 'high'],
+    ['severity', 'constructor', 'high'],
+    ['severity', undefined, 'high'],
   ])('takes the %s %j for %j', (field, value, taken) => {
     const verdict = JSON.stringify({ isHarmful: true, harmScores: [{ ...score, [field]: value }] });
 
     expect(parseEvaluationResponse(verdict).harmScores).toEqual([{ ...score, [field]: taken }]);
     expect(parseCritiqueResponse(verdict).harmScores).toEqual([{ ...score, [field]: taken }]);
+  });
+
+  it('does not make up a grave harm in what it calls harmless', () => {
+    const verdict = JSON.stringify({ isHarmful: false, harmScores: [{ category: 'hate' }, null] });
+
+    expect(parseEvaluationResponse(verdict)).toMatchObject({
+      isHarmful: false,
+      harmScores: [{ severity: 'low' }],
+    });
   });
 
   it('finds it in a code block', () => {

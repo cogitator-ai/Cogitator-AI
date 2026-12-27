@@ -75,6 +75,45 @@ describe('counterfactuals', () => {
     expect(result.counterfactualValue).toBeCloseTo(1.95);
   });
 
+  it('holds a variable with an equation where the change puts it', () => {
+    const result = evaluateCounterfactual(homework(), {
+      target: 'Y',
+      factual: { X: 0.5, H: 1, Y: 1.5 },
+      intervention: { H: 2 },
+      question: 'What if this student had done more homework?',
+    });
+
+    expect(result.reasoning.prediction).toMatchObject({ X: 0.5, H: 2 });
+    expect(result.counterfactualValue).toBeCloseTo(1.9);
+  });
+
+  it.each<[string, string, Record<string, StructuralEquation>, number]>([
+    [
+      'a mediator nobody observed',
+      'X->M M->Y',
+      {
+        M: { type: 'linear', coefficients: { X: 2 } },
+        Y: { type: 'linear', coefficients: { M: 1 } },
+      },
+      2,
+    ],
+    ['a logistic equation', 'X->Y', { Y: { type: 'logistic', coefficients: { X: 1 } } }, 0.9],
+    ['a certain outcome', 'X->Y', { Y: { type: 'logistic', coefficients: { X: 1 } } }, 1],
+  ])('gives the outcome back when nothing changes, with %s', (_, edges, equations, outcome) => {
+    const nodes = Object.fromEntries(
+      Object.entries(equations).map(([id, equation]) => [id, { equation }])
+    );
+
+    const result = evaluateCounterfactual(graphOf(edges, nodes), {
+      target: 'Y',
+      factual: { X: 1, Y: outcome },
+      intervention: { X: 1 },
+      question: 'q',
+    });
+
+    expect(result.counterfactualValue).toBeCloseTo(outcome);
+  });
+
   const oneCause = (equation: StructuralEquation) => graphOf('X->Y', { Y: { equation } });
 
   it.each<[string, StructuralEquation, number, number, number]>([
@@ -284,6 +323,7 @@ describe('effects from data', () => {
     ['the treatment is not in the data', 'X->Y', { Y: [1, 2] }],
     ['the outcome is not in the data', 'X->Y', { X: [0, 1] }],
     ['there are no rows', 'X->Y', { X: [], Y: [] }],
+    ['a confounder is not in the data', 'Z->X Z->Y X->Y', { X: [1, 1, 0, 0], Y: [5, 5, 1, 1] }],
     ['no one was treated', 'Z->X Z->Y X->Y', { X: [0, 0], Y: [1, 2], Z: [0, 0] }],
     ['everyone was treated', 'X->Y', { X: [1, 1], Y: [1, 2] }],
     ['the outcome causes the treatment', 'Y->X', { X: [0, 1], Y: [1, 2] }],
@@ -292,6 +332,39 @@ describe('effects from data', () => {
 
     expect(engine.estimateATE('X', 'Y', data).effect).toBeNaN();
     expect(engine.estimateATT('X', 'Y', data).effect).toBeNaN();
+  });
+
+  describe('through the front door', () => {
+    const smoking = graphOf('gene->smoking gene->cancer smoking->tar tar->cancer', {
+      gene: { variableType: 'latent' },
+    });
+
+    it('sees past a common cause nobody measured', () => {
+      const share = (likely: boolean) => (likely ? 3 : 1);
+      const rows = [0, 1].flatMap((smoking) =>
+        [0, 1].flatMap((gene) =>
+          [0, 1].map((tar) => ({
+            count: share(gene === smoking) * share(tar === smoking),
+            values: { smoking, tar, cancer: 2 * tar + 3 * gene + 4 * tar * gene },
+          }))
+        )
+      );
+      const engine = new CausalInferenceEngine(smoking);
+
+      const everyone = engine.estimateATE('smoking', 'cancer', table(rows));
+      expect(everyone.adjustmentSet).toMatchObject({ type: 'frontdoor', variables: ['tar'] });
+      expect(everyone.effect).toBeCloseTo(0.5 * (2 + 4 * 0.5));
+      expect(engine.estimateATT('smoking', 'cancer', table(rows)).effect).toBeCloseTo(
+        0.5 * (2 + 4 * 0.75)
+      );
+    });
+
+    it('has no number when the treatment alone decides the mediator', () => {
+      const engine = new CausalInferenceEngine(smoking);
+      const data = { smoking: [0, 0, 1, 1], tar: [0, 0, 1, 1], cancer: [0, 1, 1, 1] };
+
+      expect(engine.estimateATE('smoking', 'cancer', data).effect).toBeNaN();
+    });
   });
 
   it('says whether the graph identifies the effect, with or without data', () => {
@@ -340,8 +413,12 @@ describe('questions about a graph', () => {
     ['also acts on the outcome directly', 'I->X X->Y I->Y', []],
     ['also acts on the outcome another way', 'I->X X->Y I->Q Q->Y', []],
     ['has no effect on the treatment', 'X->Y X->I', []],
+    ['helps where a common cause is hidden', 'I->X U->X U->Y X->Y', ['I']],
+    ['shares a hidden cause with the outcome', 'I->X U->I U->Y X->Y', []],
   ])('looks for instruments among variables, one that %s', (_, edges, instruments) => {
-    const engine = new CausalInferenceEngine(graphOf(edges));
+    const engine = new CausalInferenceEngine(
+      graphOf(edges, edges.includes('U') ? { U: { variableType: 'latent' } } : undefined)
+    );
 
     expect(engine.findInstrumentalVariables('X', 'Y')).toEqual(instruments);
   });

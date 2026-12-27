@@ -269,13 +269,13 @@ describe('AutoOptimizer', () => {
   });
 
   describe('when an agent gets worse', () => {
-    const worse = async (enableAutoRollback: boolean, score: number) => {
+    const worse = async (enableAutoRollback: boolean, score: number, duration = 0) => {
       const monitor = new PromptMonitor({ enableAutoRollback });
-      monitor.computeBaselineFromHistory('a1', [traceOf([], { score: 1 })]);
+      monitor.computeBaselineFromHistory('a1', [traceOf([], { score: 1, duration: 100 })]);
       const setup = await optimizing({ monitor, triggerAfterRuns: 100, requireABTest: true });
       const run = await setup.auto.triggerOptimization('a1');
       setup.events.length = 0;
-      await setup.runs(5, { score });
+      await setup.runs(5, { score, duration });
       return { ...setup, monitor, run };
     };
 
@@ -288,6 +288,33 @@ describe('AutoOptimizer', () => {
       expect(monitor.getAlerts('a1')).toMatchObject([{ actionTaken: true }]);
       expect(monitor.getCurrentMetrics('a1')).toBeNull();
       expect(monitor.canRollback('a1')).toBe(false);
+    });
+
+    it('goes back once for all that got worse, and not again before the cooldown is over', async () => {
+      const { rollbackManager, monitor, deploy, runs, current, events } = await worse(
+        true,
+        0,
+        9000
+      );
+
+      expect((await current()).instructions).toBe('older');
+      expect(events.at(-1)).toBe('a1: Critical alert: score_drop, latency_spike');
+      expect(monitor.getAlerts('a1').map((alert) => alert.actionTaken)).toEqual([true, true]);
+
+      await deploy('newer');
+      await runs(5, { score: 0 });
+      expect((await current()).instructions).toBe('newer');
+
+      vi.setSystemTime(DAY);
+      await runs(5, { score: 0 });
+      expect((await rollbackManager.getCurrentVersion('a1'))?.source).toBe('rollback');
+    });
+
+    it('ends the A/B test that would go on serving the instructions it left', async () => {
+      const { abTesting, run } = await worse(true, 0);
+
+      expect(await abTesting.getActiveTest('a1')).toBeNull();
+      expect((await abTesting.getTest(run.abTestId!))?.status).toBe('cancelled');
     });
 
     it.each([

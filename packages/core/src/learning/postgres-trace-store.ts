@@ -61,6 +61,35 @@ const TRACE_COLUMNS = [
   'trace_id',
 ] as const;
 
+/** A value for a JSONB column: the driver sends an array as a Postgres array and a text as it is */
+const jsonb = (value: unknown): string | null =>
+  value === undefined || value === null ? null : JSON.stringify(value);
+
+/** The values of {@link TRACE_COLUMNS} */
+const traceValues = (trace: ExecutionTrace): unknown[] => [
+  trace.id,
+  trace.runId,
+  trace.agentId,
+  trace.threadId,
+  trace.input,
+  trace.output,
+  jsonb(trace.context),
+  jsonb(trace.steps),
+  jsonb(trace.toolCalls),
+  jsonb(trace.reflections),
+  jsonb(trace.metrics),
+  trace.score,
+  trace.model,
+  trace.duration,
+  jsonb(trace.usage),
+  trace.labels ?? [],
+  trace.isDemo,
+  jsonb(trace.expected),
+  jsonb(trace.prompt),
+  trace.createdAt,
+  trace.traceId ?? null,
+];
+
 export class PostgresTraceStore implements CombinedPersistentStore {
   private pool: Pool | null = null;
   private config: PostgresTraceStoreConfig;
@@ -269,29 +298,7 @@ export class PostgresTraceStore implements CombinedPersistentStore {
   async storeTrace(trace: ExecutionTrace): Promise<void> {
     if (!this.pool) throw new Error('Not connected');
 
-    await this.pool.query(this.traceUpsert(), [
-      trace.id,
-      trace.runId,
-      trace.agentId,
-      trace.threadId,
-      trace.input,
-      trace.output,
-      trace.context ?? null,
-      trace.steps,
-      trace.toolCalls,
-      trace.reflections ?? null,
-      trace.metrics,
-      trace.score,
-      trace.model,
-      trace.duration,
-      trace.usage,
-      trace.labels ?? [],
-      trace.isDemo,
-      trace.expected ?? null,
-      trace.prompt ?? null,
-      trace.createdAt,
-      trace.traceId ?? null,
-    ]);
+    await this.pool.query(this.traceUpsert(), traceValues(trace));
   }
 
   async storeTraceMany(traces: ExecutionTrace[]): Promise<void> {
@@ -303,29 +310,7 @@ export class PostgresTraceStore implements CombinedPersistentStore {
       await client.query('BEGIN');
 
       for (const trace of traces) {
-        await client.query(this.traceUpsert(), [
-          trace.id,
-          trace.runId,
-          trace.agentId,
-          trace.threadId,
-          trace.input,
-          trace.output,
-          trace.context ?? null,
-          trace.steps,
-          trace.toolCalls,
-          trace.reflections ?? null,
-          trace.metrics,
-          trace.score,
-          trace.model,
-          trace.duration,
-          trace.usage,
-          trace.labels ?? [],
-          trace.isDemo,
-          trace.expected ?? null,
-          trace.prompt ?? null,
-          trace.createdAt,
-          trace.traceId ?? null,
-        ]);
+        await client.query(this.traceUpsert(), traceValues(trace));
       }
 
       await client.query('COMMIT');
@@ -534,8 +519,8 @@ export class PostgresTraceStore implements CombinedPersistentStore {
         prompt.model,
         prompt.provider,
         prompt.systemPrompt,
-        prompt.messages,
-        prompt.tools ?? null,
+        jsonb(prompt.messages),
+        jsonb(prompt.tools),
         prompt.injectedDemos ?? null,
         prompt.injectedInsights ?? null,
         prompt.temperature ?? null,
@@ -543,11 +528,11 @@ export class PostgresTraceStore implements CombinedPersistentStore {
         prompt.maxTokens ?? null,
         prompt.promptTokens,
         prompt.response?.content ?? null,
-        prompt.response?.toolCalls ?? null,
+        jsonb(prompt.response?.toolCalls),
         prompt.response?.completionTokens ?? null,
         prompt.response?.finishReason ?? null,
         prompt.response?.latencyMs ?? null,
-        prompt.metadata ?? null,
+        jsonb(prompt.metadata),
         prompt.timestamp,
       ]
     );
@@ -644,15 +629,17 @@ export class PostgresTraceStore implements CombinedPersistentStore {
   }
 
   private rowToPrompt(row: Record<string, unknown>): CapturedPrompt {
-    const response = row.response_content
-      ? {
-          content: row.response_content as string,
-          toolCalls: row.response_tool_calls as ToolCall[] | undefined,
-          completionTokens: row.completion_tokens as number,
-          finishReason: row.finish_reason as string,
-          latencyMs: row.latency_ms as number,
-        }
-      : undefined;
+    const answered = row.response_content ?? row.finish_reason ?? undefined;
+    const response =
+      answered !== undefined
+        ? {
+            content: (row.response_content as string | null) ?? '',
+            toolCalls: row.response_tool_calls as ToolCall[] | undefined,
+            completionTokens: row.completion_tokens as number,
+            finishReason: row.finish_reason as string,
+            latencyMs: row.latency_ms as number,
+          }
+        : undefined;
 
     return {
       id: row.id as string,

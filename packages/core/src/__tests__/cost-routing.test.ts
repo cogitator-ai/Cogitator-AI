@@ -193,6 +193,21 @@ describe('BudgetEnforcer', () => {
     expect(exceeded).toHaveLength(1);
   });
 
+  it.each(['maxCostPerRun', 'maxCostPerHour', 'maxCostPerDay'])(
+    'lets only calls through that cost nothing with a %s of 0',
+    (limit) => {
+      const { enforcer, tracker } = enforce({ [limit]: 0 });
+      expect(enforcer.checkBudget(0)).toEqual({ allowed: true });
+      expect(enforcer.checkSpent(0)).toEqual({ allowed: true });
+      expect(enforcer.spentAgainstLimits(0)).toEqual([]);
+
+      tracker.record(call(0.01));
+      expect(enforcer.checkBudget(0.01).allowed).toBe(false);
+      expect(enforcer.checkSpent(0.01).allowed).toBe(false);
+      expect(enforcer.spentAgainstLimits(0.01)).toMatchObject([{ used: 0.01, limit: 0 }]);
+    }
+  );
+
   it.each([
     ['maxCostPerHour', 'checkBudget'],
     ['maxCostPerHour', 'checkSpent'],

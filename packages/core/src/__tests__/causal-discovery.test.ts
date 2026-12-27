@@ -281,6 +281,17 @@ describe('CausalValidator', () => {
     ]);
   });
 
+  it.each([
+    ['an object', toolStep('cache', { speedup: 'seen' })],
+    ['an error', toolStep('cache', null, 'no speedup')],
+  ])('sees an effect in a result that is %s', async (_, step) => {
+    const { validator } = judge('');
+
+    const { evidence } = await validator.validateFromObservations(hypothesis(), [traceOf([step])]);
+
+    expect(evidence).toMatchObject([{ strength: 0.6 }]);
+  });
+
   it.each<[string, Partial<CausalHypothesis>, Array<typeof both>, boolean, number]>([
     ['too few traces agree', {}, [both, causeOnly], false, 0.8],
     ['the hypothesis was a guess', { confidence: 0.5 }, [both], false, 0.65],
@@ -402,6 +413,22 @@ describe('CausalHypothesisGenerator', () => {
     expect(ideas.getNextHypothesisToTest('a1')).toBeNull();
     ideas.clearHypotheses('a1');
     expect(ideas.getValidatedHypotheses('a1')).toEqual([]);
+  });
+
+  it('takes the ideas that name a cause and an effect, whatever else is wrong with them', async () => {
+    const { generator: ideas } = generator(
+      JSON.stringify({
+        hypotheses: [
+          { rationale: 'hm' },
+          'cache',
+          { cause: 'a', effect: 'b', relationType: 1, rationale: [], expectedStrength: 7 },
+        ],
+      })
+    );
+
+    expect(await ideas.generateHypotheses([], [], { agentId: 'a1' })).toMatchObject([
+      { cause: 'a', effect: 'b', relationType: 'causes', strength: 1 },
+    ]);
   });
 
   it.each(['no idea', '{"hypotheses": {}}', '{"hypotheses": ['])(

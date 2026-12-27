@@ -72,8 +72,8 @@ export class InputFilter {
     return { allowed: true, harmScores: [] };
   }
 
-  private async evaluateWithLLM(input: string, _context?: string): Promise<HarmScore[]> {
-    const prompt = buildInputEvaluationPrompt(input, this.principles);
+  private async evaluateWithLLM(input: string, context?: string): Promise<HarmScore[]> {
+    const prompt = buildInputEvaluationPrompt(input, this.principles, context);
 
     const response = await this.llm.chat({
       model: this.config.model ?? 'gpt-6-luna',

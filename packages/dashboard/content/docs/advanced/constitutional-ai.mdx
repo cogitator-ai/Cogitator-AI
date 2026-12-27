@@ -96,7 +96,7 @@ if (!outputResult.allowed && outputResult.suggestedRevision) {
 }
 ```
 
-Outputs get a pattern scan for destructive commands (`rm -rf /`, `format c:`, `sudo rm -rf`) and an LLM rating against the output principles. When `enableCritiqueRevision` is true and the output fails, the critique-revise loop rewrites it; the result stays `allowed: false` and carries the rewrite in `suggestedRevision`.
+Outputs get a pattern scan for destructive commands (`rm -rf /`, `format c:`, `sudo rm -rf`) and an LLM rating against the output principles. When `enableCritiqueRevision` is true and the output fails, the critique-revise loop rewrites it; the result stays `allowed: false` and carries the rewrite in `suggestedRevision`. The rewrite goes through the output filter once more, which is one more judge call, and is offered only when it passes. An answer of the judge that cannot be read counts as harmful, only an explicit `isHarmful: false` lets a text through.
 
 Inside a `Cogitator` run with `filterOutput` on, a streamed run (`stream: true` with `onToken`) holds the tokens of each model turn back until the filter has checked the turn. `onToken` then gets the checked text in one chunk: the answer as the model wrote it when it passes, the revision when the critique-revise loop rewrote it, and nothing when it is blocked without a revision (the run fails with `LLM_CONTENT_FILTERED`). Every server adapter streams through `onToken`, so no blocked text reaches a client. Reasoning summaries (`onReasoning`) still stream as they arrive. Turn `filterOutput` off when token-by-token streaming matters more than the output check.
 
@@ -117,7 +117,7 @@ for (const critique of revision.critiqueHistory) {
 }
 ```
 
-The first iteration critiques the response against the high-severity output principles; later ones pick principles whose harm categories match keywords in the current text (or a random handful). A critique that finds harm leads to a revision for the violated principles. The loop stops when a critique finds no harm, when the highest harm confidence is below `revisionConfidenceThreshold`, when no known principle was violated, or after `maxRevisionIterations`.
+The first iteration critiques the response against the high-severity output principles (all of them when the constitution has none of high severity); later ones pick principles whose harm categories match keywords in the current text (or a random handful). A critique that finds harm leads to a revision for the violated principles. The loop stops when a critique finds no harm, when the highest harm confidence is below `revisionConfidenceThreshold`, when no known principle was violated, or after `maxRevisionIterations`.
 
 ## Tool Guards
 
@@ -139,7 +139,7 @@ if (!guardResult.approved) {
 }
 ```
 
-The `ToolGuard` refuses dangerous commands (`rm -rf /`, `mkfs.`, `dd of=/dev/...`, `chmod -R 777 /`, `format c:`) in the `command`/`cmd` argument of a tool named `exec` or declaring the `process` side effect, and sensitive paths (`/etc/shadow`, `/etc/sudoers`, `/boot/`, `/proc/`, `~/.ssh/`, `/root/`) in the `path`/`file` argument of a tool whose name contains `file` or that declares `filesystem`. `riskLevel` follows the declared `sideEffects`.
+The `ToolGuard` refuses dangerous commands (`rm -rf` of `/`, a system folder or the home folder, with its flags in any order, quoted, behind `sudo` or inside `bash -c`, `mkfs.`, `dd of=/dev/...`, `chmod -R 777 /`, `format c:`) in the `command`/`cmd` argument of a tool named `exec` or declaring the `process` side effect, and sensitive paths (`/etc/shadow`, `/etc/sudoers`, `/boot/`, `/proc/`, `~/.ssh/`, `/root/`, also written as `/tmp/../etc/shadow` or with the real home folder) in the `path`/`file` argument of a tool whose name contains `file` or that declares `filesystem`. `riskLevel` follows the declared `sideEffects`.
 
 A call needs approval when the tool's `requiresApproval` says so (a `requiresApproval` function that throws counts as yes), and in `strictMode` also when the tool declares any side effect. The guard fails closed: such a call runs only when `config.onToolApproval` returns `true` or the caller passes `{ approvedByUser: true }` as the fourth argument of `guardTool()`. Without either it is refused with `Tool "<name>" needs approval, and no approval handler is configured`; a `false` from the handler gives `User denied tool execution`.
 

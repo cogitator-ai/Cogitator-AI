@@ -104,7 +104,7 @@ console.log(`Demos added: ${compiled.demosAdded.length}`);
 console.log(`New instructions: ${compiled.instructionsAfter}`);
 ```
 
-`trainset` is an array of `{ input, expected? }`. With a `cogitator`, `compile()` first runs the trainset with the original agent: those runs give `scoreBefore` and are stored as traces. Each round, high-scoring traces become bootstrapped demos, and the `InstructionOptimizer` analyzes failing traces and generates improved instruction candidates, keeping the best one by LLM-based evaluation. Finally the trainset runs again with the optimized instructions, which gives `scoreAfter`.
+`trainset` is an array of `{ input, expected? }`. With a `cogitator`, `compile()` first runs the trainset with the original agent: those runs give `scoreBefore` and are stored as traces. Each round, high-scoring traces become bootstrapped demos, and the `InstructionOptimizer` analyzes failing traces and generates improved instruction candidates, keeping the best one by LLM-based evaluation. The model judges the current instructions as well, and a candidate replaces them only when it was judged better: `improvement` is the difference of the two scores, 0 when one of them could not be judged. Finally the trainset runs again with the optimized instructions, which gives `scoreAfter`.
 
 Without a `cogitator`, a trainset cannot run: `compile()` reports that in `errors`, works on the traces already captured, and `scoreAfter` is the instruction optimizer's estimate. Running a trainset also needs an agent created with `new Agent()`.
 
@@ -133,7 +133,7 @@ const fewShot = optimizer.formatDemosForPrompt(relevantDemos);
 const withDemos = agent.clone({ instructions: `${agent.instructions}\n\n${fewShot}` });
 ```
 
-Only traces scoring at least `minScoreForDemo` (default 0.8) become demos, up to `maxDemosPerAgent` (default 5) per agent. `getDemosForPrompt` ranks them by word overlap with the input, their score and how often they were used, and keeps the selection diverse. Demos are not added to runs automatically.
+Only traces scoring at least `minScoreForDemo` (default 0.8) become demos, up to `maxDemosPerAgent` (default 5) per agent. `getDemosForPrompt` ranks them by word overlap with the input, their score and how often they were used, and keeps the selection diverse. Demos are marked in the trace store, so another process finds those of an earlier one. Demos are not added to runs automatically.
 
 ## Learning Stats
 
@@ -278,7 +278,7 @@ const trace = await optimizer.captureTrace(result, input);
 await autoOptimizer.recordExecution(trace);
 ```
 
-`enabled` defaults to `false`. Each recorded trace goes to the monitor (a critical alert with `autoAction: 'rollback'` rolls the agent back to its previous version). Every `triggerAfterRuns` traces, once at least `minRunsForOptimization` were recorded and at most `maxOptimizationsPerDay` times a day, it compiles the agent's current version (from the `RollbackManager`) against the traces in the optimizer's store. Deploy a version first: without one, the optimization run ends with `status: 'failed'` and an `error`. Improved instructions are deployed as a new version, or with `requireABTest` (the default) put into an A/B test against the current ones; the optimization run completes when the test does, deploying the treatment if it won. `triggerOptimization(agentId)` and `forceRollback(agentId, reason)` run the steps by hand.
+`enabled` defaults to `false`. Each recorded trace goes to the monitor (a critical alert with `autoAction: 'rollback'` rolls the agent back to its previous version, once for all alerts of a trace and not again before the monitor's cooldown is over). Every `triggerAfterRuns` traces, once at least `minRunsForOptimization` were recorded and at most `maxOptimizationsPerDay` times a day, it compiles the agent's current version (from the `RollbackManager`) against the traces in the optimizer's store. Deploy a version first: without one, the optimization run ends with `status: 'failed'` and an `error`. Improved instructions are deployed as a new version, or with `requireABTest` (the default) put into an A/B test against the current ones; the optimization run completes when the test does, deploying the treatment if it won. `triggerOptimization(agentId)` and `forceRollback(agentId, reason)` run the steps by hand. A rollback cancels the agent's running A/B test, which would go on serving the instructions it left.
 
 ### A/B Tests on Live Traffic
 
@@ -369,4 +369,4 @@ await logged.chat({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'He
 logged.clearContext();
 ```
 
-Calls are captured only while a context is set; without one the wrapper passes requests through.
+Calls are captured only while a context is set; without one the wrapper passes requests through. A streamed answer is captured with its tool calls put together. With `captureContent: false` only the model, sizes, tokens and names are kept: messages, the system prompt, injected demos and insights, answers and tool arguments are left out.

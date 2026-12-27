@@ -153,6 +153,28 @@ describe('traces in Postgres', () => {
     });
   });
 
+  it('sends every JSON column as JSON, lists and plain text too', async () => {
+    const { store, sent } = await connected();
+    const step = { index: 0, type: 'llm_call' as const, timestamp: 0, duration: 1 };
+    const trace = traceOf([step], {
+      toolCalls: [{ id: 'c1', name: 'search', arguments: {} }],
+      reflections: [],
+      expected: 'Paris',
+    });
+
+    await store.storeTrace(trace);
+    await store.storeTraceMany([{ ...trace, expected: undefined }]);
+
+    const [one, many] = sent.filter((statement) => statement.text.includes('INSERT')).map(inserted);
+    expect(JSON.parse(one.steps!)).toEqual([step]);
+    expect(JSON.parse(one.tool_calls!)).toEqual(trace.toolCalls);
+    expect(JSON.parse(one.reflections!)).toEqual([]);
+    expect(JSON.parse(one.metrics!)).toEqual(trace.metrics);
+    expect(JSON.parse(one.expected!)).toBe('Paris');
+    expect(JSON.parse(many.steps!)).toEqual([step]);
+    expect(many.expected).toBeNull();
+  });
+
   it('has no trace, prompt, test or version it does not find', async () => {
     const { store } = await connected();
 
@@ -375,6 +397,29 @@ describe('prompts in Postgres', () => {
       tools: undefined,
       response: { ...prompt.response, toolCalls: undefined },
     });
+  });
+
+  it('keeps messages, tools and an answer that only calls tools', async () => {
+    const toolCalls = [{ id: 'c1', name: 'search', arguments: { q: 'x' } }];
+    const { store, sent } = await connected(() => [
+      { ...row, response_content: '', response_tool_calls: toolCalls, finish_reason: 'tool_calls' },
+      { ...row, response_content: null, finish_reason: null },
+    ]);
+
+    await store.capture({
+      ...prompt,
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [],
+      response: { ...prompt.response!, toolCalls },
+    });
+    const [answered, pending] = await store.getByRun('r1');
+
+    const stored = inserted(sent[0]);
+    expect(JSON.parse(stored.messages!)).toEqual([{ role: 'user', content: 'hi' }]);
+    expect(JSON.parse(stored.tools!)).toEqual([]);
+    expect(JSON.parse(stored.response_tool_calls!)).toEqual(toolCalls);
+    expect(answered.response).toMatchObject({ content: '', toolCalls, finishReason: 'tool_calls' });
+    expect(pending.response).toBeUndefined();
   });
 
   it('asks for prompts by everything a query names', async () => {

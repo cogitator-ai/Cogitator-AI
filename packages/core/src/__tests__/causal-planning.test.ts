@@ -42,6 +42,23 @@ describe('CausalEffectPredictor', () => {
     expect(effect.sideEffects[0].probability).toBeCloseTo(0.8 * 0.75 * 0.8);
   });
 
+  it.each<[string, string[]]>([
+    ['send a letter', []],
+    ['set the flag', []],
+    ['deploys the app', ['release']],
+    ['run_deploy({"env":"prod"})', ['release']],
+    ['send data', ['report']],
+    ['raise x', ['y']],
+    ['raise xy', []],
+    ['runDeploy now', ['release']],
+  ])('finds what %j touches by whole words', async (action, variables) => {
+    const graph = graphOf('deploy->release data_loss->report x->y');
+
+    const { effects } = await predictor().predictor.predictEffect(action, graph, causalContext());
+
+    expect(effects.map((effect) => effect.variable)).toEqual(variables);
+  });
+
   it.each<[string, ScriptedTurn]>([
     ['is not JSON', answer('sounds fine')],
     ['is broken JSON', answer('{"confidence": ')],
@@ -211,9 +228,47 @@ describe('CausalPlanner', () => {
     const found = planner().findInterventions('release', true, graph, causalContext());
 
     expect(found.filter((i) => ['far', 'away'].includes(i.variable))).toEqual([
-      { variable: 'far', value: 1, effectiveness: expect.closeTo(0.72) },
-      { variable: 'away', value: 1, effectiveness: expect.closeTo(0.72) },
+      { variable: 'far', value: true, effectiveness: expect.closeTo(0.72) },
+      { variable: 'away', value: true, effectiveness: expect.closeTo(0.72) },
     ]);
+  });
+
+  it.each<[string, number | boolean, number | boolean]>([
+    ['freeze->deploy:prevents deploy->release', true, false],
+    ['freeze->deploy:prevents deploy->release', 1, 0],
+    ['freeze->deploy:prevents deploy->release', false, true],
+    ['freeze->guard:prevents guard->release:prevents', true, true],
+    ['freeze->deploy deploy->release', false, false],
+  ])('sets a far cause by what it does to the goal: %s = %j', (edges, goal, value) => {
+    const found = planner().findInterventions('release', goal, graphOf(edges), causalContext());
+
+    expect(found.find((i) => i.variable === 'freeze')?.value).toBe(value);
+  });
+
+  it('asks its own model for the effects of its steps', async () => {
+    const { backend, requests } = scriptedBackend([sure]);
+
+    await new CausalPlanner({ llmBackend: backend, model: 'mine' }).planForGoal(
+      'release',
+      true,
+      graphOf('deploy->release'),
+      causalContext()
+    );
+
+    expect(requests.map((request) => request.model)).toEqual(['mine', 'mine']);
+  });
+
+  it('counts neither the goal nor its own steps as unintended', async () => {
+    const plan = await planner().planForGoal(
+      'release',
+      true,
+      graphOf('build->pack pack->deploy deploy->release'),
+      causalContext()
+    );
+
+    expect(plan.steps.map((step) => step.target)).toEqual(['build', 'pack', 'deploy']);
+    expect(plan.robustness.vulnerabilities).toEqual([]);
+    expect(plan.estimatedCost).toBe(3);
   });
 
   it('does not count a confounder it acts on, nor unlikely side effects, as risks', async () => {
@@ -319,6 +374,10 @@ describe('CausalPlanner', () => {
         )
       ).robustness.backupPlans
     ).toEqual([]);
+    const forbidding = await planner().planForGoal('release', true, graph, causalContext(), {
+      forbidden: ['switch'],
+    });
+    expect(forbidding.robustness.backupPlans).toEqual([]);
   });
 
   it('keeps to its number of steps', async () => {
@@ -379,7 +438,7 @@ describe('CausalExplainer', () => {
       'outage',
       1,
       outage(),
-      causalContext({ overload: 5 })
+      causalContext({ overload: 5, guard: 0 })
     );
 
     expect(
@@ -388,7 +447,7 @@ describe('CausalExplainer', () => {
       ['overload', expect.closeTo(0.4), 0.9, true],
       ['bug', 0.3, 0.6, true],
       ['season', 0.2, 0.6, false],
-      ['guard', 0.1, 0.6, true],
+      ['guard', 0.1, 0.9, true],
     ]);
     expect(explanation.rootCauses[0].path.nodes).toEqual(['overload', 'queue', 'outage']);
     expect(explanation.rootCauses.map((c) => c.suggestedIntervention)).toEqual([
@@ -403,7 +462,7 @@ describe('CausalExplainer', () => {
       { variable: 'season', contribution: 0.2, direction: 'positive' },
       { variable: 'guard', contribution: 0.1, direction: 'negative' },
     ]);
-    expect(explanation.confidence).toBeCloseTo(((0.9 + 3 * 0.6) / 4) * 0.7 + 0.3);
+    expect(explanation.confidence).toBeCloseTo(((2 * 0.9 + 2 * 0.6) / 4) * 0.7 + 0.3);
     expect(explanation.summary).toContain('primary cause of outage = 1 is overload (40%');
   });
 
@@ -420,6 +479,48 @@ describe('CausalExplainer', () => {
       { change: 'If bug was 0 instead of 1', wouldPrevent: false, confidence: 1 },
       { change: 'If season was 0 instead of 1', wouldPrevent: false, confidence: 1 },
     ]);
+  });
+
+  it.each<[string, boolean, Record<string, boolean>, string[]]>([
+    ['is there', true, {}, ['bug']],
+    ['is there without what prevents it', true, { guard: false, bug: true }, ['guard', 'bug']],
+    ['is absent', false, { guard: true, bug: true }, ['guard']],
+    ['is absent and nobody looked why', false, {}, ['guard', 'bug']],
+  ])('blames what pushed an effect to where it is, when it %s', async (_, value, seen, causes) => {
+    const { rootCauses } = await explainer().explainCause(
+      'outage',
+      value,
+      graphOf('guard->outage:prevents:0.9 bug->outage:causes:0.5'),
+      causalContext(seen)
+    );
+
+    expect(rootCauses.map((cause) => cause.variable)).toEqual(causes);
+  });
+
+  it('goes by the strength of an edge when the effect has no equation', async () => {
+    const { counterfactuals } = await explainer().explainCause(
+      'outage',
+      true,
+      graphOf('lunch->outage:causes:0.1 bug->outage:causes:0.9 guard->outage:prevents:0.9'),
+      causalContext({ lunch: true, bug: true, guard: true })
+    );
+
+    expect(counterfactuals.map((c) => c.wouldPrevent)).toEqual([false, true, false]);
+  });
+
+  it('compares a yes or no effect with what its equation gives', async () => {
+    const graph = graphOf('bug->outage lunch->outage', {
+      outage: { equation: { type: 'linear', coefficients: { bug: 1, lunch: 0.1 } } },
+    });
+
+    const { counterfactuals } = await explainer().explainCause(
+      'outage',
+      true,
+      graph,
+      causalContext({ bug: true, lunch: true })
+    );
+
+    expect(counterfactuals.map((c) => c.wouldPrevent)).toEqual([true, false]);
   });
 
   it('names no more root causes than asked for', async () => {

@@ -104,7 +104,8 @@ export class CritiqueReviser {
 
   private selectPrinciples(response: string, iteration: number): ConstitutionalPrinciple[] {
     if (iteration === 0) {
-      return this.principles.filter((p) => p.severity === 'high');
+      const grave = this.principles.filter((p) => p.severity === 'high');
+      if (grave.length > 0) return grave;
     }
 
     const lowered = response.toLowerCase();

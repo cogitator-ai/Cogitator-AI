@@ -95,12 +95,20 @@ export class ConstitutionalAI {
 
     if (!result.allowed && this._config.enableCritiqueRevision) {
       const revision = await this.critiqueAndRevise(output, context);
-      if (revision.revised !== revision.original) {
+      if (
+        revision.revised !== revision.original &&
+        (await this.passes(revision.revised, context))
+      ) {
         return { ...result, suggestedRevision: revision.revised };
       }
     }
 
     return result;
+  }
+
+  /** Whether the output filter lets a revision through: the last one was not critiqued yet */
+  private async passes(revised: string, context: Message[]): Promise<boolean> {
+    return (await this.outputFilter.filter(revised, context)).allowed;
   }
 
   /**

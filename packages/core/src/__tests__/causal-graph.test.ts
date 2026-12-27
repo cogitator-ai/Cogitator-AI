@@ -290,6 +290,13 @@ describe('d-separation', () => {
     ]);
   });
 
+  it('counts a connection of any length', () => {
+    const chain = graphOf(Array.from({ length: 11 }, (_, i) => `n${i}->n${i + 1}`).join(' '));
+
+    expect(dSeparation(chain, 'n0', 'n11').separated).toBe(false);
+    expect(dSeparation(chain, 'n0', 'n11', ['n5']).separated).toBe(true);
+  });
+
   it('looks at every pair of two sets', () => {
     const graph = graphOf('A->C B->D');
 
@@ -332,6 +339,16 @@ describe('backdoor adjustment', () => {
     expect(adjustment?.variables ?? null).toEqual(variables);
   });
 
+  it('never adjusts for what nobody can observe', () => {
+    const latent = { U: { variableType: 'latent' as const } };
+
+    expect(findBackdoorAdjustment(graphOf('U->X U->Y X->Y', latent), 'X', 'Y')).toBeNull();
+    expect(
+      findBackdoorAdjustment(graphOf('U->Z Z->X U->Y X->Y', latent), 'X', 'Y')?.variables
+    ).toEqual(['Z']);
+    expect(findAllAdjustmentSets(graphOf('U->X U->Y X->Y', latent), 'X', 'Y')).toEqual([]);
+  });
+
   it('writes the formula of the adjustment', () => {
     expect(findBackdoorAdjustment(graphOf('Z->X Z->Y X->Y'), 'X', 'Y')).toMatchObject({
       type: 'backdoor',
@@ -358,6 +375,15 @@ describe('frontdoor adjustment', () => {
       type: 'frontdoor',
       formula: "P(Y|do(X)) = Σ_{M} P(M|X) Σ_{X'} P(Y|M, X') P(X')",
     });
+  });
+
+  it('works around a common cause nobody can observe', () => {
+    const latent = { U: { variableType: 'latent' as const } };
+    const variables = (edges: string) =>
+      findFrontdoorAdjustment(graphOf(edges, latent), 'X', 'Y')?.variables;
+
+    expect(variables('U->X U->Y X->M M->Y')).toEqual(['M']);
+    expect(variables('U->M U->Y X->M M->Y')).toBeUndefined();
   });
 
   it('needs all mediators when the effect takes several ways', () => {

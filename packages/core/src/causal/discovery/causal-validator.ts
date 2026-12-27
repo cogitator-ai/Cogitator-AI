@@ -319,7 +319,9 @@ export class CausalValidator {
 
   private getStepResult(step: ExecutionStep): string | null {
     if (step.toolResult) {
-      return String(step.toolResult.result);
+      const { result, error } = step.toolResult;
+      if (result === undefined || result === null) return error ?? null;
+      return typeof result === 'string' ? result : JSON.stringify(result);
     }
     return step.response || null;
   }

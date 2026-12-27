@@ -197,7 +197,13 @@ describe('BranchGenerator', () => {
 
     const branches = await generator.generate(parent, 'the goal', 3, context);
 
-    expect(branches).toMatchObject([{ parentId: parent.id, messagesSnapshot: parent.messages }]);
+    expect(branches).toMatchObject([
+      {
+        parentId: parent.id,
+        messagesSnapshot: parent.messages,
+        proposedAction: { type: 'sub_goal', goal: 'the goal' },
+      },
+    ]);
     expect(branches[0].thought).toContain('the goal');
     expect(await generator.generate(null, 'the goal', 3, context)).toMatchObject([
       { parentId: null, messagesSnapshot: [] },

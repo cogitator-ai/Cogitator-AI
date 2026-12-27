@@ -78,6 +78,8 @@ const minimal = findMinimalSeparatingSet(graph, 'marketing_spend', 'revenue'); /
 
 `x` and `y` may also be arrays of variables. `findBackdoorAdjustment`, `findFrontdoorAdjustment` and `findAllAdjustmentSets` return `AdjustmentSet`s (`variables`, `type`, `formula`).
 
+`separated` takes connections of any length into account, `paths` lists those of up to ten edges. A `latent` variable cannot be measured, so no adjustment set holds one.
+
 The algorithm handles all three types of triples -- chains, forks, and colliders -- following the standard rules: conditioning on a chain or fork node blocks the path, while conditioning on a collider (or its descendants) opens it.
 
 ## Causal Inference Engine
@@ -109,7 +111,7 @@ const instruments = engine.findInstrumentalVariables('marketing_spend', 'revenue
 const adjustmentSets = engine.getAllAdjustmentSets('marketing_spend', 'revenue');
 ```
 
-The engine searches for a backdoor adjustment set first, then a frontdoor one, and reports the identification formula. `estimateATE` treats the treatment as binary (rows where it is `1` against the rest) and adjusts for the set's variables in the data; `estimateATT` estimates the effect on the treated. When the effect is not identifiable or the data lacks a column, `effect` is `NaN`. `computeCounterfactual(query)` runs the counterfactual reasoner below on the engine's graph (unless `config.enableCounterfactual` is `false`).
+The engine searches for a backdoor adjustment set first, then a frontdoor one, and reports the identification formula. `estimateATE` treats the treatment as binary (rows where it is `1` against the rest) and adjusts for the set's variables in the data; `estimateATT` estimates the effect on the treated. With a frontdoor set, both estimate how much the treatment shifts the mediators and what the mediators do to the outcome at the same treatment, so a `latent` common cause does not distort them. When the effect is not identifiable, the data lacks a column, or no case tells the mediators from the treatment, `effect` is `NaN`. `findInstrumentalVariables` names the causes of the treatment that are connected with the outcome through it alone. `computeCounterfactual(query)` runs the counterfactual reasoner below on the engine's graph (unless `config.enableCounterfactual` is `false`).
 
 ## Counterfactual Reasoning
 
@@ -138,7 +140,7 @@ console.log(result.explanation);
 console.log(result.reasoning); // { abduction, action, prediction }
 ```
 
-`evaluateCounterfactual(graph, query, options)` does the same in one call. Structural equations support `linear`, `logistic`, `polynomial` and `custom` types with configurable noise distributions (`gaussian`, `uniform`, `bernoulli`). A node without an equation keeps its factual value.
+`evaluateCounterfactual(graph, query, options)` does the same in one call. Structural equations support `linear`, `logistic`, `polynomial` and `custom` types with configurable noise distributions (`gaussian`, `uniform`, `bernoulli`). A node without an equation keeps its factual value, and a node set by `intervention` keeps the value it was set to, whatever its equation says.
 
 A `custom` equation is an arithmetic expression over the parent node ids in `customFn`:
 
@@ -191,12 +193,14 @@ const plan = await reasoner.planForGoal('revenue', 100000, 'agent-001', undefine
 });
 ```
 
+`explainCause` names as root causes what pushed the effect to where it is: something that prevents an outage explains it only when it was off. Its `counterfactuals` come from the effect's equation, or from the strength of the edge (0.5 and more decides) when it has none. An action touches the variables whose name it holds or shares a word of four letters or more with.
+
 More capabilities on the same graph:
 
 - `evaluateToolCall(toolCall, agentId)` predicts a tool call's effects and returns `{ isSafe, riskLevel, warnings, recommendations }` (always safe when `enableSafetyChecks` is `false`).
 - `scoreBranch(branch, agentId)` scores a [Tree-of-Thought](/docs/advanced/reasoning) branch by its predicted effects.
 - `analyzeErrorCausally(error, trace, agentId)` explains a failure from an execution trace.
-- `generateHypotheses(agentId, goal?)` proposes causal hypotheses from stored patterns; `validateHypothesis(hypothesis, context)` checks one and adds validated edges to the graph.
+- `generateHypotheses(agentId, goal?)` proposes causal hypotheses from stored patterns; `validateHypothesis(hypothesis, context)` checks one, adds the validated edge to the graph and saves it.
 - `getGraph(agentId)`, `saveGraph(agentId)`, `loadGraph(agentId)` and `getStats()` manage and inspect the graphs.
 
 ### Learning from Execution
@@ -216,4 +220,4 @@ await reasoner.learnFromIntervention(
 );
 ```
 
-For every intervened variable and every observed variable whose value changed, an existing edge between them gains 0.1 confidence on success and loses 0.1 on failure (never below 0.1), allowing the causal graph to become more accurate over time. Interventions are kept in the `interventionLog`.
+For every intervened variable and every observed variable whose value changed, an existing edge between them gains 0.1 confidence on success and loses 0.1 on failure (never below 0.1), allowing the causal graph to become more accurate over time. A learned relation that would make a variable a cause of itself, directly or through others, is left out. Interventions are kept in the `interventionLog`.

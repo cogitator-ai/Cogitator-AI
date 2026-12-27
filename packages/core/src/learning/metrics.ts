@@ -88,15 +88,17 @@ export class MetricEvaluator {
     expected?: unknown
   ): Promise<{ results: MetricResult[]; score: number; passed: boolean }> {
     const results: MetricResult[] = [];
+    const weights: number[] = [];
 
     const configured = this.config.metrics.map((metric) => metric.name);
     const registered = [...this.customMetrics.keys()].filter((name) => !configured.includes(name));
 
     for (const name of [...configured, ...registered]) {
       results.push(await this.evaluateMetric(name, trace, expected));
+      weights.push(this.config.metrics.find((metric) => metric.name === name)?.weight ?? 1);
     }
 
-    const score = this.aggregateScores(results);
+    const score = this.aggregateScores(results, weights);
     const passed = score >= this.config.passThreshold;
 
     return { results, score, passed };
@@ -336,7 +338,7 @@ Respond with JSON: { "score": 0.X, "reasoning": "..." }`;
     }
   }
 
-  private aggregateScores(results: MetricResult[]): number {
+  private aggregateScores(results: MetricResult[], weights: number[]): number {
     if (results.length === 0) return 0;
 
     switch (this.config.aggregation) {
@@ -344,9 +346,8 @@ Respond with JSON: { "score": 0.X, "reasoning": "..." }`;
         let totalWeight = 0;
         let weightedSum = 0;
 
-        for (const result of results) {
-          const metricDef = this.config.metrics.find((m) => m.name === result.name);
-          const weight = metricDef?.weight ?? 1;
+        for (const [index, result] of results.entries()) {
+          const weight = weights[index];
           weightedSum += result.value * weight;
           totalWeight += weight;
         }
