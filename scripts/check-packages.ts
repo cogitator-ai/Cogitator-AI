@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 import { publint } from 'publint';
 import { formatMessage } from 'publint/utils';
 
@@ -12,7 +13,8 @@ import { formatMessage } from 'publint/utils';
  * publishes it), then checked by publint (package.json against the packed
  * files) and by arethetypeswrong (types and exports for Node 16+ and
  * bundlers). The packages are ESM only, so attw runs with the esm-only
- * profile, which leaves out CommonJS resolution.
+ * profile, which leaves out CommonJS resolution. An empty file in the tarball
+ * fails the check too: a build without the WASM compiler leaves those.
  *
  * Usage: tsx scripts/check-packages.ts [package dirs...]
  */
@@ -84,6 +86,26 @@ async function pack(packageDir: string, destination: string): Promise<string> {
   return join(outDir, tarballs[0]);
 }
 
+/** The files of a tarball that hold nothing, read from its tar headers */
+function emptyFiles(tarballPath: string): string[] {
+  const tar = gunzipSync(readFileSync(tarballPath));
+  const text = (from: number, length: number) =>
+    tar
+      .toString('utf-8', from, from + length)
+      .split('\0')[0]
+      .trim();
+  const empty: string[] = [];
+  for (let at = 0; at + 512 <= tar.length && tar[at] !== 0;) {
+    const size = Number.parseInt(text(at + 124, 12), 8);
+    const type = text(at + 156, 1);
+    if (size === 0 && (type === '0' || type === '')) {
+      empty.push([text(at + 345, 155), text(at, 100)].filter(Boolean).join('/'));
+    }
+    at += 512 + Math.ceil(size / 512) * 512;
+  }
+  return empty;
+}
+
 async function lintWithPublint(tarballPath: string, report: PackageReport): Promise<void> {
   const data = readFileSync(tarballPath);
   const tarball = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
@@ -118,6 +140,9 @@ async function checkPackage(packageDir: string, destination: string): Promise<Pa
   } catch (error: unknown) {
     report.problems.push(`pnpm pack failed:\n${outputOf(error)}`);
     return report;
+  }
+  for (const file of emptyFiles(tarballPath)) {
+    report.problems.push(`${file.replace(/^package\//, '')} is empty`);
   }
   try {
     await lintWithPublint(tarballPath, report);

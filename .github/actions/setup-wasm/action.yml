@@ -1,0 +1,38 @@
+name: Set up the WASM compiler
+description: >-
+  Installs extism-js and the Binaryen tools it links with, which compile the plugins of
+  @cogitator-ai/wasm-tools. Without them the build leaves empty files in their place, so every job
+  whose build is published or tested as published needs this first.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        EXTISM_JS: 1.5.1
+        EXTISM_JS_SHA256: f6a4a3a8f16651a527a4643f95d229c854a04d66d4628cdc724a58c699b93c95
+        BINARYEN: '125'
+        BINARYEN_SHA256: 7c3bc16599c8274a04d34a504fe4be2047884f900e0e2da2f6fb9cd667183be4
+      run: |
+        set -euo pipefail
+        tools="$RUNNER_TEMP/wasm-compiler"
+        mkdir -p "$tools/bin"
+        cd "$tools"
+        fetch() { curl -fsSL --retry 3 --retry-all-errors -o "$2" "$1"; }
+
+        fetch "https://github.com/extism/js-pdk/releases/download/v$EXTISM_JS/extism-js-x86_64-linux-v$EXTISM_JS.gz" extism-js.gz
+        gunzip -c extism-js.gz > bin/extism-js
+        if echo "$EXTISM_JS_SHA256  extism-js.gz" | sha256sum --check --status; then
+          echo "extism-js.gz: OK"
+        else
+          echo "$EXTISM_JS_SHA256  bin/extism-js" | sha256sum --check
+        fi
+        chmod +x bin/extism-js
+
+        fetch "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN/binaryen-version_$BINARYEN-x86_64-linux.tar.gz" binaryen.tar.gz
+        echo "$BINARYEN_SHA256  binaryen.tar.gz" | sha256sum --check
+        tar -xzf binaryen.tar.gz --strip-components=1
+
+        "$tools/bin/extism-js" --version
+        "$tools/bin/wasm-merge" --version
+        echo "$tools/bin" >> "$GITHUB_PATH"
