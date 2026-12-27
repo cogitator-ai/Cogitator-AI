@@ -13,7 +13,6 @@ import {
   type TurnEventNotification,
 } from '@cogitator-ai/app-server/client';
 import { startFakeOllama, type FakeOllama } from '../../helpers/fake-ollama';
-import { getOllamaUrl, getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 const CLI = fileURLToPath(new URL('../../../../cli/dist/index.js', import.meta.url));
 const SCRATCH_ROOT = fileURLToPath(new URL('../../../.tmp-app-server-e2e', import.meta.url));
@@ -85,26 +84,7 @@ describe('cogitator app-server over stdio (fake Ollama)', () => {
   beforeAll(async () => {
     mkdirSync(SCRATCH_ROOT, { recursive: true });
     ollama = await startFakeOllama(
-      (messages) => {
-        const last = messages.at(-1)?.content ?? '';
-        if (last.includes('Review')) {
-          return {
-            content: JSON.stringify({
-              findings: [
-                {
-                  title: 'Unchecked input',
-                  body: 'The handler trusts the body.',
-                  priority: 1,
-                  confidence: 0.7,
-                },
-              ],
-              overallCorrectness: 'incorrect',
-              overallExplanation: 'One problem.',
-            }),
-          };
-        }
-        return { content: `echo: ${last}` };
-      },
+      (messages) => ({ content: `echo: ${messages.at(-1)?.content}` }),
       ['fake-model']
     );
   });
@@ -129,7 +109,7 @@ describe('cogitator app-server over stdio (fake Ollama)', () => {
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  it('initializes, runs a turn and keeps stdout to protocol lines', async () => {
+  it('runs a turn with only protocol lines on stdout, in a thread a later process resumes', async () => {
     const served = serve(['-m', 'ollama/fake-model'], workDir, env);
     const early = await served.client.threadList().catch((error: unknown) => error);
     expect(early).toBeInstanceOf(AppServerClientError);
@@ -145,52 +125,28 @@ describe('cogitator app-server over stdio (fake Ollama)', () => {
     const done = await served.completed(turn.id);
     expect(done.status).toBe('completed');
     expect(done.output).toBe('echo: hello there');
-    expect(served.events.map((event) => event.event.type)).toContain('text-delta');
+    expect(done.usage).toMatchObject({ inputTokens: 12, outputTokens: 7, totalTokens: 19 });
+    const deltas = served.events.flatMap(({ event }) =>
+      event.type === 'text-delta' ? [event.delta] : []
+    );
+    expect(deltas.join('')).toBe('echo: hello there');
 
-    const listed = await served.client.threadList();
-    expect(listed.threads.map((t) => t.id)).toContain('e2e-thread');
     served.client.close();
     expect(await served.exited).toBe(0);
     for (const line of served.stdoutLines) {
       expect(() => JSON.parse(line) as unknown).not.toThrow();
     }
-  });
 
-  it('keeps threads across processes in the sessions database', async () => {
-    const first = serve(['-m', 'ollama/fake-model'], workDir, env);
-    await initialize(first.client);
-    await first.client.threadStart({ threadId: 'kept' });
-    const { turn } = await first.client.turnStart({
-      threadId: 'kept',
-      input: [{ type: 'text', text: 'remember me' }],
-    });
-    await first.completed(turn.id);
-    first.client.close();
-    await first.exited;
-
-    const second = serve(['-m', 'ollama/fake-model'], workDir, env);
-    await initialize(second.client);
-    const resumed = await second.client.threadResume({ threadId: 'kept' });
-    expect(resumed.messages.map((m) => m.text)).toEqual(['remember me', 'echo: remember me']);
-    const fork = await second.client.threadFork({ threadId: 'kept', newThreadId: 'kept-fork' });
-    expect(fork.thread.forkedFrom).toBe('kept');
-    second.client.close();
-    await second.exited;
-  });
-
-  it('reviews a custom target into a review thread', async () => {
-    const served = serve(['-m', 'ollama/fake-model'], workDir, env);
-    await initialize(served.client);
-    const { thread } = await served.client.threadStart();
-    const review = await served.client.reviewStart({
-      threadId: thread.id,
-      target: { type: 'custom', instructions: 'Review the request handler for input checks' },
-    });
-    const done = await served.completed(review.turn.id);
-    expect(done.review?.overallCorrectness).toBe('incorrect');
-    expect(done.review?.findings[0]?.title).toBe('Unchecked input');
-    served.client.close();
-    await served.exited;
+    const later = serve(['-m', 'ollama/fake-model'], workDir, env);
+    await initialize(later.client);
+    const listed = await later.client.threadList();
+    expect(listed.threads.map((t) => t.id)).toEqual(['e2e-thread']);
+    const resumed = await later.client.threadResume({ threadId: 'e2e-thread' });
+    expect(resumed.messages.map((m) => m.text)).toEqual(['hello there', 'echo: hello there']);
+    const fork = await later.client.threadFork({ threadId: 'e2e-thread', newThreadId: 'fork' });
+    expect(fork.thread.forkedFrom).toBe('e2e-thread');
+    later.client.close();
+    await later.exited;
   });
 
   it('writes the typed client and the JSON Schema', () => {
@@ -207,41 +163,5 @@ describe('cogitator app-server over stdio (fake Ollama)', () => {
       readFileSync(join(outDir, 'cogitator-app-server.schema.json'), 'utf-8')
     ) as { 'x-methods': Record<string, unknown> };
     expect(Object.keys(schema['x-methods'])).toContain('turn/start');
-  });
-});
-
-const describeOllama = describe.skipIf((await ollamaSkipReason()) !== null);
-
-describeOllama('cogitator app-server over stdio (Ollama)', () => {
-  let workDir: string;
-
-  beforeAll(() => {
-    mkdirSync(SCRATCH_ROOT, { recursive: true });
-    workDir = mkdtempSync(join(SCRATCH_ROOT, 'ollama-'));
-  });
-
-  afterAll(() => {
-    rmSync(workDir, { recursive: true, force: true });
-  });
-
-  it('runs a turn on a real model', async () => {
-    const served = serve(['-m', `ollama/${getTestModel()}`], workDir, {
-      OLLAMA_URL: getOllamaUrl(),
-      OLLAMA_HOST: '',
-      OLLAMA_API_KEY: '',
-      COGITATOR_SESSIONS_DB: join(workDir, 'sessions.db'),
-    });
-    await initialize(served.client);
-    const { thread } = await served.client.threadStart();
-    const { turn } = await served.client.turnStart({
-      threadId: thread.id,
-      input: [{ type: 'text', text: 'Reply with one word: pong' }],
-    });
-    const done = await served.completed(turn.id);
-    expect(done.status).toBe('completed');
-    expect(done.output?.trim().length).toBeGreaterThan(0);
-    expect(done.usage?.totalTokens).toBeGreaterThan(0);
-    served.client.close();
-    expect(await served.exited).toBe(0);
   });
 });

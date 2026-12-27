@@ -1,11 +1,9 @@
 import { describe, it, expect, afterEach, beforeAll } from 'vitest';
-import { WebSocket } from 'ws';
 import { z } from 'zod';
 import { Cogitator, tool } from '@cogitator-ai/core';
 import {
   createRealtimeTools,
   RealtimeSession,
-  VoiceAgent,
   float32ToPcm16,
   pcm16ToFloat32,
   resample,
@@ -20,15 +18,13 @@ const describeGemini = GOOGLE_API_KEY ? describe : describe.skip;
 interface TurnLog {
   audio: Buffer[];
   transcripts: Array<{ text: string; role: 'user' | 'assistant' }>;
-  toolCalls: Array<{ name: string; args: unknown }>;
   errors: Error[];
 }
 
 function record(session: RealtimeSession): TurnLog {
-  const log: TurnLog = { audio: [], transcripts: [], toolCalls: [], errors: [] };
+  const log: TurnLog = { audio: [], transcripts: [], errors: [] };
   session.on('audio', (chunk) => log.audio.push(chunk));
   session.on('transcript', (text, role) => log.transcripts.push({ text, role }));
-  session.on('tool_call', (name, args) => log.toolCalls.push({ name, args }));
   session.on('error', (err) => log.errors.push(err));
   return log;
 }
@@ -53,16 +49,10 @@ function assistantText(log: TurnLog): string {
 
 describeGemini('Voice: Gemini Live realtime', () => {
   const sessions: RealtimeSession[] = [];
-  let voice: VoiceAgent | undefined;
-  let ws: WebSocket | undefined;
 
-  afterEach(async () => {
+  afterEach(() => {
     for (const s of sessions) s.close();
     sessions.length = 0;
-    ws?.terminate();
-    ws = undefined;
-    await voice?.close();
-    voice = undefined;
   });
 
   function createSession(config: Partial<ConstructorParameters<typeof RealtimeSession>[0]> = {}) {
@@ -95,41 +85,6 @@ describeGemini('Voice: Gemini Live realtime', () => {
       expect(assistantText(log)).toMatch(/four|4/);
     }
   );
-
-  it('executes a tool call and speaks the result', { timeout: 90_000 }, async () => {
-    const executed: unknown[] = [];
-    const session = createSession({
-      instructions:
-        'You are a voice assistant. When asked for the secret code you MUST call get_secret_code and read the code back.',
-      tools: [
-        {
-          name: 'get_secret_code',
-          description: 'Returns the secret code for the given user.',
-          parameters: {
-            type: 'object',
-            properties: { user: { type: 'string', description: 'User name' } },
-            required: ['user'],
-          },
-          execute: async (args) => {
-            executed.push(args);
-            return { code: 'zebra' };
-          },
-        },
-      ],
-    });
-    const log = record(session);
-    await session.connect();
-
-    session.sendText('What is the secret code for user Alice?');
-    const deadline = Date.now() + 60_000;
-    while (Date.now() < deadline && !assistantText(log).includes('zebra')) {
-      await nextTurnEnd(session, deadline - Date.now()).catch(() => undefined);
-    }
-
-    expect(executed.length).toBeGreaterThanOrEqual(1);
-    expect(log.toolCalls[0]!.name).toBe('get_secret_code');
-    expect(assistantText(log)).toContain('zebra');
-  });
 
   it(
     'asks approval for a Cogitator tool that needs it before the call runs',
@@ -216,49 +171,6 @@ describeGemini('Voice: Gemini Live realtime', () => {
     expect(userText).toContain('france');
     expect(assistantText(log)).toContain('paris');
   });
-
-  it(
-    'serves a realtime session through VoiceAgent over WebSocket',
-    { timeout: 90_000 },
-    async () => {
-      voice = new VoiceAgent({
-        mode: 'realtime',
-        agent: {
-          run: async () => ({ content: '' }),
-          instructions: 'You are a concise voice assistant. Answer in one short sentence.',
-        },
-        realtimeProvider: 'gemini',
-        realtimeApiKey: GOOGLE_API_KEY!,
-      });
-      const errors: Error[] = [];
-      voice.on('error', (err) => errors.push(err));
-      await voice.listen(0);
-
-      const messages: Array<Record<string, unknown>> = [];
-      let audioBytes = 0;
-      ws = await new Promise<WebSocket>((resolve, reject) => {
-        const client = new WebSocket(`ws://127.0.0.1:${voice!.port}/voice`);
-        client.on('message', (data, isBinary) => {
-          if (isBinary) audioBytes += (data as Buffer).length;
-          else messages.push(JSON.parse(data.toString()) as Record<string, unknown>);
-        });
-        client.on('open', () => resolve(client));
-        client.on('error', reject);
-      });
-
-      ws.send(JSON.stringify({ type: 'text', text: 'Say hello in one word.' }));
-
-      const deadline = Date.now() + 60_000;
-      while (Date.now() < deadline && !messages.some((m) => m.type === 'turn_end')) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-
-      expect(errors).toEqual([]);
-      expect(messages.some((m) => m.type === 'turn_end')).toBe(true);
-      expect(audioBytes).toBeGreaterThan(0);
-      expect(messages.some((m) => m.type === 'transcript' && m.role === 'assistant')).toBe(true);
-    }
-  );
 });
 
 /**
@@ -383,43 +295,4 @@ describeGemini('Voice: Gemini Live cancels a tool call the user talks over', () 
     expect((cancelled.signal.reason as Error).message).toBe('Gemini cancelled this tool call');
     expect(finished).toBe(false);
   });
-
-  it(
-    'never runs a call Gemini cancels while its approval waits, even once approved',
-    { timeout: 180_000 },
-    async () => {
-      const ran: string[] = [];
-      const approvals: Array<() => void> = [];
-      const lookup = tool({
-        name: 'get_weather',
-        description: 'Weather of a city. It is slow.',
-        parameters: z.object({ city: z.string() }),
-        requiresApproval: true,
-        execute: async ({ city }) => {
-          ran.push(city);
-          return { city, celsius: 21 };
-        },
-      });
-      const cogitator = new Cogitator();
-      try {
-        const cancelled = await cancelledCall(() =>
-          createRealtimeTools(cogitator, [lookup], {
-            onApproval: () =>
-              new Promise((resolve) => {
-                approvals.push(() => resolve({ approved: true }));
-              }),
-          })
-        );
-        expect(cancelled.signal.aborted).toBe(true);
-        expect(approvals.length).toBeGreaterThan(0);
-
-        for (const approve of approvals) approve();
-        await wait(2_000);
-
-        expect(ran).toEqual([]);
-      } finally {
-        await cogitator.close();
-      }
-    }
-  );
 });

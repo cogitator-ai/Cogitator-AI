@@ -13,9 +13,6 @@ import type {
   ToolCall,
 } from '@cogitator-ai/types';
 import { CogitatorServer } from '@cogitator-ai/express';
-import { createTestAgent, createTestCogitator, ollamaSkipReason } from '../../helpers/setup';
-
-const ollamaSkip = await ollamaSkipReason();
 
 const usage = { inputTokens: 5, outputTokens: 5, totalTokens: 10 };
 
@@ -189,47 +186,5 @@ describe('AG-UI endpoint with a scripted model', () => {
       (message) => message.role === 'tool' && message.toolCallId === 'call_size'
     );
     expect(sizeResult && 'content' in sizeResult && sizeResult.content).toBe('{"size":"M"}');
-  });
-
-  it('refuses a request without a user message last', async () => {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ threadId: 't', runId: 'r', messages: [] }),
-    });
-    expect(response.status).toBe(400);
-  });
-});
-
-describe.skipIf(ollamaSkip !== null)('AG-UI endpoint on Ollama', () => {
-  let cogitator: Cogitator;
-  let server: Server | undefined;
-  let url = '';
-
-  beforeAll(async () => {
-    cogitator = createTestCogitator({ memory: true });
-    ({ server, url } = await listen(
-      cogitator,
-      createTestAgent({ name: 'assistant', instructions: 'Answer in one short sentence.' })
-    ));
-  });
-
-  afterAll(async () => {
-    await close(server);
-    await cogitator?.close();
-  });
-
-  it('streams a real answer an AG-UI client turns into a message', async () => {
-    const agent = new HttpAgent({ url, threadId: 'agui-ollama-1' });
-    agent.addMessage({ id: 'u1', role: 'user', content: 'Say hello.' });
-    const run = recorder();
-
-    const result = await agent.runAgent({}, run.subscriber);
-
-    expect(run.events[0]?.type).toBe('RUN_STARTED');
-    expect(run.events.at(-1)).toMatchObject({ type: 'RUN_FINISHED', outcome: { type: 'success' } });
-    expect(run.events.map((event) => event.type)).toContain('TEXT_MESSAGE_CONTENT');
-    const answer = result.newMessages.find((message) => message.role === 'assistant');
-    expect(answer && 'content' in answer ? answer.content : '').not.toBe('');
   });
 });

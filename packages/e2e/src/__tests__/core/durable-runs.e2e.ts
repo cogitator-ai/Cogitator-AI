@@ -1,149 +1,144 @@
-import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { Agent, Cogitator, OUTCOME_UNKNOWN, RedisDurableRunStore, tool } from '@cogitator-ai/core';
 import { createRedisClient, type RedisClient } from '@cogitator-ai/redis';
-import { MockLLMBackend } from '@cogitator-ai/test-utils';
-import type { DurableRunRecord, LLMBackend } from '@cogitator-ai/types';
-import { ollamaSkipReason } from '../../helpers/setup';
+import type { DurableRunRecord } from '@cogitator-ai/types';
+import { startFakeOllama, type FakeOllama } from '../../helpers/fake-ollama';
 
-const describeOllama = describe.skipIf((await ollamaSkipReason()) !== null);
 const describeRedis = describe.skipIf(process.env.TEST_REDIS !== 'true');
-const MODEL = `ollama/${process.env.TEST_MODEL || 'gpt-oss:20b'}`;
+const MODEL = 'qwen2.5:0.5b';
 
-let dir: string;
-
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'e2e-durable-'));
+/** A process that starts a durable run and hangs in its second tool until it is killed */
+const WORKER = `
+import { appendFileSync } from 'node:fs';
+import { z } from 'zod';
+import { Agent, Cogitator, tool } from '@cogitator-ai/core';
+const { DB, LOG, OLLAMA } = process.env;
+const log = (line) => appendFileSync(LOG, line + '\\n');
+const cogitator = new Cogitator({
+  llm: { providers: { ollama: { baseUrl: OLLAMA } } },
+  memory: { adapter: 'sqlite', sqlite: { path: DB } },
+  durable: { owner: 'host-a', takeoverOnRestart: true },
 });
-
-afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
+const agent = new Agent({
+  id: 'support',
+  name: 'support',
+  model: 'ollama/${MODEL}',
+  instructions: 'You help customers.',
+  tools: [
+    tool({
+      name: 'save_note',
+      description: 'Save a note',
+      parameters: z.object({ text: z.string() }),
+      execute: async () => { log('note'); return 'Note saved'; },
+    }),
+    tool({
+      name: 'send_email',
+      description: 'Email the customer',
+      parameters: z.object({ to: z.string() }),
+      execute: () => { log('email'); return new Promise(() => {}); },
+    }),
+  ],
 });
+setInterval(() => {}, 1000);
+await cogitator.run(agent, { input: 'Note my refund and email me', threadId: 'crash' });
+`;
 
-/** A runtime on the SQLite file of the test: a process of the host `host-a` */
-function processOn(backends?: Record<string, LLMBackend>): Cogitator {
-  return new Cogitator({
-    llm: { ...(backends && { backends }) },
-    memory: { adapter: 'sqlite', sqlite: { path: join(dir, 'memory.db') } },
-    durable: { owner: 'host-a', takeoverOnRestart: true },
-  });
-}
+describe('Core: durable runs on a SQLite file', () => {
+  let dir: string;
+  let fake: FakeOllama;
 
-describeOllama('Core: durable runs on Ollama', () => {
-  it(
-    'keeps a checkpoint while the run goes on and none once it completed',
-    { timeout: 120_000 },
-    async () => {
-      const cog = processOn();
-      const agent = new Agent({
-        name: 'brief',
-        model: MODEL,
-        instructions: 'Answer in one short sentence.',
-      });
-      let keptDuringRun = 0;
-
-      const result = await cog.run(agent, {
-        input: 'Name a planet.',
-        threadId: 'e2e-durable-plain',
-        middleware: [
-          {
-            name: 'probe',
-            beforeModel: async () => {
-              keptDuringRun = (await cog.durableRuns()).length;
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'e2e-durable-'));
+    fake = await startFakeOllama(
+      (messages) =>
+        messages.some((message) => message.role === 'tool')
+          ? { content: 'Your refund is noted, the email may not have gone out.' }
+          : {
+              toolCalls: [
+                { name: 'save_note', arguments: { text: 'Wants a refund' } },
+                { name: 'send_email', arguments: { to: 'ada@example.com' } },
+              ],
             },
-          },
-        ],
-      });
+      [MODEL]
+    );
+  });
 
-      expect(result.status).toBe('completed');
-      expect(result.output.length).toBeGreaterThan(0);
-      expect(keptDuringRun).toBe(1);
-      expect(await cog.durableRuns()).toEqual([]);
-      await cog.close();
+  afterEach(async () => {
+    await fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('go on in a new process after the first one was killed while a tool ran', async () => {
+    const log = join(dir, 'tools.log');
+    const db = join(dir, 'memory.db');
+    const worker = spawn(process.execPath, ['--input-type=module', '--eval', WORKER], {
+      env: { ...process.env, DB: db, LOG: log, OLLAMA: fake.url },
+      stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    const exited = new Promise<NodeJS.Signals | null>((resolve) =>
+      worker.once('exit', (_code, signal) => resolve(signal))
+    );
+    try {
+      await vi.waitFor(
+        () => expect(existsSync(log) && readFileSync(log, 'utf8')).toBe('note\nemail\n'),
+        { timeout: 30_000, interval: 50 }
+      );
+    } finally {
+      worker.kill('SIGKILL');
     }
-  );
+    expect(await exited).toBe('SIGKILL');
 
-  it(
-    'recovers a run whose process stopped while a tool ran, and the model finishes it',
-    { timeout: 180_000 },
-    async () => {
-      let notes = 0;
-      let emails = 0;
-      let emailSent!: () => void;
-      const emailStarted = new Promise<void>((resolve) => {
-        emailSent = resolve;
-      });
-      const saveNote = tool({
-        name: 'save_note',
-        description: 'Save a note about the customer',
-        parameters: z.object({ text: z.string() }),
+    const repeated: string[] = [];
+    const again = (name: string, parameters: z.ZodType) =>
+      tool({
+        name,
+        description: name,
+        parameters,
         execute: async () => {
-          notes++;
-          return 'Note saved';
+          repeated.push(name);
+          return 'done again';
         },
       });
-      const sendEmail = tool({
-        name: 'send_email',
-        description: 'Email the customer',
-        parameters: z.object({ to: z.string() }),
-        execute: async () => {
-          emails++;
-          emailSent();
-          return new Promise<string>(() => undefined);
-        },
-      });
-      const agent = new Agent({
-        id: 'support-durable',
-        name: 'support',
-        model: MODEL,
-        instructions:
-          'You help customers. After tools ran, tell the user in one sentence what happened. Do not call tools again.',
-        tools: [saveNote, sendEmail],
-      });
-      const planned = new MockLLMBackend().setResponses([
-        {
-          content: '',
-          toolCalls: [
-            { id: 'n1', name: 'save_note', arguments: { text: 'Wants a refund' } },
-            { id: 'e1', name: 'send_email', arguments: { to: 'ada@example.com' } },
-          ],
-          finishReason: 'tool_calls',
-        },
+    const agent = new Agent({
+      id: 'support',
+      name: 'support',
+      model: `ollama/${MODEL}`,
+      instructions: 'You help customers.',
+      tools: [
+        again('save_note', z.object({ text: z.string() })),
+        again('send_email', z.object({ to: z.string() })),
+      ],
+    });
+    const cogitator = new Cogitator({
+      llm: { providers: { ollama: { baseUrl: fake.url } } },
+      memory: { adapter: 'sqlite', sqlite: { path: db } },
+      durable: { owner: 'host-a', takeoverOnRestart: true },
+    });
+    try {
+      expect(await cogitator.durableRuns()).toEqual([
+        expect.objectContaining({ threadId: 'crash', agentId: 'support' }),
       ]);
-      const crashed = processOn({ ollama: planned });
-      crashed
-        .run(agent, { input: 'Note my refund request and email me', threadId: 'e2e-durable' })
-        .catch(() => undefined);
-      await emailStarted;
-      await crashed.close();
-
-      const recovering = processOn();
-      const kept = await recovering.durableRuns();
-      expect(kept).toEqual([
-        expect.objectContaining({ threadId: 'e2e-durable', agentId: 'support-durable' }),
-      ]);
-      const { resumed, skipped } = await recovering.recoverRuns({ agents: [agent] });
+      const { resumed, skipped } = await cogitator.recoverRuns({ agents: [agent] });
       expect(skipped).toEqual([]);
-      const result = await resumed[0].handle.result;
+      const result = await resumed[0]!.handle.result;
 
       expect(result.status).toBe('completed');
-      expect(result.output.trim().length).toBeGreaterThan(0);
-      expect(notes).toBe(1);
-      expect(emails).toBe(1);
-      const answers = result.messages.filter((message) => message.role === 'tool');
-      expect(answers.find((message) => message.toolCallId === 'n1')?.content).toContain(
-        'Note saved'
-      );
-      expect(answers.find((message) => message.toolCallId === 'e1')?.content).toContain(
-        OUTCOME_UNKNOWN
-      );
-      expect(await recovering.durableRuns()).toEqual([]);
-      await recovering.close();
+      expect(result.output).toBe('Your refund is noted, the email may not have gone out.');
+      expect(repeated).toEqual([]);
+      expect(fake.requests).toHaveLength(2);
+      const answers = fake.requests[1]!.messages.filter((message) => message.role === 'tool');
+      expect(answers[0]!.content).toContain('Note saved');
+      expect(answers[1]!.content).toContain(OUTCOME_UNKNOWN);
+      expect(await cogitator.durableRuns()).toEqual([]);
+    } finally {
+      await cogitator.close();
     }
-  );
+  });
 });
 
 describeRedis('Core: durable runs in Redis', () => {

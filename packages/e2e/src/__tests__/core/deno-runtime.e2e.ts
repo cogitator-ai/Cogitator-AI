@@ -1,81 +1,105 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { startFakeOllama, type FakeOllama } from '../../helpers/fake-ollama';
 
 const hasDeno = spawnSync('deno', ['--version']).status === 0;
-const describeDeno = hasDeno && process.env.GOOGLE_API_KEY ? describe : describe.skip;
+const MODEL = 'qwen2.5:0.5b';
 
-const repoRoot = fileURLToPath(new URL('../../../../../', import.meta.url));
-const PORT = 3195;
-const base = `http://127.0.0.1:${PORT}/cogitator`;
+const SERVER = `
+import { Agent, Cogitator, tool } from '@cogitator-ai/core';
+import { cogitatorApp } from '@cogitator-ai/hono';
+import { z } from 'zod';
 
-async function waitForHealth(server: ChildProcess, output: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 120; attempt++) {
-    if (server.exitCode !== null) throw new Error(`Deno exited early:\n${output()}`);
-    try {
-      if ((await fetch(`${base}/health`)).ok) return;
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-  }
-  throw new Error(`Deno server did not start:\n${output()}`);
-}
+const multiply = tool({
+  name: 'multiply',
+  description: 'Multiply two numbers',
+  parameters: z.object({ a: z.number(), b: z.number() }),
+  execute: async ({ a, b }) => ({ product: a * b }),
+});
+const cogitator = new Cogitator({
+  llm: { providers: { ollama: { baseUrl: Deno.env.get('OLLAMA') } } },
+});
+const assistant = new Agent({
+  name: 'assistant',
+  model: 'ollama/${MODEL}',
+  instructions: 'Calculate.',
+  tools: [multiply],
+});
+Deno.serve(
+  { port: 0, hostname: '127.0.0.1', onListen: ({ port }) => console.log('port ' + port) },
+  cogitatorApp({ cogitator, agents: { assistant } }).fetch
+);
+`;
 
-describeDeno('Core: Deno runtime', () => {
+describe.skipIf(!hasDeno)('Core: the runtime and the Hono adapter under Deno', () => {
+  let fake: FakeOllama;
   let server: ChildProcess;
-  let output = '';
+  let base: string;
 
   beforeAll(async () => {
+    fake = await startFakeOllama(
+      (messages) => {
+        const answer = messages.at(-1)!;
+        return answer.role === 'tool'
+          ? { content: `The answer is ${answer.content}` }
+          : { toolCalls: [{ name: 'multiply', arguments: { a: 123, b: 456 } }] };
+      },
+      [MODEL]
+    );
     server = spawn(
       'deno',
-      [
-        'run',
-        '--no-prompt',
-        '--allow-net',
-        '--allow-env=GOOGLE_API_KEY,PORT',
-        'examples/integrations/09-deno-server.ts',
-      ],
-      { cwd: repoRoot, env: { ...process.env, PORT: String(PORT) } }
+      ['run', '--no-prompt', '--allow-net=127.0.0.1', '--allow-env=OLLAMA', '-'],
+      {
+        cwd: fileURLToPath(new URL('../../../', import.meta.url)),
+        env: { ...process.env, OLLAMA: fake.url },
+      }
     );
-    server.stdout?.on('data', (chunk: Buffer) => (output += chunk.toString()));
-    server.stderr?.on('data', (chunk: Buffer) => (output += chunk.toString()));
-    await waitForHealth(server, () => output);
-  }, 90_000);
-
-  afterAll(() => {
-    server?.kill('SIGKILL');
+    server.stdin!.end(SERVER);
+    base = await new Promise<string>((resolve, reject) => {
+      let output = '';
+      const read = (chunk: Buffer) => {
+        output += chunk.toString();
+        const port = /^port (\d+)$/m.exec(output)?.[1];
+        if (port) resolve(`http://127.0.0.1:${port}`);
+      };
+      server.stdout!.on('data', read);
+      server.stderr!.on('data', read);
+      server.once('exit', () => reject(new Error(`Deno exited early:\n${output}`)));
+    });
   });
 
-  it(
-    'runs an agent with a tool under Deno with only network and env access',
-    { timeout: 120_000 },
-    async () => {
-      const response = await fetch(`${base}/agents/assistant/run`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ input: 'Use the calculator: what is 123 * 456?' }),
-      });
-      const result = (await response.json()) as {
-        output: string;
-        toolCalls: Array<{ name: string }>;
-      };
+  afterAll(async () => {
+    server?.kill('SIGKILL');
+    await fake?.close();
+  });
 
-      expect(response.status).toBe(200);
-      expect(result.toolCalls.map((call) => call.name)).toContain('calculator');
-      expect(result.output.replace(/[,\s]/g, '')).toContain('56088');
-    }
-  );
-
-  it('streams the run as server-sent events', { timeout: 120_000 }, async () => {
-    const response = await fetch(`${base}/agents/assistant/stream`, {
+  const post = (path: string) =>
+    fetch(`${base}/agents/assistant/${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ input: 'Say hello in three words.' }),
+      body: JSON.stringify({ input: 'What is 123 * 456?' }),
     });
+
+  it('run an agent with a tool on network access and one variable alone', async () => {
+    const response = await post('run');
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      output: 'The answer is {"product":56088}',
+      toolCalls: [{ name: 'multiply', arguments: { a: 123, b: 456 } }],
+    });
+  });
+
+  it('stream the run as server-sent events', async () => {
+    const response = await post('stream');
     const events = await response.text();
 
     expect(response.headers.get('content-type')).toContain('text/event-stream');
-    expect(events).toContain('"type":"text-delta"');
+    const text = [...events.matchAll(/^data: (\{.*"type":"text-delta".*\})$/gm)].map(
+      ([, data]) => (JSON.parse(data!) as { delta: string }).delta
+    );
+    expect(text.join('')).toBe('The answer is {"product":56088}');
     expect(events).toContain('"type":"finish"');
   });
 });

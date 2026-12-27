@@ -15,20 +15,26 @@ function call(id: string, name: string, args: Record<string, unknown>): ToolCall
   return { id, name, arguments: args };
 }
 
-async function serveSlowAgent(delayMs: number, approval: boolean) {
-  const deploys = vi.fn(async ({ env }: { env: string }) => `deployed to ${env}`);
+interface SlowAgent {
+  /** How long the model takes to answer first */
+  delay?: number;
+  requiresApproval?: boolean;
+  execute: Tool<{ env: string }, string>['execute'];
+}
+
+async function serveSlowAgent({ delay, requiresApproval, execute }: SlowAgent) {
   const deploy = tool({
     name: 'deploy',
     description: 'Deploy the app',
     parameters: z.object({ env: z.string() }),
-    requiresApproval: approval,
-    execute: deploys,
+    requiresApproval,
+    execute,
   }) as Tool;
   const backend = new MockLLMBackend().setResponses([
     {
       toolCalls: [call('d1', 'deploy', { env: 'prod' })],
       finishReason: 'tool_calls',
-      delay: delayMs,
+      delay,
     },
     { content: 'Deployed to prod.', finishReason: 'stop' },
   ]);
@@ -47,15 +53,16 @@ async function serveSlowAgent(delayMs: number, approval: boolean) {
     transport: 'http',
     host: '127.0.0.1',
     port: 0,
-    tasks: { promoteAfterMs: 100, pollIntervalMs: 250 },
+    tasks: { promoteAfterMs: 100, pollIntervalMs: 50 },
   });
   cleanups.push(() => server.stop());
-  return { url: `http://127.0.0.1:${server.getPort()}/mcp`, deploys };
+  return { url: `http://127.0.0.1:${server.getPort()}/mcp`, backend };
 }
 
 describe('long agent runs as MCP tasks', () => {
   it('runs a slow agent as a task the client polls, its approval asked in the task', async () => {
-    const { url, deploys } = await serveSlowAgent(600, true);
+    const deploys = vi.fn(async ({ env }: { env: string }) => `deployed to ${env}`);
+    const { url } = await serveSlowAgent({ delay: 600, requiresApproval: true, execute: deploys });
     const asked: string[] = [];
     const store = new InMemoryMCPClientTaskStore();
     const client = await MCPClient.connect({
@@ -70,7 +77,9 @@ describe('long agent runs as MCP tasks', () => {
     cleanups.push(() => client.close());
 
     const pending = client.callTool('release', { task: 'Ship it' }, { toolCallId: 'tc-release' });
-    await vi.waitFor(async () => expect(await store.get('tc-release')).toBeDefined());
+    await vi.waitFor(async () => expect(await store.get('tc-release')).toBeDefined(), {
+      timeout: 5000,
+    });
     const answer = (await pending) as { status: string; output: string };
 
     expect(answer).toMatchObject({ status: 'completed', output: 'Deployed to prod.' });
@@ -79,15 +88,37 @@ describe('long agent runs as MCP tasks', () => {
     expect(await store.get('tc-release')).toBeUndefined();
   });
 
-  it('cancels the task, and its run, when the call aborts', async () => {
-    const { url, deploys } = await serveSlowAgent(5000, false);
-    const client = await MCPClient.connect({ transport: 'http', url });
+  it('cancels the task, its run and the tool in it, when the call aborts', async () => {
+    const tool = { started: false, aborted: false };
+    const { url, backend } = await serveSlowAgent({
+      execute: (_args, { signal }) =>
+        new Promise<string>((_resolve, reject) => {
+          tool.started = true;
+          signal.addEventListener('abort', () => {
+            tool.aborted = true;
+            reject(new Error('stopped'));
+          });
+        }),
+    });
+    const store = new InMemoryMCPClientTaskStore();
+    const client = await MCPClient.connect({ transport: 'http', url, tasks: { store } });
     cleanups.push(() => client.close());
     const controller = new AbortController();
-    const pending = client.callTool('release', { task: 'Ship it' }, { signal: controller.signal });
-    setTimeout(() => controller.abort(new Error('stopped by the user')), 400);
-    await expect(pending).rejects.toThrow('stopped by the user');
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(deploys).not.toHaveBeenCalled();
+    const pending = client.callTool(
+      'release',
+      { task: 'Ship it' },
+      { signal: controller.signal, toolCallId: 'tc-release' }
+    );
+    const failed = expect(pending).rejects.toThrow('stopped by the user');
+    await vi.waitFor(async () => expect(await store.get('tc-release')).toBeDefined(), {
+      timeout: 5000,
+    });
+    expect(tool).toEqual({ started: true, aborted: false });
+
+    controller.abort(new Error('stopped by the user'));
+
+    await failed;
+    await vi.waitFor(() => expect(tool.aborted).toBe(true), { timeout: 5000 });
+    expect(backend.getCallCount()).toBe(1);
   });
 });

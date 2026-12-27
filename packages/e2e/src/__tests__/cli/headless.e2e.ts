@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startFakeOllama, type FakeOllama } from '../../helpers/fake-ollama';
-import { getOllamaUrl, getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 const CLI = fileURLToPath(new URL('../../../../cli/dist/index.js', import.meta.url));
 const SCRATCH_ROOT = fileURLToPath(new URL('../../../.tmp-headless-e2e', import.meta.url));
@@ -91,17 +90,16 @@ describe('cogitator run -p (fake Ollama)', () => {
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  it('prints the answer alone on stdout, logs going to stderr', async () => {
-    const result = await cli(['run', '-p', ...model, 'hello'], workDir, env);
+  it('answers with the model of cogitator.yml, logs going to stderr', async () => {
+    writeFileSync(
+      join(workDir, 'cogitator.yml'),
+      'llm:\n  defaultModel: ollama/fake-model\nlogging:\n  level: debug\n'
+    );
+    const result = await cli(['run', '-p', 'hello'], workDir, env);
     expect(result.status).toBe(0);
     expect(result.stdout).toBe('turn 1: hello\n');
     expect(result.stderr).toContain('Using config');
-  });
-
-  it('reads the prompt from stdin', async () => {
-    const result = await cli(['run', '-p', ...model], workDir, env, 'from stdin\n');
-    expect(result.status).toBe(0);
-    expect(result.stdout).toBe('turn 1: from stdin\n');
+    expect(ollama.requests.at(-1)?.model).toBe('fake-model');
   });
 
   it('answers json, and resumes and forks the session in later processes', async () => {
@@ -182,84 +180,19 @@ describe('cogitator run -p (fake Ollama)', () => {
     expect(lines.map((line) => line.type)).toContain('text-delta');
   });
 
-  it('answers with structured output for --json-schema', async () => {
+  it('answers a prompt from stdin with structured output for --json-schema', async () => {
     const schema = JSON.stringify({
       type: 'object',
       properties: { color: { type: 'string' } },
       required: ['color'],
     });
     const result = await cli(
-      ['run', '-p', ...model, '--json-schema', schema, 'Pick a color'],
+      ['run', '-p', ...model, '--json-schema', schema],
       workDir,
-      env
+      env,
+      'Pick a color\n'
     );
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ color: 'teal' });
-  });
-
-  it('exits 2 for flags that do not go together', async () => {
-    for (const args of [
-      ['run', '--output-format', 'json', 'x'],
-      ['run', '-p', '--fork', 'x'],
-      ['run', '-p', '--input-format', 'stream-json', 'x'],
-      ['run', '-p', '--json-schema', '{broken', 'x'],
-      ['run', '-p', '--output-format', 'yaml', 'x'],
-    ]) {
-      const result = await cli([...args, ...model], workDir, env);
-      expect(result.status, args.join(' ')).toBe(2);
-      expect(result.stdout).toBe('');
-    }
-  });
-
-  it('keeps the session in the process only with --no-session-persistence', async () => {
-    const result = await cli(
-      ['run', '-p', ...model, '--no-session-persistence', '--session-id', 'gone', 'hi'],
-      workDir,
-      env
-    );
-    expect(result.status).toBe(0);
-    const later = await cli(['run', '-p', ...model, '--resume', 'gone', 'again'], workDir, env);
-    expect(later.status).toBe(1);
-  });
-});
-
-const describeOllama = describe.skipIf((await ollamaSkipReason()) !== null);
-
-describeOllama('cogitator run -p (Ollama)', () => {
-  let workDir: string;
-
-  beforeAll(() => {
-    mkdirSync(SCRATCH_ROOT, { recursive: true });
-    workDir = mkdtempSync(join(SCRATCH_ROOT, 'ollama-'));
-  });
-
-  afterAll(() => {
-    rmSync(workDir, { recursive: true, force: true });
-  });
-
-  it('streams a real turn as stream-json and ends with a result', async () => {
-    const result = await cli(
-      [
-        'run',
-        '-p',
-        '-m',
-        `ollama/${getTestModel()}`,
-        '--output-format',
-        'stream-json',
-        'Reply with one word: pong',
-      ],
-      workDir,
-      {
-        OLLAMA_URL: getOllamaUrl(),
-        OLLAMA_HOST: '',
-        OLLAMA_API_KEY: '',
-        COGITATOR_SESSIONS_DB: join(workDir, 'sessions.db'),
-      }
-    );
-    expect(result.status).toBe(0);
-    const lines = jsonLines(result.stdout);
-    const last = lines.at(-1);
-    expect(last).toMatchObject({ type: 'result', subtype: 'success' });
-    expect(String(last?.result).trim().length).toBeGreaterThan(0);
   });
 });

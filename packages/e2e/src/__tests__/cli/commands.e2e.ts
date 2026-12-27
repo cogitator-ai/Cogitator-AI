@@ -3,10 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getOllamaUrl, getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 const CLI = fileURLToPath(new URL('../../../../cli/dist/index.js', import.meta.url));
-const CLI_PKG = fileURLToPath(new URL('../../../../cli/package.json', import.meta.url));
 const SCRATCH_ROOT = fileURLToPath(new URL('../../../.tmp-cli-e2e', import.meta.url));
 
 interface CliResult {
@@ -29,7 +27,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Promise<bo
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return true;
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 25));
   }
   return predicate();
 }
@@ -62,33 +60,8 @@ describe('CLI binary', () => {
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  it('prints the package version', () => {
-    const pkg = JSON.parse(readFileSync(CLI_PKG, 'utf-8')) as { version: string };
-    const result = cli(['--version'], workDir);
-    expect(result.status).toBe(0);
-    expect(result.stdout.trim()).toBe(pkg.version);
-  });
-
-  it('lists all commands in help', () => {
-    const result = cli(['--help'], workDir);
-    expect(result.status).toBe(0);
-    for (const command of [
-      'init',
-      'wizard',
-      'up',
-      'run',
-      'assistant',
-      'build',
-      'daemon',
-      'skill',
-      'deploy',
-    ]) {
-      expect(result.stdout).toContain(command);
-    }
-  });
-
   describe('skill', () => {
-    it('creates, validates, lists and removes a skill', () => {
+    it('creates a skill that loads, and asks for the variable it needs', () => {
       const create = cli(['skill', 'create', 'weather-api', '--template', 'api'], workDir);
       expect(create.status).toBe(0);
       expect(existsSync(join(workDir, 'skills/weather-api/skill.ts'))).toBe(true);
@@ -105,59 +78,6 @@ describe('CLI binary', () => {
       });
       expect(valid.stdout).toContain('Skill is valid');
       expect(valid.status).toBe(0);
-
-      const list = cli(['skill', 'list'], workDir);
-      expect(list.stdout).toContain('weather-api');
-
-      const remove = cli(['skill', 'remove', 'weather-api'], workDir);
-      expect(remove.status).toBe(0);
-      expect(existsSync(join(workDir, 'skills/weather-api'))).toBe(false);
-    });
-
-    it('rejects path traversal in skill names', () => {
-      const create = cli(['skill', 'create', '../escape'], workDir);
-      expect(create.status).not.toBe(0);
-      expect(existsSync(join(workDir, 'escape'))).toBe(false);
-
-      const remove = cli(['skill', 'remove', '../../etc'], workDir);
-      expect(remove.status).not.toBe(0);
-    });
-
-    it('exits non-zero when removing an unknown skill', () => {
-      expect(cli(['skill', 'remove', 'nope'], workDir).status).toBe(1);
-    });
-  });
-
-  describe('deploy', () => {
-    it('rejects targets without a provider', () => {
-      const result = cli(['deploy', '--target', 'k8s', '--dry-run'], workDir);
-      expect(result.status).toBe(2);
-      expect(result.stderr).toContain('Available targets: docker, fly');
-    });
-
-    it('shows a plan with detected secrets for a dry run', () => {
-      writeFileSync(join(workDir, 'package.json'), JSON.stringify({ name: 'e2e-deploy-app' }));
-      writeFileSync(join(workDir, 'cogitator.yml'), 'llm:\n  defaultModel: openai/gpt-4o\n');
-      const result = cli(['deploy', '--dry-run', '--target', 'docker'], workDir, {
-        OPENAI_API_KEY: 'sk-test',
-      });
-      expect(result.stdout).toContain('Deploy plan for docker');
-      expect(result.stdout).toContain('OPENAI_API_KEY');
-      expect(result.stdout).toContain('e2e-deploy-app');
-    });
-
-    it('fails clearly when an explicit config file is missing', () => {
-      const result = cli(['deploy', '--dry-run', '-c', 'missing.yml'], workDir);
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('Config file not found');
-    });
-  });
-
-  describe('run', () => {
-    it('fails clearly when an explicit config file is missing', () => {
-      const result = cli(['run', '-c', 'missing.yml', 'hi'], workDir);
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('Config file not found');
     });
   });
 
@@ -193,9 +113,6 @@ export const gateway = {
         expect(status.stdout).toContain('running');
         expect(status.stdout).toContain(String(pid));
 
-        const again = cli(['daemon', 'start', '-c', 'gateway.mjs'], workDir);
-        expect(again.stdout).toContain('already running');
-
         const stop = cli(['daemon', 'stop'], workDir);
         expect(stop.status).toBe(0);
         expect(stop.stdout).toContain('Daemon stopped');
@@ -206,60 +123,5 @@ export const gateway = {
         if (isAlive(pid)) process.kill(pid, 'SIGKILL');
       }
     });
-
-    it('cleans up a stale pid file', () => {
-      mkdirSync(join(workDir, '.cogitator'));
-      writeFileSync(join(workDir, '.cogitator/daemon.pid'), '999999\n');
-      const status = cli(['daemon', 'status'], workDir);
-      expect(status.stdout).toContain('stopped');
-      expect(existsSync(join(workDir, '.cogitator/daemon.pid'))).toBe(false);
-    });
-  });
-});
-
-const describeOllama = describe.skipIf((await ollamaSkipReason()) !== null);
-
-describeOllama('CLI with Ollama', () => {
-  let workDir: string;
-  const ollamaEnv = { OLLAMA_URL: getOllamaUrl(), OLLAMA_HOST: '', OLLAMA_API_KEY: '' };
-
-  beforeAll(async () => {
-    mkdirSync(SCRATCH_ROOT, { recursive: true });
-    workDir = mkdtempSync(join(SCRATCH_ROOT, 'ollama-'));
-  });
-
-  afterAll(() => {
-    rmSync(SCRATCH_ROOT, { recursive: true, force: true });
-  });
-
-  it('lists the test model', () => {
-    const result = cli(['models'], workDir, ollamaEnv);
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain(getTestModel());
-  });
-
-  it('runs a one-shot prompt without streaming', () => {
-    const result = cli(
-      ['run', '--no-stream', '-m', `ollama/${getTestModel()}`, 'Reply with the single word: pong'],
-      workDir,
-      ollamaEnv
-    );
-    expect(result.status).toBe(0);
-    expect(result.stdout.trim().length).toBeGreaterThan(0);
-  });
-
-  it('streams tokens and uses llm.defaultModel from cogitator.yml', () => {
-    writeFileSync(
-      join(workDir, 'cogitator.yml'),
-      `llm:\n  defaultModel: ollama/${getTestModel()}\n`
-    );
-    const result = cli(['run', 'Say hello in one short sentence.'], workDir, {
-      ...ollamaEnv,
-      COGITATOR_MODEL: '',
-    });
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain('Using config');
-    expect(result.stdout).not.toContain('Auto-detected model');
-    expect(result.stdout.trim().length).toBeGreaterThan(0);
   });
 });

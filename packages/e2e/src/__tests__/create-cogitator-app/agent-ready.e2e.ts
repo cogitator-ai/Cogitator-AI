@@ -112,10 +112,26 @@ describe('agent-ready project', () => {
     expect(project.workflows.map((workflow) => workflow.key)).toEqual(['report']);
   });
 
-  it('runs cogitator doctor offline', async () => {
+  it('checks the installed packages and the config of the project', async () => {
     const report = JSON.parse(text(await mcp().callTool('check_project', {}))) as {
-      checks: Array<{ label: string }>;
+      checks: Array<{ id: string; status: string; detail: string }>;
     };
-    expect(report.checks.length).toBeGreaterThan(0);
+    const core = JSON.parse(
+      readFileSync(join(dir, 'node_modules/@cogitator-ai/core/package.json'), 'utf-8')
+    ) as { version: string };
+    expect(report.checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'packages',
+          status: 'pass',
+          detail: expect.stringContaining(`core@${core.version}`),
+        }),
+        expect.objectContaining({
+          id: 'config',
+          status: 'pass',
+          detail: expect.stringContaining('openai/gpt-6.1-sol'),
+        }),
+      ])
+    );
   });
 });

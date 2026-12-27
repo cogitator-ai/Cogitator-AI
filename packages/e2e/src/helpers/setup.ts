@@ -1,19 +1,5 @@
-import {
-  Cogitator,
-  Agent,
-  tool,
-  OllamaBackend,
-  GoogleBackend,
-  parseModel,
-  createLLMBackend,
-} from '@cogitator-ai/core';
-import { InMemoryAdapter } from '@cogitator-ai/memory';
-import { WorkflowExecutor } from '@cogitator-ai/workflows';
-import { Swarm } from '@cogitator-ai/swarms';
-import type { SwarmConfig } from '@cogitator-ai/swarms';
+import { Agent, Cogitator, type tool } from '@cogitator-ai/core';
 import type { ResponseFormat } from '@cogitator-ai/types';
-import { z } from 'zod';
-import { LLMJudge } from './judge';
 
 const TEST_MODEL = process.env.TEST_MODEL || 'gpt-oss:20b';
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://localhost:11434';
@@ -119,10 +105,6 @@ export function createTestCogitator(opts?: { memory?: boolean }): Cogitator {
   });
 }
 
-export function createOllamaBackend(): OllamaBackend {
-  return new OllamaBackend({ baseUrl: OLLAMA_URL });
-}
-
 export function createTestAgent(opts?: {
   name?: string;
   instructions?: string;
@@ -145,50 +127,6 @@ export function createTestAgent(opts?: {
   });
 }
 
-export function createTestTools() {
-  const multiply = tool({
-    name: 'multiply',
-    description: 'Multiply two numbers together. Returns the product.',
-    parameters: z.object({
-      a: z.number().describe('First number'),
-      b: z.number().describe('Second number'),
-    }),
-    execute: async ({ a, b }) => ({ result: a * b }),
-  });
-
-  const add = tool({
-    name: 'add',
-    description: 'Add two numbers together. Returns the sum.',
-    parameters: z.object({
-      a: z.number().describe('First number'),
-      b: z.number().describe('Second number'),
-    }),
-    execute: async ({ a, b }) => ({ result: a + b }),
-  });
-
-  const failing = tool({
-    name: 'divide',
-    description: 'Divide two numbers. Throws error on division by zero.',
-    parameters: z.object({
-      a: z.number().describe('Numerator'),
-      b: z.number().describe('Denominator'),
-    }),
-    execute: async ({ a, b }) => {
-      if (b === 0) throw new Error('Division by zero');
-      return { result: a / b };
-    },
-  });
-
-  return { multiply, add, failing };
-}
-
-export function createTestJudge(): LLMJudge | null {
-  const apiKey = process.env.GOOGLE_API_KEY;
-  if (!apiKey) return null;
-  const backend = new GoogleBackend({ apiKey });
-  return new LLMJudge(backend, 'gemini-3.5-flash-lite');
-}
-
 export function getTestModel(): string {
   return TEST_MODEL;
 }
@@ -196,17 +134,3 @@ export function getTestModel(): string {
 export function getOllamaUrl(): string {
   return OLLAMA_URL;
 }
-
-export function createTestMemoryAdapter(): InMemoryAdapter {
-  return new InMemoryAdapter({ provider: 'memory' });
-}
-
-export function createTestWorkflowExecutor(cogitator: Cogitator): WorkflowExecutor {
-  return new WorkflowExecutor(cogitator);
-}
-
-export function createTestSwarm(cogitator: Cogitator, config: SwarmConfig): Swarm {
-  return new Swarm(cogitator, config);
-}
-
-export { parseModel, createLLMBackend, GoogleBackend };

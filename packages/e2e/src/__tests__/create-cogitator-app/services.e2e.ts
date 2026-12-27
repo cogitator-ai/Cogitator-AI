@@ -71,6 +71,7 @@ beforeAll(async () => {
   const composePath = join(dir, 'docker-compose.yml');
   const compose = parseDocument(readFileSync(composePath, 'utf-8'));
   const image = String(compose.getIn(['services', 'redis', 'image']));
+  compose.setIn(['services', 'redis', 'healthcheck', 'interval'], '1s');
   compose.setIn(['services', 'redis', 'ports'], [`${await freePort()}:6379`]);
   compose.setIn(['services', 'seed'], {
     image,
@@ -115,7 +116,7 @@ describe('starting the compose services of a new project', () => {
     while (Date.now() < deadline) {
       seed = (await containers()).find((container) => container.Service === 'seed');
       if (seed?.State === 'exited') break;
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await new Promise((resolve) => setTimeout(resolve, 100));
     }
     expect(seed).toMatchObject({ State: 'exited', ExitCode: 0 });
 

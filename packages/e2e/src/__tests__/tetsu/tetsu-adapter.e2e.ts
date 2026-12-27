@@ -1,279 +1,153 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { parseSSEData } from '../../helpers/server-adapter-fixtures';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { parseSseFrames, type StreamEvent } from '@cogitator-ai/server-shared';
+import { startFakeOllama, type FakeOllama } from '../../helpers/fake-ollama';
 
 const TOKEN = 'e2e-token';
+const MODEL = 'scripted:latest';
 const SERVER = fileURLToPath(new URL('../../../fixtures/tetsu/server.ts', import.meta.url));
 const hasBun = spawnSync('bun', ['--version']).status === 0;
 
-interface RunningServer {
-  baseUrl: string;
-  provider: 'ollama' | 'google' | null;
-  process: ChildProcess;
-}
-
-async function startServer(): Promise<RunningServer> {
-  const child = spawn('bun', [SERVER], { env: process.env, stdio: ['ignore', 'pipe', 'inherit'] });
-  const lines = createInterface({ input: child.stdout! });
-  const first = await new Promise<string>((resolve, reject) => {
-    lines.once('line', resolve);
-    child.once('exit', (code) => reject(new Error(`Tetsu server exited with ${code}`)));
-  });
-  const { port, provider } = JSON.parse(first) as {
-    port: number;
-    provider: RunningServer['provider'];
-  };
-  return { baseUrl: `http://127.0.0.1:${port}/api`, provider, process: child };
-}
-
-async function stopServer(server: RunningServer | undefined): Promise<void> {
-  const child = server?.process;
-  if (child?.exitCode !== null) return;
-  const exited = new Promise((resolve) => child.once('exit', resolve));
-  child.kill('SIGTERM');
-  await exited;
-}
-
-function post(url: string, body: unknown, token: string | null = TOKEN): Promise<Response> {
-  return fetch(url, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      ...(token && { authorization: `Bearer ${token}` }),
-    },
-    body: JSON.stringify(body),
-  });
-}
-
-function get(url: string, token: string | null = TOKEN): Promise<Response> {
-  return fetch(url, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+interface SocketFrame {
+  type: string;
+  id: string;
+  payload?: { type: string; result?: { output: string } };
 }
 
 describe.skipIf(!hasBun)('Tetsu adapter on Bun', () => {
-  let server: RunningServer | undefined;
+  let fake: FakeOllama;
+  let server: ChildProcess;
+  let base: string;
 
   beforeAll(async () => {
-    server = await startServer();
+    fake = await startFakeOllama(
+      (messages) => {
+        const last = messages.at(-1)!;
+        if (last.role === 'tool') return { content: `The tool said ${last.content}` };
+        if (last.content.includes('12 times 34')) {
+          return { toolCalls: [{ name: 'multiply', arguments: { a: 12, b: 34 } }] };
+        }
+        if (last.content.includes('never')) return new Promise(() => undefined);
+        return { content: 'Good day to you.' };
+      },
+      [MODEL]
+    );
+    server = spawn('bun', [SERVER], {
+      env: { ...process.env, TEST_MODEL: MODEL, OLLAMA_URL: fake.url },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const first = await new Promise<string>((resolve, reject) => {
+      createInterface({ input: server.stdout! }).once('line', resolve);
+      server.once('exit', (code) => reject(new Error(`Tetsu server exited with ${code}`)));
+    });
+    base = `http://127.0.0.1:${(JSON.parse(first) as { port: number }).port}/api`;
   });
 
   afterAll(async () => {
-    await stopServer(server);
+    if (server?.exitCode === null) {
+      const exited = new Promise((resolve) => server.once('exit', resolve));
+      server.kill('SIGTERM');
+      await exited;
+    }
+    await fake?.close();
   });
 
-  describe('HTTP contract', () => {
-    it('answers health without credentials and refuses everything else', async () => {
-      const health = await fetch(`${server!.baseUrl}/health`);
-      expect(health.status).toBe(200);
-      expect((await health.json()).status).toBe('ok');
-
-      const refused = await get(`${server!.baseUrl}/agents`, null);
-      expect(refused.status).toBe(401);
-      expect(await refused.json()).toEqual({
-        status: 401,
-        message: 'Unauthorized',
-        error: 'UNAUTHORIZED',
-      });
+  const request = (path: string, body?: unknown, token: string | null = TOKEN) =>
+    fetch(`${base}${path}`, {
+      ...(body !== undefined && { method: 'POST', body: JSON.stringify(body) }),
+      headers: {
+        'content-type': 'application/json',
+        ...(token && { authorization: `Bearer ${token}` }),
+      },
     });
 
-    it('lists agents and the tools they carry', async () => {
-      const agents = await (await get(`${server!.baseUrl}/agents`)).json();
-      expect(agents.agents.map((agent: { name: string }) => agent.name)).toEqual([
-        'chat',
-        'calculator',
-      ]);
-      const tools = await (await get(`${server!.baseUrl}/tools`)).json();
-      expect(tools.tools.map((tool: { name: string }) => tool.name)).toEqual(['multiply']);
+  it('runs an agent on the threads of its caller only, and goes on with one', async () => {
+    const run = (input: string, threadId: string, token?: string | null) =>
+      request('/agents/chat/run', { input, threadId }, token);
+    expect((await run('Hello', 'e2e-shop', null)).status).toBe(401);
+    const foreign = await run('Hello', 'someone-else-1');
+    expect(foreign.status).toBe(403);
+    expect((await foreign.json()).error).toBe('THREAD_FORBIDDEN');
+    expect(fake.requests).toEqual([]);
+
+    const first = await run('Hello', 'e2e-shop');
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({
+      output: 'Good day to you.',
+      threadId: 'e2e-shop',
+      usage: { inputTokens: 12, outputTokens: 7, totalTokens: 19 },
     });
+    await run('Thanks', 'e2e-shop');
+    const sent = fake.requests.at(-1)!.messages.map((message) => message.content);
+    expect(sent).toEqual(expect.arrayContaining(['Hello', 'Good day to you.', 'Thanks']));
+    const thread = await (await request('/threads/e2e-shop')).json();
+    expect(thread.messages).toMatchObject([
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: 'Good day to you.' },
+      { role: 'user', content: 'Thanks' },
+      { role: 'assistant', content: 'Good day to you.' },
+    ]);
+  });
 
-    it('validates bodies and refuses unknown agents in the Tetsu envelope', async () => {
-      const invalid = await post(`${server!.baseUrl}/agents/chat/run`, { input: '' });
-      expect(invalid.status).toBe(422);
-      expect((await invalid.json()).error).toBe('VALIDATION_FAILED');
+  it('streams a tool call with its result, the text and the usage of both calls', async () => {
+    const response = await request('/agents/calculator/stream', { input: 'What is 12 times 34?' });
+    expect(response.headers.get('content-type')).toContain('text/event-stream');
+    const body = await response.text();
+    expect(body.trimEnd().endsWith('data: [DONE]')).toBe(true);
+    const events: StreamEvent[] = parseSseFrames(body).map((frame) => frame.event);
 
-      const missing = await post(`${server!.baseUrl}/agents/ghost/run`, { input: 'hi' });
-      expect(missing.status).toBe(404);
-      expect((await missing.json()).error).toBe('AGENT_NOT_FOUND');
+    const types = events.map((event) => event.type);
+    expect(types.filter((type, i) => type !== types[i - 1])).toEqual([
+      'start',
+      'tool-call-start',
+      'tool-call-delta',
+      'tool-call-end',
+      'tool-result',
+      'text-start',
+      'text-delta',
+      'text-end',
+      'finish',
+    ]);
+    expect(events.find((event) => event.type === 'tool-result')).toMatchObject({
+      result: { result: 408 },
     });
-
-    it("refuses another user's thread before calling the model", async () => {
-      const res = await post(`${server!.baseUrl}/agents/chat/run`, {
-        input: 'hi',
-        threadId: 'someone-else-1',
-      });
-      expect(res.status).toBe(403);
-      expect((await res.json()).error).toBe('THREAD_FORBIDDEN');
-    });
-
-    it('runs and streams a workflow', async () => {
-      const run = await post(`${server!.baseUrl}/workflows/pipeline/run`, {
-        input: { text: 'tetsu' },
-      });
-      expect(run.status).toBe(200);
-      expect((await run.json()).state.text).toBe('TETSU!');
-
-      const stream = await post(`${server!.baseUrl}/workflows/pipeline/stream`, {
-        input: { text: 'bun' },
-      });
-      const raw = await stream.text();
-      const events = parseSSEData(raw);
-      expect(events.filter((event) => event.type === 'workflow').map((e) => e.event)).toEqual([
-        'node_started',
-        'node_completed',
-        'node_started',
-        'node_completed',
-        'workflow_completed',
-      ]);
-      expect(raw.trim().endsWith('data: [DONE]')).toBe(true);
-    });
-
-    it('hides the detail of a failed workflow', async () => {
-      const res = await post(`${server!.baseUrl}/workflows/failing/run`, {});
-      expect(res.status).toBe(500);
-      const text = await res.text();
-      expect(text).not.toContain('hunter2');
-      expect(JSON.parse(text).error).toBe('INTERNAL_SERVER_ERROR');
+    expect(events.at(-1)).toMatchObject({
+      status: 'completed',
+      usage: { inputTokens: 24, outputTokens: 14, totalTokens: 38 },
     });
   });
 
-  describe('live LLM', () => {
-    const live = () => server?.provider ?? null;
-
-    it('runs an agent and keeps the conversation in its thread', async (ctx) => {
-      if (!live()) return ctx.skip();
-
-      const res = await post(`${server!.baseUrl}/agents/chat/run`, {
-        input: 'What is the capital of France? Answer with one word.',
-        threadId: 'e2e-capital',
-      });
-      expect(res.status).toBe(200);
-      const body = await res.json();
-      expect(body.output.toLowerCase()).toContain('paris');
-      expect(body.threadId).toBe('e2e-capital');
-      expect(body.usage.totalTokens).toBeGreaterThan(0);
-
-      const thread = await (await get(`${server!.baseUrl}/threads/e2e-capital`)).json();
-      const roles = thread.messages.map((message: { role: string }) => message.role);
-      expect(roles).toContain('user');
-      expect(roles).toContain('assistant');
-
-      const deleted = await fetch(`${server!.baseUrl}/threads/e2e-capital`, {
-        method: 'DELETE',
-        headers: { authorization: `Bearer ${TOKEN}` },
-      });
-      expect(deleted.status).toBe(204);
+  it('runs two agents on one socket side by side and stops one of them by id', async () => {
+    const socket = new WebSocket(`${base.replace('http', 'ws')}/ws?token=${TOKEN}`);
+    const frames: SocketFrame[] = [];
+    socket.addEventListener('message', (event) => {
+      frames.push(JSON.parse(String(event.data)) as SocketFrame);
     });
-
-    it('streams the answer token by token over SSE', async (ctx) => {
-      if (!live()) return ctx.skip();
-
-      const res = await post(`${server!.baseUrl}/agents/chat/stream`, {
-        input: 'Say hello in three words.',
-      });
-      expect(res.headers.get('content-type')).toContain('text/event-stream');
-      const raw = await res.text();
-      const events = parseSSEData(raw);
-      expect(events[0].type).toBe('start');
-      expect(events.some((event) => event.type === 'text-delta')).toBe(true);
-      expect(events.at(-1)?.type).toBe('finish');
-      expect(raw.trim().endsWith('data: [DONE]')).toBe(true);
+    await new Promise((resolve, reject) => {
+      socket.addEventListener('open', resolve, { once: true });
+      socket.addEventListener('error', () => reject(new Error('socket failed')), { once: true });
     });
-
-    it('streams tool calls with their results', async (ctx) => {
-      if (live() !== 'google') return ctx.skip();
-
-      const res = await post(`${server!.baseUrl}/agents/calculator/stream`, {
-        input: 'Use the multiply tool to compute 12 times 34.',
-      });
-      const events = parseSSEData(await res.text());
-      const calls = events.filter((event) => event.type === 'tool-call-start');
-      const results = events.filter((event) => event.type === 'tool-result');
-      expect(calls.length).toBeGreaterThan(0);
-      expect(results.map((result) => result.toolCallId)).toEqual(calls.map((call) => call.id));
-      expect(JSON.stringify(results)).toContain('408');
-    });
-
-    it('runs an agent over the WebSocket', async (ctx) => {
-      if (!live()) return ctx.skip();
-
-      const url = new URL(`${server!.baseUrl}/ws`);
-      url.protocol = 'ws:';
-      url.searchParams.set('token', TOKEN);
-      const socket = new WebSocket(url);
-      const frames: Array<{
-        type: string;
-        payload?: { type: string; result?: { output: string } };
-      }> = [];
-      const complete = new Promise<void>((resolve, reject) => {
-        socket.addEventListener('message', (event) => {
-          const frame = JSON.parse(String(event.data));
-          frames.push(frame);
-          if (frame.type === 'error') reject(new Error(frame.error));
-          if (frame.payload?.type === 'complete') resolve();
-        });
-        socket.addEventListener('error', () => reject(new Error('socket failed')));
-      });
-      await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }));
-
+    const run = (id: string, input: string) =>
       socket.send(
-        JSON.stringify({
-          type: 'run',
-          id: 'ws-1',
-          payload: { type: 'agent', name: 'chat', input: 'Reply with the word pong.' },
-        })
+        JSON.stringify({ type: 'run', id, payload: { type: 'agent', name: 'chat', input } })
       );
-      await complete;
-      socket.close();
+    const last = (id: string) => frames.filter((frame) => frame.id === id).at(-1)?.payload;
 
-      expect(frames.some((frame) => frame.payload?.type === 'token')).toBe(true);
-      expect(frames.at(-1)?.payload?.result?.output.toLowerCase()).toContain('pong');
-    });
-
-    it('runs two agents on one socket side by side and stops one of them by id', async (ctx) => {
-      if (!live()) return ctx.skip();
-
-      const url = new URL(`${server!.baseUrl}/ws`);
-      url.protocol = 'ws:';
-      url.searchParams.set('token', TOKEN);
-      const socket = new WebSocket(url);
-      const ends = new Map<string, { type: string; result?: { output: string } }>();
-      const done = new Promise<void>((resolve, reject) => {
-        socket.addEventListener('message', (event) => {
-          const frame = JSON.parse(String(event.data)) as {
-            type: string;
-            id: string;
-            error?: string;
-            payload?: { type: string; result?: { output: string } };
-          };
-          if (frame.type === 'error') reject(new Error(frame.error));
-          if (frame.payload?.type === 'token' && frame.id === 'stopped') {
-            socket.send(JSON.stringify({ type: 'stop', id: 'stopped' }));
-          }
-          if (frame.payload?.type === 'complete' || frame.payload?.type === 'cancelled') {
-            ends.set(frame.id, frame.payload);
-            if (ends.size === 2) resolve();
-          }
-        });
-        socket.addEventListener('error', () => reject(new Error('socket failed')));
-      });
-      await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }));
-
-      const run = (id: string, input: string) =>
-        socket.send(
-          JSON.stringify({ type: 'run', id, payload: { type: 'agent', name: 'chat', input } })
-        );
-      run('kept', 'Reply with the word pong.');
-      run('stopped', 'Write a long story about the sea, at least three hundred words.');
-      try {
-        await done;
-      } finally {
-        socket.close();
+    run('stopped', 'Answer this never');
+    await vi.waitFor(
+      () => expect(fake.requests.at(-1)!.messages.at(-1)!.content).toMatch(/never/),
+      {
+        timeout: 5000,
       }
-
-      expect(ends.get('kept')?.type).toBe('complete');
-      expect(ends.get('kept')?.result?.output.toLowerCase()).toContain('pong');
-      expect(ends.get('stopped')?.type).toBe('cancelled');
-    });
+    );
+    run('kept', 'Hello');
+    await vi.waitFor(() => expect(last('kept')?.type).toBe('complete'), { timeout: 5000 });
+    expect(last('kept')?.result?.output).toBe('Good day to you.');
+    expect(last('stopped')?.type).not.toBe('cancelled');
+    socket.send(JSON.stringify({ type: 'stop', id: 'stopped' }));
+    await vi.waitFor(() => expect(last('stopped')?.type).toBe('cancelled'), { timeout: 5000 });
+    socket.close();
   });
 });

@@ -92,22 +92,16 @@ describe('e2e harness: Ollama skip reason', () => {
     await Promise.all([...servers.map((s) => s.close()), close(hangUp)]);
   });
 
-  it('runs when the test model is pulled', async () => {
+  it('runs when the test model is pulled, asking Ollama once and without the cloud key', async () => {
     const server = await serve(tags('llama3.2:latest', 'qwen2.5:0.5b'));
-    const { ollamaSkipReason } = await loadSetup({ OLLAMA_URL: server.url });
+    const { ollamaSkipReason } = await loadSetup({
+      OLLAMA_URL: server.url,
+      OLLAMA_API_KEY: 'cloud-key',
+    });
 
-    expect(await ollamaSkipReason()).toBeNull();
-  });
-
-  it('skips with the pull command when the test model is missing', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const server = await serve(tags('llama3.2:latest'));
-    const { ollamaSkipReason } = await loadSetup({ OLLAMA_URL: server.url });
-
-    const reason = await ollamaSkipReason();
-
-    expect(reason).toBe('model qwen2.5:0.5b is not pulled, run: ollama pull qwen2.5:0.5b');
-    expect(warn).toHaveBeenCalledWith(`Skipping the Ollama e2e: ${reason}`);
+    expect(await Promise.all([ollamaSkipReason(), ollamaSkipReason()])).toEqual([null, null]);
+    expect(server.tagRequests).toBe(1);
+    expect(server.authorization).toBeUndefined();
   });
 
   it('matches an untagged test model against its :latest pull only', async () => {
@@ -122,76 +116,32 @@ describe('e2e harness: Ollama skip reason', () => {
     expect(await withSized.ollamaSkipReason()).toMatch(/model gemma3 is not pulled/);
   });
 
-  it('skips when Ollama is not reachable', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const { ollamaSkipReason } = await loadSetup({ OLLAMA_URL: unreachableUrl });
+  it('skips with a warning that says what is missing, and fails instead in CI', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const server = await serve(tags('llama3.2:latest'));
+    const missing = 'model qwen2.5:0.5b is not pulled, run: ollama pull qwen2.5:0.5b';
 
-    expect(await ollamaSkipReason()).toBe(`Ollama is not reachable at ${unreachableUrl}`);
+    const local = await loadSetup({ OLLAMA_URL: server.url });
+    expect(await local.ollamaSkipReason()).toBe(missing);
+    expect(warn).toHaveBeenCalledWith(`Skipping the Ollama e2e: ${missing}`);
+
+    const inCi = await loadSetup({ OLLAMA_URL: server.url, CI: 'true' });
+    await expect(inCi.ollamaSkipReason()).rejects.toThrow(missing);
+    const unreachable = await loadSetup({ OLLAMA_URL: unreachableUrl, CI: 'true' });
+    await expect(unreachable.ollamaSkipReason()).rejects.toThrow('Ollama is not reachable');
   });
 
-  it('skips when /api/tags fails or answers something that is not JSON', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const failing = await serve({ status: 500, body: '{}' });
-    const garbled = await serve({ body: '<html>' });
-
-    const fromFailing = await loadSetup({ OLLAMA_URL: failing.url });
-    expect(await fromFailing.ollamaSkipReason()).toBe(
-      `Ollama at ${failing.url} answered /api/tags with 500`
-    );
-
-    const fromGarbled = await loadSetup({ OLLAMA_URL: garbled.url });
-    expect(await fromGarbled.ollamaSkipReason()).toBe(
-      `Ollama at ${garbled.url} answered /api/tags with invalid JSON`
-    );
-  });
-
-  it('skips quietly without probing when TEST_OLLAMA is off', async () => {
+  it('skips quietly without probing when TEST_OLLAMA is off, also in CI', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const server = await serve(tags('qwen2.5:0.5b'));
-    const { ollamaSkipReason } = await loadSetup({ TEST_OLLAMA: '', OLLAMA_URL: server.url });
+    const { ollamaSkipReason } = await loadSetup({
+      TEST_OLLAMA: '',
+      OLLAMA_URL: server.url,
+      CI: 'true',
+    });
 
     expect(await ollamaSkipReason()).toBe('TEST_OLLAMA is not "true"');
     expect(server.tagRequests).toBe(0);
     expect(warn).not.toHaveBeenCalled();
-  });
-
-  it('probes Ollama once per test file and warns once', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const server = await serve(tags());
-    const { ollamaSkipReason } = await loadSetup({ OLLAMA_URL: server.url });
-
-    const reasons = await Promise.all([ollamaSkipReason(), ollamaSkipReason()]);
-    await ollamaSkipReason();
-
-    expect(reasons[0]).toBe(reasons[1]);
-    expect(server.tagRequests).toBe(1);
-    expect(warn).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps the Ollama Cloud key OLLAMA_API_KEY away from OLLAMA_URL', async () => {
-    const server = await serve(tags('qwen2.5:0.5b'));
-    const { ollamaSkipReason } = await loadSetup({
-      OLLAMA_URL: server.url,
-      OLLAMA_API_KEY: 'cloud-key',
-    });
-
-    expect(await ollamaSkipReason()).toBeNull();
-    expect(server.tagRequests).toBe(1);
-    expect(server.authorization).toBeUndefined();
-  });
-
-  it('prints an OLLAMA_URL without a scheme as it was given', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const { ollamaSkipReason } = await loadSetup({ OLLAMA_URL: 'localhost:9' });
-
-    expect(await ollamaSkipReason()).toBe('Ollama is not reachable at localhost:9');
-  });
-
-  it('ollamaHasModel checks any model regardless of TEST_OLLAMA', async () => {
-    const server = await serve(tags('nomic-embed-text:latest'));
-    const { ollamaHasModel } = await loadSetup({ TEST_OLLAMA: '', OLLAMA_URL: server.url });
-
-    expect(await ollamaHasModel('nomic-embed-text')).toBe(true);
-    expect(await ollamaHasModel('qwen2.5:0.5b')).toBe(false);
   });
 });

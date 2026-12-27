@@ -20,9 +20,6 @@ import {
 import { experimental_mcpConnector } from '@cogitator-ai/mcp';
 import { MockLLMBackend, type MockChatResponse } from '@cogitator-ai/test-utils';
 import { ErrorCode, type Message, type ToolCall } from '@cogitator-ai/types';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
-
-const describeOllama = describe.skipIf((await ollamaSkipReason()) !== null);
 
 const CORE_FIXTURES = join(
   __dirname,
@@ -280,34 +277,5 @@ describe('Core: plugins installed from a marketplace', () => {
       readFileSync(join(pluginsRoot, 'installed_plugins.json'), 'utf8')
     ) as { plugins: Record<string, { pin: { commit: string } }> };
     expect(records.plugins['deploy-tools@git']?.pin.commit).toBe(pinned);
-  });
-});
-
-describeOllama('Core: a Claude Code plugin on Ollama', () => {
-  it('expands a plugin command and lets a real model answer it', { timeout: 120_000 }, async () => {
-    const dir = join(base, 'greeter');
-    mkdirSync(join(dir, '.claude-plugin'), { recursive: true });
-    mkdirSync(join(dir, 'commands'), { recursive: true });
-    writeFileSync(
-      join(dir, '.claude-plugin', 'plugin.json'),
-      JSON.stringify({ name: 'greeter', version: '1.0.0' })
-    );
-    writeFileSync(
-      join(dir, 'commands', 'greet.md'),
-      '---\ndescription: Greets someone\nargument-hint: "[name]"\n---\nReply with exactly this sentence and nothing else: Hello, $0!\n'
-    );
-    const cogitator = new Cogitator({
-      llm: { defaultModel: `ollama/${getTestModel()}` },
-      experimental_plugins: { dirs: [dir], installed: false, settings: false },
-    });
-    const agent = new Agent({
-      name: 'greeter',
-      instructions: 'You follow instructions exactly.',
-      temperature: 0,
-    });
-    const result = await cogitator.run(agent, { input: '/greeter:greet Ada' });
-    expect(result.command).toMatchObject({ name: 'greeter:greet', source: 'plugin' });
-    expect(result.output).toContain('Ada');
-    await cogitator.close();
   });
 });

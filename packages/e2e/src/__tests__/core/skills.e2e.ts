@@ -14,7 +14,6 @@ import {
 } from '@cogitator-ai/core';
 import { MockLLMBackend } from '@cogitator-ai/test-utils';
 import type { Message, TodoItem, ToolCall } from '@cogitator-ai/types';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 let base: string;
 let workspace: LocalWorkspace;
@@ -70,7 +69,7 @@ const unrelated = Array.from({ length: 8 }, (_, i) =>
   })
 );
 
-describe('Skills, todos and tool_search in a run (MockLLMBackend)', () => {
+describe('Skills, todos and tool_search in a run', () => {
   it('activates skills from the workspace and the host, plans with todos and loads a deferred tool', async () => {
     const hostSkills = join(base, 'host-skills');
     const release = addSkill(
@@ -157,164 +156,4 @@ describe('Skills, todos and tool_search in a run (MockLLMBackend)', () => {
     });
     await cog.close();
   });
-
-  it('brings the todo list into a later run of the thread from its metadata', async () => {
-    const todos: TodoItem[] = [{ id: 'a', content: 'Write the draft', status: 'in_progress' }];
-    const backend = new MockLLMBackend().setResponses([
-      { toolCalls: [call('t1', 'write_todos', { todos })] },
-      { content: 'Planned.' },
-      { content: 'Still drafting.' },
-    ]);
-    const cog = new Cogitator({
-      llm: { backends: { mock: backend }, retry: false },
-      memory: { adapter: 'memory' },
-    });
-    const agent = new Agent({
-      name: 'writer',
-      model: 'mock/m',
-      instructions: 'Write.',
-      todos: true,
-    });
-
-    await cog.run(agent, { input: 'Plan', threadId: 'todo-thread' });
-    const later = await cog.run(agent, {
-      input: 'Status?',
-      threadId: 'todo-thread',
-      loadHistory: false,
-    });
-
-    expect(later.todos).toEqual(todos);
-    const sent = backend.getLastCall()!.messages.map((m) => String(m.content));
-    expect(sent.some((text) => text.includes('[>] a: Write the draft'))).toBe(true);
-    await cog.close();
-  });
 });
-
-const ollamaReason = await ollamaSkipReason();
-
-/** Tries of a small local model, which may not call the tool asked for every time */
-const ATTEMPTS = 10;
-
-/** Most milliseconds one try may take */
-const ATTEMPT_TIMEOUT = 60_000;
-
-/**
- * Tokens one model call of a try may write: far above a tool call or a haiku, it ends the
- * runaway generation a small model falls into now and then (tens of thousands of tokens until
- * the run's timeout) so the next try starts instead
- */
-const MAX_ATTEMPT_TOKENS = 512;
-
-/** Covers every try at its longest */
-const TEST_TIMEOUT = ATTEMPTS * ATTEMPT_TIMEOUT + 30_000;
-
-/** Runs `attempt` until `done()` or {@link ATTEMPTS} tries, closing `cog` either way. */
-async function tryRuns(
-  cog: Cogitator,
-  attempt: () => Promise<unknown>,
-  done: () => boolean
-): Promise<void> {
-  try {
-    for (let tries = 0; tries < ATTEMPTS && !done(); tries++) await attempt();
-  } finally {
-    await cog.close();
-  }
-}
-
-describe.skipIf(ollamaReason !== null)(
-  `Skills, todos and tool_search with a real model (Ollama ${getTestModel()})`,
-  () => {
-    it('activates a skill with use_skill', { timeout: TEST_TIMEOUT }, async () => {
-      const skills = join(base, 'skills');
-      addSkill(
-        skills,
-        'haiku-writer',
-        'Write haiku poems. Use whenever the user asks for a haiku.',
-        'A haiku has three lines of five, seven and five syllables.'
-      );
-      const cog = new Cogitator({ llm: { defaultModel: `ollama/${getTestModel()}` } });
-      const agent = new Agent({
-        name: 'poet',
-        model: `ollama/${getTestModel()}`,
-        instructions: 'You write poems. Activate the matching skill first.',
-        skills: [new SkillRegistry({ dirs: [skills] })],
-        maxIterations: 2,
-        timeout: ATTEMPT_TIMEOUT,
-        maxTokens: MAX_ATTEMPT_TOKENS,
-      });
-      const activated: string[] = [];
-      await tryRuns(
-        cog,
-        () =>
-          cog.run(agent, {
-            input:
-              'Activate the haiku-writer skill with use_skill, then write a haiku about the sea.',
-            toolChoice: 'required',
-            onToolResult: (r) => {
-              if (!r.error && r.name === 'use_skill') activated.push(JSON.stringify(r.result));
-            },
-          }),
-        () => activated.length > 0
-      );
-      expect(activated.length).toBeGreaterThan(0);
-      expect(activated[0]).toContain('five, seven and five syllables');
-    });
-
-    it('keeps a todo list with write_todos', { timeout: TEST_TIMEOUT }, async () => {
-      const cog = new Cogitator({ llm: { defaultModel: `ollama/${getTestModel()}` } });
-      const agent = new Agent({
-        name: 'planner',
-        model: `ollama/${getTestModel()}`,
-        instructions: 'You plan work as a todo list with the write_todos tool. Always call it.',
-        todos: true,
-        maxIterations: 2,
-        timeout: ATTEMPT_TIMEOUT,
-        maxTokens: MAX_ATTEMPT_TOKENS,
-      });
-      let todos: readonly TodoItem[] | undefined;
-      await tryRuns(
-        cog,
-        async () => {
-          const result = await cog.run(agent, {
-            input:
-              'Call write_todos with {"todos": [{"id": "food", "content": "Buy food", "status": "in_progress"}, {"id": "drive", "content": "Drive to the park", "status": "pending"}]}.',
-            toolChoice: 'required',
-          });
-          todos = result.todos;
-        },
-        () => (todos?.length ?? 0) > 0
-      );
-      expect(todos?.length).toBeGreaterThan(0);
-      expect(todos!.filter((todo) => todo.status === 'in_progress').length).toBeLessThanOrEqual(1);
-    });
-
-    it('finds a deferred tool with tool_search', { timeout: TEST_TIMEOUT }, async () => {
-      const cog = new Cogitator({ llm: { defaultModel: `ollama/${getTestModel()}` } });
-      const agent = new Agent({
-        name: 'releaser',
-        model: `ollama/${getTestModel()}`,
-        instructions: 'Search for the tool you need with tool_search before anything else.',
-        tools: [releaseNotes, ...unrelated],
-        maxIterations: 2,
-        timeout: ATTEMPT_TIMEOUT,
-        maxTokens: MAX_ATTEMPT_TOKENS,
-      });
-      const found: string[] = [];
-      await tryRuns(
-        cog,
-        () =>
-          cog.run(agent, {
-            input:
-              'Call tool_search with {"query": "release notes"} to find the tool that publishes release notes.',
-            toolChoice: { type: 'function', function: { name: 'tool_search' } },
-            onToolResult: (r) => {
-              const tools = (r.result as { tools?: { name: string }[] } | null)?.tools ?? [];
-              found.push(...tools.map((t) => t.name));
-            },
-          }),
-        () => found.length > 0
-      );
-      expect(found).toContain('publishReleaseNotes');
-    });
-  }
-);

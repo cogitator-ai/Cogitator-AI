@@ -23,7 +23,7 @@ function ollamaCogitator(): Cogitator {
 
 describeE2E('Core: model fallback', () => {
   it(
-    'answers on the fallback model when the primary one is not there',
+    'answers on the fallback model when the primary one is not there, asked once',
     { timeout: 120_000 },
     async () => {
       const cog = ollamaCogitator();
@@ -49,6 +49,9 @@ describeE2E('Core: model fallback', () => {
       expect(events[0]).toMatchObject({ from: MISSING, to: fallback });
       expect((events[0].error as CogitatorError).details?.kind).toBe('not_found');
       expect(spans.some((span) => span.name === 'llm.fallback')).toBe(true);
+
+      await cog.run(agent, { input: 'And again.', onModelFallback: (event) => events.push(event) });
+      expect((events[1]!.error as CogitatorError).code).toBe(ErrorCode.CIRCUIT_OPEN);
     }
   );
 
@@ -76,28 +79,6 @@ describeE2E('Core: model fallback', () => {
           kind: 'not_found',
         }),
       ]);
-    }
-  );
-
-  it(
-    'skips a missing model in later runs once its breaker opened',
-    { timeout: 120_000 },
-    async () => {
-      const cog = ollamaCogitator();
-      const fallback = `ollama/${getTestModel()}`;
-      const agent = new Agent({
-        name: 'breaker-agent',
-        model: MISSING,
-        fallbackModels: [fallback],
-        instructions: 'Reply with one word.',
-      });
-      const events: ModelFallbackEvent[] = [];
-
-      await cog.run(agent, { input: 'One', onModelFallback: (event) => events.push(event) });
-      await cog.run(agent, { input: 'Two', onModelFallback: (event) => events.push(event) });
-
-      expect(events).toHaveLength(2);
-      expect((events[1].error as CogitatorError).code).toBe(ErrorCode.CIRCUIT_OPEN);
     }
   );
 });

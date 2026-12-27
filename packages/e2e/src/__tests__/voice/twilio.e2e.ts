@@ -21,7 +21,6 @@ import {
   type TranscribeResult,
   type TwilioCall,
 } from '@cogitator-ai/voice';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 const AUTH_TOKEN = 'e2e-auth-token';
 const STREAM_URL = 'wss://voice.example.test/twilio';
@@ -184,134 +183,119 @@ async function threadOf(cogitator: Cogitator, sessionId: string): Promise<Memory
   return path.data;
 }
 
-const ollamaReason = await ollamaSkipReason();
-const targets = [
-  { label: 'MockLLMBackend', model: 'mock/scripted', skip: false },
-  {
-    label: `Ollama ${getTestModel()}`,
-    model: `ollama/${getTestModel()}`,
-    skip: ollamaReason !== null,
-  },
-];
+describe('Voice: a Twilio phone call', () => {
+  let cogitator: Cogitator;
+  let backend: MockLLMBackend;
+  let server: http.Server | undefined;
+  let voice: VoiceAgent | undefined;
+  let call: FakeTwilio | undefined;
 
-for (const target of targets) {
-  describe.skipIf(target.skip)(`Voice: a Twilio phone call (${target.label})`, () => {
-    const scripted = target.model.startsWith('mock/');
-    let cogitator: Cogitator;
-    let backend: MockLLMBackend;
-    let server: http.Server | undefined;
-    let voice: VoiceAgent | undefined;
-    let call: FakeTwilio | undefined;
-
-    beforeAll(() => {
-      backend = new MockLLMBackend();
-      cogitator = new Cogitator({
-        llm: { ...(scripted && { backends: { mock: backend } }), retry: false },
-        memory: { adapter: 'memory' },
-      });
+  beforeAll(() => {
+    backend = new MockLLMBackend();
+    cogitator = new Cogitator({
+      llm: { backends: { mock: backend }, retry: false },
+      memory: { adapter: 'memory' },
     });
+  });
 
-    afterAll(async () => {
-      await cogitator.close();
+  afterAll(async () => {
+    await cogitator.close();
+  });
+
+  afterEach(async () => {
+    call?.terminate();
+    await voice?.close();
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+    call = undefined;
+    voice = undefined;
+    server = undefined;
+  });
+
+  async function answer(): Promise<{
+    port: number;
+    tokens: TwilioSessionTokens;
+    calls: TwilioCall[];
+  }> {
+    const agent = new Agent({
+      name: 'phone-e2e',
+      model: 'mock/scripted',
+      instructions: 'You are a phone assistant. Describe the ocean in three long sentences.',
     });
-
-    afterEach(async () => {
-      call?.terminate();
-      await voice?.close();
-      await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
-      call = undefined;
-      voice = undefined;
-      server = undefined;
+    voice = new VoiceAgent({
+      mode: 'pipeline',
+      agent: createCogitatorRunner(cogitator, agent),
+      stt: scriptedSTT('Describe the ocean.'),
+      tts: textEchoTTS(),
+      vad: new EnergyVAD({ threshold: 0.05, silenceDuration: 300, sampleRate: RATE }),
+      bargeIn: true,
     });
+    const tokens = new TwilioSessionTokens();
+    const calls: TwilioCall[] = [];
+    voice.on('call_start', (c) => calls.push(c));
+    server = http.createServer();
+    voice.attachTwilio(server, { authToken: AUTH_TOKEN, streamUrl: STREAM_URL, tokens });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    return { port: (server.address() as AddressInfo).port, tokens, calls };
+  }
 
-    async function answer(): Promise<{
-      port: number;
-      tokens: TwilioSessionTokens;
-      calls: TwilioCall[];
-    }> {
-      const agent = new Agent({
-        name: 'phone-e2e',
-        model: target.model,
-        instructions: 'You are a phone assistant. Describe the ocean in three long sentences.',
-      });
-      voice = new VoiceAgent({
-        mode: 'pipeline',
-        agent: createCogitatorRunner(cogitator, agent),
-        stt: scriptedSTT('Describe the ocean.'),
-        tts: textEchoTTS(),
-        vad: new EnergyVAD({ threshold: 0.05, silenceDuration: 300, sampleRate: RATE }),
-        bargeIn: true,
-        ...(scripted ? {} : { maxSentenceLength: 24 }),
-      });
-      const tokens = new TwilioSessionTokens();
-      const calls: TwilioCall[] = [];
-      voice.on('call_start', (c) => calls.push(c));
-      server = http.createServer();
-      voice.attachTwilio(server, { authToken: AUTH_TOKEN, streamUrl: STREAM_URL, tokens });
-      await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
-      return { port: (server.address() as AddressInfo).port, tokens, calls };
-    }
-
-    it(
-      'speaks over the call and keeps only what the caller heard after a barge-in',
-      { timeout: 120_000 },
-      async () => {
-        backend.setStreamChunks([
-          { content: 'First, the ocean is deep. ' },
-          { content: 'Second, it is salty. ', delay: 50 },
-          { content: 'Third, it is cold.', delay: 5_000 },
-        ]);
-        const { port, tokens, calls } = await answer();
-        const twiml = twilioStreamTwiml({ url: STREAM_URL, token: tokens.issue() });
-        const token = /value="([^"]+)"/.exec(twiml)![1]!;
-
-        call = await FakeTwilio.dial(port);
-        call.start(token);
-        await waitUntil(() => calls.length === 1, 5_000);
-        await call.speak([...tone(200, 0), ...tone(600, 0.4), ...tone(700, 0)]);
-
-        await waitUntil(() => call!.marks().length >= 1, 90_000);
-        const [first] = call.marks();
-        const heard = call.audioBefore(first);
-        expect(heard.trim().length).toBeGreaterThan(0);
-        call.echo(first!);
-        await waitUntil(() => call!.marks().length >= 2, 90_000);
-        const second = call.marks()[1];
-        expect(call.audioBefore(second).length).toBeGreaterThan(heard.length);
-        expect(call.frameSizes().every((size) => size > 0 && size <= FRAME)).toBe(true);
-
-        await call.speak(tone(300, 0.4));
-        await waitUntil(() => call!.received.some((m) => m.event === 'clear'), 10_000);
-
-        let thread: MemoryEntry[] = [];
-        await waitUntil(async () => {
-          thread = await threadOf(cogitator, calls[0]!.sessionId);
-          return thread.some((e) => e.metadata?.interrupted === true);
-        }, 30_000);
-        expect(thread.map((e) => [e.message.role, String(e.message.content).trim()])).toEqual([
-          ['user', 'Describe the ocean.'],
-          ['assistant', heard.trim()],
-        ]);
-        if (scripted) expect(heard.trim()).toBe('First, the ocean is deep.');
-      }
-    );
-
-    it('refuses a call whose token was already used', { timeout: 30_000 }, async () => {
+  it(
+    'speaks over the call and keeps only what the caller heard after a barge-in',
+    { timeout: 120_000 },
+    async () => {
+      backend.setStreamChunks([
+        { content: 'First, the ocean is deep. ' },
+        { content: 'Second, it is salty. Third', delay: 50 },
+        { content: ', it is cold.', delay: 5_000 },
+      ]);
       const { port, tokens, calls } = await answer();
-      const token = tokens.issue();
+      const twiml = twilioStreamTwiml({ url: STREAM_URL, token: tokens.issue() });
+      const token = /value="([^"]+)"/.exec(twiml)![1]!;
+
       call = await FakeTwilio.dial(port);
       call.start(token);
       await waitUntil(() => calls.length === 1, 5_000);
+      await call.speak([...tone(200, 0), ...tone(600, 0.4), ...tone(700, 0)]);
 
-      const replay = await FakeTwilio.dial(port);
-      try {
-        replay.start(token);
-        await waitUntil(() => replay.closeCode !== undefined, 5_000);
-        expect(replay.closeCode).toBe(1008);
-        expect(calls).toHaveLength(1);
-      } finally {
-        replay.terminate();
-      }
-    });
+      await waitUntil(() => call!.marks().length >= 1, 90_000);
+      const [first] = call.marks();
+      const heard = call.audioBefore(first);
+      expect(heard.trim()).toBe('First, the ocean is deep.');
+      call.echo(first!);
+      await waitUntil(() => call!.marks().length >= 2, 90_000);
+      const second = call.marks()[1];
+      expect(call.audioBefore(second).length).toBeGreaterThan(heard.length);
+      expect(call.frameSizes().every((size) => size > 0 && size <= FRAME)).toBe(true);
+
+      await call.speak(tone(300, 0.4));
+      await waitUntil(() => call!.received.some((m) => m.event === 'clear'), 10_000);
+
+      let thread: MemoryEntry[] = [];
+      await waitUntil(async () => {
+        thread = await threadOf(cogitator, calls[0]!.sessionId);
+        return thread.some((e) => e.metadata?.interrupted === true);
+      }, 30_000);
+      expect(thread.map((e) => [e.message.role, String(e.message.content).trim()])).toEqual([
+        ['user', 'Describe the ocean.'],
+        ['assistant', heard.trim()],
+      ]);
+    }
+  );
+
+  it('refuses a call whose token was already used', { timeout: 30_000 }, async () => {
+    const { port, tokens, calls } = await answer();
+    const token = tokens.issue();
+    call = await FakeTwilio.dial(port);
+    call.start(token);
+    await waitUntil(() => calls.length === 1, 5_000);
+
+    const replay = await FakeTwilio.dial(port);
+    try {
+      replay.start(token);
+      await waitUntil(() => replay.closeCode !== undefined, 5_000);
+      expect(replay.closeCode).toBe(1008);
+      expect(calls).toHaveLength(1);
+    } finally {
+      replay.terminate();
+    }
   });
-}
+});

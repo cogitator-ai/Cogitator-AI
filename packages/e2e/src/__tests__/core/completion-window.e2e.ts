@@ -122,26 +122,7 @@ describe('Core: completion windows over the OpenAI API', () => {
     return cog;
   };
 
-  it('waits for a cheaper answer and streams it whole', async () => {
-    const tokens: string[] = [];
-    const result = await process().run(agent, {
-      input: 'ping',
-      completionWindow: '8h',
-      stream: true,
-      onToken: (token) => tokens.push(token),
-    });
-
-    expect(result.output).toBe('pong');
-    expect(tokens).toEqual(['pong']);
-    expect(result.usage.cost).toBeCloseTo(0.002 * 0.6, 10);
-    expect(openai.orders[0]?.body).toMatchObject({
-      background: true,
-      store: false,
-      background_options: { completion_window: '8h', continuation_id: result.runId },
-    });
-  });
-
-  it('fetches the answer a process ordered before it stopped', async () => {
+  it('fetches the discounted answer a process ordered before it stopped', async () => {
     openai.answers = false;
     const first = process(true);
     first
@@ -152,17 +133,23 @@ describe('Core: completion windows over the OpenAI API', () => {
 
     openai.answers = true;
     const { resumed } = await process(true).recoverRuns({ agents: [agent] });
-    expect((await resumed[0]!.handle.result).output).toBe('pong');
+    const result = await resumed[0]!.handle.result;
+    expect(result.output).toBe('pong');
+    expect(result.usage.cost).toBeCloseTo(0.002 * 0.7, 10);
     expect(openai.orders).toHaveLength(1);
-    expect(openai.orders[0]?.body.store).toBe(true);
+    expect(openai.orders[0]?.body).toMatchObject({
+      background: true,
+      store: true,
+      background_options: { completion_window: '2h', continuation_id: result.runId },
+    });
   });
 
-  it('cancels the answer with the run', async () => {
+  it('cancels the order with the run', async () => {
     openai.answers = false;
     const handle = process().start(agent, { input: 'ping', completionWindow: '2h' });
-    await vi.waitFor(() => expect(openai.orders).toHaveLength(1));
+    await vi.waitFor(() => expect(openai.orders).toHaveLength(1), { timeout: 5_000 });
     handle.abort('enough');
     await expect(handle.result).rejects.toThrow('enough');
-    await vi.waitFor(() => expect(openai.orders[0]?.status).toBe('cancelled'));
+    await vi.waitFor(() => expect(openai.orders[0]?.status).toBe('cancelled'), { timeout: 5_000 });
   });
 });

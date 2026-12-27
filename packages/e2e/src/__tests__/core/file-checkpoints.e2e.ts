@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Agent, Cogitator, LocalWorkspace, workspaceTools } from '@cogitator-ai/core';
 import { MockLLMBackend } from '@cogitator-ai/test-utils';
 import { fileCheckpointOf, type MemoryEntry, type ToolCall } from '@cogitator-ai/types';
-import { getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 let base: string;
 let workspace: LocalWorkspace;
@@ -38,7 +37,7 @@ async function activePath(cog: Cogitator, threadId: string): Promise<MemoryEntry
   return path.data;
 }
 
-describe('File checkpoints: rewind restores conversation and files (MockLLMBackend)', () => {
+describe('File checkpoints: rewind restores conversation and files', () => {
   it('brings back the files and the conversation of an earlier message', async () => {
     const backend = new MockLLMBackend().setResponses([
       {
@@ -101,61 +100,3 @@ describe('File checkpoints: rewind restores conversation and files (MockLLMBacke
     }
   });
 });
-
-const ollamaReason = await ollamaSkipReason();
-
-describe.skipIf(ollamaReason !== null)(
-  `File checkpoints: a real model edits files over several messages (Ollama ${getTestModel()})`,
-  () => {
-    it(
-      'restores the files and the conversation as they were after the first message',
-      { timeout: 600_000 },
-      async () => {
-        const model = `ollama/${getTestModel()}`;
-        const cog = new Cogitator({
-          llm: { defaultModel: model },
-          memory: { adapter: 'memory' },
-          checkpoints: true,
-        });
-        const agent = new Agent({
-          id: 'notes',
-          name: 'notes',
-          model,
-          instructions:
-            'You keep the file notes.txt. When asked, call write_file with path "notes.txt" and the content you are given, then answer in one short sentence.',
-          tools: workspaceTools(undefined, { tools: ['write_file'] }),
-          workspace,
-          maxIterations: 3,
-        });
-        try {
-          const states: (string | undefined)[] = [];
-          const asks = ['first draft', 'second draft', 'third draft'];
-          for (const content of asks) {
-            await cog.run(agent, {
-              input: `Write "${content}" into notes.txt with write_file.`,
-              threadId: 'notes',
-              toolChoice: 'required',
-            });
-            states.push(fileNow('notes.txt'));
-          }
-          const path = await activePath(cog, 'notes');
-          const users = path.filter((entry) => entry.message.role === 'user');
-          expect(users).toHaveLength(3);
-          expect(users.every((entry) => fileCheckpointOf(entry.metadata))).toBe(true);
-          const point = path[path.indexOf(users[1]!) - 1]!;
-
-          const report = await cog.rewind('notes', point.id, { files: true, agents: [agent] });
-
-          expect(report.conversation.rewound).toBe(true);
-          expect(report.files?.exact).toBe(true);
-          expect(fileNow('notes.txt')).toBe(states[0]);
-          const after = await activePath(cog, 'notes');
-          expect(after.at(-1)!.id).toBe(point.id);
-          expect(after.filter((entry) => entry.message.role === 'user')).toHaveLength(1);
-        } finally {
-          await cog.close();
-        }
-      }
-    );
-  }
-);

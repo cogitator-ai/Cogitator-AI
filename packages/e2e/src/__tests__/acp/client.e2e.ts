@@ -110,9 +110,18 @@ describe('external ACP agents as session providers (fake agent process)', () => 
 
       const waiting = await host.startTurn({
         threadId: thread.id,
-        input: [{ type: 'text', text: 'wait' }],
+        input: [{ type: 'text', text: 'speak ready; wait' }],
       });
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await until(
+        () =>
+          notifications.some(
+            (n) =>
+              n.method === 'turn/event' &&
+              n.params.turnId === waiting.id &&
+              n.params.event.type === 'text-delta'
+          ),
+        'the agent to work on the turn'
+      );
       host.interruptTurn(thread.id, waiting.id);
       expect((await completed(waiting.id)).status).toBe('interrupted');
     } finally {

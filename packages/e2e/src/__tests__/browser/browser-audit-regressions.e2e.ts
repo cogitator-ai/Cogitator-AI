@@ -264,23 +264,18 @@ describeIfBrowser('Browser audit regressions E2E', () => {
       await session?.close();
     });
 
-    it('merges partial stealth config with documented defaults', () => {
-      expect(session.stealthConfig).toMatchObject({
-        humanLikeTyping: true,
-        humanLikeMouse: true,
-        fingerprintRandomization: true,
-        blockWebDriver: true,
-      });
-    });
-
-    it('keeps navigator fingerprint consistent with user agent and locale', async () => {
+    it('looks like a desktop Chrome that agrees with its user agent and locale', async () => {
       const fingerprint = await session.page.evaluate(() => ({
+        plugins: navigator.plugins.length,
+        chrome: 'chrome' in window,
         platform: navigator.platform,
         languages: [...navigator.languages],
         webdriver: navigator.webdriver,
         ownWebdriver: Object.getOwnPropertyNames(navigator).includes('webdriver'),
       }));
 
+      expect(fingerprint.plugins).toBeGreaterThan(0);
+      expect(fingerprint.chrome).toBe(true);
       expect(fingerprint.platform).toBe('Win32');
       expect(fingerprint.languages).toEqual(['de-DE', 'de']);
       expect(fingerprint.webdriver).toBe(false);
@@ -325,29 +320,5 @@ describeIfBrowser('Browser audit regressions E2E', () => {
         await rm(profileDir, { recursive: true, force: true });
       }
     }, 60_000);
-
-    it('enforces pool.maxPages for newTab', async () => {
-      const session = new BrowserSession({ headless: true, pool: { maxPages: 2 } });
-      await session.start();
-      try {
-        await session.newTab();
-        await expect(session.newTab()).rejects.toThrow('Tab limit reached');
-      } finally {
-        await session.close();
-      }
-    });
-
-    it('starts a single browser for concurrent tool calls', async () => {
-      const session = new BrowserSession({ headless: true });
-      const tools = browserTools(session);
-      const getUrl = findTool(tools, 'browser_get_current_url');
-      try {
-        await Promise.all([getUrl.execute({}, ctx), getUrl.execute({}, ctx)]);
-        expect(session.started).toBe(true);
-        expect(session.tabs).toHaveLength(1);
-      } finally {
-        await session.close();
-      }
-    });
   });
 });

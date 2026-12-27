@@ -1,14 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +12,6 @@ import {
   type SessionNotification,
 } from '@agentclientprotocol/sdk';
 import { startFakeOllama, type FakeOllama } from '../../helpers/fake-ollama';
-import { getOllamaUrl, getTestModel, ollamaSkipReason } from '../../helpers/setup';
 
 const CLI = fileURLToPath(new URL('../../../../cli/dist/index.js', import.meta.url));
 const SCRATCH_ROOT = fileURLToPath(new URL('../../../.tmp-acp-e2e', import.meta.url));
@@ -146,7 +137,7 @@ describe('cogitator acp over stdio (fake Ollama)', () => {
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  it('initializes, prompts a session and keeps stdout to protocol lines', async () => {
+  it('prompts a session, which a later process lists and loads', async () => {
     const editor = launch(['-m', 'ollama/fake-model'], workDir, env);
     const init = await editor.agent.request('initialize', {
       protocolVersion: 1,
@@ -173,12 +164,36 @@ describe('cogitator acp over stdio (fake Ollama)', () => {
     expect(response.stopReason).toBe('end_turn');
     expect(text(editor.updates, session.sessionId)).toBe('echo: hello there');
 
-    const listed = await editor.agent.request('session/list', { cwd: workDir });
+    editor.close();
+    expect(await editor.exited).toBe(0);
+
+    const later = launch(['-m', 'ollama/fake-model'], workDir, env);
+    await later.agent.request('initialize', { protocolVersion: 1 });
+    const listed = await later.agent.request('session/list', { cwd: workDir });
     expect(listed.sessions).toEqual([
       expect.objectContaining({ sessionId: session.sessionId, title: 'hello there' }),
     ]);
-    editor.close();
-    expect(await editor.exited).toBe(0);
+    await later.agent.request('session/load', {
+      sessionId: session.sessionId,
+      cwd: workDir,
+      mcpServers: [],
+    });
+    expect(
+      later.updates
+        .map((n) => n.update)
+        .filter(
+          (u) =>
+            u.sessionUpdate === 'user_message_chunk' || u.sessionUpdate === 'agent_message_chunk'
+        )
+    ).toEqual([
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hello there' } },
+      {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'echo: hello there' },
+      },
+    ]);
+    later.close();
+    await later.exited;
   });
 
   it('asks before an edit and writes it through the editor', async () => {
@@ -214,43 +229,6 @@ describe('cogitator acp over stdio (fake Ollama)', () => {
     await editor.exited;
   });
 
-  it('loads a session kept by an earlier process', async () => {
-    const first = launch(['-m', 'ollama/fake-model'], workDir, env);
-    await first.agent.request('initialize', { protocolVersion: 1 });
-    const { sessionId } = await first.agent.request('session/new', {
-      cwd: workDir,
-      mcpServers: [],
-    });
-    await first.agent.request('session/prompt', {
-      sessionId,
-      prompt: [{ type: 'text', text: 'remember me' }],
-    });
-    first.close();
-    await first.exited;
-
-    const second = launch(['-m', 'ollama/fake-model'], workDir, env);
-    await second.agent.request('initialize', { protocolVersion: 1 });
-    await second.agent.request('session/load', { sessionId, cwd: workDir, mcpServers: [] });
-    expect(
-      second.updates
-        .filter((n) => n.sessionId === sessionId)
-        .map((n) => n.update)
-        .filter(
-          (u) =>
-            u.sessionUpdate === 'user_message_chunk' || u.sessionUpdate === 'agent_message_chunk'
-        )
-    ).toEqual([
-      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'remember me' } },
-      {
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'echo: remember me' },
-      },
-    ]);
-    second.close();
-    await second.exited;
-    expect(existsSync(join(workDir, 'sessions.db'))).toBe(true);
-  });
-
   it('starts without a model and refuses authenticate with hints', async () => {
     const editor = launch([], workDir, { ...env, OLLAMA_URL: 'http://127.0.0.1:9' });
     const init = await editor.agent.request('initialize', { protocolVersion: 1 });
@@ -262,36 +240,5 @@ describe('cogitator acp over stdio (fake Ollama)', () => {
     });
     editor.close();
     await editor.exited;
-  });
-});
-
-describe('cogitator acp on a live Ollama model', async () => {
-  const skip = await ollamaSkipReason();
-
-  it.skipIf(skip !== null)('answers a prompt', async () => {
-    mkdirSync(SCRATCH_ROOT, { recursive: true });
-    const workDir = realpathSync(mkdtempSync(join(SCRATCH_ROOT, 'live-')));
-    try {
-      const editor = launch(['-m', `ollama/${getTestModel()}`], workDir, {
-        HOME: workDir,
-        OLLAMA_URL: getOllamaUrl(),
-        COGITATOR_SESSIONS_DB: join(workDir, 'sessions.db'),
-      });
-      await editor.agent.request('initialize', { protocolVersion: 1 });
-      const { sessionId } = await editor.agent.request('session/new', {
-        cwd: workDir,
-        mcpServers: [],
-      });
-      const response = await editor.agent.request('session/prompt', {
-        sessionId,
-        prompt: [{ type: 'text', text: 'Reply with one short sentence about the sea.' }],
-      });
-      expect(response.stopReason).toBe('end_turn');
-      expect(text(editor.updates, sessionId).trim().length).toBeGreaterThan(0);
-      editor.close();
-      await editor.exited;
-    } finally {
-      rmSync(workDir, { recursive: true, force: true });
-    }
   });
 });

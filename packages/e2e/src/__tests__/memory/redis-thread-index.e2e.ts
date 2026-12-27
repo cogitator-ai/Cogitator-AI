@@ -24,6 +24,15 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
   const prefix = () => `index-e2e:${randomUUID()}:`;
 
+  /** Lets the stored threads run out now, as their ttl would, and leaves the index as it is */
+  async function expireThreads(keyPrefix: string): Promise<void> {
+    await raw.eval(
+      "for _, key in ipairs(redis.call('KEYS', ARGV[1])) do redis.call('PEXPIREAT', key, 1) end",
+      0,
+      `${keyPrefix}thread:*`
+    );
+  }
+
   beforeAll(async () => {
     raw = await createRedisClient({ mode: 'standalone', url: redisUrl! });
   });
@@ -35,7 +44,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
   it('shrinks the index as threads expire, without anyone listing', async () => {
     const keyPrefix = prefix();
-    const memory = await adapter(keyPrefix, 1);
+    const memory = await adapter(keyPrefix, 600);
     for (let i = 0; i < 50; i++) await memory.createThread('agent', {}, `t${i}`);
     expect(await raw.zrange(`${keyPrefix}threads:index`, 0, -1)).toHaveLength(50);
 
@@ -43,16 +52,16 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     memory.onChange((change) => {
       if (change.type === 'thread-deleted') expired.push(change.threadId);
     });
-    await sleep(2100);
+    await expireThreads(keyPrefix);
     await memory.createThread('agent', {}, 'fresh');
 
     expect(await raw.zrange(`${keyPrefix}threads:index`, 0, -1)).toEqual(['fresh']);
     expect(expired.sort()).toEqual(Array.from({ length: 50 }, (_, i) => `t${i}`).sort());
   });
 
-  it('pages and sweeps an index too big for one scan', { timeout: 60_000 }, async () => {
+  it('pages and sweeps an index too big for one scan', async () => {
     const keyPrefix = prefix();
-    const memory = await adapter(keyPrefix, 3);
+    const memory = await adapter(keyPrefix, 600);
     const ids = Array.from({ length: 300 }, (_, i) => `t${String(i).padStart(3, '0')}`);
     for (const id of ids) {
       await memory.createThread('agent', {}, id);
@@ -79,7 +88,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     memory.onChange((change) => {
       if (change.type === 'thread-deleted') expired.add(change.threadId);
     });
-    await sleep(3100);
+    await expireThreads(keyPrefix);
     await memory.createThread('agent', {}, 'fresh');
     for (let i = 0; i < 30; i++) {
       await memory.addEntry({
