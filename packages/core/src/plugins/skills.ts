@@ -153,15 +153,20 @@ export class PluginCodeSkills implements SkillLoader {
     if (this.skills.has(fullName)) {
       throw new TypeError(`Plugin ${this.plugin} registered the skill "${skill.name}" twice`);
     }
-    for (const path of Object.keys(skill.files ?? {})) {
+    const files: Record<string, string> = {};
+    for (const [path, text] of Object.entries(skill.files ?? {})) {
       const normal = posix.normalize(path);
       if (posix.isAbsolute(normal) || normal.startsWith('..') || normal === 'SKILL.md') {
         throw new TypeError(
           `Skill "${skill.name}": the file "${path}" is not inside the skill folder`
         );
       }
+      if (Object.hasOwn(files, normal)) {
+        throw new TypeError(`Skill "${skill.name}" has the file "${normal}" twice`);
+      }
+      files[normal] = text;
     }
-    const entry = { ...skill, fullName };
+    const entry = { ...skill, ...(skill.files && { files }), fullName };
     this.skills.set(fullName, entry);
     return () => {
       if (this.skills.get(fullName) === entry) this.skills.delete(fullName);

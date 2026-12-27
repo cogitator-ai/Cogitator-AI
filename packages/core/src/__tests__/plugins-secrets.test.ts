@@ -1,6 +1,16 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ErrorCode, type InstalledPluginRecord, type KnownMarketplace } from '@cogitator-ai/types';
 import {
@@ -12,16 +22,19 @@ import {
 import {
   loadPluginSettings,
   pluginSettingsFile,
-  updateSettingsFile,
   writeEnabledPlugin,
   writePluginOptions,
 } from '../plugins/settings';
+import { addPermissionRule } from '../permissions/settings';
 import {
   INSTALLED_PLUGINS_FILE,
   KNOWN_MARKETPLACES_FILE,
   readInstalledPlugins,
   readKnownMarketplaces,
+  writeInstalledPlugins,
+  writeKnownMarketplaces,
 } from '../plugins/store';
+import { updateSettingsFile } from '../utils/settings-file';
 
 /**
  * The flags of a line `security -i` reads (`-s "service" -a "account" ...`), each quoted value
@@ -391,6 +404,66 @@ describe('plugin settings', () => {
     expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ model: 'm' });
   });
 
+  it('keeps who may read a settings file, and a link to where it is', async () => {
+    const path = join(base, 'user', 'settings.json');
+    const real = join(base, 'dotfiles.json');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(real, '{ "env": { "API_KEY": "k" } }', { mode: 0o600 });
+    symlinkSync(real, path);
+    await writeEnabledPlugin(path, 'x@m', true);
+    expect(lstatSync(path).isSymbolicLink()).toBe(true);
+    expect((statSync(real).mode & 0o777).toString(8)).toBe('600');
+    expect(JSON.parse(readFileSync(real, 'utf8'))).toEqual({
+      env: { API_KEY: 'k' },
+      enabledPlugins: { 'x@m': true },
+    });
+  });
+
+  it('makes no settings file to take something out of it', async () => {
+    const path = join(base, 'user', 'settings.json');
+    await writeEnabledPlugin(path, 'x@m', undefined);
+    await writePluginOptions(path, 'x@m', undefined);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('loses neither a rule nor a plugin saved to one file at once', async () => {
+    const path = join(base, 'user', 'settings.json');
+    await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        index % 2 === 0
+          ? writeEnabledPlugin(path, `p${index}@m`, true)
+          : addPermissionRule(path, 'allow', `Bash(run ${index})`)
+      )
+    );
+    const written = JSON.parse(readFileSync(path, 'utf8')) as {
+      enabledPlugins: object;
+      permissions: { allow: string[] };
+    };
+    expect(Object.keys(written.enabledPlugins)).toHaveLength(4);
+    expect(written.permissions.allow).toHaveLength(4);
+  });
+
+  it('starts the path of a local marketplace at the project, or at the file of another layer', async () => {
+    const declare = (path: string) => ({
+      extraKnownMarketplaces: { [path]: { source: { source: 'directory', path } } },
+    });
+    file('project/.cogitator/settings.json', declare('./market'));
+    file('user/settings.json', declare('../shared'));
+    const settings = await loadPluginSettings(join(base, 'project'), places(true));
+    expect(settings.marketplaces.map((entry) => entry.source)).toEqual([
+      { source: 'directory', path: join(base, 'project', 'market') },
+      { source: 'directory', path: join(base, 'shared') },
+    ]);
+  });
+
+  it('says so when a settings file is there and does not open', async () => {
+    mkdirSync(join(base, 'managed', 'managed-settings.json'), { recursive: true });
+    const settings = await loadPluginSettings(join(base, 'project'), places(true));
+    expect(settings.warnings).toEqual([
+      expect.stringMatching(/managed-settings\.json: could not be read/),
+    ]);
+  });
+
   it('removes one option and keeps the others of the plugin', async () => {
     const path = join(base, 'user', 'settings.json');
     await writePluginOptions(path, 'x@m', { level: 3, mode: 'a' });
@@ -448,6 +521,33 @@ describe('the records of plugins and marketplaces', () => {
     const known = await readKnownMarketplaces(root);
     expect(known.marketplaces).toEqual([market]);
     expect(known.warnings).toHaveLength(2);
+  });
+
+  it('writes past records it cannot read, those of a newer version say, and changes none of them', async () => {
+    const newer = { ...plugin, id: 'newer@m', pin: 'of a newer kind' };
+    const odd = { name: 'odd', source: { source: 'floppy' } };
+    writeFileSync(
+      join(root, INSTALLED_PLUGINS_FILE),
+      JSON.stringify({
+        version: 1,
+        plugins: { 'newer@m': newer, 'gone@m': { ...plugin, id: 'gone@m' } },
+      })
+    );
+    writeFileSync(
+      join(root, KNOWN_MARKETPLACES_FILE),
+      JSON.stringify({ version: 1, marketplaces: { odd } })
+    );
+    await writeInstalledPlugins(root, [plugin]);
+    await writeKnownMarketplaces(root, [market]);
+    const saved = (name: string) => JSON.parse(readFileSync(join(root, name), 'utf8')) as object;
+    expect(saved(INSTALLED_PLUGINS_FILE)).toEqual({
+      version: 1,
+      plugins: { 'newer@m': newer, 'kit@m': plugin },
+    });
+    expect(saved(KNOWN_MARKETPLACES_FILE)).toEqual({
+      version: 1,
+      marketplaces: { odd, m: market },
+    });
   });
 
   it.each(['{ "version": 1', '{"version": 2, "plugins": {}, "marketplaces": {}}'])(

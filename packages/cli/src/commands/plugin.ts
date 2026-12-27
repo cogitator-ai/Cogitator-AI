@@ -110,6 +110,7 @@ function confirmer(
       io.print(chalk.bold(`${question.plugin} asks for these permissions:`));
       for (const rule of question.allow) io.print(`  allow ${rule}`);
       for (const rule of question.deny) io.print(chalk.dim(`  deny  ${rule}`));
+      for (const rule of question.dropped ?? []) io.print(`  no longer denies ${rule}`);
       if (yes) return true;
       const answer = await io.confirm(
         question.update ? 'Grant the new permissions?' : 'Grant them and install?'

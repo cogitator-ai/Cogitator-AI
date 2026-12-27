@@ -23,6 +23,7 @@ import {
   settingsChanged,
 } from '../permissions/settings';
 import { own } from '../utils/own';
+import { unreadable } from '../utils/settings-file';
 
 /** A handler as a run's hooks hold it: what it runs, where it came from, what it matches */
 export interface LoadedHook {
@@ -324,6 +325,8 @@ export interface ScopedHooks {
   source: string;
   /** Variables their command hooks get on top of the environment, such as a plugin's `CLAUDE_PLUGIN_ROOT` */
   env?: Readonly<Record<string, string>>;
+  /** Values the logs, `onHookRun` and the model never read, by the name shown in their place */
+  secrets?: Readonly<Record<string, string>>;
 }
 
 /** The hooks and HTTP allowlists given in code, see `HooksConfig` */
@@ -392,8 +395,10 @@ async function readSettingsFile(
   let text: string;
   try {
     text = await readFile(file, 'utf8');
-  } catch {
-    files.set(file, 0);
+  } catch (error) {
+    files.set(file, await changedAt(file));
+    const problem = unreadable(file, error);
+    if (problem) warnings.push(problem);
     return undefined;
   }
   files.set(file, await changedAt(file));

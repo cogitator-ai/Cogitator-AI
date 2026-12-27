@@ -3,7 +3,7 @@
  * "always allow" answer adds
  */
 
-import { chmod, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -13,7 +13,7 @@ import {
   type PermissionRememberLayer,
   type PermissionSettingsOptions,
 } from '@cogitator-ai/types';
-import { resolveReal } from '../tools/path-guard';
+import { unreadable, updateSettingsFile } from '../utils/settings-file';
 import {
   readSandboxSection,
   sandboxPolicyOf,
@@ -227,7 +227,9 @@ export async function loadPermissionSettings(
       let text: string;
       try {
         text = await readFile(file, 'utf8');
-      } catch {
+      } catch (error) {
+        const problem = unreadable(file, error);
+        if (problem) warnings.push(problem);
         continue;
       }
       let json: unknown;
@@ -262,8 +264,6 @@ export function rememberFile(
   return join(root, '.cogitator', layer === 'local' ? 'settings.local.json' : 'settings.json');
 }
 
-const writes = new Map<string, Promise<void>>();
-
 /**
  * Adds `rule` to the `permissions.allow` of the settings file `file`, creating it when missing and
  * keeping everything else it holds. Saves of one file go one after another
@@ -282,42 +282,14 @@ export function addPermissionRule(
   behavior: 'allow' | 'deny',
   rule: string
 ): Promise<void> {
-  const previous = writes.get(file) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(() => writeRule(file, behavior, rule));
-  writes.set(file, next);
-  void next
-    .finally(() => {
-      if (writes.get(file) === next) writes.delete(file);
-    })
-    .catch(() => undefined);
-  return next;
-}
-
-async function writeRule(file: string, behavior: 'allow' | 'deny', rule: string): Promise<void> {
-  let json: Record<string, unknown> = {};
-  try {
-    const parsed: unknown = JSON.parse(await readFile(file, 'utf8'));
-    if (!isRecord(parsed)) throw new Error(`${file} does not hold a JSON object`);
-    json = { ...parsed };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-  const permissions = isRecord(json.permissions) ? { ...json.permissions } : {};
-  const list = permissions[behavior];
-  const rules: unknown[] = Array.isArray(list) ? [...list] : [];
-  if (rules.includes(rule)) return;
-  permissions[behavior] = [...rules, rule];
-  json.permissions = permissions;
-  const target = await resolveReal(file);
-  const mode = (await stat(target).catch(() => undefined))?.mode;
-  await mkdir(dirname(target), { recursive: true });
-  const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(json, null, 2)}\n`, {
-    encoding: 'utf8',
-    ...(mode !== undefined && { mode: mode & 0o600 }),
+  return updateSettingsFile(file, (json) => {
+    const permissions = isRecord(json.permissions) ? { ...json.permissions } : {};
+    const list = permissions[behavior];
+    const rules: unknown[] = Array.isArray(list) ? [...list] : [];
+    if (rules.includes(rule)) return;
+    permissions[behavior] = [...rules, rule];
+    json.permissions = permissions;
   });
-  if (mode !== undefined) await chmod(temporary, mode & 0o777);
-  await rename(temporary, target);
 }
 
 /** Whether any of `files` changed since it was read */

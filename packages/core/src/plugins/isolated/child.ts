@@ -107,6 +107,20 @@ function closeNetwork(): void {
   syncBuiltinESMExports();
 }
 
+/** Keeps the plugin from signalling other processes, the host's first, which it runs as the user of */
+function closeSignals(): void {
+  const refuse = (): never => {
+    const error = new Error('An isolated plugin may not signal processes') as NodeJS.ErrnoException;
+    error.code = 'ERR_ACCESS_DENIED';
+    throw error;
+  };
+  for (const key of ['kill', '_kill', '_debugProcess', '_debugEnd']) {
+    if (!(key in process)) continue;
+    Object.defineProperty(process, key, { value: refuse, writable: false, configurable: false });
+  }
+  syncBuiltinESMExports();
+}
+
 function wireError(error: unknown): WireError {
   if (error instanceof Error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -123,6 +137,7 @@ function errorOf(wire: WireError): Error {
 }
 
 closeNetwork();
+closeSignals();
 
 let nextRequest = 0;
 let nextHandle = 0;

@@ -6,7 +6,6 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -35,6 +34,7 @@ import {
   type PluginSettingsScope,
 } from '../settings';
 import {
+  assertUsableRecords,
   defaultPluginsRoot,
   pluginDataDir,
   readInstalledPlugins,
@@ -44,14 +44,19 @@ import {
 } from '../store';
 import {
   fetchMarketplace,
-  gitUrlOf,
   marketplaceSourceOf,
   parseMarketplace,
   MARKETPLACE_FILE,
   copyPluginFolder,
   type ReadMarketplace,
 } from './marketplace';
-import { fetchPluginSource, resolveTag, splitPackage, type FetchedPlugin } from './sources';
+import {
+  fetchPluginSource,
+  pluginGitUrl,
+  resolveTag,
+  splitPackage,
+  type FetchedPlugin,
+} from './sources';
 import { satisfies } from '../semver';
 
 /** How long an old version folder stays after an update, for runs that still use it */
@@ -67,6 +72,8 @@ export type PluginInstallQuestion =
       /** The rules the plugin asks for that were not granted yet */
       allow: readonly string[];
       deny: readonly string[];
+      /** Deny rules agreed to before that the new version leaves out, so it may do more without them */
+      dropped?: readonly string[];
       update: boolean;
     }
   | { kind: 'command'; plugin: string; command: string; sha256: string };
@@ -210,7 +217,11 @@ export class experimental_PluginInstaller {
   }
 
   private serial<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.busy.then(work, work);
+    const checked = async () => {
+      await assertUsableRecords(this.root);
+      return work();
+    };
+    const next = this.busy.then(checked, checked);
     this.busy = next.catch(() => undefined);
     return next;
   }
@@ -225,13 +236,15 @@ export class experimental_PluginInstaller {
     });
   }
 
-  /** The installed plugins */
+  /** The installed plugins, failing when the file that records them is not one */
   async list(): Promise<InstalledPluginRecord[]> {
+    await assertUsableRecords(this.root);
     return (await readInstalledPlugins(this.root)).records;
   }
 
   /** The marketplaces added, and the ones settings files declare that were not added yet */
   async listMarketplaces(): Promise<(KnownMarketplace & { declared?: string })[]> {
+    await assertUsableRecords(this.root);
     const { marketplaces } = await readKnownMarketplaces(this.root);
     const known = new Set(marketplaces.map((marketplace) => marketplace.name));
     const declared = await this.declaredMarketplaces();
@@ -736,7 +749,8 @@ export class experimental_PluginInstaller {
       entry,
       id,
       need.name,
-      constraints.map((constraint) => constraint.range)
+      constraints.map((constraint) => constraint.range),
+      options.signal
     );
     const result = await this.installEntry(
       pinned,
@@ -753,7 +767,8 @@ export class experimental_PluginInstaller {
   /**
    * The permissions `id` may have: the ones granted before and the ones a person agrees to now.
    * Without a confirm callback (and without `yes`) nothing new is granted: an install fails, an
-   * update keeps what was granted
+   * update keeps what was granted. A deny rule a new version leaves out is kept until a person
+   * agrees too: without it the plugin may do more
    */
   private async grant(
     id: string,
@@ -767,7 +782,8 @@ export class experimental_PluginInstaller {
     const had = new Set(before?.allow ?? []);
     const wanted = (asked.allow ?? []).filter((rule) => !had.has(rule));
     const deny = asked.deny ?? [];
-    if (wanted.length === 0) return { allow: [...had], deny: [...deny] };
+    const dropped = (before?.deny ?? []).filter((rule) => !deny.includes(rule));
+    if (wanted.length === 0 && dropped.length === 0) return { allow: [...had], deny: [...deny] };
     const agreed =
       yes ||
       ((await this.options.confirm?.({
@@ -775,11 +791,12 @@ export class experimental_PluginInstaller {
         plugin: id,
         allow: wanted,
         deny,
+        ...(dropped.length > 0 && { dropped }),
         update,
       })) ??
         false);
     if (!agreed) {
-      if (update) return { allow: [...had], deny: [...deny] };
+      if (update) return { allow: [...had], deny: [...deny, ...dropped] };
       throw failed(
         `${id} asks for permissions that were not granted: ${wanted.join(', ')}. Install it with --yes to grant them`,
         ErrorCode.PLUGIN_PERMISSION_DENIED
@@ -927,7 +944,7 @@ export class experimental_PluginInstaller {
           `The marketplace ${record.marketplace} no longer has ${record.name}`,
           ErrorCode.PLUGIN_NOT_FOUND
         );
-      entry = await pinnedEntry(listed, record.id, record.name, ranges);
+      entry = await pinnedEntry(listed, record.id, record.name, ranges, options.signal);
       marketplace = { known, read };
     }
     if (!entry) throw failed(`The record of ${record.id} keeps no source to update from`);
@@ -1002,11 +1019,12 @@ export class experimental_PluginInstaller {
         options.yes === true,
         true
       );
+      const asked = layout.manifest.permissions;
       if (
         granted &&
-        (layout.manifest.permissions?.allow ?? []).some(
-          (rule) => !(granted.allow ?? []).includes(rule)
-        )
+        asked &&
+        ((asked.allow ?? []).some((rule) => !(granted.allow ?? []).includes(rule)) ||
+          (granted.deny ?? []).some((rule) => !(asked.deny ?? []).includes(rule)))
       ) {
         notes.push(
           'Some permissions of the new version were not granted, the plugin runs without them'
@@ -1176,7 +1194,9 @@ export class experimental_PluginInstaller {
     } catch (error) {
       for (const record of await this.list()) {
         if (!before.has(record.id)) {
-          await this.removeRecord(record, { keepData: false }).catch(() => undefined);
+          await this.removeRecord(record, { keepData: false, anySettings: true }).catch(
+            () => undefined
+          );
         }
       }
       throw error;
@@ -1204,33 +1224,40 @@ export class experimental_PluginInstaller {
     return dependents;
   }
 
+  /**
+   * Forgets `record`: its settings entries first, as a settings file may refuse the change and
+   * then nothing is lost, then its record, and its files once nothing points at them. With
+   * `anySettings` a settings file that cannot change does not keep the rest from going
+   */
   private async removeRecord(
     record: InstalledPluginRecord,
-    options: { keepData: boolean }
+    options: { keepData: boolean; anySettings?: boolean }
   ): Promise<void> {
     const layout = await readPluginLayout(record.installPath, {
       ...(record.entry && { entry: record.entry }),
       fallbackName: record.name,
     }).catch(() => undefined);
+    const forget = async () => {
+      for (const scope of ['local', 'project', 'user'] as const) {
+        await writeEnabledPlugin(this.settingsFile(scope), record.id, undefined);
+      }
+      await writePluginOptions(this.settingsFile('user'), record.id, undefined);
+    };
+    await (options.anySettings ? forget().catch(() => undefined) : forget());
     for (const [key, option] of Object.entries(layout?.manifest.userConfig ?? {})) {
       if (option.sensitive === true)
         await this.store.delete(secretServiceOf(record.id), key).catch(() => undefined);
-    }
-    if (isUnder(join(this.root, 'cache'), record.installPath)) {
-      await rm(record.installPath, { recursive: true, force: true });
-    }
-    if (!options.keepData)
-      await rm(pluginDataDir(this.root, record.id), { recursive: true, force: true });
-    await writePluginOptions(this.settingsFile('user'), record.id, undefined);
-    for (const scope of ['user', 'project', 'local'] as const) {
-      const file = this.settingsFile(scope);
-      if (existsSync(file)) await writeEnabledPlugin(file, record.id, undefined);
     }
     const latest = await this.list();
     await writeInstalledPlugins(
       this.root,
       latest.filter((candidate) => candidate.id !== record.id)
     );
+    if (isUnder(join(this.root, 'cache'), record.installPath)) {
+      await rm(record.installPath, { recursive: true, force: true });
+    }
+    if (!options.keepData)
+      await rm(pluginDataDir(this.root, record.id), { recursive: true, force: true });
   }
 
   private async enable(id: string, scope: PluginSettingsScope): Promise<void> {
@@ -1392,13 +1419,13 @@ async function pinnedEntry(
   entry: MarketplacePluginEntry,
   id: string,
   name: string,
-  ranges: readonly string[]
+  ranges: readonly string[],
+  signal?: AbortSignal
 ): Promise<MarketplacePluginEntry> {
   if (ranges.length === 0 || typeof entry.source !== 'object') return entry;
   const source = entry.source;
   if (source.source === 'github' || source.source === 'url' || source.source === 'git-subdir') {
-    const url = source.source === 'github' ? gitUrlOf(source) : source.url;
-    const tag = await resolveTag(url, name, ranges);
+    const tag = await resolveTag(pluginGitUrl(source), name, ranges, signal);
     if (!tag) {
       throw failed(
         `"${id}" has no git tag satisfying ${ranges.join(' and ')}`,

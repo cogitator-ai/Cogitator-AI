@@ -98,6 +98,13 @@ describe('loadPermissionSettings', () => {
     expect(warnings.join('\n')).toMatch(/"yolo"/);
   });
 
+  it('says so when a file with rules is there and does not open', async () => {
+    mkdirSync(join(root, '.claude', 'settings.json'), { recursive: true });
+    const { layers, warnings } = await load();
+    expect(layers).toEqual([]);
+    expect(warnings).toEqual([expect.stringMatching(/settings\.json: could not be read/)]);
+  });
+
   it('keeps a repository from turning prompts off, and an untrusted one from granting', async () => {
     write(join(root, '.claude', 'settings.json'), {
       permissions: {

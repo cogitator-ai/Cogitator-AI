@@ -17,6 +17,8 @@ export interface CommandOutcome {
   startError?: string;
   /** Whether stdout or stderr went past the byte limit and was cut */
   truncated: boolean;
+  /** Whether stdout did, so JSON it may hold is not whole */
+  stdoutCut: boolean;
   /**
    * Whether a process the hook left in the background held its output open after it exited: the
    * group was killed and what it printed is not trusted
@@ -53,6 +55,9 @@ export interface CommandOptions {
 }
 
 const PLACEHOLDERS = ['CLAUDE_PROJECT_DIR', 'COGITATOR_PROJECT_DIR'] as const;
+
+/** The variables a shell-form command may name: the project's, and those of a plugin's hooks */
+const SHELL_VARIABLES = /\$\{((?:CLAUDE|COGITATOR)_(?:PROJECT_DIR|PLUGIN_ROOT|PLUGIN_DATA))\}/g;
 
 /**
  * Milliseconds a command's output is still read after it exits. A process it left in the
@@ -102,10 +107,7 @@ export function commandLine(
   }
   const powershell = handler.shell === 'powershell' || platform === 'win32';
   if (powershell) {
-    const command = PLACEHOLDERS.reduce(
-      (out, name) => out.split(`\${${name}}`).join(`\${env:${name}}`),
-      handler.command
-    );
+    const command = handler.command.replace(SHELL_VARIABLES, '$${env:$1}');
     return {
       file: platform === 'win32' ? 'powershell.exe' : 'pwsh',
       args: ['-NoProfile', '-NonInteractive', '-Command', command],
@@ -131,11 +133,12 @@ export function startCommand(handler: CommandHookHandler, options: CommandOption
   let aborted = false;
   /**
    * Kills the hook's process group, also once its leader exited: a process it left in the
-   * background is in the group still. A group that is gone already is no error
+   * background is in the group still. A group that is gone already is no error. A child that
+   * did not start has no pid, and `kill` of it would reach the group of this process
    */
   const kill = () => {
-    if (!child) return;
-    if (group && child.pid !== undefined) {
+    if (child?.pid === undefined) return;
+    if (group) {
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch (error) {
@@ -160,6 +163,7 @@ export function startCommand(handler: CommandHookHandler, options: CommandOption
         aborted,
         ...(startError !== undefined && { startError }),
         truncated: stdout.cut || stderr.cut,
+        stdoutCut: stdout.cut,
         heldOpen,
         durationMs: Date.now() - started,
       });
@@ -301,10 +305,6 @@ export async function postHook(
   const timeout = AbortSignal.timeout(options.timeoutMs);
   const signal = AbortSignal.any([timeout, options.signal]);
   const headers: Record<string, string> = {};
-  for (const [name, value] of Object.entries(handler.headers ?? {})) {
-    headers[name] = interpolateHeader(value, options.allowedEnv, options.extraEnv);
-  }
-  headers['content-type'] = 'application/json';
   const ended = (fields: Partial<HttpOutcome>): HttpOutcome => ({
     body: '',
     timedOut: timeout.aborted,
@@ -313,6 +313,14 @@ export async function postHook(
     durationMs: Date.now() - started,
     ...fields,
   });
+  for (const [name, value] of Object.entries(handler.headers ?? {})) {
+    const filled = interpolateHeader(value, options.allowedEnv, options.extraEnv);
+    if (!sendable(name, filled)) {
+      return ended({ error: `the header ${name} holds characters a header cannot have` });
+    }
+    headers[name] = filled;
+  }
+  headers['content-type'] = 'application/json';
   let response: Response;
   try {
     response = await fetch(handler.url, {
@@ -333,6 +341,16 @@ export async function postHook(
       status: response.status,
       error: error instanceof Error ? error.message : String(error),
     });
+  }
+}
+
+/** Whether a request can carry the header, told without its value: the error of `fetch` quotes it */
+function sendable(name: string, value: string): boolean {
+  try {
+    new Headers([[name, value]]);
+    return true;
+  } catch {
+    return false;
   }
 }
 

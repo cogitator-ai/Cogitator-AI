@@ -1,3 +1,4 @@
+import { ChildProcess } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +8,7 @@ import {
   commandLine,
   hookEnvironment,
   interpolateHeader,
+  postHook,
   startCommand,
   urlAllowed,
   type CommandOptions,
@@ -70,6 +72,33 @@ describe('command hooks', () => {
     expect(await running.done).toMatchObject({ exitCode: null, aborted: true });
   });
 
+  it('signals nobody when its program never started: that would be the group of the host', async () => {
+    const sent: string[] = [];
+    const toChild = vi.spyOn(ChildProcess.prototype, 'kill').mockImplementation(() => {
+      sent.push('child');
+      return true;
+    });
+    const toGroup = vi.spyOn(process, 'kill').mockImplementation((pid) => {
+      sent.push(pid < 0 ? 'its own group' : 'other');
+      return true;
+    });
+    try {
+      const missing: CommandHookHandler = {
+        type: 'command',
+        command: join(base, 'nothing'),
+        args: [],
+      };
+      const outcome = await start(missing, { signal: AbortSignal.abort() }).done;
+      expect(outcome).toMatchObject({ exitCode: null, aborted: true });
+      expect(sent).toEqual([]);
+      await start({ ...missing, command: '/usr/bin/true' }, { signal: AbortSignal.abort() }).done;
+      expect(sent).toEqual(['its own group']);
+    } finally {
+      toChild.mockRestore();
+      toGroup.mockRestore();
+    }
+  });
+
   it('says why a program or a folder that is not there could not start', async () => {
     const program = await start({ type: 'command', command: join(base, 'nothing'), args: [] }).done;
     expect(program).toMatchObject({ exitCode: null, stdout: '' });
@@ -111,6 +140,13 @@ describe('command hooks', () => {
       'win32',
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', '& ${env:COGITATOR_PROJECT_DIR}/x.ps1'],
+    ],
+    [
+      'the folder of a plugin to PowerShell, from its environment too',
+      { type: 'command', command: '& "${CLAUDE_PLUGIN_ROOT}/x.ps1"' },
+      'win32',
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', '& "${env:CLAUDE_PLUGIN_ROOT}/x.ps1"'],
     ],
     [
       'the exec form to its program alone',
@@ -160,6 +196,27 @@ describe('the environment of hooks', () => {
         HOOK_SECRET: 's',
       })
     ).toBe('own');
+  });
+});
+
+describe('the headers of HTTP hooks', () => {
+  it('names a header that cannot be sent, and keeps its value to itself', async () => {
+    vi.stubEnv('HOOK_TOKEN', 'tok-1\n-2');
+    const outcome = await postHook(
+      {
+        type: 'http',
+        url: 'http://127.0.0.1:9/',
+        headers: { authorization: 'Bearer $HOOK_TOKEN' },
+      },
+      {
+        input: '{}',
+        timeoutMs: 60_000,
+        maxBytes: 1000,
+        signal: new AbortController().signal,
+        allowedEnv: new Set(['HOOK_TOKEN']),
+      }
+    );
+    expect(outcome.error).toBe('the header authorization holds characters a header cannot have');
   });
 });
 

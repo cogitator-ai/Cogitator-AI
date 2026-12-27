@@ -31,6 +31,7 @@ import {
   readStdout,
   type HookOutput,
   type PromptAnswer,
+  type ReadStdout,
 } from './output';
 import {
   postHook,
@@ -198,6 +199,14 @@ export function hooksMiddleware(
   const stateKey = `cogitator:hooks:${++instances}`;
   const matchers = new Map<string, (values: readonly string[]) => boolean>();
 
+  const secrets = Object.entries(deps.scoped?.secrets ?? {})
+    .filter(([, value]) => value !== '')
+    .sort(([, a], [, b]) => b.length - a.length);
+  /** `text` without the secrets the hooks may be given in their arguments and URLs */
+  const hidden = (text: string): string =>
+    secrets.reduce((out, [name, value]) => out.split(value).join(name), text);
+  const nameOf = (handler: HookHandlerConfig): string => hidden(targetOf(handler));
+
   const stateOf = (context: RunMiddlewareContext): RunHooks => {
     const kept = context.state.get(stateKey);
     if (isRunHooks(kept)) return kept;
@@ -304,7 +313,7 @@ export function hooksMiddleware(
     const run: HookRunRecord = {
       event: hook.event,
       type: hook.handler.type,
-      target: targetOf(hook.handler),
+      target: nameOf(hook.handler),
       source: hook.source,
       outcome: answered.outcome,
       ...(answered.exitCode !== undefined && { exitCode: answered.exitCode }),
@@ -367,7 +376,11 @@ export function hooksMiddleware(
   ): Promise<HandlerResult> => {
     const { handler } = hook;
     const started = Date.now();
-    const finish = (answered: Answered): HandlerResult => {
+    const finish = (given: Answered): HandlerResult => {
+      const answered: Answered = {
+        ...given,
+        ...(given.reason !== undefined && { reason: hidden(given.reason) }),
+      };
       record(context, hook, answered, Date.now() - started);
       const blocks =
         answered.blocked === true ||
@@ -394,7 +407,7 @@ export function hooksMiddleware(
         reason: `${call.event} does not run ${handler.type} hooks`,
       });
     }
-    const timeoutMs = timeoutOf(handler, call.event) * 1000;
+    const timeoutMs = timerMs(timeoutOf(handler, call.event));
     const json = JSON.stringify(input);
     switch (handler.type) {
       case 'command': {
@@ -414,7 +427,11 @@ export function hooksMiddleware(
           state.background.add(run);
           void run.done.then((outcome) => {
             state.background.delete(run);
-            const answered = readCommand(outcome);
+            const read = readCommand(outcome, maxBytes);
+            const answered: Answered = {
+              ...read,
+              ...(read.reason !== undefined && { reason: hidden(read.reason) }),
+            };
             record(context, hook, answered, outcome.durationMs);
             if (answered.outcome !== 'success' || !answered.output) return;
             const extra = answered.output.hookSpecificOutput?.additionalContext;
@@ -428,13 +445,13 @@ export function hooksMiddleware(
           ...options,
           ...(!call.detached && { signal: context.signal }),
         });
-        return finish(readCommand(await run.done));
+        return finish(readCommand(await run.done, maxBytes));
       }
       case 'http': {
         const urlLists = loaded.allowedHttpHookUrls ?? [];
         if (urlLists.some((list) => !urlAllowed(handler.url, list))) {
           warnOnce(context, 'An HTTP hook URL is not in allowedHttpHookUrls, the hook is skipped', {
-            url: handler.url,
+            url: nameOf(handler),
             source: hook.source,
           });
           return finish({ outcome: 'skipped', reason: 'the URL is not in allowedHttpHookUrls' });
@@ -603,7 +620,7 @@ export function hooksMiddleware(
     if (!stopping) return false;
     context.stop?.(
       stopping.output?.stopReason ??
-        `A ${stopping.hook.event} hook stopped the run (${targetOf(stopping.hook.handler)})`
+        `A ${stopping.hook.event} hook stopped the run (${nameOf(stopping.hook.handler)})`
     );
     return true;
   };
@@ -688,7 +705,7 @@ export function hooksMiddleware(
         if (result.blocks) {
           verdicts.push({
             decision: 'deny',
-            reason: `${label} error: [${targetOf(result.hook.handler)}]: ${result.reason ?? 'blocked'}`,
+            reason: `${label} error: [${nameOf(result.hook.handler)}]: ${result.reason ?? 'blocked'}`,
           });
           continue;
         }
@@ -756,7 +773,10 @@ export function hooksMiddleware(
             reason: result.answer.reason ?? 'A PermissionRequest prompt hook refused the call',
           };
         }
-        if (result.blocks && result.outcome !== 'blocked') {
+        if (
+          result.blocks &&
+          (result.outcome !== 'blocked' || result.hook.handler.onFailure === 'block')
+        ) {
           return {
             approved: false,
             reason: `A PermissionRequest hook failed: ${result.reason ?? 'failed'}`,
@@ -984,7 +1004,7 @@ export function hooksMiddleware(
       }
       for (const result of results) {
         if (result.outcome === 'timeout') {
-          return { block: `A PreModelSwitch hook timed out (${targetOf(result.hook.handler)})` };
+          return { block: `A PreModelSwitch hook timed out (${nameOf(result.hook.handler)})` };
         }
         const specific = result.output?.hookSpecificOutput;
         if (
@@ -1117,6 +1137,14 @@ function timeoutOf(handler: HookHandlerConfig, event: HookEventName): number {
   return event === 'UserPromptSubmit' || event === 'PreModelSwitch' ? 30 : 600;
 }
 
+/** Most milliseconds a Node timer takes, a longer one would fire at once */
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
+
+/** `seconds` as whole milliseconds a timer takes */
+function timerMs(seconds: number): number {
+  return Math.min(Math.ceil(seconds * 1000), LONGEST_TIMER_MS);
+}
+
 /** What a handler runs, for logs */
 function targetOf(handler: HookHandlerConfig): string {
   switch (handler.type) {
@@ -1142,7 +1170,7 @@ function decisionOf(answered: Answered): string | undefined {
 }
 
 /** A command's outcome read as Claude Code reads it: exit code, then stdout */
-function readCommand(outcome: CommandOutcome): Answered {
+function readCommand(outcome: CommandOutcome, maxBytes: number): Answered {
   if (outcome.timedOut) {
     return {
       outcome: 'timeout',
@@ -1165,7 +1193,13 @@ function readCommand(outcome: CommandOutcome): Answered {
     return { outcome: 'error', failed: true, reason: 'the run was aborted' };
   }
   const exitCode = outcome.exitCode;
-  const read = readStdout(outcome.stdout);
+  const read: ReadStdout =
+    outcome.stdoutCut && outcome.stdout.trimStart().startsWith('{')
+      ? {
+          kind: 'invalid',
+          error: `stdout went past ${maxBytes} bytes, its JSON was cut and is not read (hooks.maxOutputBytes)`,
+        }
+      : readStdout(outcome.stdout);
   const stderr = outcome.stderr.trim();
   if (exitCode === 2) {
     return {

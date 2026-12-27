@@ -6,6 +6,7 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
+import { readLimited } from '../../utils/body';
 
 /** Largest download read */
 export const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
@@ -77,7 +78,10 @@ function embeddedIpv4(groups: number[]): number[] | undefined {
  * carries (`[::ffff:7f00:1]`, NAT64, 6to4) is checked as that address
  */
 export function isPrivateHost(host: string): boolean {
-  const name = host.replace(/^\[|\]$/g, '').toLowerCase();
+  const name = host
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '')
+    .toLowerCase();
   if (name === 'localhost' || name.endsWith('.localhost') || name === 'metadata.google.internal') {
     return true;
   }
@@ -182,23 +186,40 @@ export async function download(
       continue;
     }
     if (!response.ok) throw refuse(`${what}: ${current.href} answered HTTP ${response.status}`);
-    const length = Number(response.headers.get('content-length') ?? '0');
-    if (length > maxBytes) throw refuse(`${what} is larger than ${maxBytes} bytes`);
-    if (!response.body) return Buffer.alloc(0);
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel();
-        throw refuse(`${what} is larger than ${maxBytes} bytes`);
-      }
-      chunks.push(value);
-    }
-    return Buffer.concat(chunks);
+    return bodyOf(response, what, maxBytes);
   }
   throw refuse(`${what}: more than ${MAX_REDIRECTS} redirects`);
+}
+
+/**
+ * The body of `url` from a host the caller chose to trust over http (npm's own registry, this
+ * machine), within the same time and size, no redirect followed
+ */
+export async function downloadTrusted(
+  url: URL,
+  what: string,
+  options: { fetchFn?: typeof fetch; signal?: AbortSignal } = {}
+): Promise<Buffer> {
+  const response = await (options.fetchFn ?? fetch)(url, {
+    redirect: 'error',
+    signal: AbortSignal.any([
+      AbortSignal.timeout(TIMEOUT_MS),
+      ...(options.signal ? [options.signal] : []),
+    ]),
+  });
+  if (!response.ok) throw refuse(`${what}: ${url.href} answered HTTP ${response.status}`);
+  return bodyOf(response, what, MAX_DOWNLOAD_BYTES);
+}
+
+async function bodyOf(response: Response, what: string, maxBytes: number): Promise<Buffer> {
+  const length = Number(response.headers.get('content-length') ?? '0');
+  const { bytes, truncated } =
+    length > maxBytes
+      ? { bytes: new Uint8Array(), truncated: true }
+      : await readLimited(response, maxBytes);
+  if (truncated) {
+    await response.body?.cancel().catch(() => undefined);
+    throw refuse(`${what} is larger than ${maxBytes} bytes`);
+  }
+  return Buffer.from(bytes);
 }

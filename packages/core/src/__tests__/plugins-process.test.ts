@@ -37,6 +37,15 @@ const TOOLS = `
     context.logger.info('y'.repeat(300_000));
     return 'done';
   });
+  tool('signal', () => {
+    try { return process.kill(process.ppid, 0); } catch (error) { return error.code; }
+  });
+  tool('details', () => {
+    context.logger.info('fields', { key: 'k-7', plugin: 'other' });
+    context.logger.info('list', ['a']);
+    context.logger.info('long', { text: 'z'.repeat(300_000) });
+    return 'done';
+  });
   tool('garbage', () => {
     for (const message of [null, 'text', { t: 'nonsense' }, { t: 'register', handle: 'x' }, { t: 'log', level: 'loud', message: '' }, { t: 'result', id: 999, ok: true }, { t: 'end', id: 999 }])
       process.send(message);
@@ -176,6 +185,24 @@ describe('the process of an isolated plugin', () => {
     }, 5000);
     expect(Math.max(...lines('x').map((line) => line.length))).toBe(4000);
     expect(lines('y').map((line) => line.length)).toEqual([4000]);
+  });
+
+  it('passes on what a plugin logs beside a message, within a limit and never as another plugin', async () => {
+    await load(TOOLS);
+    await run('details');
+    const context = (message: string) => logs.find((entry) => entry.message === message)?.context;
+    expect(context('fields')).toEqual({
+      plugin: 'rough@inline',
+      key: 'k-7',
+      details: { plugin: 'other' },
+    });
+    expect(context('list')).toEqual({ plugin: 'rough@inline', details: ['a'] });
+    expect(JSON.stringify(context('long')).length).toBeLessThan(5000);
+  });
+
+  it('may not signal its host', async () => {
+    await load(TOOLS);
+    expect(await run('signal')).toBe('ERR_ACCESS_DENIED');
   });
 
   it('adds and removes a tool while it runs, and refuses one that takes a name', async () => {

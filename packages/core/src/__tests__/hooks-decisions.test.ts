@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,6 +60,7 @@ function hooked(
     context?: Partial<RunMiddlewareContext>;
     matcher?: string;
     config?: HooksConfig;
+    deps?: HooksMiddlewareDeps;
   } = {}
 ) {
   const asked: { tool: string; input: Record<string, unknown> }[] = [];
@@ -79,19 +82,22 @@ function hooked(
       },
     ],
   };
-  const middleware = hooksMiddleware({
-    hooks,
-    onHookRun: (run) => runs.push(run),
-    mcp: {
-      callTool: async (_server, name, input) => {
-        asked.push({ tool: name, input: { ...input } });
-        const answer = answers[Number(name)] ?? '';
-        if (answer instanceof Error) throw answer;
-        return { text: typeof answer === 'string' ? answer : JSON.stringify(answer) };
+  const middleware = hooksMiddleware(
+    {
+      hooks,
+      onHookRun: (run) => runs.push(run),
+      mcp: {
+        callTool: async (_server, name, input) => {
+          asked.push({ tool: name, input: { ...input } });
+          const answer = answers[Number(name)] ?? '';
+          if (answer instanceof Error) throw answer;
+          return { text: typeof answer === 'string' ? answer : JSON.stringify(answer) };
+        },
       },
+      ...extra.config,
     },
-    ...extra.config,
-  });
+    extra.deps
+  );
   const context: RunMiddlewareContext = {
     runId: 'run-1',
     agentId: 'a',
@@ -399,6 +405,103 @@ describe('UserPromptSubmit', () => {
   });
 });
 
+describe('the time and the output a hook gets', () => {
+  const command = (body: string, extra: Partial<HookHandlerConfig> = {}) => ({
+    handler: {
+      type: 'command',
+      command: process.execPath,
+      args: ['-e', body],
+      ...extra,
+    } as Partial<HookHandlerConfig>,
+  });
+
+  it('waits for a hook with more seconds than a timer takes', async () => {
+    const run = hooked(
+      'PreToolUse',
+      ['unused'],
+      command("process.stderr.write('no'); process.exit(2)", { timeout: 3_000_000 })
+    );
+    expect(await beforeCall(run)).toMatchObject({ decision: 'deny' });
+    expect(run.runs).toMatchObject([{ outcome: 'blocked' }]);
+  });
+
+  it('sends a request whose seconds are not whole milliseconds', async () => {
+    const server = createServer((_request, response) =>
+      response.end(JSON.stringify(decide('deny', { permissionDecisionReason: 'no' })))
+    );
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+      const run = hooked('PreToolUse', ['unused'], {
+        handler: { type: 'http', url, timeout: 16.1 } as Partial<HookHandlerConfig>,
+      });
+      expect(await beforeCall(run)).toEqual({ decision: 'deny', reason: 'no' });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('takes a decision cut at maxOutputBytes for a failure, and long plain text as it is', async () => {
+    const printing = (text: string, extra: Partial<HookHandlerConfig> = {}) =>
+      hooked('PreToolUse', ['unused'], {
+        ...command(`process.stdout.write(${JSON.stringify(text)})`, extra),
+        config: { maxOutputBytes: 1000 },
+      });
+    const long = JSON.stringify(decide('deny', { permissionDecisionReason: 'x'.repeat(5000) }));
+    const strict = printing(long, { onFailure: 'block' });
+    expect(await beforeCall(strict)).toMatchObject({
+      decision: 'deny',
+      reason: expect.stringContaining('stdout went past 1000 bytes'),
+    });
+    const lenient = printing(long);
+    expect(await beforeCall(lenient)).toBeUndefined();
+    expect(lenient.runs).toMatchObject([{ outcome: 'error' }]);
+    const plain = printing('x'.repeat(5000));
+    await beforeCall(plain);
+    expect(plain.runs).toMatchObject([{ outcome: 'success' }]);
+  });
+});
+
+describe('the secrets of a plugin in its hooks', () => {
+  const hooks = (handler: HookHandlerConfig): HookSettings => ({
+    PreToolUse: [{ hooks: [handler] }],
+  });
+  const scoped = (handler: HookHandlerConfig) => ({
+    config: { hooks: {} },
+    deps: {
+      scoped: {
+        hooks: hooks(handler),
+        layer: 'user' as const,
+        source: 'kit hooks.json',
+        secrets: { '[token]': 'tok-1', '[long token]': 'tok-1-and-more' },
+      },
+    },
+  });
+
+  it.each<[string, HookHandlerConfig]>([
+    [
+      'its arguments',
+      {
+        type: 'command',
+        command: process.execPath,
+        args: ['-e', 'process.exit(2)', 'tok-1', 'tok-1-and-more'],
+      },
+    ],
+    [
+      'its program that does not start',
+      { type: 'command', command: '/nowhere/tok-1', args: ['tok-1-and-more'], onFailure: 'block' },
+    ],
+  ])('keeps them out of the reason, the log and onHookRun: %s', async (_name, handler) => {
+    const run = hooked('PreToolUse', [], scoped(handler));
+    const verdict = await beforeCall(run);
+    expect(verdict).toMatchObject({ decision: 'deny' });
+    const told = JSON.stringify([verdict, run.runs, run.logged]);
+    expect(told).toContain('[token]');
+    expect(told).toContain('[long token]');
+    expect(told).not.toContain('tok-1');
+  });
+});
+
 describe('PermissionRequest', () => {
   const answerTo = (run: ReturnType<typeof hooked>, asked = request, on: Tool = note) =>
     run.middleware.decideApproval?.({ request: asked, tool: on }, run.context);
@@ -446,6 +549,23 @@ describe('PermissionRequest', () => {
     expect(await answerTo(strict)).toEqual({
       approved: false,
       reason: 'A PermissionRequest hook failed: gone',
+    });
+  });
+
+  it('takes exit code 2 for a refusal only with onFailure block, as Claude Code does', async () => {
+    const exits = (extra: Partial<HookHandlerConfig> = {}) =>
+      hooked('PermissionRequest', ['unused'], {
+        handler: {
+          type: 'command',
+          command: process.execPath,
+          args: ['-e', "process.stderr.write('no'); process.exit(2)"],
+          ...extra,
+        } as Partial<HookHandlerConfig>,
+      });
+    expect(await answerTo(exits())).toBeUndefined();
+    expect(await answerTo(exits({ onFailure: 'block' }))).toEqual({
+      approved: false,
+      reason: 'A PermissionRequest hook failed: no',
     });
   });
 

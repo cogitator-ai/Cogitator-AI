@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MarketplacePluginEntry } from '@cogitator-ai/types';
 import {
   experimental_validatePlugin,
   readPluginLayout,
@@ -12,6 +13,7 @@ import { marketplaceSourceOf } from '../plugins/install/marketplace';
 import { satisfies, maxSatisfying, isValidRange } from '../plugins/semver';
 import { PluginFolderSkills } from '../plugins/skills';
 import {
+  shellCommand,
   substitute,
   pluginEnvironment,
   substituteServer,
@@ -115,6 +117,48 @@ describe('plugin manifests', () => {
       'Path contains ".." which could be a path traversal attempt: ./../outside/agent.md',
     ]);
     expect(layout.commandFiles.map((file) => file.name)).toEqual(['real']);
+  });
+
+  it('leaves out default components that are links out of the plugin', async () => {
+    write('outside/hooks.json', JSON.stringify({ hooks: { Stop: [] } }));
+    write('outside/mcp.json', JSON.stringify({ mcpServers: { far: { command: 'far' } } }));
+    write('outside/skills/far/SKILL.md', '---\nname: far\ndescription: Far\n---\nFar.');
+    write('outside/notes/far.md', 'Far.');
+    write('plugin/real/near.md', 'Near.');
+    mkdirSync(join(dir, 'plugin', 'hooks'));
+    const link = (from: string, to: string) =>
+      symlinkSync(join(dir, ...from.split('/')), join(dir, 'plugin', to));
+    link('outside/hooks.json', 'hooks/hooks.json');
+    link('outside/mcp.json', '.mcp.json');
+    link('outside/skills', 'skills');
+    link('outside/notes', 'agents');
+    link('plugin/real', 'commands');
+    const layout = await readPluginLayout(join(dir, 'plugin'));
+    expect(layout).toMatchObject({ hooks: [], mcpServers: {}, skillDirs: [], agentFiles: [] });
+    expect(layout.commandFiles.map((file) => file.name)).toEqual(['near']);
+    expect(layout.diagnostics.map((entry) => entry.message).sort()).toEqual([
+      '.mcp.json is a link that leaves the plugin, it is skipped',
+      'agents is a link that leaves the plugin, it is skipped',
+      'hooks/hooks.json is a link that leaves the plugin, it is skipped',
+      'skills is a link that leaves the plugin, it is skipped',
+    ]);
+  });
+
+  it('says which field of a marketplace entry has the wrong type', async () => {
+    write('.claude-plugin/plugin.json', JSON.stringify({ name: 'typed' }));
+    const read = (fields: object) =>
+      readPluginLayout(dir, {
+        entry: { name: 'typed', source: './', ...fields } as MarketplacePluginEntry,
+      });
+    expect((await read({ skills: [5] })).fatal).toEqual([
+      expect.stringMatching(/^marketplace entry skills: /),
+    ]);
+    const listed = await read({ homepage: 'not a url' });
+    expect(listed.fatal).toEqual([]);
+    expect(listed.manifest.homepage).toBeUndefined();
+    expect(listed.diagnostics).toMatchObject([
+      { level: 'warning', message: expect.stringMatching(/^marketplace entry homepage: /) },
+    ]);
   });
 
   const spec = { type: 'string', title: 'T', description: 'D' };
@@ -484,10 +528,21 @@ describe('plugin variables', () => {
       '[sensitive option token]'
     );
     expect(substitute('${user_config.token}', variables, 'value')).toBe('s3cret');
-    expect(() => substitute('${user_config.token}', variables, 'refuse')).toThrow(/cannot take/);
     expect(substitute('${user_config.unset} ${OTHER}', variables, 'value')).toBe(
       '${user_config.unset} ${OTHER}'
     );
+  });
+
+  it.each([
+    ['"${CLAUDE_PLUGIN_ROOT}/run" ${CLAUDE_PLUGIN_DATA}', false, undefined],
+    ["run '${CLAUDE_PLUGIN_ROOT}/a'", false, "run '/plug'\\''s/a'"],
+    ["run '${CLAUDE_PLUGIN_ROOT}/a'", true, "run '/plug''s/a'"],
+    ['say "it\'s ${CLAUDE_PLUGIN_ROOT}"', false, undefined],
+    ["say it\\'s ${CLAUDE_PLUGIN_ROOT}", false, undefined],
+    ["awk '{ print $1 }' '${OTHER}'", false, undefined],
+  ])('leaves folders of %s to the shell, but in single quotes', (command, powershell, expected) => {
+    const quoted = { ...variables, root: "/plug's" };
+    expect(shellCommand(command, quoted, powershell)).toBe(expected ?? command);
   });
 
   it('works a lazy data folder out only for a reference to it', () => {

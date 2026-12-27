@@ -229,7 +229,7 @@ describe('isolated plugins', () => {
       hooks?.hooks.PreToolUse?.[0]?.hooks.map((handler) =>
         handler.type === 'command' ? handler.command : ''
       )
-    ).toEqual([expect.stringMatching(/^".*\/guarded"\/scripts\/check\.sh$/)]);
+    ).toEqual(['"${CLAUDE_PLUGIN_ROOT}"/scripts/check.sh']);
     const messages =
       host.get('deploy-tools@inline')?.diagnostics.map((entry) => entry.message) ?? [];
     expect(

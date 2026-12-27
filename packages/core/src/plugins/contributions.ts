@@ -35,6 +35,8 @@ export interface PluginHookSet {
   layer: PermissionLayer;
   /** `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA` and `CLAUDE_PLUGIN_OPTION_<KEY>` of the plugin */
   env: Readonly<Record<string, string>>;
+  /** The plugin's secrets by how a log names them, see `ScopedHooks.secrets` */
+  secrets: Readonly<Record<string, string>>;
 }
 
 /** A panel a plugin registered */
@@ -132,6 +134,8 @@ export interface DisposeFailure {
 export class Generation {
   readonly contributions = new Contributions();
   readonly controller = new AbortController();
+  /** Aborts once the generation unloaded and its disposers ran */
+  private readonly end = new AbortController();
   private readonly stack: { dispose: () => Promise<void>; label: string }[] = [];
   private readonly pending = new Set<Promise<unknown>>();
   private failure?: { error: unknown };
@@ -186,6 +190,10 @@ export class Generation {
 
   get signal(): AbortSignal {
     return this.controller.signal;
+  }
+
+  get ended(): AbortSignal {
+    return this.end.signal;
   }
 
   get isDisposed(): boolean {
@@ -258,6 +266,7 @@ export class Generation {
         failures.push({ label: entry.label, error });
       }
     }
+    this.end.abort(new Error('The plugin is unloaded'));
     return failures;
   }
 }
