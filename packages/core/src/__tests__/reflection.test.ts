@@ -1,18 +1,41 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { InMemoryInsightStore } from '../reflection/insight-store';
-import { ReflectionEngine } from '../reflection/reflection-engine';
-import {
-  parseReflectionResponse,
-  buildToolReflectionPrompt,
-  buildErrorReflectionPrompt,
-} from '../reflection/prompts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
-  Insight,
   AgentContext,
+  Insight,
   ReflectionAction,
-  LLMBackend,
-  InsightStore,
+  ReflectionConfig,
 } from '@cogitator-ai/types';
+import { InMemoryInsightStore } from '../reflection/insight-store';
+import { parseReflectionResponse } from '../reflection/prompts';
+import { ReflectionEngine } from '../reflection/reflection-engine';
+import { answer, scriptedBackend, userTexts, type ScriptedTurn } from './helpers/scripted-backend';
+
+const DAY = 24 * 60 * 60 * 1000;
+const NOW = 100 * DAY;
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const insight = (id: string, overrides: Partial<Insight> = {}): Insight => ({
+  id,
+  type: 'tip',
+  content: id,
+  context: '',
+  confidence: 0.8,
+  usageCount: 0,
+  createdAt: new Date(),
+  lastUsedAt: new Date(),
+  agentId: 'a1',
+  source: { runId: 'r1', reflectionId: 'ref1' },
+  ...overrides,
+});
+const idsOf = (insights: Insight[]): string[] => insights.map((each) => each.id);
+const daysAgo = (days: number) => new Date(NOW - days * DAY);
 
 describe('InMemoryInsightStore', () => {
   let store: InMemoryInsightStore;
@@ -21,472 +44,389 @@ describe('InMemoryInsightStore', () => {
     store = new InMemoryInsightStore();
   });
 
-  const createInsight = (overrides: Partial<Insight> = {}): Insight => ({
-    id: `insight_${Math.random().toString(36).slice(2)}`,
-    type: 'tip',
-    content: 'Test insight content',
-    context: 'When testing',
-    confidence: 0.8,
-    usageCount: 0,
-    createdAt: new Date(),
-    lastUsedAt: new Date(),
-    agentId: 'agent_1',
-    source: {
-      runId: 'run_1',
-      reflectionId: 'ref_1',
-    },
-    ...overrides,
+  it.each<[string, Partial<Insight>, Partial<Insight>]>([
+    ['shares more words with the task', { content: 'Validate USER input' }, { content: 'user' }],
+    ['applies to the task', { context: 'on user input' }, { context: 'on network calls' }],
+    ['is surer', { confidence: 0.9 }, { confidence: 0.1 }],
+    ['was used more', { usageCount: 3 }, { usageCount: 1 }],
+    ['was used lately', { lastUsedAt: daysAgo(1) }, { lastUsedAt: daysAgo(20) }],
+    ['warns of a mistake', { type: 'mistake' }, { type: 'pattern' }],
+    ['is about the task, not only popular', { content: 'user input' }, { usageCount: 1000 }],
+  ])('ranks an insight higher that %s', async (_, better, worse) => {
+    await store.storeMany([insight('worse', worse), insight('better', better)]);
+
+    expect(idsOf(await store.findRelevant('a1', 'check the user input'))).toEqual([
+      'better',
+      'worse',
+    ]);
+    expect(idsOf(await store.findRelevant('a1', 'check the user input', 1))).toEqual(['better']);
   });
 
-  it('stores and retrieves insights', async () => {
-    const insight = createInsight();
-    await store.store(insight);
+  it('goes by words of more than three letters and leaves out what is worth nothing', async () => {
+    await store.storeMany([
+      insight('sure', { content: 'something else' }),
+      insight('short', { content: 'see the api', confidence: 0.1 }),
+      insight('forgotten', { confidence: 0, lastUsedAt: daysAgo(90) }),
+    ]);
 
-    const retrieved = await store.getById(insight.id);
-    expect(retrieved).toEqual(insight);
+    expect(idsOf(await store.findRelevant('a1', 'the api'))).toEqual(['sure', 'short']);
   });
 
-  it('stores many insights at once', async () => {
-    const insights = [
-      createInsight({ id: 'i1' }),
-      createInsight({ id: 'i2' }),
-      createInsight({ id: 'i3' }),
-    ];
-    await store.storeMany(insights);
+  it('gives the insights of one agent, the last used first', async () => {
+    await store.storeMany([
+      insight('old', { lastUsedAt: daysAgo(2) }),
+      insight('new', { lastUsedAt: daysAgo(1) }),
+      insight('other', { agentId: 'a2' }),
+    ]);
+    expect(idsOf(await store.getAll('a1'))).toEqual(['new', 'old']);
+    expect(idsOf(await store.findRelevant('a2', 'x'))).toEqual(['other']);
 
-    const all = await store.getAll('agent_1');
-    expect(all).toHaveLength(3);
+    await store.markUsed('old');
+    await store.markUsed('gone');
+    expect(idsOf(await store.getAll('a1'))).toEqual(['old', 'new']);
+    expect(await store.getById('old')).toMatchObject({ usageCount: 1, lastUsedAt: new Date(NOW) });
+
+    expect(await store.delete('old')).toBe(true);
+    expect(await store.delete('old')).toBe(false);
+    expect(idsOf(await store.getAll('a1'))).toEqual(['new']);
+    await store.clear('a1');
+    await store.clear('gone');
+    expect(await store.getAll('a1')).toEqual([]);
+    expect(await store.getById('new')).toBeNull();
+    expect(await store.findRelevant('a1', 'x')).toEqual([]);
+    expect(store.getStats()).toEqual({ totalInsights: 1, agentCount: 1 });
   });
 
-  it('gets all insights for an agent', async () => {
-    await store.store(createInsight({ agentId: 'agent_1' }));
-    await store.store(createInsight({ agentId: 'agent_1' }));
-    await store.store(createInsight({ agentId: 'agent_2' }));
+  it('prunes what was used least, is least sure and oldest', async () => {
+    await store.storeMany([
+      insight('unsure', { confidence: 0.1 }),
+      insight('old', { lastUsedAt: daysAgo(10) }),
+      insight('used', { usageCount: 5, confidence: 0.1, lastUsedAt: daysAgo(5) }),
+      insight('sure', { confidence: 1 }),
+      insight('other', { agentId: 'a2', confidence: 0 }),
+    ]);
 
-    const agent1Insights = await store.getAll('agent_1');
-    const agent2Insights = await store.getAll('agent_2');
+    expect(await store.prune('a1', 4)).toBe(0);
+    expect(await store.prune('a1', 2)).toBe(2);
 
-    expect(agent1Insights).toHaveLength(2);
-    expect(agent2Insights).toHaveLength(1);
-  });
-
-  it('finds relevant insights by context matching', async () => {
-    await store.store(
-      createInsight({
-        id: 'i1',
-        content: 'Always validate user input before processing',
-        context: 'When handling user data',
-        confidence: 0.9,
-      })
-    );
-    await store.store(
-      createInsight({
-        id: 'i2',
-        content: 'Use timeout for external API calls',
-        context: 'When calling external services',
-        confidence: 0.8,
-      })
-    );
-    await store.store(
-      createInsight({
-        id: 'i3',
-        content: 'Log errors with stack traces',
-        context: 'When debugging',
-        confidence: 0.7,
-      })
-    );
-
-    const relevant = await store.findRelevant('agent_1', 'handling user input validation', 2);
-    expect(relevant.length).toBeLessThanOrEqual(2);
-    expect(relevant[0].content).toContain('validate');
-  });
-
-  it('marks insight as used and updates usage count', async () => {
-    const insight = createInsight({ usageCount: 0 });
-    await store.store(insight);
-
-    await store.markUsed(insight.id);
-    const updated = await store.getById(insight.id);
-
-    expect(updated?.usageCount).toBe(1);
-    expect(updated?.lastUsedAt.getTime()).toBeGreaterThanOrEqual(insight.lastUsedAt.getTime());
-  });
-
-  it('prunes old insights when limit exceeded', async () => {
-    for (let i = 0; i < 10; i++) {
-      await store.store(
-        createInsight({
-          id: `insight_${i}`,
-          usageCount: i,
-          confidence: 0.5 + i * 0.05,
-        })
-      );
-    }
-
-    const pruned = await store.prune('agent_1', 5);
-    expect(pruned).toBe(5);
-
-    const remaining = await store.getAll('agent_1');
-    expect(remaining).toHaveLength(5);
-  });
-
-  it('deletes insight by id', async () => {
-    const insight = createInsight();
-    await store.store(insight);
-
-    const deleted = await store.delete(insight.id);
-    expect(deleted).toBe(true);
-
-    const retrieved = await store.getById(insight.id);
-    expect(retrieved).toBeNull();
-  });
-
-  it('clears all insights for an agent', async () => {
-    await store.store(createInsight({ agentId: 'agent_1' }));
-    await store.store(createInsight({ agentId: 'agent_1' }));
-    await store.store(createInsight({ agentId: 'agent_2' }));
-
-    await store.clear('agent_1');
-
-    expect(await store.getAll('agent_1')).toHaveLength(0);
-    expect(await store.getAll('agent_2')).toHaveLength(1);
-  });
-
-  it('returns stats', async () => {
-    await store.store(createInsight({ agentId: 'agent_1' }));
-    await store.store(createInsight({ agentId: 'agent_2' }));
-
-    const stats = store.getStats();
-    expect(stats.totalInsights).toBe(2);
-    expect(stats.agentCount).toBe(2);
+    expect(idsOf(await store.getAll('a1')).sort()).toEqual(['sure', 'used']);
+    expect(await store.getById('unsure')).toBeNull();
+    expect(await store.prune('a2', 1)).toBe(0);
+    expect(await store.prune('gone', 0)).toBe(0);
   });
 });
 
 describe('parseReflectionResponse', () => {
-  it('parses valid JSON response', () => {
-    const response = JSON.stringify({
-      wasSuccessful: true,
-      confidence: 0.85,
-      reasoning: 'The tool call was appropriate',
-      alternativesConsidered: ['other_tool'],
-      whatCouldImprove: 'Add caching',
-      insights: [{ type: 'pattern', content: 'Cache results', context: 'When calling APIs' }],
-    });
+  const full = {
+    wasSuccessful: true,
+    confidence: 0.85,
+    reasoning: 'fine',
+    insights: [{ type: 'tip', content: 'c', context: 'x' }],
+  };
 
-    const parsed = parseReflectionResponse(response);
-    expect(parsed).not.toBeNull();
-    expect(parsed?.wasSuccessful).toBe(true);
-    expect(parsed?.confidence).toBe(0.85);
-    expect(parsed?.insights).toHaveLength(1);
+  it.each([
+    ['plain JSON', JSON.stringify(full)],
+    ['a JSON block', `\`\`\`json\n${JSON.stringify(full)}\n\`\`\``],
+    ['a code block', `\n\`\`\`\n${JSON.stringify(full)}\n\`\`\`\n`],
+  ])('reads %s', (_, text) => {
+    expect(parseReflectionResponse(text)).toEqual(full);
   });
 
-  it('handles markdown code blocks', () => {
-    const response =
-      '```json\n{"wasSuccessful": true, "confidence": 0.9, "reasoning": "ok", "insights": []}\n```';
-
-    const parsed = parseReflectionResponse(response);
-    expect(parsed).not.toBeNull();
-    expect(parsed?.wasSuccessful).toBe(true);
-  });
-
-  it('handles plain code blocks', () => {
-    const response =
-      '```\n{"wasSuccessful": false, "confidence": 0.3, "reasoning": "failed", "insights": []}\n```';
-
-    const parsed = parseReflectionResponse(response);
-    expect(parsed).not.toBeNull();
-    expect(parsed?.wasSuccessful).toBe(false);
-  });
-
-  it('returns null for invalid JSON', () => {
-    const response = 'This is not JSON at all';
-    const parsed = parseReflectionResponse(response);
-    expect(parsed).toBeNull();
-  });
-
-  it('fixes missing boolean fields', () => {
-    const response = JSON.stringify({
-      confidence: 0.5,
-      reasoning: 'test',
-      insights: [],
-    });
-
-    const parsed = parseReflectionResponse(response);
-    expect(parsed?.wasSuccessful).toBe(false);
-  });
-
-  it('clamps confidence to valid range', () => {
-    const response = JSON.stringify({
-      wasSuccessful: true,
-      confidence: 1.5,
-      reasoning: 'test',
-      insights: [],
-    });
-
-    const parsed = parseReflectionResponse(response);
-    expect(parsed?.confidence).toBe(0.5);
-  });
-
-  it('filters invalid insights', () => {
-    const response = JSON.stringify({
-      wasSuccessful: true,
-      confidence: 0.8,
-      reasoning: 'test',
-      insights: [
-        { type: 'tip', content: 'valid', context: 'when testing' },
-        { type: 'invalid' },
-        'not an object',
+  it.each([
+    ['wasSuccessful', 'yes', false],
+    ['confidence', 1.5, 0.5],
+    ['confidence', -0.1, 0.5],
+    ['confidence', '0.9', 0.5],
+    ['confidence', 0, 0],
+    ['confidence', 1, 1],
+    ['reasoning', null, ''],
+    ['insights', 'none', []],
+    [
+      'insights',
+      [
         null,
+        'text',
+        { content: 'c', context: 'x' },
+        { type: 'tip', context: 'x' },
+        { type: 'tip', content: 'c' },
+        ...full.insights,
       ],
-    });
-
-    const parsed = parseReflectionResponse(response);
-    expect(parsed?.insights).toHaveLength(1);
-  });
-});
-
-describe('Reflection Prompts', () => {
-  const createContext = (): AgentContext => ({
-    agentId: 'agent_1',
-    agentName: 'TestAgent',
-    runId: 'run_1',
-    threadId: 'thread_1',
-    goal: 'Analyze data and generate report',
-    iterationIndex: 0,
-    previousActions: [],
-    availableTools: ['calculator', 'web_search', 'file_write'],
-  });
-
-  describe('buildToolReflectionPrompt', () => {
-    it('builds prompt with tool call details', () => {
-      const action: ReflectionAction = {
-        type: 'tool_call',
-        toolName: 'calculator',
-        input: { expression: '2 + 2' },
-        output: 4,
-        duration: 50,
-      };
-
-      const prompt = buildToolReflectionPrompt(action, createContext(), []);
-
-      expect(prompt).toContain('calculator');
-      expect(prompt).toContain('2 + 2');
-      expect(prompt).toContain('4');
-      expect(prompt).toContain('50');
-      expect(prompt).toContain('Analyze data and generate report');
-    });
-
-    it('includes relevant insights', () => {
-      const action: ReflectionAction = {
-        type: 'tool_call',
-        toolName: 'web_search',
-        input: { query: 'test' },
-        output: { results: [] },
-      };
-
-      const insights: Insight[] = [
-        {
-          id: 'i1',
-          type: 'tip',
-          content: 'Use specific search terms',
-          context: 'When searching',
-          confidence: 0.9,
-          usageCount: 5,
-          createdAt: new Date(),
-          lastUsedAt: new Date(),
-          agentId: 'agent_1',
-          source: { runId: 'r1', reflectionId: 'ref1' },
-        },
-      ];
-
-      const prompt = buildToolReflectionPrompt(action, createContext(), insights);
-
-      expect(prompt).toContain('Relevant past learnings');
-      expect(prompt).toContain('Use specific search terms');
-    });
-
-    it('lists available tools', () => {
-      const action: ReflectionAction = {
-        type: 'tool_call',
-        toolName: 'calculator',
-        input: {},
-        output: null,
-      };
-
-      const prompt = buildToolReflectionPrompt(action, createContext(), []);
-
-      expect(prompt).toContain('calculator');
-      expect(prompt).toContain('web_search');
-      expect(prompt).toContain('file_write');
+      full.insights,
+    ],
+  ])('takes %s %j as %j', (field, value, taken) => {
+    expect(parseReflectionResponse(JSON.stringify({ ...full, [field]: value }))).toEqual({
+      ...full,
+      [field]: taken,
     });
   });
 
-  describe('buildErrorReflectionPrompt', () => {
-    it('builds prompt with error details', () => {
-      const action: ReflectionAction = {
-        type: 'error',
-        toolName: 'web_search',
-        error: 'Connection timeout',
-      };
-
-      const prompt = buildErrorReflectionPrompt(action, createContext(), []);
-
-      expect(prompt).toContain('Connection timeout');
-      expect(prompt).toContain('web_search');
-      expect(prompt).toContain('What caused this error');
-    });
-
-    it('includes previous actions', () => {
-      const action: ReflectionAction = {
-        type: 'error',
-        error: 'Out of memory',
-      };
-
-      const context = createContext();
-      context.previousActions = [
-        { type: 'tool_call', toolName: 'file_read' },
-        { type: 'tool_call', toolName: 'process_data' },
-      ];
-
-      const prompt = buildErrorReflectionPrompt(action, context, []);
-
-      expect(prompt).toContain('Previous actions');
-      expect(prompt).toContain('file_read');
-      expect(prompt).toContain('process_data');
-    });
+  it.each(['It went well', 'null', ''])('reads nothing from %j', (text) => {
+    expect(parseReflectionResponse(text)).toBeNull();
   });
 });
 
 describe('ReflectionEngine', () => {
-  function createMockLLM(): LLMBackend {
-    return {
-      chat: vi.fn().mockResolvedValue({
-        content: JSON.stringify({
+  const context: AgentContext = {
+    agentId: 'a1',
+    agentName: 'Test',
+    runId: 'r1',
+    threadId: 't1',
+    goal: 'write a report',
+    iterationIndex: 2,
+    previousActions: [{ type: 'tool_call', toolName: 'open_file' }],
+    availableTools: ['search', 'calc'],
+  };
+  const search: ReflectionAction = {
+    type: 'tool_call',
+    toolName: 'search',
+    input: { query: 'sales' },
+    output: ['found'],
+    duration: 50,
+  };
+  const failure: ReflectionAction = { type: 'error', toolName: 'search', error: 'timed out' };
+  const thought = (overrides: Record<string, unknown> = {}): ScriptedTurn =>
+    answer(
+      JSON.stringify({
+        wasSuccessful: true,
+        confidence: 0.8,
+        reasoning: 'fine',
+        insights: [{ type: 'pattern', content: 'cache it', context: 'on search' }],
+        ...overrides,
+      })
+    );
+  const reflecting = (turns: ScriptedTurn[], config: Partial<ReflectionConfig> = {}) => {
+    const { backend, requests } = scriptedBackend(turns);
+    const insightStore = new InMemoryInsightStore();
+    const engine = new ReflectionEngine({
+      llm: backend,
+      insightStore,
+      config: { enabled: true, reflectionModel: 'small', ...config },
+    });
+    const prompt = () => userTexts(requests.at(-1)!)[0];
+    return { engine, insightStore, requests, prompt };
+  };
+
+  it('learns from a tool call and keeps what it learned', async () => {
+    const { engine, insightStore, requests, prompt } = reflecting([
+      thought({ whatCouldImprove: 'be exact', alternativesConsidered: ['calc'] }),
+    ]);
+
+    const result = await engine.reflectOnToolCall(search, context);
+
+    expect(result).toMatchObject({
+      shouldAdjustStrategy: false,
+      suggestedAction: 'be exact',
+      reflection: {
+        runId: 'r1',
+        agentId: 'a1',
+        goal: 'write a report',
+        iterationIndex: 2,
+        action: search,
+        analysis: {
           wasSuccessful: true,
           confidence: 0.8,
-          reasoning: 'ok',
-          insights: [{ type: 'tip', content: 'test insight', context: 'testing' }],
-        }),
-      }),
-      listModels: vi.fn().mockResolvedValue([]),
-    } as unknown as LLMBackend;
-  }
-
-  function createMockInsightStore(): InsightStore {
-    return {
-      store: vi.fn().mockResolvedValue(undefined),
-      storeMany: vi.fn().mockResolvedValue(undefined),
-      getById: vi.fn().mockResolvedValue(null),
-      getAll: vi.fn().mockResolvedValue([]),
-      findRelevant: vi.fn().mockResolvedValue([]),
-      markUsed: vi.fn().mockResolvedValue(undefined),
-      prune: vi.fn().mockResolvedValue(0),
-      delete: vi.fn().mockResolvedValue(true),
-      clear: vi.fn().mockResolvedValue(undefined),
-    };
-  }
-
-  function createContext(overrides: Partial<AgentContext> = {}): AgentContext {
-    return {
-      agentId: 'agent-1',
-      agentName: 'Test',
-      runId: 'run-1',
-      threadId: 'thread-1',
-      goal: 'test',
-      iterationIndex: 0,
-      previousActions: [],
-      availableTools: [],
-      ...overrides,
-    };
-  }
-
-  it('caps reflections map at MAX_REFLECTION_RUNS (100)', async () => {
-    const llm = createMockLLM();
-    const insightStore = createMockInsightStore();
-
-    const engine = new ReflectionEngine({
-      llm,
-      insightStore,
-      config: {
-        enabled: true,
-        reflectionModel: 'gpt-4o',
-        storeInsights: false,
+          reasoning: 'fine',
+          alternativesConsidered: ['calc'],
+          whatCouldImprove: 'be exact',
+        },
       },
     });
-
-    for (let i = 0; i < 110; i++) {
-      const context: AgentContext = {
-        agentId: 'agent-1',
-        agentName: 'Test',
-        runId: `run-${i}`,
-        threadId: 'thread-1',
-        goal: 'test',
-        iterationIndex: 0,
-        previousActions: [],
-        availableTools: [],
-      };
-
-      await engine.reflectOnToolCall(
-        { type: 'tool_call', toolName: 'test', input: {}, output: 'ok' },
-        context
-      );
+    expect(await insightStore.getAll('a1')).toEqual([
+      expect.objectContaining({
+        type: 'pattern',
+        content: 'cache it',
+        context: 'on search',
+        confidence: 0.8,
+        usageCount: 0,
+        source: { runId: 'r1', reflectionId: result.reflection.id },
+      }),
+    ]);
+    expect(engine.getRunReflections('r1')).toEqual([result.reflection]);
+    expect(requests[0].model).toBe('small');
+    for (const part of [
+      'Tool: search',
+      '"sales"',
+      '"found"',
+      '50ms',
+      'Iteration: 3',
+      'search, calc',
+    ]) {
+      expect(prompt()).toContain(part);
     }
 
-    const reflectionsMap = (engine as unknown as { reflections: Map<string, unknown> }).reflections;
-    expect(reflectionsMap.size).toBeLessThanOrEqual(100);
-
-    expect(engine.getRunReflections('run-0')).toHaveLength(0);
-    expect(engine.getRunReflections('run-109')).toHaveLength(1);
+    await engine.reflectOnToolCall(search, context);
+    expect(prompt()).toContain('Relevant past learnings:\n- cache it');
   });
 
-  it('stores fallback reflections when LLM output is unparseable', async () => {
-    const llm = createMockLLM();
-    const insightStore = createMockInsightStore();
-    const context = createContext({ runId: 'run-fallback' });
+  it.each([
+    [0.49, true],
+    [0.5, false],
+  ])('changes its strategy or not at a confidence of %d', async (confidence, adjusts) => {
+    const { engine } = reflecting([thought({ confidence })]);
 
-    (llm.chat as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      content: 'not json',
-    });
+    expect((await engine.reflectOnToolCall(search, context)).shouldAdjustStrategy).toBe(adjusts);
+  });
 
-    const engine = new ReflectionEngine({
-      llm,
-      insightStore,
-      config: {
-        enabled: true,
-        reflectionModel: 'gpt-4o',
-        storeInsights: false,
-      },
-    });
+  it.each([
+    ['advice', { whatCouldImprove: 'wait longer' }, 'wait longer'],
+    ['no advice', {}, 'Consider alternative approaches'],
+  ])('always changes its strategy after an error, with %s', async (_, given, suggestedAction) => {
+    const { engine, insightStore, prompt } = reflecting([thought(given)]);
+    await insightStore.storeMany([
+      insight('raise the limit when a call timed out'),
+      insight('unrelated', { agentId: 'a2' }),
+    ]);
 
-    const result = await engine.reflectOnToolCall(
-      { type: 'tool_call', toolName: 'test', input: {}, output: 'ok' },
-      context
+    const result = await engine.reflectOnError(failure, context);
+
+    expect(result).toMatchObject({ shouldAdjustStrategy: true, suggestedAction });
+    for (const part of ['Error: timed out', '1. tool_call: open_file', '- raise the limit']) {
+      expect(prompt()).toContain(part);
+    }
+    expect(prompt()).not.toContain('unrelated');
+  });
+
+  it('looks back on a whole run', async () => {
+    const { engine, insightStore, prompt } = reflecting([thought({ whatCouldImprove: 'faster' })]);
+
+    const result = await engine.reflectOnRun(
+      context,
+      [search, failure],
+      `${'x'.repeat(500)}CUT`,
+      false
     );
 
-    expect(result.reflection.analysis.reasoning).toBe('Action completed');
-    expect(engine.getRunReflections('run-fallback')).toHaveLength(1);
+    expect(result).toMatchObject({
+      shouldAdjustStrategy: false,
+      suggestedAction: 'faster',
+      reflection: { action: { type: 'response' } },
+    });
+    expect(await insightStore.getAll('a1')).toHaveLength(1);
+    for (const part of [
+      '1. tool_call: search - OK\n2. error: search - ERROR: timed out',
+      'Final outcome: FAILED',
+      'xxx...',
+    ]) {
+      expect(prompt()).toContain(part);
+    }
+    expect(prompt()).not.toContain('CUT');
   });
 
-  it('throws error when reflectionModel is empty string', async () => {
-    const llm = createMockLLM();
-    const insightStore = createMockInsightStore();
+  it.each<
+    [string, (engine: ReflectionEngine) => ReturnType<ReflectionEngine['reflectOnError']>, boolean]
+  >([
+    ['a tool call', (engine) => engine.reflectOnToolCall(search, context), true],
+    ['an error', (engine) => engine.reflectOnError(failure, context), false],
+    ['a good run', (engine) => engine.reflectOnRun(context, [], 'done', true), true],
+    ['a failed run', (engine) => engine.reflectOnRun(context, [], 'done', false), false],
+  ])(
+    'goes by the outcome of %s when the model writes no JSON',
+    async (_, reflect, wasSuccessful) => {
+      const { engine, insightStore } = reflecting([answer('it went well')]);
 
-    const engine = new ReflectionEngine({
-      llm,
-      insightStore,
-      config: {
-        enabled: true,
-        reflectionModel: '',
-      },
+      const result = await reflect(engine);
+
+      expect(result.shouldAdjustStrategy).toBe(!wasSuccessful);
+      expect(result.reflection).toMatchObject({
+        analysis: { wasSuccessful, confidence: 0.5 },
+        insights: [],
+      });
+      expect(engine.getRunReflections('r1')).toEqual([result.reflection]);
+      expect(await insightStore.getAll('a1')).toEqual([]);
+    }
+  );
+
+  it.each<[string, Partial<ReflectionConfig>, number, number]>([
+    ['is sure enough', { minConfidenceToStore: 0.8 }, 0.8, 1],
+    ['is not sure enough', { minConfidenceToStore: 0.81 }, 0.8, 0],
+    ['is not sure at all', {}, 0.29, 0],
+    ['must not store any', { storeInsights: false }, 1, 0],
+  ])('stores what it learned or not when it %s', async (_, config, confidence, stored) => {
+    const { engine, insightStore } = reflecting([thought({ confidence })], config);
+
+    const { reflection } = await engine.reflectOnToolCall(search, context);
+
+    expect(await insightStore.getAll('a1')).toHaveLength(stored);
+    expect(reflection.insights).toHaveLength(1);
+  });
+
+  it('keeps only as many insights of an agent as it may', async () => {
+    const { engine, insightStore } = reflecting([thought()], { maxInsightsPerAgent: 2 });
+
+    for (let i = 0; i < 3; i++) await engine.reflectOnToolCall(search, context);
+
+    expect(await insightStore.getAll('a1')).toHaveLength(2);
+  });
+
+  it('takes an insight of an unknown kind for a tip', async () => {
+    const { engine } = reflecting([
+      thought({ insights: [{ type: 'epiphany', content: 'c', context: 'x' }] }),
+    ]);
+
+    const { reflection } = await engine.reflectOnToolCall(search, context);
+
+    expect(reflection.insights[0].type).toBe('tip');
+  });
+
+  it('counts the insights it hands out as used', async () => {
+    const { engine, insightStore } = reflecting([thought()]);
+    await insightStore.storeMany([insight('a report needs dates'), insight('b'), insight('c')]);
+
+    const given = await engine.getRelevantInsights(context, 2);
+
+    expect(given).toHaveLength(2);
+    expect(given[0].id).toBe('a report needs dates');
+    expect(await insightStore.getById(given[0].id)).toMatchObject({ usageCount: 1 });
+  });
+
+  it('sums up what an agent learned', async () => {
+    const { engine, insightStore } = reflecting([
+      thought({ confidence: 0.9, insights: [] }),
+      thought({ confidence: 0.5, insights: [], wasSuccessful: false }),
+    ]);
+    await insightStore.storeMany([
+      insight('m1', { type: 'mistake', content: 'guessed' }),
+      insight('m2', { type: 'mistake', content: 'guessed' }),
+      insight('p', { type: 'pattern', content: 'plan first', usageCount: 1 }),
+      insight('s', { type: 'success', content: 'cached', usageCount: 3, confidence: 0.5 }),
+    ]);
+    await engine.reflectOnToolCall(search, context);
+    await engine.reflectOnToolCall(search, { ...context, runId: 'r2' });
+    await engine.reflectOnToolCall(search, { ...context, runId: 'r3', agentId: 'a2' });
+
+    const summary = await engine.getSummary('a1');
+
+    expect(summary).toMatchObject({
+      totalReflections: 2,
+      successRate: 0.5,
+      averageConfidence: expect.closeTo(0.7),
+      commonMistakes: ['guessed'],
+      learnedPatterns: ['plan first', 'cached'],
     });
+    expect(idsOf(summary.topInsights).slice(0, 2)).toEqual(['s', 'p']);
+    expect(await engine.getSummary('nobody')).toMatchObject({
+      totalReflections: 0,
+      successRate: 0,
+      averageConfidence: 0,
+    });
+  });
 
-    const context = createContext();
+  it('remembers the reflections of the last hundred runs', async () => {
+    const { engine } = reflecting([answer('')]);
 
-    await expect(
-      engine.reflectOnToolCall(
-        { type: 'tool_call', toolName: 'test', input: {}, output: 'ok' },
-        context
-      )
-    ).rejects.toThrow('requires a reflectionModel');
+    for (let i = 0; i <= 100; i++) {
+      await engine.reflectOnToolCall(search, { ...context, runId: `run-${i}` });
+    }
+
+    expect(engine.getRunReflections('run-0')).toEqual([]);
+    expect(engine.getRunReflections('run-1')).toHaveLength(1);
+    expect(engine.getRunReflections('run-100')).toHaveLength(1);
+  });
+
+  it('refuses to reflect without a model for it', async () => {
+    const { engine, requests } = reflecting([thought()], { reflectionModel: '' });
+
+    await expect(engine.reflectOnToolCall(search, context)).rejects.toThrow('reflectionModel');
+    expect(requests).toEqual([]);
   });
 });

@@ -38,8 +38,7 @@ describe('TaskAnalyzer', () => {
     ],
     ['Analyze this image and describe what you see', { needsVision: true }],
     ['Search the web for the latest news about AI', { needsToolCalling: true }],
-    ['I foresee a concise answer', { needsVision: false }],
-    ['Explain capillary action briefly', { needsToolCalling: false }],
+    ['I foresee capillary action', { needsVision: false, needsToolCalling: false }],
     ['Analyze this entire codebase repository', { needsLongContext: true }],
     ['word '.repeat(501), { needsLongContext: true }],
     ['Analyze and synthesize these complex arguments', { needsReasoning: 'advanced' }],
@@ -235,14 +234,21 @@ describe('BudgetEnforcer', () => {
 });
 
 describe('CostAwareRouter', () => {
-  it('recommends only models of available providers, and nothing when none fits', async () => {
+  it('counts costs and prefers local models unless told otherwise', () => {
     const router = new CostAwareRouter();
+    router.recordCost(call(5));
+    router.recordCost(call(2, { runId: 'run2' }));
 
-    const anthropic = await router.recommendAvailableModel('Say hello', (p) => p === 'anthropic');
-    const none = await router.recommendAvailableModel('Say hello', () => false);
-
-    expect(anthropic?.provider).toBe('anthropic');
-    expect(none).toBeUndefined();
+    expect(router.getConfig()).toMatchObject({ autoSelectModel: false, preferLocal: true });
+    expect(router.getRunCost('run1')).toBe(5);
+    expect([router.getHourlyCost(), router.getDailyCost()]).toEqual([7, 7]);
+    expect(router.spentAgainstLimits(1)).toEqual([]);
+    expect(router.getBudgetStatus()).toBeUndefined();
+    router.updateConfig({ budget: { maxCostPerDay: 10 } });
+    expect(router.getBudgetStatus()).toMatchObject({ dailyUsed: 7, dailyRemaining: 3 });
+    router.updateConfig({ budget: undefined });
+    router.clearCostHistory();
+    expect(router.getDailyCost()).toBe(0);
   });
 
   it('estimates a run by the complexity of its task and the price of its model', () => {

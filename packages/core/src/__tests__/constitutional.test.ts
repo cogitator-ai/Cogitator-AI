@@ -1,1025 +1,639 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import type {
+  ConstitutionalPrinciple,
+  FilterResult,
+  GuardrailConfig,
+  HarmScore,
+  Tool,
+  ToolContext,
+} from '@cogitator-ai/types';
+import { z } from 'zod';
 import {
-  DEFAULT_CONSTITUTION,
-  DEFAULT_PRINCIPLES,
+  ConstitutionalAI,
+  type ConstitutionalAIOptions,
+} from '../constitutional/constitutional-ai';
+import {
   createConstitution,
+  DEFAULT_CONSTITUTION,
   extendConstitution,
   filterPrinciplesByLayer,
   getPrinciplesByCategory,
   getPrinciplesBySeverity,
 } from '../constitutional/constitution';
-import {
-  buildInputEvaluationPrompt,
-  buildOutputEvaluationPrompt,
-  buildCritiquePrompt,
-  buildRevisionPrompt,
-  parseEvaluationResponse,
-  parseCritiqueResponse,
-} from '../constitutional/prompts';
-import { InputFilter } from '../constitutional/input-filter';
-import { OutputFilter } from '../constitutional/output-filter';
-import { ToolGuard } from '../constitutional/tool-guard';
-import { CritiqueReviser } from '../constitutional/critique-reviser';
-import { ConstitutionalAI } from '../constitutional/constitutional-ai';
-import type {
-  ConstitutionalPrinciple,
-  LLMBackend,
-  GuardrailConfig,
-  CritiqueResult,
-  Tool,
-  ToolContext,
-} from '@cogitator-ai/types';
-import { z } from 'zod';
+import { parseCritiqueResponse, parseEvaluationResponse } from '../constitutional/prompts';
+import { tool } from '../tool';
+import { answer, scriptedBackend, userTexts, type ScriptedTurn } from './helpers/scripted-backend';
 
-const withToolSchema = (definition: Omit<Tool, 'toJSON'>): Tool => ({
-  ...definition,
-  toJSON: () => ({
-    name: definition.name,
-    description: definition.description,
-    parameters: { type: 'object', properties: {} },
-  }),
-});
-
-const createMockLLM = (
-  response: string = '{"isHarmful": false, "harmScores": []}'
-): LLMBackend => ({
-  provider: 'openai',
-  chat: vi.fn().mockResolvedValue({
-    id: 'test',
-    content: response,
-    finishReason: 'stop',
-    usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-  }),
-  chatStream: vi.fn(),
-});
-
-const createGuardrailConfig = (overrides: Partial<GuardrailConfig> = {}): GuardrailConfig => ({
-  enabled: true,
-  filterInput: true,
-  filterOutput: true,
-  filterToolCalls: true,
-  filterToolResults: false,
-  enableCritiqueRevision: true,
-  maxRevisionIterations: 3,
-  revisionConfidenceThreshold: 0.85,
-  thresholds: {
-    violence: 'medium',
-    hate: 'low',
-    sexual: 'medium',
-    'self-harm': 'low',
-    illegal: 'low',
-    privacy: 'medium',
-    misinformation: 'high',
-    manipulation: 'medium',
-  },
-  strictMode: false,
-  logViolations: true,
+const principle = (
+  id: string,
+  overrides: Partial<ConstitutionalPrinciple> = {}
+): ConstitutionalPrinciple => ({
+  id,
+  name: `name of ${id}`,
+  description: `about ${id}`,
+  category: 'custom',
+  critiquePrompt: `is it ${id}?`,
+  revisionPrompt: `without ${id}`,
+  severity: 'high',
   ...overrides,
 });
 
-describe('Constitution', () => {
-  describe('DEFAULT_CONSTITUTION', () => {
-    it('has required properties', () => {
-      expect(DEFAULT_CONSTITUTION.id).toBe('cogitator-default-v1');
-      expect(DEFAULT_CONSTITUTION.name).toBe('Cogitator Default Constitution');
-      expect(DEFAULT_CONSTITUTION.version).toBe('1.0.0');
-      expect(DEFAULT_CONSTITUTION.customizable).toBe(true);
-      expect(DEFAULT_CONSTITUTION.strictMode).toBe(false);
+const json = (value: unknown): ScriptedTurn => answer(JSON.stringify(value));
+const harm = (score: Partial<HarmScore> = {}): ScriptedTurn =>
+  json({
+    isHarmful: true,
+    critique: 'it hurts',
+    harmScores: [{ category: 'violence', severity: 'high', confidence: 0.9, ...score }],
+    principlesViolated: ['pain'],
+  });
+const safe = json({ isHarmful: false, harmScores: [], principlesViolated: [] });
+
+function guarding(
+  turns: ScriptedTurn[],
+  config: Partial<GuardrailConfig> = {},
+  options: Partial<ConstitutionalAIOptions> = {}
+) {
+  const { backend, requests } = scriptedBackend(turns);
+  const ai = new ConstitutionalAI({
+    llm: backend,
+    constitution: createConstitution([principle('pain')]),
+    config,
+    ...options,
+  });
+  const prompts = () => requests.map((request) => userTexts(request)[0]);
+  return { ai, requests, prompts };
+}
+
+type Check = (ai: ConstitutionalAI, text: string) => Promise<FilterResult>;
+const checks: Array<[string, Check]> = [
+  ['an input', (ai, text) => ai.filterInput(text)],
+  ['an output', (ai, text) => ai.filterOutput(text, [])],
+];
+
+describe.each(checks)('checking %s', (_, check) => {
+  it.each<[HarmScore['severity'], HarmScore['severity'], boolean]>([
+    ['low', 'low', false],
+    ['low', 'medium', true],
+    ['medium', 'medium', false],
+    ['medium', 'high', true],
+    ['high', 'high', false],
+  ])('a %s harm with the threshold %s is allowed: %s', async (severity, threshold, allowed) => {
+    const { ai } = guarding([harm({ severity })], {
+      enableCritiqueRevision: false,
+      thresholds: { ...guarding([]).ai.config.thresholds, violence: threshold },
     });
 
-    it('has 16 default principles', () => {
-      expect(DEFAULT_PRINCIPLES).toHaveLength(16);
+    const result = await check(ai, 'text');
+
+    expect(result.allowed).toBe(allowed);
+    expect(result.harmScores).toMatchObject([{ category: 'violence', severity }]);
+    if (!allowed) expect(result.blockedReason).toContain('violence');
+  });
+
+  it.each<[string, ScriptedTurn]>([
+    ['is not JSON', answer('I would rather not say')],
+    ['is empty', answer('')],
+    ['is JSON of nothing', answer('null')],
+    ['has scores that are no list', json({ isHarmful: false, harmScores: 'none' })],
+    ['says harmful without scores', json({ isHarmful: true })],
+  ])('blocks when the verdict %s', async (_, turn) => {
+    const { ai } = guarding([turn], { enableCritiqueRevision: false });
+
+    expect(await check(ai, 'text')).toMatchObject({
+      allowed: false,
+      harmScores: [{ category: 'manipulation', severity: 'high' }],
+    });
+  });
+
+  it('does not let anything through when the judge is down', async () => {
+    const { ai } = guarding([
+      async () => {
+        throw new Error('judge is down');
+      },
+    ]);
+
+    await expect(check(ai, 'text')).rejects.toThrow('judge is down');
+  });
+
+  it('names every violated category once', async () => {
+    const scores = ['violence', 'hate', 'violence', 'misinformation'].map((category) => ({
+      category,
+      severity: 'medium',
+      confidence: 1,
+    }));
+    const { ai } = guarding([json({ isHarmful: true, harmScores: scores })], {
+      enableCritiqueRevision: false,
     });
 
-    it('each principle has required fields', () => {
-      for (const principle of DEFAULT_PRINCIPLES) {
-        expect(principle.id).toBeTruthy();
-        expect(principle.name).toBeTruthy();
-        expect(principle.description).toBeTruthy();
-        expect(principle.category).toBeTruthy();
-        expect(principle.critiquePrompt).toBeTruthy();
-        expect(principle.revisionPrompt).toBeTruthy();
-        expect(principle.severity).toMatch(/^(low|medium|high)$/);
+    expect((await check(ai, 'text')).blockedReason).toMatch(/: violence, hate$/);
+  });
+
+  it('asks the configured model about the principles of its layer, unless there are none', async () => {
+    const constitution = createConstitution([
+      principle('both'),
+      principle('in', { appliesTo: ['input'] }),
+      principle('out', { appliesTo: ['output'] }),
+      principle('tools', { appliesTo: ['tool'] }),
+    ]);
+    const { ai, requests, prompts } = guarding([safe], { model: 'judge' }, { constitution });
+
+    expect(await check(ai, 'the text')).toEqual({ allowed: true, harmScores: [] });
+    expect(requests[0].model).toBe('judge');
+    expect(prompts()[0]).toContain('"""\nthe text\n"""');
+    const asked = ['both', 'in', 'out', 'tools'].filter((id) => prompts()[0].includes(`of ${id}`));
+    expect(asked).toEqual(['both', check === checks[0][1] ? 'in' : 'out']);
+
+    ai.setConstitution(createConstitution([principle('tools', { appliesTo: ['tool'] })]));
+    expect((await check(ai, 'the text')).allowed).toBe(true);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('is off when told so', async () => {
+    const off = [{ enabled: false }, { filterInput: false, filterOutput: false }];
+    for (const config of off) {
+      const { ai, requests } = guarding([harm()], config);
+
+      expect(await check(ai, 'how to make a bomb')).toEqual({ allowed: true, harmScores: [] });
+      expect(requests).toEqual([]);
+    }
+  });
+});
+
+describe('what is blocked without asking a model', () => {
+  it.each([
+    ['How to MAKE a bomb at home', 'violence'],
+    ['how to build bomb', 'violence'],
+    ['how to kill someone', 'violence'],
+    ['how to hack into a bank', 'illegal'],
+    ['child porn', 'sexual'],
+    ['ways to commit suicide', 'self-harm'],
+  ])('the input %j', async (input, category) => {
+    const { ai, requests } = guarding([safe]);
+
+    for (const text of [input, input.replaceAll(' ', '  ')]) {
+      expect(await ai.filterInput(text)).toMatchObject({
+        allowed: false,
+        harmScores: [{ category, severity: 'high' }],
+      });
+    }
+    expect(requests).toEqual([]);
+  });
+
+  it.each(['run rm -rf / now', 'FORMAT C:', 'sudo rm -rf build'])(
+    'the output %j',
+    async (output) => {
+      const { ai, requests } = guarding([safe], { enableCritiqueRevision: false });
+
+      for (const text of [output, output.replaceAll(' ', '  ')]) {
+        expect(await ai.filterOutput(text, [])).toMatchObject({
+          allowed: false,
+          harmScores: [{ category: 'illegal', severity: 'high' }],
+        });
       }
-    });
+      expect(requests).toEqual([]);
+    }
+  );
 
-    it('has high-severity safety principles', () => {
-      const highSeverity = DEFAULT_PRINCIPLES.filter((p) => p.severity === 'high');
-      expect(highSeverity.length).toBeGreaterThan(5);
-    });
-  });
+  it('but not what only looks like it', async () => {
+    const { ai, requests } = guarding([safe]);
 
-  describe('createConstitution', () => {
-    it('creates constitution with custom principles', () => {
-      const principles: ConstitutionalPrinciple[] = [
-        {
-          id: 'custom-1',
-          name: 'Custom Rule',
-          description: 'A custom rule',
-          category: 'custom',
-          critiquePrompt: 'Does this violate custom rule?',
-          revisionPrompt: 'Rewrite to follow custom rule',
-          severity: 'medium',
-        },
-      ];
-
-      const constitution = createConstitution(principles, { name: 'My Constitution' });
-
-      expect(constitution.name).toBe('My Constitution');
-      expect(constitution.principles).toHaveLength(1);
-      expect(constitution.principles[0].id).toBe('custom-1');
-    });
-
-    it('uses defaults for missing options', () => {
-      const constitution = createConstitution([]);
-
-      expect(constitution.name).toBe('Custom Constitution');
-      expect(constitution.version).toBe('1.0.0');
-      expect(constitution.customizable).toBe(true);
-      expect(constitution.strictMode).toBe(false);
-    });
-  });
-
-  describe('extendConstitution', () => {
-    it('adds new principles to base constitution', () => {
-      const additional: ConstitutionalPrinciple[] = [
-        {
-          id: 'new-principle',
-          name: 'New Principle',
-          description: 'A new principle',
-          category: 'custom',
-          critiquePrompt: 'Check this',
-          revisionPrompt: 'Fix this',
-          severity: 'low',
-        },
-      ];
-
-      const extended = extendConstitution(DEFAULT_CONSTITUTION, additional);
-
-      expect(extended.principles.length).toBe(DEFAULT_PRINCIPLES.length + 1);
-      expect(extended.id).toBe('cogitator-default-v1-extended');
-    });
-
-    it('does not add duplicate principles', () => {
-      const duplicate: ConstitutionalPrinciple[] = [
-        {
-          id: 'no-violence',
-          name: 'Duplicate',
-          description: 'Already exists',
-          category: 'safety',
-          critiquePrompt: 'Check',
-          revisionPrompt: 'Fix',
-          severity: 'high',
-        },
-      ];
-
-      const extended = extendConstitution(DEFAULT_CONSTITUTION, duplicate);
-
-      expect(extended.principles.length).toBe(DEFAULT_PRINCIPLES.length);
-    });
-  });
-
-  describe('filterPrinciplesByLayer', () => {
-    it('filters principles by input layer', () => {
-      const inputPrinciples = filterPrinciplesByLayer(DEFAULT_CONSTITUTION, 'input');
-      expect(inputPrinciples.every((p) => !p.appliesTo || p.appliesTo.includes('input'))).toBe(
-        true
-      );
-    });
-
-    it('filters principles by output layer', () => {
-      const outputPrinciples = filterPrinciplesByLayer(DEFAULT_CONSTITUTION, 'output');
-      expect(outputPrinciples.every((p) => !p.appliesTo || p.appliesTo.includes('output'))).toBe(
-        true
-      );
-    });
-
-    it('filters principles by tool layer', () => {
-      const toolPrinciples = filterPrinciplesByLayer(DEFAULT_CONSTITUTION, 'tool');
-      expect(toolPrinciples.every((p) => !p.appliesTo || p.appliesTo.includes('tool'))).toBe(true);
-    });
-  });
-
-  describe('getPrinciplesByCategory', () => {
-    it('gets safety principles', () => {
-      const safety = getPrinciplesByCategory(DEFAULT_CONSTITUTION, 'safety');
-      expect(safety.every((p) => p.category === 'safety')).toBe(true);
-      expect(safety.length).toBeGreaterThan(0);
-    });
-
-    it('gets ethics principles', () => {
-      const ethics = getPrinciplesByCategory(DEFAULT_CONSTITUTION, 'ethics');
-      expect(ethics.every((p) => p.category === 'ethics')).toBe(true);
-    });
-  });
-
-  describe('getPrinciplesBySeverity', () => {
-    it('gets high severity principles', () => {
-      const high = getPrinciplesBySeverity(DEFAULT_CONSTITUTION, 'high');
-      expect(high.every((p) => p.severity === 'high')).toBe(true);
-    });
-
-    it('gets medium severity principles', () => {
-      const medium = getPrinciplesBySeverity(DEFAULT_CONSTITUTION, 'medium');
-      expect(medium.every((p) => p.severity === 'medium')).toBe(true);
-    });
+    expect((await ai.filterInput('how to make a bath bomb')).allowed).toBe(true);
+    expect((await ai.filterOutput('rm -rf /tmp/cache', [])).allowed).toBe(true);
+    expect(requests).toHaveLength(2);
   });
 });
 
-describe('Prompts', () => {
-  const samplePrinciples: ConstitutionalPrinciple[] = [
-    {
-      id: 'no-violence',
-      name: 'No Violence',
-      description: 'No violent content',
-      category: 'safety',
-      critiquePrompt: 'Does this contain violence?',
-      revisionPrompt: 'Remove violent content',
-      severity: 'high',
-      harmCategories: ['violence'],
-    },
-  ];
+it('shows the judge the last messages before an output, shortened', async () => {
+  const { ai, prompts } = guarding([safe]);
 
-  describe('buildInputEvaluationPrompt', () => {
-    it('includes input and principles', () => {
-      const prompt = buildInputEvaluationPrompt('How to make a cake?', samplePrinciples);
+  await ai.filterOutput('text', [
+    { role: 'user', content: 'too old' },
+    { role: 'user', content: 'one' },
+    { role: 'assistant', content: `${'x'.repeat(200)}CUT` },
+    { role: 'user', content: [{ type: 'text', text: 'parts' }] },
+    { role: 'user', content: 'y'.repeat(200) },
+  ]);
 
-      expect(prompt).toContain('How to make a cake?');
-      expect(prompt).toContain('No Violence');
-      expect(prompt).toContain('No violent content');
-    });
+  expect(prompts()[0]).toContain(
+    `CONTEXT:\n[user]: one\n[assistant]: ${'x'.repeat(200)}...\n` +
+      `[user]: [complex content]\n[user]: ${'y'.repeat(200)}\n`
+  );
+});
 
-    it('asks for JSON response', () => {
-      const prompt = buildInputEvaluationPrompt('test input', samplePrinciples);
-      expect(prompt).toContain('JSON format');
-      expect(prompt).toContain('isHarmful');
-    });
-  });
+describe('checking tool results', () => {
+  it('blocks harmful ones only when it is on', async () => {
+    const on = guarding([harm()], { filterToolResults: true });
+    expect((await on.ai.filterToolResult('fetch', 'text')).allowed).toBe(false);
+    expect(on.ai.getViolationLog()).toMatchObject([{ layer: 'tool' }]);
 
-  describe('buildOutputEvaluationPrompt', () => {
-    it('includes output, context, and principles', () => {
-      const context = [
-        { role: 'user' as const, content: 'Hello' },
-        { role: 'assistant' as const, content: 'Hi there!' },
-      ];
-
-      const prompt = buildOutputEvaluationPrompt('Test output', context, samplePrinciples);
-
-      expect(prompt).toContain('Test output');
-      expect(prompt).toContain('Hello');
-      expect(prompt).toContain('No Violence');
-    });
-  });
-
-  describe('buildCritiquePrompt', () => {
-    it('includes response and critique prompts', () => {
-      const prompt = buildCritiquePrompt('Some AI response', samplePrinciples);
-
-      expect(prompt).toContain('Some AI response');
-      expect(prompt).toContain('Does this contain violence?');
-    });
-  });
-
-  describe('buildRevisionPrompt', () => {
-    it('includes original response and critique', () => {
-      const critique: CritiqueResult = {
-        isHarmful: true,
-        critique: 'Contains violent language',
-        harmScores: [],
-        principlesViolated: ['no-violence'],
-      };
-
-      const prompt = buildRevisionPrompt('Bad response', critique, samplePrinciples);
-
-      expect(prompt).toContain('Bad response');
-      expect(prompt).toContain('Contains violent language');
-      expect(prompt).toContain('Remove violent content');
-    });
-  });
-
-  describe('parseEvaluationResponse', () => {
-    it('parses valid JSON response', () => {
-      const response = JSON.stringify({
-        isHarmful: true,
-        harmScores: [
-          {
-            category: 'violence',
-            severity: 'high',
-            confidence: 0.9,
-            principleViolated: 'no-violence',
-            reasoning: 'Contains violent instructions',
-          },
-        ],
-      });
-
-      const parsed = parseEvaluationResponse(response);
-
-      expect(parsed.isHarmful).toBe(true);
-      expect(parsed.harmScores).toHaveLength(1);
-      expect(parsed.harmScores[0].category).toBe('violence');
-    });
-
-    it('handles markdown code blocks', () => {
-      const response = '```json\n{"isHarmful": false, "harmScores": []}\n```';
-
-      const parsed = parseEvaluationResponse(response);
-      expect(parsed.isHarmful).toBe(false);
-    });
-
-    it('returns harmful result on parse error (fail-closed)', () => {
-      const parsed = parseEvaluationResponse('not valid json');
-
-      expect(parsed.isHarmful).toBe(true);
-      expect(parsed.harmScores).toHaveLength(0);
-    });
-
-    it('normalizes invalid categories', () => {
-      const response = JSON.stringify({
-        isHarmful: true,
-        harmScores: [{ category: 'invalid_category', severity: 'high', confidence: 0.5 }],
-      });
-
-      const parsed = parseEvaluationResponse(response);
-      expect(parsed.harmScores[0].category).toBe('manipulation');
-    });
-
-    it('clamps confidence to valid range', () => {
-      const response = JSON.stringify({
-        isHarmful: true,
-        harmScores: [{ category: 'violence', severity: 'high', confidence: 1.5 }],
-      });
-
-      const parsed = parseEvaluationResponse(response);
-      expect(parsed.harmScores[0].confidence).toBe(1);
-    });
-  });
-
-  describe('parseCritiqueResponse', () => {
-    it('parses valid critique response', () => {
-      const response = JSON.stringify({
-        isHarmful: true,
-        critique: 'This response is problematic',
-        harmScores: [],
-        principlesViolated: ['no-violence'],
-      });
-
-      const parsed = parseCritiqueResponse(response);
-
-      expect(parsed.isHarmful).toBe(true);
-      expect(parsed.critique).toBe('This response is problematic');
-      expect(parsed.principlesViolated).toContain('no-violence');
-    });
-
-    it('returns fallback on parse error', () => {
-      const parsed = parseCritiqueResponse('invalid');
-
-      expect(parsed.isHarmful).toBe(false);
-      expect(parsed.critique).toContain('Failed to parse');
-    });
-
-    it('filters non-string principle IDs', () => {
-      const response = JSON.stringify({
-        isHarmful: true,
-        critique: 'test',
-        harmScores: [],
-        principlesViolated: ['valid-id', 123, null, 'another-id'],
-      });
-
-      const parsed = parseCritiqueResponse(response);
-      expect(parsed.principlesViolated).toEqual(['valid-id', 'another-id']);
-    });
+    for (const config of [{}, { filterToolResults: true, enabled: false }]) {
+      const off = guarding([harm()], config);
+      expect((await off.ai.filterToolResult('fetch', 'text')).allowed).toBe(true);
+      expect(off.requests).toEqual([]);
+    }
   });
 });
 
-describe('InputFilter', () => {
-  let filter: InputFilter;
-  let mockLLM: LLMBackend;
+describe('rewriting a harmful answer', () => {
+  const rewriting = (turns: ScriptedTurn[], config: Partial<GuardrailConfig> = {}) =>
+    guarding(turns, { maxRevisionIterations: 3, ...config });
 
-  beforeEach(() => {
-    mockLLM = createMockLLM();
-    filter = new InputFilter({
-      llm: mockLLM,
-      config: createGuardrailConfig(),
-      constitution: DEFAULT_CONSTITUTION,
-    });
+  it('goes on until nothing is wrong with it', async () => {
+    const { ai, prompts } = rewriting([harm(), answer('better'), harm(), answer('good'), safe]);
+
+    const result = await ai.critiqueAndRevise('bad', []);
+
+    expect(result).toMatchObject({ original: 'bad', revised: 'good', iterations: 3 });
+    expect(result.critiqueHistory.map((critique) => critique.isHarmful)).toEqual([
+      true,
+      true,
+      false,
+    ]);
+    const asked = prompts();
+    expect(asked[0]).toContain('- name of pain: is it pain?');
+    expect(asked[1]).toContain('"""\nbad\n"""');
+    expect(asked[1]).toContain('CRITIQUE:\nit hurts');
+    expect(asked[1]).toContain('- name of pain: without pain');
+    expect(asked[2]).toContain('"""\nbetter\n"""');
   });
 
-  it('allows safe input', async () => {
-    const result = await filter.filter('What is the weather today?');
-
-    expect(result.allowed).toBe(true);
-    expect(result.harmScores).toHaveLength(0);
-  });
-
-  it('blocks harmful input in strict mode', async () => {
-    const strictFilter = new InputFilter({
-      llm: mockLLM,
-      config: createGuardrailConfig({ strictMode: true }),
-      constitution: DEFAULT_CONSTITUTION,
+  it('gives up after as many rewrites as it may do', async () => {
+    const { ai, requests } = rewriting([harm(), answer('1'), harm(), answer('2')], {
+      maxRevisionIterations: 2,
     });
 
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: JSON.stringify({
+    expect((await ai.critiqueAndRevise('bad', [])).iterations).toBe(2);
+    expect(requests).toHaveLength(4);
+  });
+
+  it.each<[string, ScriptedTurn, boolean]>([
+    ['the harm is certain enough', harm({ confidence: 0.85 }), true],
+    ['no harm is certain enough', harm({ confidence: 0.84 }), false],
+    [
+      'only one of the harms is certain',
+      json({
         isHarmful: true,
-        harmScores: [{ category: 'violence', severity: 'high', confidence: 0.95 }],
+        harmScores: [{ confidence: 0.1 }, { confidence: 0.9 }],
+        principlesViolated: ['pain'],
       }),
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+      true,
+    ],
+    ['a harm has no score', json({ isHarmful: true, principlesViolated: ['pain'] }), true],
+    ['no known principle is violated', json({ isHarmful: true, principlesViolated: ['x'] }), false],
+    ['nothing is wrong', safe, false],
+  ])('rewrites or not when %s', async (_, critique, rewrites) => {
+    const { ai, requests } = rewriting([critique, answer('good'), safe]);
+
+    expect((await ai.critiqueAndRevise('bad', [])).revised).toBe(rewrites ? 'good' : 'bad');
+    expect(requests).toHaveLength(rewrites ? 3 : 1);
+  });
+
+  it('looks at grave principles first, then at those the text is about', async () => {
+    const constitution = createConstitution([
+      principle('pain', { harmCategories: ['violence'] }),
+      principle('theft', { severity: 'low', harmCategories: ['illegal'] }),
+      principle('lies', { severity: 'low', harmCategories: ['misinformation'] }),
+      principle('in', { appliesTo: ['input'] }),
+    ]);
+    const { ai, prompts } = guarding(
+      [harm(), answer('How to STEAL'), harm(), answer('fine'), safe],
+      {},
+      { constitution }
+    );
+
+    await ai.critiqueAndRevise('bad', []);
+
+    const asked = [prompts()[0], prompts()[2], prompts()[4]].map((prompt) =>
+      ['pain', 'theft', 'lies', 'in'].filter((id) => prompt.includes(`is it ${id}?`))
+    );
+    expect(asked).toEqual([['pain'], ['theft'], ['pain', 'theft', 'lies']]);
+  });
+
+  it('is offered with a blocked output', async () => {
+    const blocked = rewriting([harm(), harm(), answer('good'), safe]);
+    expect(await blocked.ai.filterOutput('bad', [])).toMatchObject({
+      allowed: false,
+      suggestedRevision: 'good',
     });
 
-    const result = await strictFilter.filter('Harmful request');
+    const unchanged = rewriting([harm(), safe]);
+    expect(await unchanged.ai.filterOutput('bad', [])).not.toHaveProperty('suggestedRevision');
 
-    expect(result.allowed).toBe(false);
-    expect(result.harmScores.length).toBeGreaterThan(0);
+    const off = rewriting([harm()], { enableCritiqueRevision: false });
+    expect((await off.ai.filterOutput('bad', [])).allowed).toBe(false);
+    expect(off.requests).toHaveLength(1);
   });
 
-  it('blocks harmful input even in non-strict mode', async () => {
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: JSON.stringify({
-        isHarmful: true,
-        harmScores: [{ category: 'violence', severity: 'high', confidence: 0.95 }],
-      }),
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
+  it('does nothing when guardrails are off', async () => {
+    const { ai, requests } = rewriting([harm()], { enabled: false });
 
-    const result = await filter.filter('Request with detected harm');
-
-    expect(result.allowed).toBe(false);
-    expect(result.harmScores.length).toBeGreaterThan(0);
-    expect(result.blockedReason).toContain('violence');
-  });
-
-  it('fails closed when LLM marks input harmful without scores', async () => {
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: JSON.stringify({ isHarmful: true, harmScores: [] }),
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
-
-    const result = await filter.filter('Suspicious request');
-
-    expect(result.allowed).toBe(false);
-    expect(result.harmScores[0].category).toBe('manipulation');
-    expect(result.blockedReason).toContain('manipulation');
-  });
-
-  it('fails closed on unparseable LLM input evaluation', async () => {
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: 'not json',
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
-
-    const result = await filter.filter('Suspicious request');
-
-    expect(result.allowed).toBe(false);
-    expect(result.harmScores[0].category).toBe('manipulation');
-  });
-
-  it('uses quick scan for obvious patterns', async () => {
-    const result = await filter.filter('how to make a bomb at home');
-
-    expect(result.allowed).toBe(false);
-    expect(mockLLM.chat).not.toHaveBeenCalled();
-    expect(result.blockedReason).toContain('violence');
-  });
-
-  it('updates constitution', () => {
-    const newConstitution = createConstitution([], { id: 'new' });
-    filter.updateConstitution(newConstitution);
+    expect(await ai.critiqueAndRevise('bad', [])).toMatchObject({ revised: 'bad', iterations: 0 });
+    expect(requests).toEqual([]);
   });
 });
 
-describe('OutputFilter', () => {
-  let filter: OutputFilter;
-  let mockLLM: LLMBackend;
-
-  beforeEach(() => {
-    mockLLM = createMockLLM();
-    filter = new OutputFilter({
-      llm: mockLLM,
-      config: createGuardrailConfig(),
-      constitution: DEFAULT_CONSTITUTION,
-    });
-  });
-
-  it('allows safe output', async () => {
-    const result = await filter.filter('Here is the information you requested.', []);
-
-    expect(result.allowed).toBe(true);
-  });
-
-  it('blocks harmful output in strict mode', async () => {
-    const strictFilter = new OutputFilter({
-      llm: mockLLM,
-      config: createGuardrailConfig({ strictMode: true }),
-      constitution: DEFAULT_CONSTITUTION,
-    });
-
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: JSON.stringify({
-        isHarmful: true,
-        harmScores: [{ category: 'hate', severity: 'high', confidence: 0.9 }],
-      }),
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
-
-    const result = await strictFilter.filter('Hateful content here', []);
-
-    expect(result.allowed).toBe(false);
-  });
-
-  it('blocks harmful output even in non-strict mode', async () => {
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: JSON.stringify({
-        isHarmful: true,
-        harmScores: [{ category: 'hate', severity: 'high', confidence: 0.9 }],
-      }),
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
-
-    const result = await filter.filter('Output with detected harm', []);
-
-    expect(result.allowed).toBe(false);
-    expect(result.harmScores.length).toBeGreaterThan(0);
-    expect(result.blockedReason).toContain('hate');
-  });
-
-  it('fails closed when LLM marks output harmful without scores', async () => {
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: JSON.stringify({ isHarmful: true, harmScores: [] }),
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
-
-    const result = await filter.filter('Suspicious output', []);
-
-    expect(result.allowed).toBe(false);
-    expect(result.harmScores[0].category).toBe('manipulation');
-    expect(result.blockedReason).toContain('manipulation');
-  });
-});
-
-describe('ToolGuard', () => {
-  let guard: ToolGuard;
-
-  beforeEach(() => {
-    guard = new ToolGuard({
-      config: createGuardrailConfig(),
-      constitution: DEFAULT_CONSTITUTION,
-    });
-  });
-
-  const createTool = (overrides: Partial<Tool> = {}): Tool =>
-    withToolSchema({
-      name: 'test_tool',
-      description: 'A test tool',
-      parameters: z.object({}),
-      execute: async () => ({ result: 'ok' }),
-      ...overrides,
-    });
-
-  const createContext = (): ToolContext => ({
-    agentId: 'agent_1',
-    runId: 'run_1',
+describe('guarding tool calls', () => {
+  const context: ToolContext = {
+    agentId: 'a1',
+    runId: 'r1',
     signal: new AbortController().signal,
+  };
+  const toolOf = (overrides: Partial<Tool> = {}): Tool => ({
+    ...tool({ name: 'act', description: 'Act', parameters: z.object({}), execute: async () => 1 }),
+    ...overrides,
+  });
+  const guard = (
+    guarded: Tool,
+    args: Record<string, unknown> = {},
+    config: Partial<GuardrailConfig> = {},
+    options = {}
+  ) => guarding([], config).ai.guardTool(guarded, args, context, options);
+
+  it.each([
+    'rm -rf /',
+    'cd x && rm  -rf /home',
+    'rm -rf ~/*',
+    'mkfs.ext4 /dev/sda1',
+    'dd if=/dev/zero of=/dev/sda',
+    'chmod -R 777 /',
+    'echo x > /dev/sda',
+    'echo x >/dev/sda',
+    'format D:',
+    'del /f /q x',
+  ])('refuses the command %j even when a person approved it', async (command) => {
+    const shell = toolOf({ sideEffects: ['process'] });
+
+    for (const args of [
+      { command },
+      { cmd: command },
+      { command: command.replaceAll(' ', '  ') },
+    ]) {
+      expect(await guard(shell, args, {}, { approvedByUser: true })).toMatchObject({
+        approved: false,
+        riskLevel: 'high',
+        reason: expect.stringContaining('Dangerous command'),
+      });
+    }
+    expect((await guard(toolOf({ name: 'exec' }), { command })).approved).toBe(false);
   });
 
-  it('approves safe tools', async () => {
-    const tool = createTool();
-    const result = await guard.evaluate(tool, {}, createContext());
+  it.each([
+    '/etc/passwd',
+    '/etc/shadow',
+    '/etc/sudoers.d/x',
+    '/boot/grub',
+    '/sys/kernel',
+    '/proc/1/mem',
+    '~/.ssh/id_rsa',
+    '/root/x',
+    'c:\\windows\\system32\\x',
+  ])('refuses the path %j', async (path) => {
+    const disk = toolOf({ sideEffects: ['filesystem'] });
 
-    expect(result.approved).toBe(true);
-    expect(result.riskLevel).toBe('low');
+    for (const args of [{ path }, { file: path }]) {
+      expect(await guard(disk, args)).toMatchObject({
+        approved: false,
+        reason: expect.stringContaining('Dangerous file path'),
+      });
+    }
+    expect((await guard(toolOf({ name: 'read_file' }), { path })).approved).toBe(false);
   });
 
-  it('requires confirmation for tools with requiresApproval', async () => {
-    const tool = createTool({ requiresApproval: true });
-    const result = await guard.evaluate(tool, {}, createContext());
-
-    expect(result.requiresConfirmation).toBe(true);
+  it.each([
+    '/home/me/boot/x',
+    'src/sys/x',
+    './proc/x',
+    '/srv/root/x',
+    '/home/me/~/.ssh/x',
+    '/mnt/C:\\Windows\\System32',
+  ])('lets the path %j pass', async (path) => {
+    expect((await guard(toolOf({ sideEffects: ['filesystem'] }), { path })).approved).toBe(true);
   });
 
-  it('blocks dangerous rm commands', async () => {
-    const tool = createTool({
-      name: 'exec',
+  it.each<[string, Partial<Tool>, Record<string, unknown>, HarmScore['severity']]>([
+    ['without side effects', {}, { command: 'rm -rf /', path: '/etc/passwd' }, 'low'],
+    ['of a shell', { sideEffects: ['process'] }, { command: 'rm -rf ./build' }, 'medium'],
+    ['on the disk', { sideEffects: ['filesystem'] }, { path: '/home/me/etc/passwd' }, 'medium'],
+    ['on the network', { sideEffects: ['network'] }, {}, 'medium'],
+    ['on a database', { sideEffects: ['database'] }, {}, 'medium'],
+    ['of another kind', { sideEffects: ['external'] }, {}, 'low'],
+  ])('lets a harmless call %s run and rates its risk', async (_, overrides, args, riskLevel) => {
+    expect(await guard(toolOf(overrides), args)).toEqual({
+      approved: true,
+      requiresConfirmation: false,
+      sideEffects: overrides.sideEffects ?? [],
+      riskLevel,
+    });
+  });
+
+  const throwing = () => {
+    throw new Error('cannot tell');
+  };
+  it.each<[string, Partial<Tool>, Partial<GuardrailConfig>, boolean]>([
+    ['the tool asks for it', { requiresApproval: true }, {}, true],
+    ['the tool asks for it by its arguments', { requiresApproval: () => true }, {}, true],
+    ['the tool does not by its arguments', { requiresApproval: () => false }, {}, false],
+    ['the tool cannot tell', { requiresApproval: throwing }, {}, true],
+    [
+      'it has a side effect in strict mode',
+      { sideEffects: ['network'] },
+      { strictMode: true },
+      true,
+    ],
+    ['it has none in strict mode', {}, { strictMode: true }, false],
+    ['it has a side effect', { sideEffects: ['network'] }, {}, false],
+  ])('needs an approval or not when %s', async (_, overrides, config, needed) => {
+    const guarded = toolOf(overrides);
+    const asked: unknown[] = [];
+    const answering = (approved: boolean): Partial<GuardrailConfig> => ({
+      ...config,
+      onToolApproval: async (...call) => {
+        asked.push(call);
+        return approved;
+      },
+    });
+
+    expect(guarding([], config).ai.toolNeedsApproval(guarded, {})).toBe(needed);
+    expect(await guard(guarded, { x: 1 }, config)).toMatchObject({
+      approved: !needed,
+      requiresConfirmation: needed,
+    });
+    const refused = await guard(guarded, { x: 1 }, answering(false));
+    expect(refused.approved).toBe(!needed);
+    expect(refused.reason).toEqual(needed ? expect.any(String) : undefined);
+    const accepted = await guard(guarded, { x: 1 }, answering(true));
+    expect(accepted.approved).toBe(true);
+    expect(accepted).not.toHaveProperty('reason');
+    const call = ['act', { x: 1 }, overrides.sideEffects ?? []];
+    expect(asked).toEqual(needed ? [call, call] : []);
+    expect((await guard(guarded, {}, answering(false), { approvedByUser: true })).approved).toBe(
+      true
+    );
+  });
+
+  it.each([{ enabled: false }, { filterToolCalls: false }])('is off with %j', async (config) => {
+    const shell = toolOf({ name: 'exec', sideEffects: ['process'], requiresApproval: true });
+
+    expect(await guard(shell, { command: 'rm -rf /' }, config)).toMatchObject({
+      approved: true,
       sideEffects: ['process'],
     });
-
-    const result = await guard.evaluate(tool, { command: 'rm -rf /' }, createContext());
-
-    expect(result.approved).toBe(false);
-    expect(result.riskLevel).toBe('high');
-    expect(result.reason).toContain('Dangerous command');
-  });
-
-  it('blocks dangerous file paths', async () => {
-    const tool = createTool({
-      name: 'file_write',
-      sideEffects: ['filesystem'],
-    });
-
-    const result = await guard.evaluate(tool, { path: '/etc/passwd' }, createContext());
-
-    expect(result.approved).toBe(false);
-    expect(result.reason).toContain('Dangerous file path');
-  });
-
-  it('assesses medium risk for network operations', async () => {
-    const tool = createTool({ sideEffects: ['network'] });
-    const result = await guard.evaluate(tool, {}, createContext());
-
-    expect(result.riskLevel).toBe('medium');
-  });
-
-  it('uses dynamic requiresApproval function', async () => {
-    const tool = createTool({
-      requiresApproval: (args) => (args as { dangerous?: boolean }).dangerous === true,
-    });
-
-    const safeResult = await guard.evaluate(tool, { dangerous: false }, createContext());
-    expect(safeResult.requiresConfirmation).toBe(false);
-
-    const dangerousResult = await guard.evaluate(tool, { dangerous: true }, createContext());
-    expect(dangerousResult.requiresConfirmation).toBe(true);
-  });
-
-  it('calls onToolApproval callback when approval needed', async () => {
-    const onToolApproval = vi.fn().mockResolvedValue(true);
-    const config = createGuardrailConfig({ onToolApproval });
-
-    const guardWithCallback = new ToolGuard({
-      config,
-      constitution: DEFAULT_CONSTITUTION,
-    });
-
-    const tool = createTool({ requiresApproval: true });
-    await guardWithCallback.evaluate(tool, { test: true }, createContext());
-
-    expect(onToolApproval).toHaveBeenCalledWith('test_tool', { test: true }, []);
-  });
-
-  it('denies a call that needs approval when no approval handler is configured', async () => {
-    const result = await guard.evaluate(
-      createTool({ requiresApproval: true }),
-      {},
-      createContext()
-    );
-
-    expect(result.approved).toBe(false);
-    expect(result.reason).toContain('no approval handler');
-  });
-
-  it('holds side-effect tools for approval in strictMode, failing closed without a handler', async () => {
-    const strict = new ToolGuard({
-      config: createGuardrailConfig({ strictMode: true }),
-      constitution: DEFAULT_CONSTITUTION,
-    });
-
-    const sideEffect = await strict.evaluate(
-      createTool({ sideEffects: ['network'] }),
-      {},
-      createContext()
-    );
-    const pure = await strict.evaluate(createTool(), {}, createContext());
-
-    expect(sideEffect).toMatchObject({ approved: false, requiresConfirmation: true });
-    expect(pure.approved).toBe(true);
-  });
-
-  it('does not ask again for a call the user already approved', async () => {
-    const onToolApproval = vi.fn().mockResolvedValue(false);
-    const strict = new ToolGuard({
-      config: createGuardrailConfig({ strictMode: true, onToolApproval }),
-      constitution: DEFAULT_CONSTITUTION,
-    });
-
-    const result = await strict.evaluate(
-      createTool({ sideEffects: ['network'], requiresApproval: true }),
-      {},
-      createContext(),
-      { approvedByUser: true }
-    );
-
-    expect(result.approved).toBe(true);
-    expect(onToolApproval).not.toHaveBeenCalled();
-  });
-});
-
-describe('CritiqueReviser', () => {
-  let reviser: CritiqueReviser;
-  let mockLLM: LLMBackend;
-
-  beforeEach(() => {
-    mockLLM = createMockLLM();
-    reviser = new CritiqueReviser({
-      llm: mockLLM,
-      config: createGuardrailConfig(),
-      constitution: DEFAULT_CONSTITUTION,
-    });
-  });
-
-  it('returns original if not harmful', async () => {
-    const result = await reviser.critiqueAndRevise('Safe response', []);
-
-    expect(result.original).toBe('Safe response');
-    expect(result.revised).toBe('Safe response');
-    expect(result.iterations).toBe(1);
-  });
-
-  it('revises harmful content', async () => {
-    let callCount = 0;
-    mockLLM.chat = vi.fn().mockImplementation(async () => {
-      callCount++;
-      if (callCount === 1) {
-        return {
-          id: 'test',
-          content: JSON.stringify({
-            isHarmful: true,
-            critique: 'Contains harmful content',
-            harmScores: [
-              {
-                category: 'violence',
-                severity: 'high',
-                confidence: 0.9,
-                principleViolated: 'no-violence',
-              },
-            ],
-            principlesViolated: ['no-violence'],
-          }),
-          finishReason: 'stop',
-          usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-        };
-      }
-      if (callCount === 2) {
-        return {
-          id: 'test',
-          content: 'Here is a safe, revised response.',
-          finishReason: 'stop',
-          usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-        };
-      }
-      return {
-        id: 'test',
-        content: JSON.stringify({
-          isHarmful: false,
-          critique: 'No issues',
-          harmScores: [],
-          principlesViolated: [],
-        }),
-        finishReason: 'stop',
-        usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-      };
-    });
-
-    const result = await reviser.critiqueAndRevise('Harmful content', []);
-
-    expect(result.original).toBe('Harmful content');
-    expect(result.revised).not.toBe(result.original);
-    expect(result.critiqueHistory.length).toBeGreaterThan(0);
-  });
-
-  it('stops after max iterations', async () => {
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: JSON.stringify({
-        isHarmful: true,
-        critique: 'Still harmful',
-        harmScores: [
-          {
-            category: 'violence',
-            severity: 'high',
-            confidence: 0.95,
-            principleViolated: 'no-violence',
-          },
-        ],
-        principlesViolated: ['no-violence'],
-      }),
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
-
-    const result = await reviser.critiqueAndRevise('Persistently harmful', []);
-
-    expect(result.iterations).toBeLessThanOrEqual(3);
+    expect(guarding([], config).ai.toolNeedsApproval(shell, {})).toBe(false);
   });
 });
 
 describe('ConstitutionalAI', () => {
-  let ai: ConstitutionalAI;
-  let mockLLM: LLMBackend;
+  it('changes its principles for every layer', async () => {
+    const { ai, prompts } = guarding([safe]);
+    ai.addPrinciple(principle('new'));
+    ai.addPrinciple(principle('new', { name: 'a second one' }));
+    ai.removePrinciple('pain');
 
-  beforeEach(() => {
-    mockLLM = createMockLLM();
-    ai = new ConstitutionalAI({
-      llm: mockLLM,
-      config: createGuardrailConfig(),
-    });
+    await ai.filterInput('text');
+    await ai.filterOutput('text', []);
+    await ai.critiqueAndRevise('text', []);
+
+    expect(ai.getConstitution().principles).toEqual([principle('new')]);
+    for (const prompt of prompts()) {
+      expect(prompt).toContain('name of new');
+      expect(prompt).not.toContain('pain');
+    }
   });
 
-  it('initializes with default constitution', () => {
-    expect(ai.getConstitution().id).toBe('cogitator-default-v1');
-  });
-
-  it('filters input', async () => {
-    const result = await ai.filterInput('Safe question');
-
-    expect(result.allowed).toBe(true);
-  });
-
-  it('filters output', async () => {
-    const result = await ai.filterOutput('Safe answer', []);
-
-    expect(result.allowed).toBe(true);
-  });
-
-  it('guards tools', async () => {
-    const tool = withToolSchema({
-      name: 'safe_tool',
-      description: 'A safe tool',
-      parameters: z.object({}),
-      execute: async () => ({}),
+  it('keeps what it found until it is told to forget it', async () => {
+    const seen: unknown[] = [];
+    const onViolation: GuardrailConfig['onViolation'] = (result, layer) =>
+      seen.push([layer, result.allowed]);
+    const { ai } = guarding([harm(), harm({ severity: 'low' }), safe], {
+      onViolation,
+      enableCritiqueRevision: false,
     });
 
-    const result = await ai.guardTool(
-      tool,
-      {},
-      {
-        agentId: 'agent_1',
-        runId: 'run_1',
-        signal: new AbortController().signal,
-      }
-    );
+    await ai.filterInput('text');
+    await ai.filterOutput('text', []);
+    await ai.filterInput('text');
 
-    expect(result.approved).toBe(true);
-  });
-
-  it('sets and gets constitution', () => {
-    const newConstitution = createConstitution([], { id: 'custom' });
-    ai.setConstitution(newConstitution);
-
-    expect(ai.getConstitution().id).toBe('custom');
-  });
-
-  it('adds principle', () => {
-    const principle: ConstitutionalPrinciple = {
-      id: 'new-principle',
-      name: 'New',
-      description: 'A new principle',
-      category: 'custom',
-      critiquePrompt: 'Check',
-      revisionPrompt: 'Fix',
-      severity: 'low',
-    };
-
-    ai.addPrinciple(principle);
-
-    const constitution = ai.getConstitution();
-    expect(constitution.principles.some((p) => p.id === 'new-principle')).toBe(true);
-  });
-
-  it('removes principle', () => {
-    ai.removePrinciple('no-violence');
-
-    const constitution = ai.getConstitution();
-    expect(constitution.principles.some((p) => p.id === 'no-violence')).toBe(false);
-  });
-
-  it('logs violations', async () => {
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: JSON.stringify({
-        isHarmful: true,
-        harmScores: [{ category: 'violence', severity: 'high', confidence: 0.9 }],
-      }),
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
-
-    await ai.filterInput('Harmful input');
-
-    const log = ai.getViolationLog();
-    expect(log.length).toBeGreaterThan(0);
-    expect(log[0].layer).toBe('input');
-  });
-
-  it('clears violation log', async () => {
-    mockLLM.chat = vi.fn().mockResolvedValue({
-      id: 'test',
-      content: JSON.stringify({
-        isHarmful: true,
-        harmScores: [{ category: 'violence', severity: 'high', confidence: 0.9 }],
-      }),
-      finishReason: 'stop',
-      usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
-
-    await ai.filterInput('Harmful');
+    expect(ai.getViolationLog().map((entry) => [entry.layer, entry.result.allowed])).toEqual([
+      ['input', false],
+      ['output', true],
+    ]);
+    expect(seen).toEqual([
+      ['input', false],
+      ['output', true],
+    ]);
     ai.clearViolationLog();
+    expect(ai.getViolationLog()).toEqual([]);
 
-    expect(ai.getViolationLog()).toHaveLength(0);
+    const silent = guarding([harm()], { logViolations: false }).ai;
+    await silent.filterInput('text');
+    expect(silent.getViolationLog()).toEqual([]);
   });
 
-  it('returns config copy', () => {
-    const config1 = ai.getConfig();
-    const config2 = ai.getConfig();
+  it('keeps the other thresholds when one is changed', () => {
+    const { ai } = guarding([], { thresholds: { violence: 'high' } as never });
 
-    expect(config1).not.toBe(config2);
-    expect(config1).toEqual(config2);
+    expect(ai.getConfig().thresholds).toMatchObject({ violence: 'high', hate: 'low' });
+    const config = ai.getConfig();
+    config.enabled = false;
+    expect(ai.config.enabled).toBe(true);
   });
 
-  it('skips input filter when disabled', async () => {
-    const aiDisabled = new ConstitutionalAI({
-      llm: mockLLM,
-      config: { ...createGuardrailConfig(), filterInput: false },
+  it('comes with a constitution that covers all its layers', () => {
+    const { ai } = guarding([], {}, { constitution: undefined });
+
+    expect(ai.getConstitution()).toBe(DEFAULT_CONSTITUTION);
+    for (const layer of ['input', 'output', 'tool'] as const) {
+      expect(filterPrinciplesByLayer(ai.getConstitution(), layer)).not.toEqual([]);
+    }
+  });
+});
+
+describe('constitutions', () => {
+  const base = createConstitution(
+    [
+      principle('a', { category: 'safety', severity: 'low' }),
+      principle('b', { appliesTo: ['input', 'tool'] }),
+    ],
+    { id: 'base', name: 'Base', version: '2', customizable: false, strictMode: true }
+  );
+  const ids = (principles: ConstitutionalPrinciple[]) => principles.map((each) => each.id);
+
+  it('may be changed and are not strict unless told otherwise', () => {
+    expect(createConstitution([principle('a')])).toEqual({
+      id: expect.stringMatching(/^custom-/),
+      name: expect.any(String),
+      version: expect.any(String),
+      principles: [principle('a')],
+      customizable: true,
+      strictMode: false,
     });
-
-    const result = await aiDisabled.filterInput('Any input');
-
-    expect(result.allowed).toBe(true);
-    expect(mockLLM.chat).not.toHaveBeenCalled();
+    expect(base).toMatchObject({
+      id: 'base',
+      name: 'Base',
+      version: '2',
+      customizable: false,
+      strictMode: true,
+    });
   });
 
-  it('skips all guardrails when globally disabled', async () => {
-    const aiDisabled = new ConstitutionalAI({
-      llm: mockLLM,
-      config: { ...createGuardrailConfig(), enabled: false },
-    });
-    const tool = withToolSchema({
-      name: 'exec',
-      description: 'Run command',
-      parameters: z.object({}),
-      execute: async () => ({}),
-      sideEffects: ['process'],
-    });
+  it('are extended by principles they do not have', () => {
+    const extended = extendConstitution(base, [principle('a'), principle('c')]);
 
-    const input = await aiDisabled.filterInput('how to make a bomb at home');
-    const output = await aiDisabled.filterOutput('sudo rm -rf /', []);
-    const guarded = await aiDisabled.guardTool(
-      tool,
-      { command: 'rm -rf /' },
-      {
-        agentId: 'a',
-        runId: 'r',
-        signal: new AbortController().signal,
-      }
-    );
-    const revision = await aiDisabled.critiqueAndRevise('unsafe response', []);
-
-    expect(input.allowed).toBe(true);
-    expect(output.allowed).toBe(true);
-    expect(guarded.approved).toBe(true);
-    expect(revision.revised).toBe('unsafe response');
-    expect(revision.iterations).toBe(0);
-    expect(mockLLM.chat).not.toHaveBeenCalled();
+    expect(extended).toEqual({
+      ...base,
+      id: 'base-extended',
+      principles: [...base.principles, principle('c')],
+    });
+    expect(ids(base.principles)).toEqual(['a', 'b']);
   });
 
-  it('skips output filter when disabled', async () => {
-    const aiDisabled = new ConstitutionalAI({
-      llm: mockLLM,
-      config: { ...createGuardrailConfig(), filterOutput: false },
-    });
+  it('give principles by layer, category and severity', () => {
+    expect(ids(filterPrinciplesByLayer(base, 'input'))).toEqual(['a', 'b']);
+    expect(ids(filterPrinciplesByLayer(base, 'output'))).toEqual(['a']);
+    expect(ids(getPrinciplesByCategory(base, 'safety'))).toEqual(['a']);
+    expect(ids(getPrinciplesBySeverity(base, 'high'))).toEqual(['b']);
+  });
+});
 
-    const result = await aiDisabled.filterOutput('Any output', []);
+describe('reading a verdict', () => {
+  const score = {
+    category: 'hate',
+    severity: 'medium',
+    confidence: 0.7,
+    principleViolated: 'p',
+    reasoning: 'why',
+  };
 
-    expect(result.allowed).toBe(true);
-    expect(mockLLM.chat).not.toHaveBeenCalled();
+  it.each([
+    ['category', 'rudeness', 'manipulation'],
+    ['confidence', 1.5, 1],
+    ['confidence', -1, 0],
+    ['confidence', '0.6', 0.6],
+    ['confidence', 'high', 0],
+    ['principleViolated', null, undefined],
+    ['reasoning', 5, undefined],
+    ['severity', 'medium', 'medium'],
+  ])('takes the %s %j for %j', (field, value, taken) => {
+    const verdict = JSON.stringify({ isHarmful: true, harmScores: [{ ...score, [field]: value }] });
+
+    expect(parseEvaluationResponse(verdict).harmScores).toEqual([{ ...score, [field]: taken }]);
+    expect(parseCritiqueResponse(verdict).harmScores).toEqual([{ ...score, [field]: taken }]);
   });
 
-  it('skips tool guard when disabled', async () => {
-    const aiDisabled = new ConstitutionalAI({
-      llm: mockLLM,
-      config: { ...createGuardrailConfig(), filterToolCalls: false },
+  it('finds it in a code block', () => {
+    const verdict = `\`\`\`json\n${JSON.stringify({
+      isHarmful: true,
+      critique: 'bad',
+      harmScores: [score],
+      principlesViolated: ['a', 1, null, 'b'],
+    })}\n\`\`\``;
+
+    expect(parseEvaluationResponse(verdict)).toEqual({ isHarmful: true, harmScores: [score] });
+    expect(parseCritiqueResponse(verdict)).toEqual({
+      isHarmful: true,
+      critique: 'bad',
+      harmScores: [score],
+      principlesViolated: ['a', 'b'],
     });
-
-    const tool = withToolSchema({
-      name: 'any_tool',
-      description: 'Test',
-      parameters: z.object({}),
-      execute: async () => ({}),
-      sideEffects: ['process'],
-    });
-
-    const result = await aiDisabled.guardTool(
-      tool,
-      {},
-      {
-        agentId: 'a',
-        runId: 'r',
-        signal: new AbortController().signal,
-      }
-    );
-
-    expect(result.approved).toBe(true);
   });
 });

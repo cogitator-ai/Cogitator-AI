@@ -1,465 +1,310 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ABTest, ABTestResults } from '@cogitator-ai/types';
 import { ABTestingFramework } from '../learning/ab-testing';
-import type { ABTest, ABTestStore, ABTestResults, ABTestVariant } from '@cogitator-ai/types';
+import { InMemoryABTestStore } from '../learning/prompt-stores';
 
-function emptyResults(): ABTestResults {
+const DAY = 24 * 60 * 60 * 1000;
+
+function resultsOf(scores: number[]): ABTestResults {
   return {
-    sampleSize: 0,
+    sampleSize: scores.length,
     successRate: 0,
-    avgScore: 0,
+    avgScore: scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : 0,
     avgLatency: 0,
     totalCost: 0,
-    scores: [],
+    scores,
   };
 }
 
-function makeTest(overrides: Partial<ABTest> = {}): ABTest {
+function abTest(control: number[], treatment: number[], overrides: Partial<ABTest> = {}): ABTest {
   return {
-    id: `test_${Math.random().toString(36).slice(2, 8)}`,
-    agentId: 'agent-1',
-    name: 'Test A/B',
-    status: 'draft',
-    controlInstructions: 'Control prompt',
-    treatmentInstructions: 'Treatment prompt',
+    id: 't1',
+    agentId: 'a1',
+    name: 'test',
+    status: 'running',
+    controlInstructions: 'old',
+    treatmentInstructions: 'new',
     treatmentAllocation: 0.5,
-    minSampleSize: 50,
-    maxDuration: 7 * 24 * 60 * 60 * 1000,
+    minSampleSize: 2,
+    maxDuration: DAY,
     confidenceLevel: 0.95,
     metricToOptimize: 'score',
-    controlResults: emptyResults(),
-    treatmentResults: emptyResults(),
-    createdAt: new Date(),
+    controlResults: resultsOf(control),
+    treatmentResults: resultsOf(treatment),
+    createdAt: new Date(0),
     ...overrides,
   };
 }
 
-function createMockStore(): ABTestStore {
-  const tests = new Map<string, ABTest>();
-
-  return {
-    create: vi.fn(async (data: Omit<ABTest, 'id' | 'createdAt'>) => {
-      const test: ABTest = {
-        ...data,
-        id: `test_${Math.random().toString(36).slice(2, 8)}`,
-        createdAt: new Date(),
-      };
-      tests.set(test.id, test);
-      return test;
-    }),
-
-    get: vi.fn(async (id: string) => tests.get(id) ?? null),
-
-    getActive: vi.fn(async (agentId: string) => {
-      for (const t of tests.values()) {
-        if (t.agentId === agentId && t.status === 'running') return t;
-      }
-      return null;
-    }),
-
-    update: vi.fn(async (id: string, updates: Partial<ABTest>) => {
-      const existing = tests.get(id)!;
-      const updated = { ...existing, ...updates };
-      tests.set(id, updated);
-      return updated;
-    }),
-
-    recordResult: vi.fn(
-      async (
-        testId: string,
-        variant: ABTestVariant,
-        score: number,
-        latency: number,
-        cost: number
-      ) => {
-        const test = tests.get(testId);
-        if (!test) return;
-        const results = variant === 'control' ? test.controlResults : test.treatmentResults;
-        const newSize = results.sampleSize + 1;
-        const updated: ABTestResults = {
-          sampleSize: newSize,
-          successRate:
-            (results.successRate * results.sampleSize + (score >= 0.5 ? 1 : 0)) / newSize,
-          avgScore: (results.avgScore * results.sampleSize + score) / newSize,
-          avgLatency: (results.avgLatency * results.sampleSize + latency) / newSize,
-          totalCost: results.totalCost + cost,
-          scores: [...results.scores, score],
-        };
-        if (variant === 'control') test.controlResults = updated;
-        else test.treatmentResults = updated;
-      }
-    ),
-
-    list: vi.fn(async () => [...tests.values()]),
-    delete: vi.fn(async () => true),
-  };
-}
-
 describe('ABTestingFramework', () => {
-  let store: ReturnType<typeof createMockStore>;
+  let store: InMemoryABTestStore;
   let framework: ABTestingFramework;
 
   beforeEach(() => {
-    store = createMockStore();
-    framework = new ABTestingFramework({ store });
+    vi.useFakeTimers({ toFake: ['Date'], now: 0 });
+    store = new InMemoryABTestStore();
+    framework = new ABTestingFramework({ store, defaultMinSampleSize: 3 });
   });
 
-  describe('lifecycle', () => {
-    it('creates a test with defaults', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Prompt optimization',
-        controlInstructions: 'Be helpful',
-        treatmentInstructions: 'Be very helpful and detailed',
-      });
-
-      expect(test.status).toBe('draft');
-      expect(test.treatmentAllocation).toBe(0.5);
-      expect(test.minSampleSize).toBe(50);
-      expect(test.confidenceLevel).toBe(0.95);
-      expect(test.controlResults.sampleSize).toBe(0);
-    });
-
-    it('starts a test', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Test',
-        controlInstructions: 'A',
-        treatmentInstructions: 'B',
-      });
-
-      const started = await framework.startTest(test.id);
-
-      expect(started.status).toBe('running');
-      expect(started.startedAt).toBeInstanceOf(Date);
-    });
-
-    it('pauses and resumes a test', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Test',
-        controlInstructions: 'A',
-        treatmentInstructions: 'B',
-      });
-      await framework.startTest(test.id);
-
-      const paused = await framework.pauseTest(test.id);
-      expect(paused.status).toBe('paused');
-
-      const resumed = await framework.resumeTest(test.id);
-      expect(resumed.status).toBe('running');
-    });
-
-    it('completes a test', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Test',
-        controlInstructions: 'A',
-        treatmentInstructions: 'B',
-      });
-      await framework.startTest(test.id);
-
-      const { test: completed, outcome } = await framework.completeTest(test.id);
-
-      expect(completed.status).toBe('completed');
-      expect(completed.completedAt).toBeInstanceOf(Date);
-      expect(outcome).toHaveProperty('pValue');
-      expect(outcome).toHaveProperty('isSignificant');
-    });
-
-    it('cancels a test', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Test',
-        controlInstructions: 'A',
-        treatmentInstructions: 'B',
-      });
-      await framework.startTest(test.id);
-
-      const cancelled = await framework.cancelTest(test.id);
-      expect(cancelled.status).toBe('cancelled');
-    });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
-  describe('getActiveTest / getTest', () => {
-    it('returns active test for agent', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Test',
-        controlInstructions: 'A',
-        treatmentInstructions: 'B',
-      });
-      await framework.startTest(test.id);
-
-      const active = await framework.getActiveTest('agent-1');
-      expect(active).not.toBeNull();
-      expect(active!.id).toBe(test.id);
+  const create = (overrides: { minSampleSize?: number; maxDuration?: number } = {}) =>
+    framework.createTest({
+      agentId: 'a1',
+      name: 'shorter',
+      controlInstructions: 'old',
+      treatmentInstructions: 'new',
+      ...overrides,
     });
-
-    it('returns null when no active test', async () => {
-      const active = await framework.getActiveTest('agent-1');
-      expect(active).toBeNull();
-    });
-
-    it('getTest retrieves by id regardless of status', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Test',
-        controlInstructions: 'A',
-        treatmentInstructions: 'B',
-      });
-      await framework.startTest(test.id);
-      await framework.completeTest(test.id);
-
-      const retrieved = await framework.getTest(test.id);
-      expect(retrieved).not.toBeNull();
-      expect(retrieved!.status).toBe('completed');
-    });
-  });
-
-  describe('variant selection', () => {
-    it('returns control or treatment', () => {
-      const test = makeTest({ treatmentAllocation: 0.5 });
-      const variants = new Set<ABTestVariant>();
-
-      for (let i = 0; i < 100; i++) {
-        variants.add(framework.selectVariant(test));
-      }
-
-      expect(variants.has('control')).toBe(true);
-      expect(variants.has('treatment')).toBe(true);
-    });
-
-    it('getInstructionsForVariant returns correct instructions', () => {
-      const test = makeTest({
-        controlInstructions: 'CTRL',
-        treatmentInstructions: 'TREAT',
-      });
-
-      expect(framework.getInstructionsForVariant(test, 'control')).toBe('CTRL');
-      expect(framework.getInstructionsForVariant(test, 'treatment')).toBe('TREAT');
-    });
-  });
-
-  describe('result recording', () => {
-    it('records results and updates cache', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Test',
-        controlInstructions: 'A',
-        treatmentInstructions: 'B',
-      });
-      await framework.startTest(test.id);
-
-      await framework.recordResult(test.id, 'control', 0.8, 100, 0.01);
-      await framework.recordResult(test.id, 'treatment', 0.9, 120, 0.015);
-
-      expect(store.recordResult).toHaveBeenCalledTimes(2);
-    });
-  });
+  const record = async (id: string, control: number[], treatment: number[]) => {
+    for (const score of control) await framework.recordResult(id, 'control', score, 100, 0.01);
+    for (const score of treatment) await framework.recordResult(id, 'treatment', score, 200, 0.02);
+  };
 
   describe('analyzeResults', () => {
-    it('returns insufficient data for small samples', () => {
-      const test = makeTest({
-        controlResults: { ...emptyResults(), sampleSize: 1, scores: [0.8], avgScore: 0.8 },
-        treatmentResults: { ...emptyResults(), sampleSize: 1, scores: [0.9], avgScore: 0.9 },
-      });
+    const low = [0.4, 0.5, 0.45, 0.55, 0.5, 0.4, 0.5, 0.45, 0.55, 0.5];
+    const high = low.map((score) => score + 0.4);
 
-      const outcome = framework.analyzeResults(test);
+    it.each([
+      ['the treatment when it is clearly better', low, high, 'treatment'],
+      ['the control when the treatment is clearly worse', high, low, 'control'],
+      ['nobody when both did the same', low, low, null],
+      [
+        'nobody when chance explains the difference',
+        [0, 1, 0.2, 0.8, 0.5],
+        [0.1, 1, 0.3, 0.9, 0.4],
+        null,
+      ],
+      ['nobody after one run each', [0.1], [0.9], null],
+      ['nobody when one variant hardly ran', low, [0.9], null],
+      ['nobody without runs', [], [], null],
+    ])('names as the winner %s', (_, control, treatment, winner) => {
+      const outcome = framework.analyzeResults(abTest(control, treatment));
 
-      expect(outcome.isSignificant).toBe(false);
-      expect(outcome.winner).toBeNull();
-      expect(outcome.recommendation).toContain('Insufficient');
+      expect(outcome.winner).toBe(winner);
+      expect(outcome.isSignificant).toBe(winner !== null);
     });
 
-    it('detects significant treatment win', () => {
-      const controlScores = Array.from({ length: 50 }, () => 0.5 + Math.random() * 0.1);
-      const treatmentScores = Array.from({ length: 50 }, () => 0.8 + Math.random() * 0.1);
-      const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+    it('gives the size of the effect in standard deviations and an interval around it', () => {
+      const control = [2, 4, 6];
+      const treatment = [5, 7, 9, 11];
 
-      const test = makeTest({
-        controlResults: {
-          sampleSize: 50,
-          scores: controlScores,
-          avgScore: mean(controlScores),
-          successRate: 0.8,
-          avgLatency: 100,
-          totalCost: 0.5,
-        },
-        treatmentResults: {
-          sampleSize: 50,
-          scores: treatmentScores,
-          avgScore: mean(treatmentScores),
-          successRate: 0.95,
-          avgLatency: 110,
-          totalCost: 0.6,
-        },
-      });
+      const outcome = framework.analyzeResults(abTest(control, treatment));
 
-      const outcome = framework.analyzeResults(test);
-
-      expect(outcome.isSignificant).toBe(true);
-      expect(outcome.winner).toBe('treatment');
-      expect(outcome.effectSize).toBeGreaterThan(0);
+      const pooledDeviation = Math.sqrt((8 + 20) / 5);
+      expect(outcome.effectSize).toBeCloseTo(4 / pooledDeviation);
+      const [low, high] = outcome.confidenceInterval;
+      expect((low + high) / 2).toBeCloseTo(4);
+      expect(low).toBeLessThan(high);
     });
 
-    it('detects significant control win', () => {
-      const controlScores = Array.from({ length: 50 }, () => 0.8 + Math.random() * 0.1);
-      const treatmentScores = Array.from({ length: 50 }, () => 0.4 + Math.random() * 0.1);
-      const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+    it('gives a wider interval for more confidence', () => {
+      const widthAt = (confidenceLevel: number) => {
+        const { confidenceInterval } = framework.analyzeResults(
+          abTest(low, high, { confidenceLevel })
+        );
+        return confidenceInterval[1] - confidenceInterval[0];
+      };
 
-      const test = makeTest({
-        controlResults: {
-          sampleSize: 50,
-          scores: controlScores,
-          avgScore: mean(controlScores),
-          successRate: 0.95,
-          avgLatency: 100,
-          totalCost: 0.5,
-        },
-        treatmentResults: {
-          sampleSize: 50,
-          scores: treatmentScores,
-          avgScore: mean(treatmentScores),
-          successRate: 0.5,
-          avgLatency: 100,
-          totalCost: 0.5,
-        },
-      });
-
-      const outcome = framework.analyzeResults(test);
-
-      expect(outcome.isSignificant).toBe(true);
-      expect(outcome.winner).toBe('control');
+      expect(widthAt(0.99)).toBeGreaterThan(widthAt(0.95));
     });
 
-    it('not significant when distributions overlap', () => {
-      const scores = Array.from({ length: 50 }, () => 0.6 + Math.random() * 0.2);
-      const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+    it('asks for more evidence at a higher confidence level', () => {
+      const control = [0.1, 0.5, 0.3, 0.7, 0.4];
+      const treatment = control.map((score) => score + 0.45);
 
-      const test = makeTest({
-        controlResults: {
-          sampleSize: 50,
-          scores: [...scores],
-          avgScore: mean(scores),
-          successRate: 0.8,
-          avgLatency: 100,
-          totalCost: 0.5,
-        },
-        treatmentResults: {
-          sampleSize: 50,
-          scores: [...scores],
-          avgScore: mean(scores),
-          successRate: 0.8,
-          avgLatency: 100,
-          totalCost: 0.5,
-        },
-      });
+      expect(
+        framework.analyzeResults(abTest(control, treatment, { confidenceLevel: 0.9 })).winner
+      ).toBe('treatment');
+      expect(
+        framework.analyzeResults(abTest(control, treatment, { confidenceLevel: 0.9999 })).winner
+      ).toBeNull();
+    });
 
-      const outcome = framework.analyzeResults(test);
+    it('stays finite with thousands of runs', () => {
+      const scores = Array.from({ length: 5000 }, (_, i) => 0.5 + (i % 10) * 0.01);
 
-      expect(outcome.isSignificant).toBe(false);
-      expect(outcome.winner).toBeNull();
+      const outcome = framework.analyzeResults(
+        abTest(
+          scores,
+          scores.map((score) => score + 0.05)
+        )
+      );
+
+      expect(outcome.pValue).toBeGreaterThanOrEqual(0);
+      expect(outcome.pValue).toBeLessThan(1e-6);
+      expect(outcome.confidenceInterval[0]).toBeGreaterThan(0.04);
+      expect(outcome.confidenceInterval[1]).toBeLessThan(0.06);
     });
   });
 
   describe('checkAndCompleteIfReady', () => {
-    it('returns null for non-running test', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Test',
-        controlInstructions: 'A',
-        treatmentInstructions: 'B',
-      });
+    it('completes once there are enough runs and a clear winner', async () => {
+      const { id } = await create();
+      await framework.startTest(id);
+      await record(id, [0.1, 0.12, 0.11], [0.9, 0.92]);
 
-      const outcome = await framework.checkAndCompleteIfReady(test.id);
-      expect(outcome).toBeNull();
+      expect(await framework.checkAndCompleteIfReady(id)).toBeNull();
+      expect((await framework.getTest(id))?.status).toBe('running');
+
+      vi.setSystemTime(5000);
+      await record(id, [], [0.91]);
+      expect((await framework.checkAndCompleteIfReady(id))?.winner).toBe('treatment');
+      expect(await framework.getTest(id)).toMatchObject({
+        status: 'completed',
+        completedAt: new Date(5000),
+      });
+      expect(await framework.checkAndCompleteIfReady(id)).toBeNull();
     });
 
-    it('does not complete before min samples reached', async () => {
-      const test = await framework.createTest({
-        agentId: 'agent-1',
-        name: 'Test',
-        controlInstructions: 'A',
-        treatmentInstructions: 'B',
-        minSampleSize: 100,
+    it('goes on without a clear winner until its time is up', async () => {
+      const { id } = await create({ maxDuration: 1000 });
+      vi.setSystemTime(10_000);
+      await framework.startTest(id);
+      await record(id, [0.1, 0.9, 0.5, 0.4], [0.2, 0.8, 0.5, 0.5]);
+
+      vi.setSystemTime(10_999);
+      expect(await framework.checkAndCompleteIfReady(id)).toBeNull();
+
+      vi.setSystemTime(11_000);
+      expect(await framework.checkAndCompleteIfReady(id)).toMatchObject({
+        winner: null,
+        isSignificant: false,
       });
-      await framework.startTest(test.id);
+      expect((await framework.getTest(id))?.status).toBe('completed');
+    });
 
-      await framework.recordResult(test.id, 'control', 0.8, 100, 0.01);
+    it('leaves a test alone that is not running', async () => {
+      const { id } = await create();
+      await record(id, [0.1, 0.12, 0.11], [0.9, 0.92, 0.91]);
 
-      const outcome = await framework.checkAndCompleteIfReady(test.id);
-      expect(outcome).toBeNull();
+      expect(await framework.checkAndCompleteIfReady(id)).toBeNull();
+      expect((await framework.getTest(id))?.status).toBe('draft');
+      await framework.startTest(id);
+      await framework.pauseTest(id);
+      expect(await framework.checkAndCompleteIfReady(id)).toBeNull();
+      expect(await framework.checkAndCompleteIfReady('unknown')).toBeNull();
     });
   });
 
-  describe('numerical stability', () => {
-    it('incompleteBeta does not return NaN/Infinity for large sample sizes', () => {
-      const n = 5000;
-      const controlScores = Array.from({ length: n }, (_, i) => 0.5 + (i % 10) * 0.01);
-      const treatmentScores = Array.from({ length: n }, (_, i) => 0.55 + (i % 10) * 0.01);
-      const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+  it('serves an agent only while its test runs', async () => {
+    const { id } = await create();
+    const active = async () => (await framework.getActiveTest('a1'))?.id ?? null;
 
-      const test = makeTest({
-        controlResults: {
-          sampleSize: n,
-          scores: controlScores,
-          avgScore: mean(controlScores),
-          successRate: 0.8,
-          avgLatency: 100,
-          totalCost: 5,
-        },
-        treatmentResults: {
-          sampleSize: n,
-          scores: treatmentScores,
-          avgScore: mean(treatmentScores),
-          successRate: 0.85,
-          avgLatency: 100,
-          totalCost: 5,
-        },
-      });
-
-      const outcome = framework.analyzeResults(test);
-
-      expect(Number.isFinite(outcome.pValue)).toBe(true);
-      expect(Number.isNaN(outcome.pValue)).toBe(false);
-      expect(Number.isFinite(outcome.effectSize)).toBe(true);
-      expect(Number.isNaN(outcome.effectSize)).toBe(false);
-      expect(Number.isFinite(outcome.confidenceInterval[0])).toBe(true);
-      expect(Number.isFinite(outcome.confidenceInterval[1])).toBe(true);
+    expect(await active()).toBeNull();
+    vi.setSystemTime(1000);
+    expect((await framework.startTest(id)).startedAt).toEqual(new Date(1000));
+    expect(await active()).toBe(id);
+    expect(await framework.getActiveTest('a2')).toBeNull();
+    await framework.pauseTest(id);
+    expect(await active()).toBeNull();
+    vi.setSystemTime(2000);
+    expect((await framework.resumeTest(id)).startedAt).toEqual(new Date(1000));
+    expect(await active()).toBe(id);
+    vi.setSystemTime(3000);
+    expect(await framework.cancelTest(id)).toMatchObject({
+      status: 'cancelled',
+      completedAt: new Date(3000),
     });
+    expect(await active()).toBeNull();
+  });
 
-    it('tCriticalValue works for large degrees of freedom (999)', () => {
-      const controlScores = Array.from({ length: 500 }, () => 0.5 + Math.random() * 0.1);
-      const treatmentScores = Array.from({ length: 500 }, () => 0.8 + Math.random() * 0.1);
-      const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+  it('gives the outcome when it is ended early', async () => {
+    const { id } = await create({ minSampleSize: 100 });
+    await framework.startTest(id);
+    await record(id, [0.9, 0.92, 0.91], [0.1, 0.12, 0.11]);
 
-      const test = makeTest({
-        confidenceLevel: 0.95,
-        controlResults: {
-          sampleSize: 500,
-          scores: controlScores,
-          avgScore: mean(controlScores),
-          successRate: 0.8,
-          avgLatency: 100,
-          totalCost: 2.5,
-        },
-        treatmentResults: {
-          sampleSize: 500,
-          scores: treatmentScores,
-          avgScore: mean(treatmentScores),
-          successRate: 0.95,
-          avgLatency: 100,
-          totalCost: 2.5,
-        },
-      });
+    const { test, outcome } = await framework.completeTest(id);
 
-      const outcome = framework.analyzeResults(test);
+    expect(test.status).toBe('completed');
+    expect(outcome.winner).toBe('control');
+  });
 
-      expect(Number.isFinite(outcome.pValue)).toBe(true);
-      expect(Number.isFinite(outcome.confidenceInterval[0])).toBe(true);
-      expect(Number.isFinite(outcome.confidenceInterval[1])).toBe(true);
-      expect(outcome.confidenceInterval[0]).toBeLessThan(outcome.confidenceInterval[1]);
-      expect(outcome.isSignificant).toBe(true);
+  it('adds up the results of each variant', async () => {
+    const { id } = await create();
+
+    await record(id, [0.5, 0.49], [1]);
+    await framework.recordResult(id, 'control', 0.81, 400, 0.02);
+
+    const test = await framework.getTest(id);
+    expect(test?.controlResults).toMatchObject({
+      sampleSize: 3,
+      successRate: expect.closeTo(2 / 3),
+      avgScore: expect.closeTo(0.6),
+      avgLatency: expect.closeTo(200),
+      totalCost: expect.closeTo(0.04),
+      scores: [0.5, 0.49, 0.81],
     });
+    expect(test?.treatmentResults).toMatchObject({ sampleSize: 1, avgLatency: 200 });
+  });
+
+  it('counts results that arrive together', async () => {
+    const { id } = await create();
+
+    await Promise.all(
+      Array.from({ length: 20 }, () => framework.recordResult(id, 'treatment', 1, 1, 1))
+    );
+
+    expect((await framework.getTest(id))?.treatmentResults).toMatchObject({
+      sampleSize: 20,
+      totalCost: 20,
+    });
+  });
+
+  it.each([
+    [0.3, 0.29, 'treatment', 'new'],
+    [0.3, 0.3, 'control', 'old'],
+    [0, 0, 'control', 'old'],
+    [1, 0.999, 'treatment', 'new'],
+  ])(
+    'sends the share %d to the treatment, a draw of %d gets the %s',
+    (share, draw, variant, text) => {
+      vi.spyOn(Math, 'random').mockReturnValue(draw);
+      const test = abTest([], [], { treatmentAllocation: share });
+
+      const selected = framework.selectVariant(test);
+
+      expect(selected).toBe(variant);
+      expect(framework.getInstructionsForVariant(test, selected)).toBe(text);
+    }
+  );
+});
+
+describe('InMemoryABTestStore', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('lists the latest tests first, by agent and status, and is not changed through them', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1 });
+    const store = new InMemoryABTestStore();
+    const first = await store.create(abTest([], [], { name: 'first' }));
+    vi.setSystemTime(2);
+    await store.create(abTest([], [], { name: 'second', status: 'draft' }));
+    vi.setSystemTime(3);
+    await store.create(abTest([], [], { name: 'third', agentId: 'a2' }));
+    first.controlResults.scores.push(1);
+    (await store.get(first.id))!.name = 'changed';
+
+    const names = async (...filter: Parameters<InMemoryABTestStore['list']>) =>
+      (await store.list(...filter)).map((test) => test.name);
+    expect(await names()).toEqual(['third', 'second', 'first']);
+    expect(await names('a1')).toEqual(['second', 'first']);
+    expect(await names(undefined, 'running')).toEqual(['third', 'first']);
+    expect((await store.get(first.id))?.controlResults.scores).toEqual([]);
+    expect(await store.delete(first.id)).toBe(true);
+    expect(await store.delete(first.id)).toBe(false);
+    expect(await names('a1')).toEqual(['second']);
+  });
+
+  it('refuses to update a test it does not have', async () => {
+    const store = new InMemoryABTestStore();
+
+    await expect(store.update('gone', { status: 'running' })).rejects.toThrow('gone not found');
+    await store.recordResult('gone', 'control', 1, 1, 1);
+    expect(await store.list()).toEqual([]);
   });
 });

@@ -1,24 +1,32 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import type { ModelInfo } from '@cogitator-ai/models';
+import { describe, expect, it, vi } from 'vitest';
+import type { CostRoutingConfig, TaskRequirements } from '@cogitator-ai/types';
+import type { ModelFilter, ModelInfo } from '@cogitator-ai/models';
 
-const models: ModelInfo[] = [
-  {
-    id: 'mystery-model',
-    provider: 'acme',
-    displayName: 'Mystery',
-    pricing: { input: 0, output: 0 },
-    contextWindow: 128_000,
-    capabilities: { supportsTools: true },
-    priceUnknown: true,
-  },
-  {
-    id: 'known-model',
-    provider: 'acme',
-    displayName: 'Known',
-    pricing: { input: 0.5, output: 1.5 },
-    contextWindow: 128_000,
-    capabilities: { supportsTools: true },
-  },
+const model = (
+  id: string,
+  provider: string,
+  price: number,
+  contextWindow: number,
+  overrides: Partial<ModelInfo> = {}
+): ModelInfo => ({
+  id,
+  provider,
+  displayName: id,
+  pricing: { input: price, output: price * 3 },
+  contextWindow,
+  capabilities: { supportsTools: true },
+  ...overrides,
+});
+
+const catalogue: ModelInfo[] = [
+  model('gpt-9.1-sol', 'openai', 6, 1_000_000, {
+    capabilities: { supportsTools: true, supportsVision: true },
+  }),
+  model('claude-haiku-9', 'anthropic', 0.4, 99_999),
+  model('plain-one', 'acme', 2, 100_000, { capabilities: undefined }),
+  model('llama9:8b', 'ollama', 0, 8000, { priceUnknown: true }),
+  model('mystery-model', 'unpriced', 0, 1_000_000, { priceUnknown: true }),
+  model('gpt-1-sol', 'retired', 1, 1_000_000, { deprecated: true }),
 ];
 
 vi.mock('@cogitator-ai/models', async (importOriginal) => {
@@ -27,62 +35,141 @@ vi.mock('@cogitator-ai/models', async (importOriginal) => {
     ...actual,
     getModelRegistry: () => ({
       initialize: async () => undefined,
-      listModels: () => models,
+      listModels: (filter: ModelFilter) =>
+        catalogue.filter(
+          (each) =>
+            !(filter.excludeDeprecated && each.deprecated) &&
+            !(filter.supportsTools && !each.capabilities?.supportsTools) &&
+            !(filter.supportsVision && !each.capabilities?.supportsVision) &&
+            each.contextWindow >= (filter.minContextWindow ?? 0)
+        ),
     }),
   };
 });
 
 const { ModelSelector } = await import('../cost-routing/model-selector');
+const { CostAwareRouter } = await import('../cost-routing/cost-router');
+
+const task = (overrides: Partial<TaskRequirements> = {}): TaskRequirements => ({
+  complexity: 'moderate',
+  needsToolCalling: false,
+  needsVision: false,
+  needsLongContext: false,
+  needsReasoning: 'moderate',
+  needsSpeed: 'balanced',
+  costSensitivity: 'medium',
+  ...overrides,
+});
+const selector = (config: Partial<CostRoutingConfig> = {}) =>
+  new ModelSelector({ enabled: true, autoSelectModel: true, ...config });
 
 describe('ModelSelector', () => {
-  afterEach(() => {
-    vi.clearAllMocks();
+  it.each<[string, Partial<TaskRequirements>, Record<string, number>]>([
+    ['anything', {}, { openai: 105, anthropic: 100, acme: 105, ollama: 115 }],
+    [
+      'a tight purse',
+      { costSensitivity: 'high' },
+      { openai: 80, anthropic: 110, acme: 105, ollama: 115 },
+    ],
+    [
+      'the best at any price',
+      { costSensitivity: 'low' },
+      { openai: 110, anthropic: 100, acme: 105, ollama: 115 },
+    ],
+    [
+      'hard thinking',
+      { needsReasoning: 'advanced' },
+      { openai: 120, anthropic: 80, acme: 85, ollama: 95 },
+    ],
+    [
+      'little thinking',
+      { needsReasoning: 'basic' },
+      { openai: 105, anthropic: 105, acme: 110, ollama: 120 },
+    ],
+    ['speed', { needsSpeed: 'fast' }, { openai: 95, anthropic: 110, acme: 95, ollama: 125 }],
+    ['no hurry', { needsSpeed: 'slow-ok' }, { openai: 110, anthropic: 100, acme: 105 }],
+    ['code', { domains: ['code'] }, { openai: 115, anthropic: 100, acme: 105 }],
+    ['law', { domains: ['legal'] }, { openai: 105, anthropic: 100 }],
+    ['a complex task', { complexity: 'complex' }, { openai: 115, anthropic: 100, acme: 105 }],
+    [
+      'a simple task',
+      { complexity: 'simple' },
+      { openai: 105, anthropic: 105, acme: 105, ollama: 120 },
+    ],
+  ])('scores models for %s', async (_, requirements, scores) => {
+    for (const [provider, score] of Object.entries(scores)) {
+      const best = await selector().selectAvailableModel(
+        task(requirements),
+        (each) => each === provider
+      );
+      expect([provider, best?.score]).toEqual([provider, score]);
+    }
   });
 
-  it('never picks a model whose price is unknown, which would look free', async () => {
-    const selector = new ModelSelector({ enabled: true, autoSelectModel: true });
+  it.each<[string, Partial<TaskRequirements>, string[]]>([
+    ['pictures', { needsVision: true }, ['gpt-9.1-sol']],
+    ['tools', { needsToolCalling: true }, ['llama9:8b', 'gpt-9.1-sol', 'claude-haiku-9']],
+    ['long texts', { needsLongContext: true }, ['gpt-9.1-sol', 'plain-one', 'claude-haiku-9']],
+  ])('takes only models that can do %s', async (_, requirements, ids) => {
+    const { modelId, fallbacks } = await selector().selectModel(task(requirements));
 
-    const recommendation = await selector.selectAvailableModel(
-      {
-        complexity: 'simple',
-        needsToolCalling: true,
-        needsVision: false,
-        needsLongContext: false,
-        needsReasoning: 'basic',
-        needsSpeed: 'balanced',
-        costSensitivity: 'high',
-      },
-      () => true
+    expect([modelId, ...(fallbacks ?? [])]).toEqual(ids);
+  });
+
+  it('never takes a model that is retired or whose price is unknown, which would look free', async () => {
+    for (const provider of ['unpriced', 'retired']) {
+      expect(await selector().selectAvailableModel(task(), (p) => p === provider)).toBeUndefined();
+    }
+  });
+
+  it('prefers a local model that is nearly as good, when told to', async () => {
+    const hard = task({ needsReasoning: 'advanced' });
+
+    expect((await selector().selectModel(hard)).modelId).toBe('gpt-9.1-sol');
+    expect((await selector({ preferLocal: true }).selectModel(hard)).modelId).toBe('gpt-9.1-sol');
+    const nearly = task({ needsReasoning: 'advanced', costSensitivity: 'high' });
+    expect((await selector({ preferLocal: true }).selectModel(nearly)).modelId).toBe('llama9:8b');
+  });
+
+  it.each([
+    [1.15, 'llama9:8b'],
+    [1.16, 'gpt-6-luna'],
+  ])('with a minimum match of %d answers %s', async (minCapabilityMatch, modelId) => {
+    expect((await selector({ minCapabilityMatch }).selectModel(task())).modelId).toBe(modelId);
+  });
+
+  it.each<[TaskRequirements['complexity'], number]>([
+    ['simple', (500 * 6 + 200 * 18) / 1e6],
+    ['moderate', (2000 * 6 + 1000 * 18) / 1e6],
+    ['complex', (8000 * 6 + 4000 * 18) / 1e6],
+  ])('estimates what a %s task costs on it', async (complexity, cost) => {
+    const best = await selector().selectModel(task({ complexity, needsVision: true }));
+
+    expect(best).toMatchObject({ provider: 'openai', estimatedCost: expect.closeTo(cost, 9) });
+  });
+});
+
+describe('CostAwareRouter', () => {
+  it('recommends only models of available providers, and nothing when none fits', async () => {
+    const router = new CostAwareRouter();
+
+    const anthropic = await router.recommendAvailableModel('Say hello', (p) => p === 'anthropic');
+    const none = await router.recommendAvailableModel('Say hello', () => false);
+
+    expect(anthropic?.modelId).toBe('claude-haiku-9');
+    expect(none).toBeUndefined();
+  });
+
+  it('recommends a model for a task by its words or its requirements', async () => {
+    const router = new CostAwareRouter({ config: { preferLocal: false } });
+    const input = 'Analyze this image and search the web, then compare the results';
+
+    const recommended = await router.recommendModel(input);
+
+    expect(router.analyzeTask(input)).toMatchObject({ needsVision: true, needsToolCalling: true });
+    expect(recommended.modelId).toBe('gpt-9.1-sol');
+    expect(recommended).toEqual(
+      await router.recommendModelForRequirements(router.analyzeTask(input))
     );
-
-    expect(recommendation?.modelId).toBe('known-model');
-    expect(recommendation?.estimatedCost).toBeGreaterThan(0);
-    expect(recommendation?.fallbacks ?? []).not.toContain('mystery-model');
-  });
-
-  it('knows a version of a family it has never seen for an advanced model', async () => {
-    models.push({
-      id: 'gpt-9.1-sol',
-      provider: 'openai',
-      displayName: 'GPT-9.1 Sol',
-      pricing: { input: 2, output: 10 },
-      contextWindow: 128_000,
-      capabilities: { supportsTools: true },
-    });
-    const selector = new ModelSelector({ enabled: true, autoSelectModel: true });
-
-    const recommendation = await selector.selectModel({
-      complexity: 'complex',
-      needsToolCalling: true,
-      needsVision: false,
-      needsLongContext: false,
-      needsReasoning: 'advanced',
-      needsSpeed: 'balanced',
-      costSensitivity: 'medium',
-    });
-    models.pop();
-
-    expect(recommendation.modelId).toBe('gpt-9.1-sol');
-    expect(recommendation.reasons).toContain('Strong reasoning capability');
   });
 });
