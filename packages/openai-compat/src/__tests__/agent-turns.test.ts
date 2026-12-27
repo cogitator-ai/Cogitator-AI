@@ -528,7 +528,7 @@ describe('a turn that waits for function outputs', () => {
       reasoningTokens: outputTokens / 5,
     });
     const runner = new AgentTurnRunner(cogitator);
-    const items = [ask];
+    const items: ConversationItem[] = [ask];
     const spent = [];
     for (const [used, city] of [
       [usage(10, 5), 'Rome'],
