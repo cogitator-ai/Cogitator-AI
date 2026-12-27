@@ -97,6 +97,7 @@ function createMockSession() {
   };
   const state = { context: createMockContext() };
   const session = {
+    config: { actionTimeout: 10_000 },
     page: mockPage,
     get context() {
       return state.context;
@@ -364,6 +365,45 @@ describe('network tools', () => {
       const predicate = mock.mockPage.waitForResponse.mock.calls[0][0];
       expect(predicate({ url: () => 'https://api.test/v2/users' })).toBe(true);
       expect(predicate({ url: () => 'https://api.test/v2/users/1' })).toBe(false);
+    });
+
+    it('gives a response whose body never ends without it, once the time is up', async () => {
+      mock.mockPage.waitForResponse.mockResolvedValueOnce({
+        url: () => 'https://api.example.com/events',
+        status: () => 200,
+        headers: () => ({ 'content-type': 'text/event-stream' }),
+        text: () => new Promise<string>(() => {}),
+      });
+      const t = createWaitForResponseTool(session);
+
+      expect(await t.execute({ urlPattern: 'events', timeout: 20 }, dummyContext)).toEqual({
+        url: 'https://api.example.com/events',
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: '',
+        bodyIncomplete: true,
+      });
+    });
+
+    it('stops waiting for the body when the run is cancelled', async () => {
+      const cancelled = new AbortController();
+      mock.mockPage.waitForResponse.mockResolvedValueOnce({
+        url: () => 'https://api.example.com/events',
+        status: () => 200,
+        headers: () => ({}),
+        text: () => {
+          cancelled.abort(new Error('cancelled'));
+          return new Promise<string>(() => {});
+        },
+      });
+      const t = createWaitForResponseTool(session);
+
+      await expect(
+        t.execute(
+          { urlPattern: 'events', timeout: 0 },
+          { ...dummyContext, signal: cancelled.signal }
+        )
+      ).rejects.toThrow('cancelled');
     });
 
     it('returns empty body when text() throws', async () => {
