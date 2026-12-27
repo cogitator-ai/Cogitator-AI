@@ -165,10 +165,9 @@ export class ToolGuard {
   private isDangerousPath(given: string): boolean {
     const home = homedir();
     const normalized = posix.normalize(given);
-    const path =
-      home !== '/' && (normalized === home || normalized.startsWith(`${home}/`))
-        ? `~${normalized.slice(home.length)}`
-        : normalized;
+    const absolute = posix.normalize(normalized.replace(/^~(?=\/|$)/, home));
+    const inHome = home !== '/' && (absolute === home || absolute.startsWith(`${home}/`));
+    const paths = [absolute, inHome ? `~${absolute.slice(home.length)}` : normalized];
     const dangerous = [
       /^(\/private)?\/etc\/(passwd|shadow|sudoers)/,
       /^\/boot(\/|$)/,
@@ -179,7 +178,7 @@ export class ToolGuard {
       /^[A-Z]:[\\/]Windows[\\/]System32/i,
     ];
 
-    return dangerous.some((pattern) => pattern.test(path));
+    return dangerous.some((pattern) => paths.some((path) => pattern.test(path)));
   }
 
   /** Why the call may not run, or undefined when `onToolApproval` approved it. */
