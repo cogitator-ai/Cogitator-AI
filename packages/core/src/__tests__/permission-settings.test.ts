@@ -1,9 +1,13 @@
 import {
+  chmodSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -176,6 +180,25 @@ describe('readPermissionLayer', () => {
     expect(warnings).toEqual([expect.stringContaining('does not hold a JSON object')]);
   });
 
+  it.each(['allow', 'ask', 'additionalDirectories'])(
+    'keeps the deny rules of a file whose %s is not a list',
+    (field) => {
+      const warnings: string[] = [];
+      const layer = readPermissionLayer(
+        { permissions: { [field]: 'Read', deny: ['Bash(git push *)'] } },
+        'user',
+        'settings.json',
+        '/home',
+        warnings
+      );
+      expect(layer).toMatchObject({ deny: ['Bash(git push *)'] });
+      expect(layer).not.toHaveProperty(field);
+      expect(warnings).toEqual([
+        `settings.json: permissions.${field} is not a list, it is ignored`,
+      ]);
+    }
+  );
+
   it('keeps the sandbox of a file whose permissions cannot be read', () => {
     const { settings, warnings } = read({ permissions: 'all', sandbox: { enabled: true } });
     expect(settings).toMatchObject({ sandbox: { enabled: true } });
@@ -240,6 +263,23 @@ describe('addAllowRule', () => {
       },
       theme: 'dark',
     });
+  });
+
+  it('keeps the file as private as it was, and writes through a link to it', async () => {
+    const real = join(base, 'dotfiles.json');
+    const file = join(root, '.cogitator', 'settings.json');
+    write(real, {});
+    chmodSync(real, 0o600);
+    mkdirSync(join(root, '.cogitator'));
+    symlinkSync(real, file);
+
+    await addPermissionRule(file, 'deny', 'Bash(git push *)');
+
+    expect(lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(real, 'utf8'))).toEqual({
+      permissions: { deny: ['Bash(git push *)'] },
+    });
+    expect(statSync(real).mode & 0o777).toBe(0o600);
   });
 
   it('creates a missing file and refuses one that is not an object', async () => {

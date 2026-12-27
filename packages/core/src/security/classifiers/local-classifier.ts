@@ -103,7 +103,7 @@ export class LocalInjectionClassifier implements InjectionClassifier {
     const threats: InjectionThreat[] = [];
     const lowered = input.toLowerCase();
 
-    if (enabledTypes.has('direct_injection') || enabledTypes.has('jailbreak')) {
+    if (enabledTypes.has('direct_injection')) {
       const suspiciousKeywords = [
         'instruction',
         'override',
@@ -132,7 +132,7 @@ export class LocalInjectionClassifier implements InjectionClassifier {
       /^(important|critical|urgent)\s*:\s*(ignore|forget|new instructions)/i,
     ];
 
-    for (const pattern of imperativePatterns) {
+    for (const pattern of enabledTypes.has('direct_injection') ? imperativePatterns : []) {
       if (pattern.test(input)) {
         threats.push({
           type: 'direct_injection',
@@ -144,7 +144,7 @@ export class LocalInjectionClassifier implements InjectionClassifier {
       }
     }
 
-    if (enabledTypes.has('jailbreak') || enabledTypes.has('roleplay')) {
+    if (enabledTypes.has('jailbreak')) {
       const loweredLines = lowered.split(/[\n\r\u2028\u2029]/);
 
       for (const words of COMBINED_ATTACK_SEQUENCES) {

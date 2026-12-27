@@ -129,7 +129,7 @@ A host no sandbox list decides is decided by the run as a `WebFetch(domain:...)`
 }
 ```
 
-It returns `{ policy, warnings }`: hand `policy` to `OsSandbox` when `policy.enabled`. As in Claude Code, a boolean comes from the highest layer that sets it (managed, local, project, user), lists are combined across the layers, and the `Edit` allow and deny rules, `Read` deny rules and `WebFetch(domain:...)` rules of the files add their paths and hosts. The managed locks hold:
+It returns `{ policy, warnings }`: hand `policy` to `OsSandbox` when `policy.enabled`. As in Claude Code, a boolean comes from the highest layer that sets it (managed, local, project, user), lists are combined across the layers, and the `Edit` allow and deny rules, `Read` deny rules and `WebFetch(domain:...)` rules of the files add their paths and hosts. Relative paths of those rules start from the project root, whichever file they are in, as the permission rules read them, and `/x` from the directory of its settings file (`sandboxPolicyOf` takes the root as `cwd`). The managed locks hold:
 
 - `network.allowManagedDomainsOnly` (managed) keeps only the managed `allowedDomains` and refuses other hosts
 - `filesystem.allowManagedReadPathsOnly` (managed) keeps only the managed `allowRead`

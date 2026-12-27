@@ -1581,6 +1581,30 @@ describe('the permissions of one run', () => {
     expect(await elsewhere.decideHost('good.com', 443)).toBe('deny');
   });
 
+  it('keeps "always allow" of a file to that file when the thread goes on in another project', async () => {
+    const shared = service({});
+    const other = new LocalWorkspace({ root: join(base, 'other') });
+    await other.start();
+    const write = workspaceTools().find((entry) => entry.name === 'write_file')!;
+    const args = { path: 'src/app.ts', content: 'x' };
+    const first = await start(shared);
+
+    expect(await first.remember(write, args, true, workspace)).toEqual({
+      rule: 'write_file(./src/app.ts)',
+      layer: 'session',
+      behavior: 'allow',
+    });
+
+    const decide = async (at: LocalWorkspace) => {
+      const run = await start(shared, { root: at.root });
+      const call = { toolCallId: 'c', needsApproval: true, workspace: at };
+      return (await run.decide(write, args, call)).decision;
+    };
+    expect(await decide(workspace)).toBe('allow');
+    expect(await decide(other)).toBe('ask');
+    await other.dispose();
+  });
+
   it('hands tools the rules of every scope, each with the folder its paths start from', async () => {
     const shared = service({ deny: ['Read(./secret/**)'] });
     shared.rememberForSession('t', 'send_email', 'deny');

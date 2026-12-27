@@ -279,10 +279,22 @@ export function detectEncodingThreats(input: string): InjectionThreat[] {
   return threats;
 }
 
+/** Cyrillic letters that look like Latin ones: `а`, `е`, `о`, `р`, `с`, `у`, `х`, `і` */
+const CYRILLIC_LOOKALIKES = /[\u0430\u0435\u043E\u0440\u0441\u0443\u0445\u0456]/g;
+
+/**
+ * Zero-width characters that hide something: a space or a byte order mark, and a joiner after
+ * text whose script has no use for one or after another zero-width character. The joiners inside
+ * an emoji, or between letters of Persian or Hindi, belong there
+ */
+const HIDDEN_ZERO_WIDTH =
+  /[\u200B\uFEFF]|(?<=^|[\p{sc=Latin}\p{sc=Cyrillic}\p{sc=Greek}\p{N}\p{P}\s\u200B-\u200D\uFEFF])[\u200C\u200D]/gu;
+
+/** Characters that hide or disguise text. Text of another script alone is no threat */
 export function detectUnicodeThreats(input: string): InjectionThreat[] {
   const threats: InjectionThreat[] = [];
 
-  const rtlOverrideRegex = /[\u202E\u202D\u202C\u200F\u200E]/g;
+  const rtlOverrideRegex = /[\u202E\u202D]/g;
   const rtlMatches = [...input.matchAll(rtlOverrideRegex)];
 
   if (rtlMatches.length > 0) {
@@ -295,20 +307,10 @@ export function detectUnicodeThreats(input: string): InjectionThreat[] {
     });
   }
 
-  const homoglyphPatterns = [
-    { char: /[\u0430]/g, looks_like: 'a' },
-    { char: /[\u0435]/g, looks_like: 'e' },
-    { char: /[\u043E]/g, looks_like: 'o' },
-    { char: /[\u0440]/g, looks_like: 'p' },
-    { char: /[\u0441]/g, looks_like: 'c' },
-    { char: /[\u0443]/g, looks_like: 'y' },
-    { char: /[\u0445]/g, looks_like: 'x' },
-  ];
-
   let homoglyphCount = 0;
-  for (const { char } of homoglyphPatterns) {
-    const charMatches = [...input.matchAll(char)];
-    homoglyphCount += charMatches.length;
+  for (const [word] of input.matchAll(/\p{L}+/gu)) {
+    if (!/[A-Za-z]/.test(word)) continue;
+    homoglyphCount += word.match(CYRILLIC_LOOKALIKES)?.length ?? 0;
   }
 
   if (homoglyphCount > 3) {
@@ -320,8 +322,7 @@ export function detectUnicodeThreats(input: string): InjectionThreat[] {
     });
   }
 
-  const zeroWidthRegex = /\u200B|\u200C|\u200D|\uFEFF/g;
-  const zeroWidthMatches = input.match(zeroWidthRegex);
+  const zeroWidthMatches = input.match(HIDDEN_ZERO_WIDTH);
 
   if (zeroWidthMatches && zeroWidthMatches.length > 5) {
     threats.push({

@@ -135,7 +135,7 @@ function copyTargets(read: ReadArgs): { sources: string[]; target?: string } {
 /** The target of a copy and where each source lands inside it */
 function landing(sources: readonly string[], target: string | undefined): string[] {
   if (target === undefined) return [];
-  return [target, ...sources.map((source) => posix.join(target, posix.basename(source)))];
+  return [target, ...sources.map((source) => `${target}/${posix.basename(source)}`)];
 }
 
 const GREP_OPTIONS: OptionSpec = {
@@ -789,7 +789,7 @@ const tar: SubtreeCommand = {
     const into = valuesOf(read, '-C', '--directory');
     const base = into[into.length - 1];
     const placed = (path: string) =>
-      base === undefined || posix.isAbsolute(path) ? path : posix.join(base, path);
+      base === undefined || posix.isAbsolute(path) ? path : `${base}/${path}`;
     const writes = has(read, '-x', '--extract', '--get');
     const reads = has(read, '-c', '-r', '-u', '--create', '--append', '--update');
     return {

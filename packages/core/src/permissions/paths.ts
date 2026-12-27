@@ -5,9 +5,9 @@
 
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
+import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import type { PermissionBehavior } from '@cogitator-ai/types';
-import { resolveReal } from '../tools/path-guard';
+import { absoluteFrom, resolveReal } from '../tools/path-guard';
 
 /** Where the parts of a path pattern start from */
 export interface PathAnchors {
@@ -125,7 +125,7 @@ function literalGlob(segment: string): string {
 }
 
 /** Whether a segment of a path matches a segment glob: `*`, `?`, `[...]`, `\` escapes */
-function segmentMatches(glob: string, text: string): boolean {
+export function segmentMatches(glob: string, text: string): boolean {
   let g = 0;
   let t = 0;
   let starG = -1;
@@ -318,9 +318,9 @@ export interface ResolvedPath {
 
 /** {@link ResolvedPath} of `path`, relative to `base` unless absolute */
 export async function resolveCallPath(path: string, base: string): Promise<ResolvedPath> {
-  const absolute = isAbsolute(path) ? resolve(path) : resolve(base, path);
+  const absolute = absoluteFrom(path, base);
   return {
-    requested: normalizeRulePath(absolute),
+    requested: normalizeRulePath(resolve(absolute)),
     real: normalizeRulePath(await resolveReal(absolute)),
   };
 }

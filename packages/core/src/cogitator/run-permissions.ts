@@ -574,7 +574,8 @@ export class RunPermissions {
   /**
    * Saves the rule of an "always allow" answer (an allow rule) or an "always reject" one (a deny
    * rule, `behavior: 'deny'`): to the run and the thread's session for `session` (and whenever
-   * the runtime reads no settings files), else to the layer's settings file. Only the suggested
+   * the runtime reads no settings files, a path absolute then, since the thread may go on in
+   * another project), else to the layer's settings file. Only the suggested
    * rule or the exact call may be saved, and only when it covers the call
    */
   async remember(
@@ -625,8 +626,10 @@ export class RunPermissions {
     if (layer !== 'session' && !settings) layer = 'session';
     if (layer === 'session') {
       const kept = behavior === 'allow' ? this.remembered : this.rememberedDeny;
-      if (!kept.includes(rule)) kept.push(rule);
-      service.rememberForSession(threadId, rule, behavior);
+      const lasting = rememberableRules(tool, args, context, { absolutePaths: true });
+      const saved = lasting[offered.indexOf(rule.trim())] ?? rule;
+      if (!kept.includes(saved)) kept.push(saved);
+      service.rememberForSession(threadId, saved, behavior);
       return { rule, layer, behavior };
     }
     const file = rememberFile(layer, root, settings);

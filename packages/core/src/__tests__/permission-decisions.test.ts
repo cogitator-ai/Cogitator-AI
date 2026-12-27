@@ -269,7 +269,36 @@ describe('the layers of a rule set', () => {
   });
 });
 
+describe('hosts of WebFetch rules', () => {
+  const fetcher = custom('web_fetch', {
+    access: { kind: 'fetch', url: (args) => String((args as { url: string }).url) },
+  });
+  const denied = (url: string, domain: string) =>
+    verdict(fetcher, { url }, { deny: [`WebFetch(domain:${domain})`], allow: ['WebFetch'] });
+
+  it.each([
+    ['https://evil.com./', 'evil.com', 'deny'],
+    ['https://a.evil.com/', 'evil.com.', 'deny'],
+    ['https://пример.com/', 'пример.com', 'deny'],
+    ['https://a.пример.com/', '*.пример.com', 'deny'],
+    ['https://evil.com/', '*', 'deny'],
+    ['https://notevil.com/', 'evil.com', 'allow'],
+    ['https://evil.com/', '*.evil.com', 'allow'],
+  ])('%s against a deny of %s: %s', async (url, domain, expected) => {
+    expect(await denied(url, domain)).toBe(expected);
+  });
+});
+
 describe('rules of tools the runtime does not know', () => {
+  it('a rule on the path, url or command of an MCP tool matches the argument', async () => {
+    const reader = custom('mcp__fs__read', { mcp: { server: 'fs', tool: 'read' } });
+    for (const name of ['path', 'url', 'command']) {
+      const rules = { deny: [`mcp__fs__read(${name}:./secret*)`], allow: ['mcp__fs__read'] };
+      expect(await verdict(reader, { [name]: './secret/a' }, rules)).toBe('deny');
+      expect(await verdict(reader, { [name]: './open' }, rules)).toBe('allow');
+    }
+  });
+
   const imported = custom('fs_read', { mcp: { server: 'my fs', tool: 'read.file' } });
   const plain = custom('mcp__fs__read_file');
 
@@ -411,6 +440,12 @@ describe('commands and the files they touch', () => {
     );
   });
 
+  it('allows no single command by a quoted pattern of several', async () => {
+    const allow = ['Bash(git log "--oneline" | head *)'];
+    expect(await command('git log --oneline --output=x', { allow })).toBe('ask');
+    expect(await command('git log --oneline', { allow })).toBe('ask');
+  });
+
   it('writes by redirect inside the workspace in acceptEdits, never outside of it', async () => {
     const allow = ['Bash(echo *)'];
     expect(await command('echo hi > src/log.txt', { allow }, 'acceptEdits')).toBe('allow');
@@ -442,6 +477,95 @@ describe('commands and the files they touch', () => {
     expect(await edit({ deny: ['Read(.env)'] })).toBe('deny');
     expect(await edit({ ask: ['Read(.env)'] })).toBe('allow');
     expect(await edit({ deny: ['Read'] })).toBe('allow');
+  });
+});
+
+describe('links on the way of a command', () => {
+  let dir: string;
+  let at: LocalWorkspace;
+
+  beforeAll(async () => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'permission-links-')));
+    for (const folder of ['in/dist/app', 'in/app', 'theirs/deep']) {
+      mkdirSync(join(dir, folder), { recursive: true });
+    }
+    writeFileSync(join(dir, 'in', 'a'), '');
+    writeFileSync(join(dir, 'theirs', 'key'), '');
+    symlinkSync(join(dir, 'theirs', 'deep'), join(dir, 'in', 'link'));
+    symlinkSync(join(dir, 'theirs', 'new'), join(dir, 'in', 'dist', 'a'));
+    at = new LocalWorkspace({ root: join(dir, 'in') });
+    await at.start();
+  });
+
+  afterAll(async () => {
+    await at.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const decide = async (
+    target: Tool,
+    args: Record<string, unknown>,
+    extra: Partial<Rules>,
+    mode: PermissionMode
+  ) =>
+    (
+      await resolvePermission(target, args, {
+        mode,
+        rules: new PermissionRuleSet([{ layer: 'project', anchor: at.root, ...extra }]),
+        needsApproval: true,
+        workspace: at,
+      })
+    ).decision;
+
+  it('a deny covers a file reached by ".." after a link', async () => {
+    const rules = { deny: [`Read(/${dir}/theirs/**)`], allow: ['Bash', 'Read'] };
+    for (const line of ['cat link/../key', 'cat < link/../key']) {
+      expect(await decide(ws('run_command'), { command: line }, rules, 'default')).toBe('deny');
+    }
+    expect(await decide(fileRead, { path: `${at.root}/link/../key` }, rules, 'default')).toBe(
+      'deny'
+    );
+  });
+
+  it.each([
+    ['cp a link/../key', 'ask'],
+    ['touch link/../new', 'ask'],
+    ['mkdir app/../made', 'allow'],
+    ['cp a dist', 'ask'],
+    ['cp -t dist a', 'ask'],
+    ['cp a app', 'allow'],
+    ['cp -r app dist', 'ask'],
+    ['cp -R app/ dist', 'ask'],
+    ['cp -a app fresh', 'allow'],
+  ])('acceptEdits and %s: %s', async (line, expected) => {
+    expect(await decide(ws('run_command'), { command: line }, {}, 'acceptEdits')).toBe(expected);
+  });
+
+  it('asks before file_write leaves the workspace through one', async () => {
+    const write = (path: string) =>
+      decide(fileWrite, { path: `${at.root}/${path}`, content: '' }, {}, 'acceptEdits');
+    expect(await write('link/../key')).toBe('ask');
+    expect(await write('dist/a')).toBe('ask');
+    expect(await write('app/../b')).toBe('allow');
+  });
+});
+
+describe('a tool that fails to say what it touches', () => {
+  const unsure = (kind: 'read' | 'edit' | 'fetch' | 'agent') => {
+    const fail = () => {
+      throw new Error('cannot tell');
+    };
+    return custom('unsure', { access: { kind, paths: fail, url: fail, agent: fail } });
+  };
+
+  it.each([
+    ['read', 'Read', 'Read(.env)'],
+    ['edit', 'Edit', 'Read(.env)'],
+    ['fetch', 'WebFetch', 'WebFetch(domain:evil.com)'],
+    ['agent', 'Agent', 'Agent(ops)'],
+  ] as const)('of kind %s meets every rule that may be about it', async (kind, whole, rule) => {
+    expect(await verdict(unsure(kind), {}, { deny: [rule], allow: [whole] })).toBe('deny');
+    expect(await verdict(unsure(kind), {}, { allow: [rule] })).toBe('ask');
   });
 });
 

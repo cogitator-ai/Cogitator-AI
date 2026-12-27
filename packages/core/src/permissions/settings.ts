@@ -3,10 +3,9 @@
  * "always allow" answer adds
  */
 
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { z } from 'zod';
 import {
   PERMISSION_MODES,
   type PermissionLayer,
@@ -14,6 +13,7 @@ import {
   type PermissionRememberLayer,
   type PermissionSettingsOptions,
 } from '@cogitator-ai/types';
+import { resolveReal } from '../tools/path-guard';
 import {
   readSandboxSection,
   sandboxPolicyOf,
@@ -48,19 +48,6 @@ export function defaultUserDirs(): string[] {
   const claude = process.env.CLAUDE_CONFIG_DIR?.trim();
   return [join(home, '.cogitator'), claude ? resolve(claude) : join(home, '.claude')];
 }
-
-const RULES = z.array(z.unknown()).optional();
-
-const PermissionsSchema = z.looseObject({
-  allow: RULES,
-  ask: RULES,
-  deny: RULES,
-  defaultMode: z.unknown().optional(),
-  disableBypassPermissionsMode: z.unknown().optional(),
-  disableAutoMode: z.unknown().optional(),
-  allowManagedPermissionRulesOnly: z.unknown().optional(),
-  additionalDirectories: RULES,
-});
 
 /** What a loader found: the layers, and the problems of the files it read */
 export interface LoadedPermissionSettings {
@@ -117,12 +104,16 @@ export async function permissionSettingsPlaces(
 }
 
 function stringsOf(
-  value: unknown[] | undefined,
+  value: unknown,
   field: string,
   origin: string,
   warnings: string[]
 ): string[] | undefined {
   if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    warnings.push(`${origin}: permissions.${field} is not a list, it is ignored`);
+    return undefined;
+  }
   const strings: string[] = [];
   for (const entry of value) {
     if (typeof entry === 'string') strings.push(entry);
@@ -149,14 +140,12 @@ export function readPermissionLayer(
   }
   const sandbox = readSandboxSection(json.sandbox, origin, warnings);
   const sandboxOnly = sandbox ? { layer, origin, anchor, sandbox } : undefined;
-  const raw = json.permissions;
-  if (raw === undefined) return sandboxOnly;
-  const parsed = PermissionsSchema.safeParse(raw);
-  if (!parsed.success) {
+  const value = json.permissions;
+  if (value === undefined) return sandboxOnly;
+  if (!isRecord(value)) {
     warnings.push(`${origin}: permissions is not an object of lists, it is ignored`);
     return sandboxOnly;
   }
-  const value = parsed.data;
   const settings: PermissionLayerSettings = { layer, origin, anchor, ...(sandbox && { sandbox }) };
   const allow = stringsOf(value.allow, 'allow', origin, warnings);
   const ask = stringsOf(value.ask, 'ask', origin, warnings);
@@ -319,10 +308,16 @@ async function writeRule(file: string, behavior: 'allow' | 'deny', rule: string)
   if (rules.includes(rule)) return;
   permissions[behavior] = [...rules, rule];
   json.permissions = permissions;
-  await mkdir(dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(json, null, 2)}\n`, 'utf8');
-  await rename(temporary, file);
+  const target = await resolveReal(file);
+  const mode = (await stat(target).catch(() => undefined))?.mode;
+  await mkdir(dirname(target), { recursive: true });
+  const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(json, null, 2)}\n`, {
+    encoding: 'utf8',
+    ...(mode !== undefined && { mode: mode & 0o600 }),
+  });
+  if (mode !== undefined) await chmod(temporary, mode & 0o777);
+  await rename(temporary, target);
 }
 
 /** Whether any of `files` changed since it was read */
@@ -364,9 +359,9 @@ export async function loadSandboxPolicy(
   options: PermissionSettingsOptions & { home?: string } = {}
 ): Promise<SandboxPolicyResult> {
   const loaded = await loadPermissionSettings(root, options);
-  const merged = sandboxPolicyOf(
-    loaded.layers,
-    options.home !== undefined ? { home: options.home } : {}
-  );
+  const merged = sandboxPolicyOf(loaded.layers, {
+    cwd: root,
+    ...(options.home !== undefined && { home: options.home }),
+  });
   return { policy: merged.policy, warnings: [...loaded.warnings, ...merged.warnings] };
 }

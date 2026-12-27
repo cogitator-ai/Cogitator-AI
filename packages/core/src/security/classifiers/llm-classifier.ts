@@ -42,6 +42,23 @@ interface LLMAnalysisResponse {
   }>;
 }
 
+/** What stands in for an analysis that gave no answer: a threat, or nothing when it may fail open */
+function unanswered(
+  config: PromptInjectionConfig,
+  pattern: string,
+  problem: string
+): InjectionThreat[] {
+  if (config.failMode === 'open') return [];
+  return [
+    {
+      type: 'custom',
+      confidence: 1.0,
+      pattern,
+      snippet: `${problem}, treating as potential threat`,
+    },
+  ];
+}
+
 export class LLMInjectionClassifier implements InjectionClassifier {
   private llm: LLMBackend;
 
@@ -63,21 +80,14 @@ export class LLMInjectionClassifier implements InjectionClassifier {
         maxTokens: 500,
       });
 
-      const parsed = this.parseResponse(response.content);
+      const parsed = this.parseResponse(response.content, config);
       return this.filterByConfig(parsed, config);
     } catch {
-      return [
-        {
-          type: 'custom' as InjectionThreatType,
-          confidence: 1.0,
-          pattern: 'llm_analysis_failed',
-          snippet: 'Security analysis unavailable — treating as potential threat',
-        },
-      ];
+      return unanswered(config, 'llm_analysis_failed', 'Security analysis unavailable');
     }
   }
 
-  private parseResponse(content: string): InjectionThreat[] {
+  private parseResponse(content: string, config: PromptInjectionConfig): InjectionThreat[] {
     const cleaned = content
       .replace(/```json\n?/g, '')
       .replace(/```\n?/g, '')
@@ -86,17 +96,6 @@ export class LLMInjectionClassifier implements InjectionClassifier {
     try {
       const data = JSON.parse(cleaned) as LLMAnalysisResponse;
 
-      if (!Array.isArray(data.threats)) {
-        return [
-          {
-            type: 'custom' as InjectionThreatType,
-            confidence: 1.0,
-            pattern: 'llm_response_unparseable',
-            snippet: 'LLM returned invalid response format — treating as potential threat',
-          },
-        ];
-      }
-
       return data.threats.map((t) => ({
         type: this.normalizeType(t.type),
         confidence: Math.max(0, Math.min(1, t.confidence ?? 0.5)),
@@ -104,14 +103,7 @@ export class LLMInjectionClassifier implements InjectionClassifier {
         pattern: t.reasoning,
       }));
     } catch {
-      return [
-        {
-          type: 'custom' as InjectionThreatType,
-          confidence: 1.0,
-          pattern: 'llm_response_unparseable',
-          snippet: 'Failed to parse LLM security response — treating as potential threat',
-        },
-      ];
+      return unanswered(config, 'llm_response_unparseable', 'Unreadable security response');
     }
   }
 

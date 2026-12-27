@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -106,6 +107,16 @@ describe('file_list', () => {
     ]);
   });
 
+  it('lists a folder with a broken link in it', async () => {
+    symlinkSync(at('gone'), at('subdir', 'broken'));
+
+    const { entries } = (await fileList.execute({ path: at('subdir') }, context)) as {
+      entries: Array<{ name: string }>;
+    };
+
+    expect(entries.map((entry) => entry.name).sort()).toEqual(['broken', 'nested.txt']);
+  });
+
   it('answers with an error for a missing folder and for a file', async () => {
     expect(await fileList.execute({ path: at('nope') }, context)).toMatchObject({
       error: `Directory not found: ${at('nope')}`,
@@ -154,6 +165,21 @@ describe('file_delete', () => {
       await fileDelete.execute({ path: at('subdir'), recursive: true }, context)
     ).toMatchObject({ success: true, type: 'directory' });
     expect(existsSync(at('subdir'))).toBe(false);
+  });
+
+  it('deletes an empty folder and a broken link without being told recursive', async () => {
+    mkdirSync(at('empty'));
+    symlinkSync(at('gone'), at('broken'));
+
+    expect(await fileDelete.execute({ path: at('empty') }, context)).toMatchObject({
+      success: true,
+      type: 'directory',
+    });
+    expect(await fileDelete.execute({ path: at('broken') }, context)).toMatchObject({
+      success: true,
+      type: 'file',
+    });
+    expect(readdirSync(dir)).toEqual(['.hidden', 'subdir', 'test.txt']);
   });
 
   it('deletes a link to a folder and leaves the folder', async () => {

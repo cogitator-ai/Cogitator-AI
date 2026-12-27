@@ -60,6 +60,8 @@ const BUILT_IN: Record<PiiType, Detector> = {
   },
 };
 
+type LocatedFinding = PiiFinding & { start: number; end: number };
+
 export const PII_TYPES = Object.keys(BUILT_IN) as PiiType[];
 
 /**
@@ -83,7 +85,11 @@ export class PiiMasker {
 
   /** Every match, longest first where matches overlap. */
   find(text: string): PiiFinding[] {
-    const found: Array<PiiFinding & { start: number; end: number }> = [];
+    return this.locate(text).map(({ type, value }) => ({ type, value }));
+  }
+
+  private locate(text: string): LocatedFinding[] {
+    const found: LocatedFinding[] = [];
     for (const detector of this.detectors) {
       for (const match of text.matchAll(detector.pattern)) {
         const value = match[0];
@@ -99,16 +105,35 @@ export class PiiMasker {
       if (last && finding.start < last.end) continue;
       kept.push(finding);
     }
-    return kept.map(({ type, value }) => ({ type, value }));
+    return kept;
   }
 
-  /** `text` with every finding replaced by its placeholder in `vault`. */
+  /**
+   * `text` with every finding replaced by its placeholder in `vault`, also where the same value
+   * stands in text no detector matched.
+   */
   mask(text: string, vault: PiiVault): string {
-    let masked = text;
-    for (const { type, value } of this.find(text)) {
-      masked = masked.split(value).join(vault.placeholderFor(type, value));
+    const findings = this.locate(text);
+    if (findings.length === 0) return text;
+    const placeholders = new Map(
+      findings.map(({ type, value }) => [value, vault.placeholderFor(type, value)])
+    );
+    const known = new RegExp(
+      [...placeholders.keys()]
+        .sort((a, b) => b.length - a.length)
+        .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        .join('|'),
+      'g'
+    );
+    const maskKnown = (rest: string) =>
+      rest.replace(known, (value) => placeholders.get(value) ?? value);
+    let masked = '';
+    let from = 0;
+    for (const { value, start, end } of findings) {
+      masked += maskKnown(text.slice(from, start)) + (placeholders.get(value) ?? '');
+      from = end;
     }
-    return masked;
+    return masked + maskKnown(text.slice(from));
   }
 }
 

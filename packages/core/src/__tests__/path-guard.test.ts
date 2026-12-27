@@ -4,7 +4,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import { fileWrite } from '../tools/filesystem';
-import { isPathAllowed, restrictFileTools } from '../tools/path-guard';
+import {
+  isPathAllowed,
+  resolveReal,
+  resolveRealSync,
+  restrictFileTools,
+} from '../tools/path-guard';
 import type { Tool, ToolContext } from '@cogitator-ai/types';
 
 const dirs: string[] = [];
@@ -40,6 +45,37 @@ describe('isPathAllowed', () => {
     expect(await isPathAllowed(join(`${allowed}-evil`, 'x'), [allowed])).toBe(false);
     expect(await isPathAllowed(join(allowed, 'link', 'key'), [allowed])).toBe(false);
     expect(await isPathAllowed(join(root, 'secret'), [allowed])).toBe(false);
+  });
+
+  it('rejects a link to a file that is not there yet, which a write would create', async () => {
+    const { allowed, secret } = sandbox();
+    symlinkSync(join(secret, 'new'), join(allowed, 'direct'));
+    symlinkSync('direct', join(allowed, 'chained'));
+    symlinkSync('../secret/new', join(allowed, 'relative'));
+    symlinkSync('here', join(allowed, 'inside'));
+    symlinkSync('loop', join(allowed, 'loop'));
+
+    for (const name of ['direct', 'chained', 'relative']) {
+      expect(await isPathAllowed(join(allowed, name), [allowed])).toBe(false);
+    }
+    expect(await isPathAllowed(join(allowed, 'inside'), [allowed])).toBe(true);
+    expect(await isPathAllowed(join(allowed, 'loop'), [allowed])).toBe(true);
+  });
+
+  it('climbs out of where a link leads, not out of the folder it is in', async () => {
+    const { root, allowed, secret } = sandbox();
+    mkdirSync(join(secret, 'deep'));
+    mkdirSync(join(allowed, 'deep'));
+    symlinkSync(join(secret, 'deep'), join(allowed, 'link'));
+    symlinkSync(join(allowed, 'deep'), join(root, 'back'));
+
+    expect(await isPathAllowed(`${allowed}/link/../key`, [allowed])).toBe(false);
+    expect(await isPathAllowed(`${allowed}/link/../new`, [allowed])).toBe(false);
+    expect(await isPathAllowed(`${allowed}/deep/../new`, [allowed])).toBe(true);
+    expect(await isPathAllowed(`${root}/back/../new`, [allowed])).toBe(true);
+    for (const path of ['link', 'link/../key', 'link/../new', 'deep/../new', 'none/x']) {
+      expect(resolveRealSync(`${allowed}/${path}`)).toBe(await resolveReal(`${allowed}/${path}`));
+    }
   });
 
   it('follows the roots themselves, and takes a path inside any of them', async () => {

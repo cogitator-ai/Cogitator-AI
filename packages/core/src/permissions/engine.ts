@@ -3,6 +3,7 @@
  * of every layer and the run's mode
  */
 
+import { stat } from 'node:fs/promises';
 import { basename, isAbsolute, posix, relative, resolve } from 'node:path';
 import type {
   PermissionBehavior,
@@ -16,7 +17,7 @@ import type {
   Workspace,
 } from '@cogitator-ai/types';
 import { z } from 'zod';
-import { isPathAllowed } from '../tools/path-guard';
+import { absoluteFrom, isPathAllowed, resolveReal } from '../tools/path-guard';
 import {
   compilePathPattern,
   normalizeRulePath,
@@ -30,12 +31,14 @@ import {
 } from './paths';
 import {
   accessKindOf,
+  domainOf,
   isUnmappedClaudeName,
   parameterMatches,
   parameterSpecifier,
   parseRule,
   ruleTarget,
   targetCovers,
+  trimDots,
   type AccessKind,
   type ParsedRule,
   type RuleTarget,
@@ -273,6 +276,8 @@ class CallSubject {
   readonly values: Record<string, unknown>;
   readonly kind: AccessKind | undefined;
   readonly schemaKeys: ReadonlySet<string>;
+  /** Whether the tool failed to say what the call reads or edits, so any path rule may name it */
+  pathsUnknown = false;
 
   constructor(
     readonly tool: Tool,
@@ -306,6 +311,7 @@ class CallSubject {
       try {
         return [...this.tool.access.paths(this.parsed)];
       } catch {
+        this.pathsUnknown = true;
         return [];
       }
     }
@@ -490,46 +496,53 @@ function reachesInto(
   );
 }
 
-/** The host a URL names, lowercase, undefined for one that cannot be read */
+/** The host a URL names, lowercase and without a trailing dot, undefined for one that cannot be read */
 function hostOf(url: unknown): string | undefined {
   if (typeof url !== 'string') return undefined;
   try {
-    return new URL(url).hostname.toLowerCase();
+    return trimDots(new URL(url).hostname.toLowerCase());
   } catch {
     return undefined;
   }
 }
 
-/** Whether a `domain:...` specifier matches the URL of a fetch call: the host or a subdomain */
-function domainMatches(subject: CallSubject, specifier: string): boolean | undefined {
-  const colon = specifier.indexOf(':');
-  if (colon === -1 || specifier.slice(0, colon).trim() !== 'domain') return undefined;
-  const domain = specifier
-    .slice(colon + 1)
-    .trim()
-    .toLowerCase();
-  if (domain === '' || /\s/.test(domain)) return undefined;
+/**
+ * Whether a `domain:...` specifier matches the URL of a fetch call: the host or a subdomain. When
+ * the tool fails to say its URL, a rule that refuses or asks matches and one that allows does not
+ */
+function domainMatches(
+  subject: CallSubject,
+  specifier: string,
+  behavior: PermissionBehavior
+): boolean | undefined {
+  const domain = domainOf(specifier);
+  if (domain === undefined) return undefined;
   let url: unknown;
   try {
     url = subject.tool.access?.url ? subject.tool.access.url(subject.parsed) : subject.values.url;
   } catch {
-    return false;
+    return behavior !== 'allow';
   }
   const host = hostOf(url);
   if (host === undefined) return false;
+  if (domain === '*') return true;
   if (domain.startsWith('*.')) return host.endsWith(domain.slice(1));
   return host === domain || host.endsWith(`.${domain}`);
 }
 
-/** Whether an `Agent(name)` specifier names the agent of an agent tool */
-function agentMatches(subject: CallSubject, specifier: string): boolean {
+/** Whether an `Agent(name)` specifier names the agent of an agent tool, see {@link domainMatches} */
+function agentMatches(
+  subject: CallSubject,
+  specifier: string,
+  behavior: PermissionBehavior
+): boolean {
   const name = specifier.trim();
   const agent = subject.tool.access?.agent;
   if (typeof agent !== 'function') return agent === name || subject.tool.name === name;
   try {
     return agent(subject.parsed) === name;
   } catch {
-    return false;
+    return behavior !== 'allow';
   }
 }
 
@@ -562,22 +575,23 @@ async function restrictiveMatch(
   if (!crossRead && !targetCovers(rule.target, tool)) return false;
   if (specifier === undefined) return true;
   if (subject.kind === 'fetch') {
-    const domain = domainMatches(subject, specifier);
+    const domain = domainMatches(subject, specifier, rule.ref.behavior);
     if (domain !== undefined) return domain;
   }
-  if (subject.kind === 'agent') return agentMatches(subject, specifier);
+  if (subject.kind === 'agent') return agentMatches(subject, specifier, rule.ref.behavior);
   const parameter = parameterSpecifier(specifier, tool, subject.schemaKeys);
   if (parameter) return parameterMatches(own(subject.values, parameter.name), parameter.value);
   if (rule.target.kind === 'names' && rule.target.pathRulesNeverMatch) return false;
   if (subject.kind === 'command') {
     const call = subject.command();
     if (!call) return true;
-    const spec = commandSpecifier(specifier);
+    const spec = commandSpecifier(specifier, rule.ref.behavior);
     return call.line.candidates.some((command) => matchesCommandPattern(command.text, spec));
   }
   if (subject.kind === 'read' || subject.kind === 'edit') {
     const paths = await subject.paths();
     return (
+      subject.pathsUnknown ||
       anyPathMatches(rule, specifier, paths, subject, projectRoot) ||
       (subject.subtree() && reachesInto(rule, specifier, paths, subject, projectRoot))
     );
@@ -587,15 +601,18 @@ async function restrictiveMatch(
 
 /**
  * A command pattern read as the shell reads words, so `git "push" *` is `git push *` and
- * `cat ~/x` names the file in the home directory, as the command it matches is read
+ * `cat ~/x` names the file in the home directory, as the command it matches is read. A pattern of
+ * several commands matches no single one, so an allow rule keeps it as written
  */
-function commandSpecifier(specifier: string): string {
+function commandSpecifier(specifier: string, behavior: PermissionBehavior): string {
   if (!/["'\\~]/.test(specifier)) return specifier;
   const trailing = specifier.trimEnd().endsWith(':*') ? ':*' : '';
   const body = trailing ? specifier.trimEnd().slice(0, -2) : specifier;
   const pieces = body.split('*').map((piece) => {
-    const parsed = parseCommandLine(piece);
-    const words = parsed.commands[0]?.argv ?? [];
+    const { commands } = parseCommandLine(piece);
+    if (behavior === 'allow' && (commands.length > 1 || commands[0]?.redirects.length))
+      return piece;
+    const words = commands[0]?.argv ?? [];
     const lead = /^\s/.test(piece) ? ' ' : '';
     const tail = /\s$/.test(piece) ? ' ' : '';
     return words.length > 0 ? `${lead}${words.join(' ')}${tail}` : piece;
@@ -679,7 +696,7 @@ async function allowingRule(
     const specifier = rule.parsed.specifier;
     if (specifier === undefined) return false;
     if (rule.target.kind === 'names' && rule.target.pathRulesNeverMatch) return false;
-    if (subject.kind === 'fetch' && domainMatches(subject, specifier) !== undefined) return true;
+    if (subject.kind === 'fetch' && domainOf(specifier) !== undefined) return true;
     return !parameterSpecifier(specifier, subject.tool, subject.schemaKeys);
   });
   if (specific.length === 0) return undefined;
@@ -693,7 +710,7 @@ async function allowingRule(
       const rule = specific.find((candidate) =>
         matchesCommandPattern(
           text,
-          commandSpecifier(sealQuotedSpaces(candidate.parsed.specifier ?? ''))
+          commandSpecifier(sealQuotedSpaces(candidate.parsed.specifier ?? ''), 'allow')
         )
       );
       if (!rule) return undefined;
@@ -702,10 +719,12 @@ async function allowingRule(
     return first;
   }
   if (subject.kind === 'fetch') {
-    return specific.find((rule) => domainMatches(subject, rule.parsed.specifier ?? '') === true);
+    return specific.find(
+      (rule) => domainMatches(subject, rule.parsed.specifier ?? '', 'allow') === true
+    );
   }
   if (subject.kind === 'agent') {
-    return specific.find((rule) => agentMatches(subject, rule.parsed.specifier ?? ''));
+    return specific.find((rule) => agentMatches(subject, rule.parsed.specifier ?? '', 'allow'));
   }
   if (subject.kind === 'read' || subject.kind === 'edit') {
     const paths = await subject.paths();
@@ -759,7 +778,7 @@ async function editsInside(
     const paths = subject.rawPaths();
     if (paths.length === 0) return false;
     for (const path of paths) {
-      if (!(await inside(isAbsolute(path) ? path : resolve(subject.base, path)))) return false;
+      if (!(await inside(absoluteFrom(path, subject.base)))) return false;
     }
     return true;
   }
@@ -777,6 +796,7 @@ async function editsInside(
       if (!paths || paths.length === 0) return false;
       const targets = [
         ...paths,
+        ...filesOf(command).writes,
         ...command.redirects
           .filter((redirect) => redirect.writes || redirect.reads)
           .map((redirect) => redirect.target),
@@ -786,11 +806,34 @@ async function editsInside(
           if (isDevice(path)) continue;
           return false;
         }
-        if (!(await inside(isAbsolute(path) ? path : resolve(from, path)))) return false;
+        if (!(await inside(absoluteFrom(path, from)))) return false;
       }
+      if (await mergesTree(command, from)) return false;
     }
     return true;
   }
+  return false;
+}
+
+/**
+ * Whether a recursive copy goes into a directory that is there already: it writes through the
+ * symlinks it finds inside, which are not looked for here
+ */
+async function mergesTree(command: ShellCommand, from: string): Promise<boolean> {
+  if (command.argv[0] !== 'cp') return false;
+  const args = command.argv.slice(1);
+  if (!args.some((word) => /^-[^-]*[rRa]/.test(word) || /^--(?:recursive|archive)$/.test(word))) {
+    return false;
+  }
+  const [target, ...landings] = filesOf(command).writes;
+  if (target === undefined) return true;
+  const isDirectory = async (path: string) =>
+    (await stat(absoluteFrom(path, from)).catch(() => undefined))?.isDirectory() === true;
+  if (!(await isDirectory(target))) return false;
+  if (args.some((word) => word.endsWith('/') || word === '-T' || word.startsWith('--no-target'))) {
+    return true;
+  }
+  for (const landing of landings) if (await isDirectory(landing)) return true;
   return false;
 }
 
@@ -809,7 +852,7 @@ async function deletesOutside(
 ): Promise<boolean> {
   if (subject.kind !== 'edit' || !DELETERS.has(subject.tool.name)) return false;
   for (const path of subject.rawPaths()) {
-    if (!(await inside(isAbsolute(path) ? path : resolve(subject.base, path)))) return true;
+    if (!(await inside(absoluteFrom(path, subject.base)))) return true;
   }
   return false;
 }
@@ -871,7 +914,10 @@ function insideOf(
   extra: readonly string[]
 ): (absolute: string) => Promise<boolean> {
   return async (absolute) => {
-    if (context.workspace && (await context.workspace.contains(absolute))) return true;
+    if (context.workspace && (await context.workspace.contains(absolute))) {
+      if (!absolute.split(/[/\\]/).includes('..')) return true;
+      if (await context.workspace.contains(await resolveReal(absolute))) return true;
+    }
     const roots = [...(context.workspace ? [] : [cwd]), ...extra];
     return roots.length > 0 && isPathAllowed(absolute, roots);
   };
@@ -1130,12 +1176,14 @@ const COMMAND_SPECIALS = /[*"'\\()]/;
  * suggestion, `run_command(npm test *)` for a command (its program and subcommand, the command as
  * the parser understood it, wrappers off), `edit_file(./src/app.ts)` for a path inside the working
  * directory (`//...` outside it), the tool name for any other call, and the exact command. None
- * for a command line the parser does not fully understand or of several commands
+ * for a command line the parser does not fully understand or of several commands. With
+ * `absolutePaths` a path is always `//...`, for a rule that outlives the working directory
  */
 export function rememberableRules(
   tool: Tool,
   args: Record<string, unknown>,
-  context: Pick<PermissionContext, 'workspace' | 'cwd' | 'projectRoot'>
+  context: Pick<PermissionContext, 'workspace' | 'cwd' | 'projectRoot'>,
+  options: { absolutePaths?: boolean } = {}
 ): string[] {
   const { base, cwd } = placesOf(context);
   const subject = new CallSubject(tool, args, base, cwd, false);
@@ -1171,7 +1219,10 @@ export function rememberableRules(
     const from = normalizeRulePath(cwd);
     const inside = relative(from, absolute);
     const spec =
-      inside !== '' && !inside.startsWith('..') && !posix.isAbsolute(inside)
+      options.absolutePaths !== true &&
+      inside !== '' &&
+      !inside.startsWith('..') &&
+      !posix.isAbsolute(inside)
         ? `./${inside.split('\\').join('/')}`
         : `/${absolute}`;
     return [`${tool.name}(${spec.replace(PATH_SPECIALS, (char) => `\\${char}`)})`];
