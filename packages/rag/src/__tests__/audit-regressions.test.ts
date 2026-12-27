@@ -561,6 +561,31 @@ describe('createIngestTool allowedRoots', () => {
     }
   });
 
+  it('rejects files dressed as URLs, and symlinks behind a folder that is not there', async () => {
+    const tool = createIngestTool(pipeline, { allowedRoots: [kb] });
+    const secret = join(outside, 'secret.txt').slice(1);
+    for (const source of [
+      `x://${'../'.repeat(30)}${secret}`,
+      `http://${'../'.repeat(30)}${secret}`,
+      `file:///${secret}`,
+      join(kb, 'ok.txt') + '/../nowhere/../link.txt',
+      `${kb}/nowhere/../link.txt`,
+    ]) {
+      await expect(tool.execute({ source }), source).resolves.toEqual({
+        success: false,
+        error: expect.stringContaining('outside the allowed directories'),
+      });
+    }
+  });
+
+  it('lets web pages through next to the roots, and a file whose name starts with dots', async () => {
+    const tool = createIngestTool(pipeline, { allowedRoots: [kb] });
+    writeFileSync(join(kb, '..notes.txt'), 'fine');
+    for (const source of ['https://example.com/a/../b?c=d', join(kb, '..notes.txt')]) {
+      await expect(tool.execute({ source })).resolves.toMatchObject({ success: true });
+    }
+  });
+
   it('can forbid URL sources', async () => {
     const tool = createIngestTool(pipeline, { allowUrls: false });
     await expect(tool.execute({ source: 'https://example.com' })).resolves.toEqual({

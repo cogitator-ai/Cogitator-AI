@@ -233,7 +233,15 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   }
   const text = Buffer.concat(chunks).toString('utf-8');
   if (!text.trim()) return {};
-  const parsed: unknown = JSON.parse(text);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new HttpError(
+      400,
+      `The request body is not JSON: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new HttpError(400, 'The request body must be a JSON object');
   }
@@ -368,7 +376,13 @@ function sameToken(given: string | undefined, expected: string): boolean {
 
 function cookieToken(req: IncomingMessage): string | undefined {
   const cookie = req.headers.cookie ?? '';
-  return /(?:^|;\s*)cogitator_studio=([^;]+)/.exec(cookie)?.[1];
+  const value = /(?:^|;\s*)cogitator_studio=([^;]+)/.exec(cookie)?.[1];
+  if (value === undefined) return undefined;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
 }
 
 function hostnameOf(header: string | undefined): string | undefined {
@@ -502,7 +516,10 @@ export async function startStudio(options: StudioOptions): Promise<StudioHandle>
       if (!sameToken(given ?? undefined, token))
         throw new HttpError(401, 'Open the studio with the URL cogitator dev printed');
       if (url.searchParams.has('token')) {
-        res.setHeader('set-cookie', `cogitator_studio=${token}; HttpOnly; SameSite=Strict; Path=/`);
+        res.setHeader(
+          'set-cookie',
+          `cogitator_studio=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`
+        );
       }
     }
 
@@ -1061,7 +1078,7 @@ export async function startStudio(options: StudioOptions): Promise<StudioHandle>
       ? 'localhost'
       : host
     : 'localhost';
-  const url = `http://${displayHost.includes(':') ? `[${displayHost}]` : displayHost}:${port}/${token ? `?token=${token}` : ''}`;
+  const url = `http://${displayHost.includes(':') ? `[${displayHost}]` : displayHost}:${port}/${token ? `?token=${encodeURIComponent(token)}` : ''}`;
 
   return {
     url,

@@ -114,10 +114,11 @@ export class StudioStore {
     }
     for (const run of this.runs.values()) {
       if (run.status !== 'running' && run.status !== 'waiting') continue;
-      run.status = 'failed';
-      run.error = 'Cogitator Studio stopped during the run';
-      run.endedAt ??= run.startedAt;
-      this.persist(run);
+      this.end(run, {
+        status: 'failed',
+        error: 'Cogitator Studio stopped during the run',
+        endedAt: run.endedAt ?? run.startedAt,
+      });
     }
     this.save([]);
     const threadsFile = join(this.directory, 'threads.json');
@@ -494,21 +495,39 @@ export class StudioStore {
 
   /** Marks the runs still going as failed, when the host they ran in went away. */
   abandonRunning(reason: string): RunRecord[] {
-    const changed: RunRecord[] = [];
-    for (const run of this.runs.values()) {
-      if (run.status !== 'running' && run.status !== 'waiting') continue;
-      run.status = 'failed';
-      run.error = reason;
-      run.endedAt = Date.now();
-      for (const call of run.toolCalls) {
-        if (call.approval?.status === 'waiting')
-          call.approval = { ...call.approval, status: 'rejected', reason };
-      }
-      this.persist(run);
-      changed.push(run);
-    }
+    const going = [...this.runs.values()].filter(
+      (run) => run.status === 'running' || run.status === 'waiting'
+    );
+    const changed = [
+      ...going.filter((run) => !startsOthers(run)),
+      ...going.filter((run) => startsOthers(run)),
+    ];
+    for (const run of changed)
+      this.end(run, { status: 'failed', error: reason, endedAt: Date.now() });
     this.save(changed);
     return changed;
+  }
+
+  /**
+   * Ends a run without an answer. It keeps what its model calls spent, and nothing in it waits
+   * for a decision any more.
+   */
+  private end(
+    run: RunRecord,
+    { status, error, endedAt }: { status: 'failed' | 'stopped'; error: string; endedAt: number }
+  ): void {
+    run.status = status;
+    run.error = error;
+    run.endedAt = endedAt;
+    if (!startsOthers(run)) run.usage = spanUsage(run) ?? run.usage;
+    else if (this.roots.has(run.id)) run.usage = this.sumChildren(run);
+    for (const call of run.toolCalls) {
+      if (call.approval?.status === 'waiting')
+        call.approval = { ...call.approval, status: 'rejected', reason: error };
+    }
+    for (const agent of run.team?.members ?? [])
+      if (agent.status === 'working') agent.status = 'idle';
+    this.persist(run);
   }
 
   /**
@@ -828,10 +847,9 @@ export class StudioStore {
         }
         const spanCost = run.spans.reduce((sum, span) => sum + (span.cost ?? 0), 0);
         const priced = event.usage.cost > 0 || run.spans.some((span) => span.cost !== undefined);
-        run.usage =
-          run.kind === 'workflow' || run.kind === 'swarm'
-            ? this.sumChildren(run)
-            : { ...event.usage, cost: event.usage.cost > 0 ? event.usage.cost : spanCost, priced };
+        run.usage = startsOthers(run)
+          ? this.sumChildren(run)
+          : { ...event.usage, cost: event.usage.cost > 0 ? event.usage.cost : spanCost, priced };
         this.persist(run);
         const linked = this.roots.get(run.id) === run.id ? this.linkNested(run.id) : [];
         return { runs: [run, ...linked.filter((other) => other.id !== run.id)] };
@@ -839,15 +857,11 @@ export class StudioStore {
       case 'run.failed': {
         const run = this.runs.get(event.runId);
         if (!run) return { runs: [] };
-        run.status = event.stopped ? 'stopped' : 'failed';
-        run.error = event.error;
-        run.endedAt = event.endedAt;
-        if (run.kind === 'workflow' || run.kind === 'swarm') run.usage = this.sumChildren(run);
-        if (run.team) {
-          for (const agent of run.team.members)
-            if (agent.status === 'working') agent.status = 'idle';
-        }
-        this.persist(run);
+        this.end(run, {
+          status: event.stopped ? 'stopped' : 'failed',
+          error: event.error,
+          endedAt: event.endedAt,
+        });
         const linked = this.roots.get(run.id) === run.id ? this.linkNested(run.id) : [];
         return { runs: [run, ...linked.filter((other) => other.id !== run.id)] };
       }
@@ -879,6 +893,26 @@ export class StudioStore {
       }
     }
   }
+}
+
+/** Whether the run spends through the runs it starts rather than with model calls of its own. */
+function startsOthers(run: RunRecord): boolean {
+  return run.kind === 'workflow' || run.kind === 'swarm';
+}
+
+/** What the model calls of a run spent, for a run that ended without reporting it. */
+function spanUsage(run: RunRecord): UsageInfo | undefined {
+  const calls = run.spans.filter((span) => span.inputTokens !== undefined);
+  if (calls.length === 0) return undefined;
+  const sum = (of: (span: SpanRecord) => number | undefined) =>
+    calls.reduce((total, span) => total + (of(span) ?? 0), 0);
+  return {
+    inputTokens: sum((span) => span.inputTokens),
+    outputTokens: sum((span) => span.outputTokens),
+    cost: sum((span) => span.cost),
+    priced: calls.some((span) => span.cost !== undefined),
+    duration: (run.endedAt ?? run.startedAt) - run.startedAt,
+  };
 }
 
 /**

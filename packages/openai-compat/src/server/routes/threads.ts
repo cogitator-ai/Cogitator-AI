@@ -12,25 +12,20 @@ import type {
   ListResponse,
   Message,
 } from '../../types/openai-types';
-import { paginate, parseLimit, parseOrder, sendInvalidRequest } from './shared';
-
-function validateMessage(message: Partial<CreateMessageRequest> | undefined): string | null {
-  if (!message || (message.role !== 'user' && message.role !== 'assistant')) {
-    return "role must be 'user' or 'assistant'";
-  }
-  if (typeof message.content !== 'string' && !Array.isArray(message.content)) {
-    return 'content must be a string or an array of content parts';
-  }
-  return null;
-}
+import {
+  messageProblem,
+  messagesProblem,
+  paginate,
+  parseLimit,
+  parseOrder,
+  sendInvalidRequest,
+} from './shared';
 
 export function registerThreadRoutes(fastify: FastifyInstance, adapter: OpenAIAdapter) {
   fastify.post<{ Body: CreateThreadRequest }>('/v1/threads', async (request, reply) => {
     const messages = request.body?.messages ?? [];
-    for (const msg of messages) {
-      const problem = validateMessage(msg);
-      if (problem) return sendInvalidRequest(reply, problem, 'messages');
-    }
+    const problem = messagesProblem(messages);
+    if (problem) return sendInvalidRequest(reply, problem, 'messages');
 
     const owner = request.apiKeyOwner;
     const thread = await adapter.createThread(request.body?.metadata, owner);
@@ -121,7 +116,7 @@ export function registerThreadRoutes(fastify: FastifyInstance, adapter: OpenAIAd
         });
       }
 
-      const problem = validateMessage(request.body);
+      const problem = messageProblem(request.body);
       if (problem) return sendInvalidRequest(reply, problem);
 
       const message = await adapter.addMessage(

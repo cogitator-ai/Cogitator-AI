@@ -118,6 +118,27 @@ describe('RAG re-ingest and scoping', () => {
     expect(await rag.query('cats')).toEqual([]);
   });
 
+  it('forgets a removed source when several queries search a local keyword index', async () => {
+    const store = new InMemoryEmbeddingAdapter();
+    const rag = new RAGPipelineBuilder()
+      .withLoader(new TextLoader())
+      .withEmbeddingService(embeddings)
+      .withEmbeddingAdapter(store)
+      .withHybridSearch(new HybridSearch({ embeddingAdapter: store, embeddingService: embeddings }))
+      .withQueryExpander(async () => ['dogs'])
+      .withConfig({
+        chunking: { strategy: 'recursive', chunkSize: 60, chunkOverlap: 0 },
+        retrieval: { strategy: 'multi-query', multiQueryCount: 1 },
+      })
+      .build();
+    await rag.ingest(file);
+    expect(await rag.query('cats')).not.toEqual([]);
+
+    await rag.removeSource(file);
+
+    expect(await rag.query('cats')).toEqual([]);
+  });
+
   it('keeps the keyword index of a hybrid retriever in step with re-ingest', async () => {
     const store = new InMemoryEmbeddingAdapter();
     const rag = pipeline(store, { strategy: 'hybrid' });

@@ -1,6 +1,7 @@
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { DocumentLoader, RAGDocument } from '@cogitator-ai/types';
+import { readText } from './decode.js';
 import { documentId } from './document-id.js';
 
 const MD_EXTENSIONS = new Set(['md', 'mdx']);
@@ -36,7 +37,7 @@ export class MarkdownLoader implements DocumentLoader {
   }
 
   private async loadFile(filePath: string): Promise<RAGDocument> {
-    const raw = await readFile(filePath, 'utf-8');
+    const raw = await readText(filePath);
     let content = raw;
     let metadata: Record<string, unknown> | undefined;
 

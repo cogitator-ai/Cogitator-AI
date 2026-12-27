@@ -5,6 +5,7 @@ import { BlockList, isIP } from 'node:net';
 import type { Readable } from 'node:stream';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import type { DocumentLoader, RAGDocument, RobotsChecker } from '@cogitator-ai/types';
+import { charsetOf, decodeText, metaCharset } from './decode.js';
 import { HTMLLoader } from './html-loader.js';
 import { documentId } from './document-id.js';
 
@@ -172,16 +173,43 @@ function parseUrl(urlString: string, allowPrivateNetwork: boolean): URL {
   return url;
 }
 
-function decodeBody(body: Buffer, contentType: string): string {
-  const charset = /charset\s*=\s*"?([\w.:-]+)"?/i.exec(contentType)?.[1];
-  if (charset) {
-    try {
-      return new TextDecoder(charset).decode(body);
-    } catch {
-      return new TextDecoder('utf-8').decode(body);
-    }
-  }
-  return new TextDecoder('utf-8').decode(body);
+/**
+ * The headers of the caller that may follow a redirect to another site. Any other one may hold
+ * a secret (`Authorization`, `Cookie`, `X-Api-Key`) and stays with the site it was meant for.
+ */
+const HEADERS_FOR_ANY_SITE = new Set([
+  'accept',
+  'accept-encoding',
+  'accept-language',
+  'cache-control',
+  'user-agent',
+]);
+
+function headersForAnySite(headers: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name]) => HEADERS_FOR_ANY_SITE.has(name.toLowerCase()))
+  );
+}
+
+/** The same origin, or its move from http to https on the default ports. */
+function isSameSite(from: URL, to: URL): boolean {
+  if (from.origin === to.origin) return true;
+  return (
+    from.hostname === to.hostname &&
+    from.protocol === 'http:' &&
+    to.protocol === 'https:' &&
+    from.port === '' &&
+    to.port === ''
+  );
+}
+
+function mimeOf(contentType: string): string {
+  return contentType.split(';')[0]!.trim().toLowerCase();
+}
+
+function isHtml(contentType: string): boolean {
+  const mime = mimeOf(contentType);
+  return mime === '' || mime.includes('html') || mime.endsWith('/xml') || mime.endsWith('+xml');
 }
 
 function decompress(response: IncomingMessage): Readable {
@@ -201,6 +229,10 @@ function decompress(response: IncomingMessage): Readable {
 
 export interface WebLoaderOptions {
   selector?: string;
+  /**
+   * Sent with the request. After a redirect to another site only `accept*`, `cache-control` and
+   * `user-agent` are sent on, so a token never leaves the site it is for.
+   */
   headers?: Record<string, string>;
   timeoutMs?: number;
   maxResponseBytes?: number;
@@ -249,7 +281,7 @@ interface FetchedPage {
 export class WebLoader implements DocumentLoader {
   readonly supportedTypes = ['http', 'https'];
   private readonly htmlLoader: HTMLLoader;
-  private readonly headers?: Record<string, string>;
+  private readonly headers: Record<string, string>;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
   private readonly onTooLarge: 'fail' | 'truncate';
@@ -259,7 +291,7 @@ export class WebLoader implements DocumentLoader {
 
   constructor(options?: WebLoaderOptions) {
     this.htmlLoader = new HTMLLoader({ selector: options?.selector });
-    this.headers = options?.headers;
+    this.headers = options?.headers ?? {};
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxResponseBytes = options?.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     this.onTooLarge = options?.onTooLarge ?? 'fail';
@@ -269,10 +301,10 @@ export class WebLoader implements DocumentLoader {
 
   async load(source: string): Promise<RAGDocument[]> {
     const page = await this.fetchPage(source);
-    const mime = page.contentType.split(';')[0]!.trim().toLowerCase();
+    const mime = mimeOf(page.contentType);
     const truncated = page.truncated ? { truncated: true } : {};
 
-    if (mime === '' || mime.includes('html') || mime.endsWith('/xml') || mime.endsWith('+xml')) {
+    if (isHtml(page.contentType)) {
       const doc = await this.htmlLoader.parseHTML(page.body, source, 'web');
       return [
         {
@@ -304,12 +336,13 @@ export class WebLoader implements DocumentLoader {
 
   private async fetchPage(source: string): Promise<FetchedPage> {
     let current = parseUrl(source, this.allowPrivateNetwork);
+    let headers = this.headers;
 
     for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
       if (this.robots && !(await this.robots.allows(current.href))) {
         throw new RobotsDisallowedError(current.href);
       }
-      const response = await this.request(current);
+      const response = await this.request(current, headers);
       const status = response.statusCode ?? 0;
 
       if (status >= 300 && status < 400) {
@@ -320,7 +353,9 @@ export class WebLoader implements DocumentLoader {
             `WebLoader: redirect ${status} without Location header from ${current.href}`
           );
         }
-        current = parseUrl(new URL(location, current).href, this.allowPrivateNetwork);
+        const target = parseUrl(new URL(location, current).href, this.allowPrivateNetwork);
+        if (!isSameSite(current, target)) headers = headersForAnySite(headers);
+        current = target;
         continue;
       }
 
@@ -336,7 +371,10 @@ export class WebLoader implements DocumentLoader {
       return {
         url: current.href,
         contentType,
-        body: decodeBody(body, contentType),
+        body: decodeText(
+          body,
+          charsetOf(contentType) ?? (isHtml(contentType) ? metaCharset(body) : undefined)
+        ),
         ...(truncated && { truncated }),
       };
     }
@@ -344,7 +382,7 @@ export class WebLoader implements DocumentLoader {
     throw new Error(`WebLoader: too many redirects (max ${MAX_REDIRECTS}) for ${source}`);
   }
 
-  private request(url: URL): Promise<IncomingMessage> {
+  private request(url: URL, headers: Record<string, string>): Promise<IncomingMessage> {
     const transport = url.protocol === 'https:' ? https : http;
     return new Promise<IncomingMessage>((resolve, reject) => {
       const req = transport.get(url, {
@@ -352,7 +390,7 @@ export class WebLoader implements DocumentLoader {
           'user-agent': 'cogitator-rag-webloader',
           accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
           'accept-encoding': 'gzip, deflate, br',
-          ...this.headers,
+          ...headers,
         },
         signal: AbortSignal.timeout(this.timeoutMs),
         ...(!this.allowPrivateNetwork && { lookup: this.lookup }),

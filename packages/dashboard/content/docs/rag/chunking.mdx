@@ -11,7 +11,7 @@ Every chunker returns `DocumentChunk` objects: `id`, `documentId`, `content`, `s
 
 ## Fixed-Size Chunking
 
-Splits text into chunks of exactly `chunkSize` characters with a configurable overlap. Fast and predictable, but splits can land in the middle of sentences or paragraphs.
+Splits text into chunks of exactly `chunkSize` characters with a configurable overlap (one less where the cut would split a character of two code units, such as an emoji). Fast and predictable, but splits can land in the middle of sentences or paragraphs.
 
 ```typescript
 import { FixedSizeChunker } from '@cogitator-ai/rag';
@@ -52,6 +52,8 @@ const chunks = chunker.chunk(documentText, 'doc-1');
 Default separators: `['\n\n', '\n', '. ', ' ', '']`
 
 Guarantees: `chunk.content === text.slice(startOffset, endOffset)` for every chunk (even with runs of repeated separators), no chunk exceeds `chunkSize`, chunks are trimmed, sentence punctuation stays with its sentence, every non-whitespace character is covered, and overlap never produces a chunk fully contained in the previous one.
+
+The overlap is made of whole pieces: the last words, sentences or paragraphs of a chunk that fit in `chunkOverlap` start the next one too. A chunk that ends with a sentence longer than `chunkOverlap` shares nothing with the next. Text without separators, such as Chinese or Japanese prose, overlaps by characters.
 
 | Option         | Type     | Description                                                |
 | -------------- | -------- | ---------------------------------------------------------- |

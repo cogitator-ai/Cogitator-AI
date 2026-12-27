@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { DocumentLoader, RAGDocument } from '@cogitator-ai/types';
+import { readText } from './decode.js';
 import { documentId } from './document-id.js';
 
 type Papa = typeof import('papaparse');
@@ -37,7 +37,7 @@ export class CSVLoader implements DocumentLoader {
   async load(source: string): Promise<RAGDocument[]> {
     const Papa = await loadPapaparse();
     const filePath = resolve(source);
-    const raw = await readFile(filePath, 'utf-8');
+    const raw = await readText(filePath);
 
     const result = Papa.parse<Record<string, string>>(raw, {
       header: true,

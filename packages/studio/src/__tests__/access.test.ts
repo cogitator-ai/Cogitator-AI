@@ -102,6 +102,7 @@ describe('a studio on this machine only', () => {
     ['plain text', { 'content-type': 'text/plain' }, '{"agent":"a"}', 415],
     ['of no type', {}, '{"agent":"a"}', 415],
     ['a list', json, '[]', 400],
+    ['cut off', json, '{"agent":', 400],
     ['over a megabyte', json, `{"agent":"${'x'.repeat(1024 * 1024)}"}`, 413],
   ])('refuses a body that is %s', async (_what, headers, body, status) => {
     expect((await send(studio, '/api/chat', { method: 'POST', headers, body })).status).toBe(
@@ -156,6 +157,18 @@ describe('a studio other machines reach', () => {
       expect(answer.status).toBe(200);
       expect(answer.text).not.toContain(token);
     }
+  });
+
+  it('takes a token with any characters, from the URL it prints on', async () => {
+    const odd = 'q1+Zk/9= &;%#';
+    const own = await start({ host: '0.0.0.0', token: odd });
+    const opened = await send(own, own.url.slice(new URL(own.url).origin.length));
+    expect(opened.status).toBe(200);
+
+    const cookie = String(opened.headers['set-cookie']).split(';')[0];
+    expect((await send(own, '/api/state', { headers: { cookie } })).status).toBe(200);
+    const broken = { cookie: 'cogitator_studio=%' };
+    expect((await send(own, '/api/state', { headers: broken })).status).toBe(401);
   });
 
   it('refuses a post of another site that comes with the cookie', async () => {

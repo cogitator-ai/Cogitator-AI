@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { DocumentLoader, RAGDocument } from '@cogitator-ai/types';
+import { readText } from './decode.js';
 import { documentId } from './document-id.js';
 
 const CONTENT_FIELDS = ['content', 'text', 'body'];
@@ -22,7 +22,7 @@ export class JSONLoader implements DocumentLoader {
 
   async load(source: string): Promise<RAGDocument[]> {
     const filePath = resolve(source);
-    const raw = await readFile(filePath, 'utf-8');
+    const raw = await readText(filePath);
 
     let data: unknown;
     try {
@@ -40,7 +40,7 @@ export class JSONLoader implements DocumentLoader {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) {
       return {
         id: documentId(source, `item-${index}`),
-        content: String(item),
+        content: Array.isArray(item) ? this.valueToString(item) : String(item),
         source,
         sourceType: 'json',
       };

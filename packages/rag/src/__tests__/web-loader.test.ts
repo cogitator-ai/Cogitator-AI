@@ -35,6 +35,17 @@ beforeAll(async () => {
   routes.set('/redirect', (_req, res) => {
     res.writeHead(302, { location: '/page' }).end();
   });
+  const abroad = base.replace('127.0.0.1', 'localhost');
+  routes.set('/abroad', (_req, res) => {
+    res.writeHead(302, { location: `${abroad}/back` }).end();
+  });
+  routes.set('/back', (_req, res) => {
+    res.writeHead(302, { location: `${base}/page` }).end();
+  });
+  routes.set('/meta-charset', (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(Buffer.concat([Buffer.from('<meta charset="windows-1251">'), Buffer.from([0xef])]));
+  });
   routes.set('/plain', (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('  raw <b>text</b> body  ');
@@ -153,6 +164,33 @@ describe('WebLoader (local server, allowPrivateNetwork)', () => {
     expect(doc!.metadata?.url).toBe(`${base}/page`);
   });
 
+  it('leaves its secrets behind when a redirect goes to another site', async () => {
+    const headers = {
+      Authorization: 'Bearer wiki',
+      cookie: 'session=1',
+      'X-Api-Key': 'key',
+      'User-Agent': 'my-bot',
+    };
+    const secrets = { authorization: 'Bearer wiki', cookie: 'session=1', 'x-api-key': 'key' };
+    const sentTo = async (path: string) => {
+      received.length = 0;
+      await new WebLoader({ allowPrivateNetwork: true, headers }).load(`${base}${path}`);
+      return received;
+    };
+
+    const [, sameSite] = await sentTo('/redirect');
+    expect(sameSite).toMatchObject({ ...secrets, 'user-agent': 'my-bot' });
+
+    const [first, otherSite, backHome] = await sentTo('/abroad');
+    expect(first).toMatchObject(secrets);
+    for (const later of [otherSite!, backHome!]) {
+      expect(later['user-agent']).toBe('my-bot');
+      expect(Object.keys(later)).not.toEqual(
+        expect.arrayContaining([expect.stringMatching(/^(authorization|cookie|x-api-key)$/)])
+      );
+    }
+  });
+
   it('follows five redirects and stops at the sixth', async () => {
     const [doc] = await loader().load(`${base}/hop/5`);
     expect(doc!.content).toBe('arrived');
@@ -216,6 +254,8 @@ describe('WebLoader (local server, allowPrivateNetwork)', () => {
     expect(doc!.content).toBe('café');
     const [odd] = await loader().load(`${base}/odd-charset`);
     expect(odd!.content).toBe('café');
+    const [meta] = await loader().load(`${base}/meta-charset`);
+    expect(meta!.content).toBe('п');
   });
 
   it('loads the first bytes of a page over the limit when told to truncate', async () => {

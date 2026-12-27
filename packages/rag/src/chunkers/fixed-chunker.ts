@@ -1,4 +1,5 @@
 import { chunkId } from './chunk-id.js';
+import { windows } from './spans.js';
 import type { Chunker, DocumentChunk } from '@cogitator-ai/types';
 
 export interface FixedSizeChunkerOptions {
@@ -29,26 +30,14 @@ export class FixedSizeChunker implements Chunker {
   }
 
   chunk(text: string, documentId: string): DocumentChunk[] {
-    if (text.length === 0) return [];
-
-    const step = this.chunkSize - this.chunkOverlap;
-    const chunks: DocumentChunk[] = [];
-    let order = 0;
-
-    for (let start = 0; start < text.length; start += step) {
-      const end = Math.min(start + this.chunkSize, text.length);
-      chunks.push({
-        id: chunkId(documentId, order),
-        documentId,
-        content: text.slice(start, end),
-        startOffset: start,
-        endOffset: end,
-        order: order++,
-      });
-
-      if (end === text.length) break;
-    }
-
-    return chunks;
+    const spans = windows(text, { start: 0, end: text.length }, this.chunkSize, this.chunkOverlap);
+    return spans.map(({ start, end }, order) => ({
+      id: chunkId(documentId, order),
+      documentId,
+      content: text.slice(start, end),
+      startOffset: start,
+      endOffset: end,
+      order,
+    }));
   }
 }

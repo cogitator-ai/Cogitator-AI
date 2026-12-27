@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { DocumentLoader, RAGDocument } from '@cogitator-ai/types';
+import { decodeText, metaCharset } from './decode.js';
 import { documentId } from './document-id.js';
 
 async function loadCheerio() {
@@ -43,7 +44,8 @@ export class HTMLLoader implements DocumentLoader {
 
   async load(source: string): Promise<RAGDocument[]> {
     const filePath = resolve(source);
-    const html = await readFile(filePath, 'utf-8');
+    const bytes = await readFile(filePath);
+    const html = decodeText(bytes, metaCharset(bytes));
     return [await this.parseHTML(html, filePath, 'html')];
   }
 
@@ -60,8 +62,17 @@ export class HTMLLoader implements DocumentLoader {
     });
     $('td, th').after(' ');
 
+    const matched = $(this.selector);
+    const elements = new Set(matched.get());
     const content = normalizeWhitespace(
-      $(this.selector)
+      matched
+        .filter(
+          (_, element) =>
+            !$(element)
+              .parents()
+              .get()
+              .some((parent) => elements.has(parent))
+        )
         .map((_, element) => $(element).text())
         .get()
         .join('\n\n')

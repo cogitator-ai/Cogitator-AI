@@ -1,4 +1,5 @@
 import type { FastifyReply } from 'fastify';
+import type { CreateMessageRequest } from '../../types/openai-types';
 import { formatOpenAIError } from '../middleware/error-handler';
 
 export { paginate } from '../../client/pagination';
@@ -43,4 +44,25 @@ export function parseLimit(
 export function parseOrder(value: unknown): 'asc' | 'desc' | null {
   if (value === undefined || value === '') return 'desc';
   return value === 'asc' || value === 'desc' ? value : null;
+}
+
+/** What is wrong with a message to add to a thread, null when nothing is. */
+export function messageProblem(message: Partial<CreateMessageRequest> | undefined): string | null {
+  if (!message || (message.role !== 'user' && message.role !== 'assistant')) {
+    return "role must be 'user' or 'assistant'";
+  }
+  if (typeof message.content !== 'string' && !Array.isArray(message.content)) {
+    return 'content must be a string or an array of content parts';
+  }
+  return null;
+}
+
+/** What is wrong with the first bad one of the messages to add to a thread. */
+export function messagesProblem(messages: unknown): string | null {
+  if (!Array.isArray(messages)) return 'messages must be an array';
+  for (const message of messages as (Partial<CreateMessageRequest> | undefined)[]) {
+    const problem = messageProblem(message);
+    if (problem) return problem;
+  }
+  return null;
 }

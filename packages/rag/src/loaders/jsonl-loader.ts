@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { RAGDocument } from '@cogitator-ai/types';
+import { readText } from './decode.js';
 import { JSONLoader, type JSONLoaderOptions } from './json-loader.js';
 
 export type JSONLLoaderOptions = JSONLoaderOptions;
@@ -18,7 +18,7 @@ export class JSONLLoader extends JSONLoader {
 
   async load(source: string): Promise<RAGDocument[]> {
     const filePath = resolve(source);
-    const raw = await readFile(filePath, 'utf-8');
+    const raw = await readText(filePath);
 
     const documents: RAGDocument[] = [];
     const lines = raw.split(/\r?\n/);

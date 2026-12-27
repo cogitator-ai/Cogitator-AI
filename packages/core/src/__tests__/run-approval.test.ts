@@ -47,7 +47,14 @@ function scriptedBackend(calls: ToolCall[]) {
         content: 'Let me do that.',
         toolCalls: calls,
         finishReason: 'tool_calls',
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        usage: {
+          inputTokens: 10,
+          outputTokens: 5,
+          totalTokens: 15,
+          cachedInputTokens: 4,
+          cacheWriteTokens: 2,
+          reasoningTokens: 3,
+        },
       };
     }
     return {
@@ -111,7 +118,14 @@ describe('tool approvals', () => {
     expect(refundImpl).not.toHaveBeenCalled();
     expect(backend.chat).toHaveBeenCalledTimes(1);
     expect(result.output).toBe('Let me do that.');
-    expect(result.usage.inputTokens).toBe(10);
+    expect(result.usage).toMatchObject({
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+      cachedInputTokens: 4,
+      cacheWriteTokens: 2,
+      reasoningTokens: 3,
+    });
     await cog.close();
   });
 

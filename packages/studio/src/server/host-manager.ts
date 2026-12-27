@@ -106,6 +106,7 @@ export class HostManager {
   private debounce?: ReturnType<typeof setTimeout>;
   private closed = false;
   private generation = 0;
+  private stopping: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: HostManagerOptions) {}
 
@@ -222,11 +223,12 @@ export class HostManager {
     this.pending.clear();
   }
 
+  /** Resolves once no process of the project is left, one that an earlier call stops included. */
   private stopChild(): Promise<void> {
     const child = this.child;
     this.child = undefined;
-    if (child?.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-    return new Promise((resolve) => {
+    if (child?.exitCode !== null || child.signalCode !== null) return this.stopping;
+    this.stopping = new Promise((resolve) => {
       const kill = setTimeout(() => child.kill('SIGKILL'), 3_000);
       child.once('exit', () => {
         clearTimeout(kill);
@@ -234,17 +236,18 @@ export class HostManager {
       });
       child.kill('SIGTERM');
     });
+    return this.stopping;
   }
 
   /** Starts the host again, with the project as it is now. */
   async restart(reason: string): Promise<void> {
     if (this.closed) return;
-    this.generation++;
+    const generation = ++this.generation;
     this.setStatus({ state: 'restarting', reason });
     this.failPending(`The project reloaded: ${reason}`);
     this.options.onLost(`The project reloaded during the run (${reason})`);
     await this.stopChild();
-    if (!this.closed) this.spawn();
+    if (!this.closed && generation === this.generation) this.spawn();
   }
 
   private watchProject(): void {

@@ -20,7 +20,14 @@ import type {
   RunStep,
   SubmitToolOutputsRequest,
 } from '../../types/openai-types';
-import { paginate, parseLimit, parseOrder, sendInvalidRequest, sendNotFound } from './shared';
+import {
+  messagesProblem,
+  paginate,
+  parseLimit,
+  parseOrder,
+  sendInvalidRequest,
+  sendNotFound,
+} from './shared';
 
 export interface RunRouteOptions {
   /** How often an open run stream writes a heartbeat comment; `0` for never. Default: 5000 */
@@ -44,6 +51,8 @@ export function registerRunRoutes(
       if (!request.body?.assistant_id) {
         return sendInvalidRequest(reply, 'assistant_id is required', 'assistant_id');
       }
+      const problem = messagesProblem(request.body.additional_messages ?? []);
+      if (problem) return sendInvalidRequest(reply, problem, 'additional_messages');
 
       let run: Run;
       try {
@@ -70,15 +79,20 @@ export function registerRunRoutes(
     if (!(await adapter.getAssistant(request.body.assistant_id))) {
       return sendInvalidRequest(reply, `Assistant ${request.body.assistant_id} not found`);
     }
+    const messages = request.body.thread?.messages ?? [];
+    const problem = messagesProblem(messages);
+    if (problem) return sendInvalidRequest(reply, problem, 'thread.messages');
+    const moreProblem = messagesProblem(request.body.additional_messages ?? []);
+    if (moreProblem) return sendInvalidRequest(reply, moreProblem, 'additional_messages');
 
     const owner = request.apiKeyOwner;
     const thread = await adapter.createThread(request.body.thread?.metadata, owner);
-    for (const msg of request.body.thread?.messages ?? []) {
-      await adapter.addMessage(thread.id, msg, owner);
-    }
 
     let run: Run;
     try {
+      for (const msg of messages) {
+        await adapter.addMessage(thread.id, msg, owner);
+      }
       run = await adapter.createRun(thread.id, request.body, owner);
     } catch (error) {
       await adapter.deleteThread(thread.id, owner);

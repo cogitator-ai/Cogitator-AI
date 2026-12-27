@@ -1,5 +1,5 @@
 import { realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type { RAGPipeline } from './rag-pipeline.js';
 
@@ -44,40 +44,50 @@ export function createSearchTool(pipeline: RAGPipeline): RAGTool<SearchParams> {
 export interface IngestToolOptions {
   /**
    * Restrict local sources to these directories (symlinks are resolved). When set, any
-   * path outside them is rejected. Strongly recommended when the tool is exposed to an LLM.
+   * path outside them is rejected, and so is any URL that is not http(s). Strongly recommended when the tool is exposed to an LLM.
    */
   allowedRoots?: string[];
   /** Allow http(s) URLs as sources. Defaults to `true`. */
   allowUrls?: boolean;
 }
 
-function isUrl(source: string): boolean {
+function isInside(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function hasScheme(source: string): boolean {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(source);
+}
+
+/**
+ * Whether `source` can only mean a web page. A pipeline with a file loader reads it as a path,
+ * where `http://../../secret.txt` leaves the working directory.
+ */
+function isWebPage(source: string): boolean {
+  return (
+    /^https?:\/\//i.test(source) && isInside(resolve(source.split('//', 1)[0]!), resolve(source))
+  );
 }
 
 async function canonicalPath(path: string): Promise<string> {
   try {
-    return await realpath(path);
+    return await realpath(resolve(path));
   } catch {
     return resolve(path);
   }
 }
 
 async function assertAllowedSource(source: string, options: IngestToolOptions): Promise<void> {
-  if (isUrl(source)) {
-    if (options.allowUrls === false) {
-      throw new Error('URL sources are not allowed');
-    }
-    return;
+  if (options.allowUrls === false && hasScheme(source)) {
+    throw new Error('URL sources are not allowed');
   }
 
-  if (!options.allowedRoots) return;
+  if (!options.allowedRoots || isWebPage(source)) return;
 
   const target = await canonicalPath(source);
   for (const root of options.allowedRoots) {
-    const canonicalRoot = await canonicalPath(root);
-    const rel = relative(canonicalRoot, target);
-    if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) return;
+    if (isInside(await canonicalPath(root), target)) return;
   }
   throw new Error(`Source "${source}" is outside the allowed directories`);
 }
