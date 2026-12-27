@@ -91,7 +91,7 @@ Supported types: `image`, `stylesheet`, `font`, `media`, `script`.
 
 ### `browser_wait_for_response`
 
-Wait for an HTTP response on the active tab whose URL contains `urlPattern` as a substring, or matches it when it is a `/regex/flags` literal. Returns the response status, headers, and body (`""` when the body cannot be read). `timeout: 0` waits indefinitely; without it the session's `actionTimeout` applies.
+Wait for an HTTP response on the active tab whose URL contains `urlPattern` as a substring, or matches it when it is a `/regex/flags` literal. Returns the response status, headers, and body (`""` when the body cannot be read). `timeout: 0` waits indefinitely, without it the session's `actionTimeout` applies. The timeout covers the body too: one that does not end in time, such as an event stream, comes back as `""` with `bodyIncomplete: true`.
 
 ```typescript
 // wait for the search API to respond

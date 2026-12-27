@@ -465,31 +465,56 @@ export function createRemoveInterceptorTool(session: BrowserSession) {
   });
 }
 
+/**
+ * The body of a response, or undefined when it does not end within `ms` (0 waits on). An event
+ * stream never ends, and Chromium may keep a body its page never reads.
+ */
+async function bodyWithin(
+  response: Response,
+  ms: number,
+  signal: AbortSignal
+): Promise<string | undefined> {
+  signal.throwIfAborted();
+  const settled = new AbortController();
+  const timeIsUp = new Promise<undefined>((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason as Error), {
+      signal: settled.signal,
+    });
+    if (ms === 0) return;
+    const timer = setTimeout(() => resolve(undefined), ms);
+    settled.signal.addEventListener('abort', () => clearTimeout(timer));
+  });
+  try {
+    return await Promise.race([timeIsUp, response.text().catch(() => '')]);
+  } finally {
+    settled.abort();
+  }
+}
+
 export function createWaitForResponseTool(session: BrowserSession) {
   return tool({
     name: 'browser_wait_for_response',
     description:
-      'Wait for an HTTP response whose URL contains the given substring (or matches /regex/flags). Returns status, headers, and body.',
+      'Wait for an HTTP response whose URL contains the given substring (or matches /regex/flags). Returns status, headers, and body. A body that does not end in time, such as an event stream, is left out with bodyIncomplete set.',
     category: 'web' as const,
     tags: ['browser', 'network'],
     parameters: waitForResponseSchema,
-    execute: async (params: WaitForResponseInput) => {
+    execute: async (params: WaitForResponseInput, context) => {
       const page = session.page;
       const matches = createUrlPredicate(params.urlPattern);
+      const timeout = params.timeout ?? session.config.actionTimeout ?? 0;
+      const startedAt = Date.now();
       const response = await page.waitForResponse((resp: Response) => matches(resp.url()), {
         timeout: params.timeout,
       });
-      let body: string;
-      try {
-        body = await response.text();
-      } catch {
-        body = '';
-      }
+      const left = timeout === 0 ? 0 : Math.max(1, timeout - (Date.now() - startedAt));
+      const body = await bodyWithin(response, left, context.signal);
       return {
         url: response.url(),
         status: response.status(),
         headers: response.headers(),
-        body,
+        body: body ?? '',
+        ...(body === undefined && { bodyIncomplete: true }),
       };
     },
   });

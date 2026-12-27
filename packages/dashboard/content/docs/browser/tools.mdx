@@ -341,7 +341,7 @@ Remove an interceptor created by `browser_intercept_request` or `browser_block_r
 
 ### `browser_wait_for_response`
 
-Wait for an HTTP response matching a URL pattern. Returns `{ url, status, headers, body }`.
+Wait for an HTTP response matching a URL pattern. Returns `{ url, status, headers, body }`, with `bodyIncomplete: true` when the body did not end within the timeout.
 
 | Parameter    | Type     | Description                              |
 | ------------ | -------- | ---------------------------------------- |
