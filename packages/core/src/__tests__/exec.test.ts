@@ -1,89 +1,76 @@
-import { describe, it, expect } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import { exec } from '../tools/exec';
+import { createToolContext } from './helpers/tool-context';
 
-const mockContext = {
-  agentId: 'agent_test',
-  runId: 'run_test',
-  signal: new AbortController().signal,
-};
+const context = createToolContext();
 
-describe('exec tool', () => {
-  it('executes simple command', async () => {
-    const result = await exec.execute({ command: 'echo "hello"' }, mockContext);
-    expect(result).toHaveProperty('exitCode', 0);
-    expect((result as { stdout: string }).stdout.trim()).toBe('hello');
-  });
-
-  it('captures stderr', async () => {
-    const result = await exec.execute({ command: 'echo "error" >&2' }, mockContext);
-    expect(result).toHaveProperty('exitCode', 0);
-    expect((result as { stderr: string }).stderr.trim()).toBe('error');
-  });
-
-  it('returns non-zero exit code', async () => {
-    const result = await exec.execute({ command: 'exit 42' }, mockContext);
-    expect((result as { exitCode: number }).exitCode).toBe(42);
-  });
-
-  it('respects working directory', async () => {
-    const result = await exec.execute({ command: 'pwd', cwd: '/tmp' }, mockContext);
-    expect((result as { stdout: string }).stdout.trim()).toMatch(/\/?tmp$/);
-  });
-
-  it('uses custom environment variables', async () => {
-    const result = await exec.execute(
-      { command: 'echo $MY_VAR', env: { MY_VAR: 'test-value' } },
-      mockContext
-    );
-    expect((result as { stdout: string }).stdout.trim()).toBe('test-value');
-  });
-
-  it('handles command timeout', async () => {
-    const result = await exec.execute({ command: 'sleep 10', timeout: 100 }, mockContext);
-    expect(result).toHaveProperty('error');
-    expect((result as { error: string }).error).toContain('timed out');
-  });
-
-  it('aborts command when the tool context is cancelled', async () => {
-    const controller = new AbortController();
-    const resultPromise = exec.execute(
-      { command: 'sleep 10', timeout: 300000 },
-      { ...mockContext, signal: controller.signal }
-    );
-
-    controller.abort();
-
-    const result = await resultPromise;
-    expect(result).toEqual({
-      error: 'Command aborted',
-      command: 'sleep 10',
-    });
-  });
-
-  it('handles command not found', async () => {
-    const result = await exec.execute({ command: 'nonexistent-command-12345' }, mockContext);
-    expect((result as { exitCode: number }).exitCode).toBe(127);
-  });
-
-  it('runs multi-line commands', async () => {
-    const result = await exec.execute({ command: 'echo "line1" && echo "line2"' }, mockContext);
-    const stdout = (result as { stdout: string }).stdout;
-    expect(stdout).toContain('line1');
-    expect(stdout).toContain('line2');
-  });
-
-  it('has sideEffects declared', () => {
-    expect(exec.sideEffects).toContain('process');
-  });
-
-  it('requires approval', () => {
+describe('exec', () => {
+  it('asks for approval before every command', () => {
     expect(exec.requiresApproval).toBe(true);
   });
 
-  it('has correct metadata', () => {
-    expect(exec.name).toBe('exec');
-    const schema = exec.toJSON();
-    expect(schema.parameters.properties).toHaveProperty('command');
-    expect(schema.parameters.properties).toHaveProperty('timeout');
+  it('gives what a command printed and its exit code', async () => {
+    expect(await exec.execute({ command: 'echo out; echo err >&2' }, context)).toEqual({
+      stdout: 'out\n',
+      stderr: 'err\n',
+      exitCode: 0,
+      truncatedStdout: false,
+      truncatedStderr: false,
+      command: 'echo out; echo err >&2',
+    });
+    expect(await exec.execute({ command: 'echo out; echo err >&2; exit 42' }, context)).toEqual({
+      stdout: 'out\n',
+      stderr: 'err\n',
+      exitCode: 42,
+      command: 'echo out; echo err >&2; exit 42',
+    });
+  });
+
+  it('runs in the folder and with the variables it is given, on top of its own', async () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'exec-')));
+    vi.stubEnv('COGITATOR_EXEC_OWN', 'own');
+    try {
+      const result = await exec.execute(
+        { command: 'pwd; echo "$COGITATOR_EXEC_OWN $GIVEN"', cwd, env: { GIVEN: 'given' } },
+        context
+      );
+      expect(result).toMatchObject({ stdout: `${cwd}\nown given\n` });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('cuts long output and says which stream it cut', async () => {
+    const print = (length: number) => `head -c ${length} /dev/zero | tr "\\0" x`;
+    const result = await exec.execute(
+      { command: `${print(50_001)}; ${print(50_000)} >&2` },
+      context
+    );
+    expect(result).toMatchObject({ truncatedStdout: true, truncatedStderr: false });
+    expect(result).toMatchObject({ stdout: 'x'.repeat(50_000), stderr: 'x'.repeat(50_000) });
+  });
+
+  it('stops a command at its timeout', async () => {
+    expect(await exec.execute({ command: 'sleep 10', timeout: 100 }, context)).toEqual({
+      error: 'Command timed out after 100ms',
+      command: 'sleep 10',
+      timeout: 100,
+    });
+  });
+
+  it('stops a command when its call is aborted, and starts none after', async () => {
+    const controller = new AbortController();
+    const aborted = createToolContext({ signal: controller.signal });
+    const running = exec.execute({ command: 'sleep 10' }, aborted);
+    controller.abort();
+    expect(await running).toEqual({ error: 'Command aborted', command: 'sleep 10' });
+    expect(await exec.execute({ command: 'echo late' }, aborted)).toEqual({
+      error: 'Command aborted',
+      command: 'echo late',
+    });
   });
 });

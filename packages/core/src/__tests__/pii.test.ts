@@ -21,7 +21,10 @@ describe('PII detection', () => {
     ['Write to anna.smith+news@example.co.uk', ['email']],
     ['Call +1 415 555 0132 or (415) 555-0132', ['phone', 'phone']],
     ['Card 4111 1111 1111 1111, exp 12/29', ['credit_card']],
+    ['Cards 5555-5555-5555-4444 and 378282246310005', ['credit_card', 'credit_card']],
+    ['Old card 4222222222222', ['credit_card']],
     ['IBAN DE89 3704 0044 0532 0130 00', ['iban']],
+    ['IBAN NO93 8601 1117 947', ['iban']],
     ['SSN 123-45-6789', ['ssn']],
     ['Server at 192.168.1.10', ['ip_address']],
     [
@@ -37,6 +40,7 @@ describe('PII detection', () => {
     'Card 4111 1111 1111 1112 fails the checksum',
     'Version 999.1.1.1 is not an address',
     'IBAN DE00 3704 0044 0532 0130 00 has a wrong checksum',
+    'Tracking +12 3456 7890 1234 5678 has too many digits for a phone',
   ])('leaves %j alone', (text) => {
     expect(types(text)).toEqual([]);
   });
@@ -52,6 +56,19 @@ describe('PII detection', () => {
     ).toEqual(['customer_id', 'email']);
   });
 
+  it('takes the longer of two findings that overlap, and both when they only touch', () => {
+    const custom = new PiiMasker({
+      detect: ['email'],
+      custom: [
+        { type: 'login', pattern: /ann/ },
+        { type: 'badge', pattern: /B\d/ },
+      ],
+    });
+
+    expect(custom.find('ann@example.com')).toEqual([{ type: 'email', value: 'ann@example.com' }]);
+    expect(custom.find('B1B2').map((f) => f.value)).toEqual(['B1', 'B2']);
+  });
+
   it('gives a value the same placeholder every time and restores it', () => {
     const vault = new PiiVault();
     const masked = masker.mask('a@b.io wrote to c@d.io, then a@b.io again', vault);
@@ -60,9 +77,21 @@ describe('PII detection', () => {
     expect(vault.restore(masked)).toBe('a@b.io wrote to c@d.io, then a@b.io again');
     expect(vault.restore('[EMAIL_9] stays')).toBe('[EMAIL_9] stays');
   });
+
+  it('restores more than nine values of a kind', () => {
+    const vault = new PiiVault();
+    const text = Array.from({ length: 11 }, (_, i) => `user${i + 10}@b.io`).join(' ');
+    const masked = masker.mask(text, vault);
+
+    expect(masked).toContain('[EMAIL_11]');
+    expect(vault.restore(masked)).toBe(text);
+  });
 });
 
-function scripted(respond: (request: ChatRequest) => ChatResponse, stream: string[] = []) {
+function scripted(
+  respond: (request: ChatRequest) => ChatResponse,
+  stream: Array<string | ChatStreamChunk['delta']> = []
+) {
   const requests: ChatRequest[] = [];
   const backend: LLMBackend = {
     provider: 'openai',
@@ -72,7 +101,9 @@ function scripted(respond: (request: ChatRequest) => ChatResponse, stream: strin
     }),
     chatStream: vi.fn(async function* (request: ChatRequest): AsyncGenerator<ChatStreamChunk> {
       requests.push(request);
-      for (const piece of stream) yield { id: 's', delta: { content: piece } };
+      for (const piece of stream) {
+        yield { id: 's', delta: typeof piece === 'string' ? { content: piece } : piece };
+      }
       yield { id: 's', delta: {}, finishReason: 'stop' };
     }),
   };
@@ -123,21 +154,121 @@ describe('PiiMaskingBackend', () => {
     expect(response.content).toBe('Noted [EMAIL_1].');
   });
 
-  it('restores placeholders split across stream chunks', async () => {
+  it('masks text parts, tool calls and nested arguments of the history, and leaves the rest', async () => {
+    const { backend, requests } = scripted(() => ({
+      id: 'r',
+      content: 'ok',
+      reasoning: 'They are [EMAIL_1].',
+      finishReason: 'stop',
+      usage,
+    }));
+    const image = { type: 'image_url' as const, image_url: { url: 'https://example.com/a.png' } };
+    const call = (to: string) => ({
+      id: 'c',
+      name: 'send',
+      arguments: { to: [to], count: 2, cc: null, meta: { from: to } },
+    });
+    const history = (to: string): Message[] => [
+      { role: 'user', content: [{ type: 'text', text: `I am ${to}` }, image] },
+      { role: 'assistant', content: '', toolCalls: [call(to)] } as Message,
+    ];
+
+    const response = await new PiiMaskingBackend(backend, {}).chat({
+      model: 'm',
+      messages: history('ann@example.com'),
+    });
+
+    expect(requests[0].messages).toEqual(history('[EMAIL_1]'));
+    expect(response.reasoning).toBe('They are ann@example.com.');
+  });
+
+  it('reports nothing when there is nothing to hide', async () => {
+    const onDetect = vi.fn();
+    const { backend } = scripted(() => ({ id: 'r', content: '', finishReason: 'stop', usage }));
+
+    await new PiiMaskingBackend(backend, { onDetect }).chat({
+      model: 'm',
+      messages: [user('Hello')],
+    });
+
+    expect(onDetect).not.toHaveBeenCalled();
+  });
+});
+
+describe('PiiMaskingBackend streams', () => {
+  const deltas = async (
+    pieces: Array<string | ChatStreamChunk['delta']>,
+    config: ConstructorParameters<typeof PiiMaskingBackend>[1] = {},
+    said = 'ann@example.com'
+  ) => {
     const { backend } = scripted(
       () => ({ id: 'r', content: '', finishReason: 'stop', usage }),
-      ['Mail sent to [EM', 'AIL_1', '] and [', 'nothing else]']
+      pieces
     );
-
-    let text = '';
-    for await (const chunk of new PiiMaskingBackend(backend, {}).chatStream({
+    const seen: Array<ChatStreamChunk['delta']> = [];
+    for await (const chunk of new PiiMaskingBackend(backend, config).chatStream({
       model: 'm',
-      messages: [user('ann@example.com')],
+      messages: [user(said)],
     })) {
-      text += chunk.delta.content ?? '';
+      seen.push(chunk.delta);
     }
+    return seen;
+  };
+  const joined = (seen: Array<ChatStreamChunk['delta']>, field: 'content' | 'reasoning') =>
+    seen.map((delta) => delta[field] ?? '').join('');
 
-    expect(text).toBe('Mail sent to ann@example.com and [nothing else]');
+  it('restores placeholders split across chunks, of the text and of the reasoning', async () => {
+    const seen = await deltas([
+      'Mail sent to [EM',
+      { reasoning: 'So [EMAIL' },
+      'AIL_1',
+      { reasoning: '_1] it is' },
+      '] and [',
+      'nothing else]',
+    ]);
+
+    expect(joined(seen, 'content')).toBe('Mail sent to ann@example.com and [nothing else]');
+    expect(joined(seen, 'reasoning')).toBe('So ann@example.com it is');
+  });
+
+  it('gives out at the end what looked like a placeholder and never became one', async () => {
+    const seen = await deltas(['See [EMAIL', { reasoning: 'or [EM' }]);
+
+    expect(joined(seen, 'content')).toBe('See [EMAIL');
+    expect(joined(seen, 'reasoning')).toBe('or [EM');
+  });
+
+  it('holds back only a bracket that may still become a placeholder', async () => {
+    const long = `[${'word '.repeat(10)}`;
+
+    expect(await deltas(['no bracket', 'closed [x] here', long])).toEqual([
+      { content: 'no bracket' },
+      { content: 'closed [x] here' },
+      { content: long },
+      {},
+    ]);
+  });
+
+  it('restores the arguments of streamed tool calls', async () => {
+    const [delta] = await deltas([
+      { toolCalls: [{ id: 'c', name: 'send', arguments: { to: '[EMAIL_1]' } }, { id: 'd' }] },
+    ]);
+
+    expect(delta.toolCalls).toEqual([
+      { id: 'c', name: 'send', arguments: { to: 'ann@example.com' } },
+      { id: 'd' },
+    ]);
+  });
+
+  it('passes the stream on as it is in redact mode, or when nothing was hidden', async () => {
+    expect(joined(await deltas(['To [EMAIL_1]'], { mode: 'redact' }), 'content')).toBe(
+      'To [EMAIL_1]'
+    );
+    expect(await deltas(['To [EMAIL', '_1]'], {}, 'Hello')).toEqual([
+      { content: 'To [EMAIL' },
+      { content: '_1]' },
+      {},
+    ]);
   });
 });
 

@@ -17,6 +17,8 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { execSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,6 +26,7 @@ import { WorkspaceError, type WorkspaceErrorCode } from '@cogitator-ai/types';
 import { LocalWorkspace } from '../workspace/local-workspace';
 import { SnapshotStore, WORKSPACE_CHECKPOINTS_DIR } from '../workspace/snapshot-store';
 import { deferred } from './helpers/scripted-backend';
+import { commandRunning } from './helpers/workspace-commands';
 
 const asRoot = process.getuid?.() === 0;
 
@@ -388,11 +391,9 @@ describe('snapshot store safety', () => {
     release();
     release();
     expect((await workspace.exec('true')).exitCode).toBe(0);
-    const started = deferred();
-    const running = workspace.exec('echo go; sleep 0.3', { onStdout: () => started.resolve() });
-    await started.promise;
+    const { stop } = await commandRunning(workspace);
     expect(() => workspace.holdForRestore()).toThrow(WorkspaceError);
-    await running;
+    await stop();
     workspace.holdForRestore()();
   });
 
@@ -653,6 +654,132 @@ describe('snapshot store safety', () => {
     await workspace.restore(snapshot.id);
     expect(readFileSync(join(root, 'big.bin')).equals(big)).toBe(true);
     expect(readdirSync(join(store, 'tmp'))).toEqual([]);
+  });
+
+  describe('with a store someone changed', () => {
+    interface StoredTree {
+      version: number;
+      entries: [string, unknown][];
+    }
+    const manifestOf = (id: string) => join(store, 'manifests', `${id}.json`);
+    const blobOf = (hash: string) => join(store, 'blobs', hash.slice(0, 2), hash.slice(2));
+
+    /** Points snapshot `id` at another root tree, stored under its true hash */
+    const swapTree = (id: string, change: (tree: StoredTree) => unknown) => {
+      const manifest = JSON.parse(readFileSync(manifestOf(id), 'utf8')) as { tree: string };
+      const tree = JSON.parse(readFileSync(blobOf(manifest.tree), 'utf8')) as StoredTree;
+      const bytes = JSON.stringify(change(tree));
+      const hash = createHash('sha256').update(bytes).digest('hex');
+      mkdirSync(join(blobOf(hash), '..'), { recursive: true });
+      writeFileSync(blobOf(hash), bytes);
+      writeFileSync(manifestOf(id), JSON.stringify({ ...manifest, tree: hash }));
+    };
+
+    it.each(['..', '.', '', '../escaped.txt', 'a.txt/../../escaped.txt'])(
+      'refuses to restore a file named %j',
+      async (name) => {
+        put('a.txt', 'one');
+        const snapshot = await workspace.snapshot();
+        swapTree(snapshot.id, ({ version, entries: [[, entry]] }) => ({
+          version,
+          entries: [[name, entry]],
+        }));
+        await expectCode(workspace.restore(snapshot.id), 'IO');
+        expect(readdirSync(base)).toEqual(['root']);
+        expect(text('a.txt')).toBe('one');
+      }
+    );
+
+    it('refuses a folder listing that names a file twice, or is none', async () => {
+      put('a.txt', 'one');
+      const snapshot = await workspace.snapshot();
+      swapTree(snapshot.id, ({ version, entries }) => ({
+        version,
+        entries: [...entries, ...entries],
+      }));
+      await expectCode(workspace.restore(snapshot.id), 'IO');
+      swapTree(snapshot.id, () => ({ version: 1 }));
+      await expectCode(workspace.restore(snapshot.id), 'IO');
+      expect(text('a.txt')).toBe('one');
+    });
+
+    it('refuses a folder listing changed in place', async () => {
+      put('a.txt', 'one');
+      const snapshot = await workspace.snapshot();
+      const { tree } = JSON.parse(readFileSync(manifestOf(snapshot.id), 'utf8')) as {
+        tree: string;
+      };
+      writeFileSync(blobOf(tree), readFileSync(blobOf(tree), 'utf8').replace('a.txt', 'b.txt'));
+      const ops = {} as Parameters<SnapshotStore['restore']>[1];
+      await expectCode(SnapshotStore.detached(root).restore(snapshot.id, ops, false), 'IO');
+    });
+
+    it('lists only manifests that are what their name says', async () => {
+      put('a.txt', 'one');
+      const { id } = await workspace.snapshot({ label: 'first', metadata: { turn: 1 } });
+      const manifest = readFileSync(manifestOf(id), 'utf8');
+      writeFileSync(manifestOf('snap_copied_12345678'), manifest);
+      writeFileSync(join(store, 'manifests', 'notes.json'), manifest);
+      writeFileSync(`${manifestOf(id)}.bak`, manifest);
+
+      const listed = await workspace.listSnapshots();
+      expect(listed.map((each) => each.id)).toEqual([id]);
+      expect(listed[0]).toMatchObject({ label: 'first', metadata: { turn: 1 } });
+      await expectCode(workspace.restore('snap_copied_12345678'), 'IO');
+    });
+
+    it('closes folders of the store left open to others', async () => {
+      put('a.txt', 'one');
+      await workspace.snapshot();
+      const dirs = [store, join(store, 'blobs'), join(store, 'manifests')];
+      for (const dir of dirs) chmodSync(dir, 0o755);
+      await workspace.snapshot();
+      for (const dir of dirs) expect(statSync(dir).mode & 0o777).toBe(0o700);
+    });
+
+    it('takes over the lock and the marker of a process gone long ago', async () => {
+      put('a.txt', 'one');
+      await workspace.snapshot();
+      const lock = join(store, 'locks', 'gc.lock');
+      const marker = join(store, 'locks', 'abcdefghijklmnop.active');
+      const collect = async () => (await workspace.pruneSnapshots({})).gc.deferred;
+
+      writeFileSync(lock, '');
+      expect(await collect()).toBe(true);
+      expect(existsSync(lock)).toBe(true);
+
+      writeFileSync(marker, '');
+      const old = new Date(Date.now() - 24 * 3600_000);
+      for (const path of [lock, marker]) utimesSync(path, old, old);
+      await workspace.snapshot();
+      expect(await collect()).toBe(false);
+      expect(readdirSync(join(store, 'locks'))).toEqual([]);
+    });
+
+    it('sweeps old files half written, and nothing else in their folder', async () => {
+      put('a.txt', 'one');
+      await workspace.snapshot();
+      const names = ['aaaaaaaaaaaaaaaa.part', 'bbbbbbbbbbbbbbbb.part', 'notes.part'];
+      for (const name of names) writeFileSync(join(store, 'tmp', name), 'half');
+      const old = new Date(Date.now() - 2 * 3600_000);
+      for (const name of [names[0], names[2]]) utimesSync(join(store, 'tmp', name), old, old);
+
+      await SnapshotStore.detached(root).gc(3600_000);
+      expect(readdirSync(join(store, 'tmp')).sort()).toEqual(names.slice(1));
+    });
+  });
+
+  it('leaves a pipe made since the snapshot, and the folders it is in', async () => {
+    put('a.txt', 'one');
+    const snapshot = await workspace.snapshot();
+    put('new/deep/b.txt', 'new');
+    execSync(`mkfifo "${join(root, 'new', 'deep', 'pipe')}"`);
+
+    const result = await workspace.restore(snapshot.id);
+
+    expect(result.deleted).toEqual(['new/deep/b.txt']);
+    expect(result.kept).toContain('new/deep/pipe');
+    expect(lstatSync(join(root, 'new', 'deep', 'pipe')).isFIFO()).toBe(true);
   });
 
   it('refuses a store swapped for a symlink in every operation', async () => {

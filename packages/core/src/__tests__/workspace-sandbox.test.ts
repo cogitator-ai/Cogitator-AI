@@ -22,6 +22,7 @@ import {
 } from '@cogitator-ai/types';
 import { workspaceTools } from '../tools/workspace-tools';
 import { LocalWorkspace, WORKSPACE_TRASH_DIR } from '../workspace/local-workspace';
+import { commandRunning } from './helpers/workspace-commands';
 
 let base: string;
 let root: string;
@@ -124,8 +125,10 @@ describe('LocalWorkspace exec.launch', () => {
       },
     });
     const controller = new AbortController();
-    const running = workspace.exec('sleep 5', { signal: controller.signal });
-    setTimeout(() => controller.abort(), 100);
+    const running = workspace.exec('echo go; sleep 60', {
+      signal: controller.signal,
+      onStdout: () => controller.abort(),
+    });
     await expect(running).rejects.toSatisfy((error: unknown) =>
       WorkspaceError.is(error, 'ABORTED')
     );
@@ -292,6 +295,23 @@ describe('the trash of a LocalWorkspace', () => {
     expect(readFileSync(join(root, 'old', 'x.txt'), 'utf8')).toBe('old');
   });
 
+  it.each([
+    ['climbs out of its folder', { path: '../../../../outside.txt' }],
+    ['is absolute', { path: '/outside.txt' }],
+    ['has an empty part', { path: 'a//x.txt' }],
+    ['is empty', { path: '' }],
+    ['is no text', { path: 7 }],
+  ])('does not believe a record whose path %s', async (_what, record) => {
+    const id = '2026-01-02T03-04-05-678Z-forged';
+    mkdirSync(join(root, WORKSPACE_TRASH_DIR, id, 'kept'), { recursive: true });
+    writeFileSync(join(root, WORKSPACE_TRASH_DIR, id, 'kept', 'x.txt'), 'x');
+    writeFileSync(join(root, WORKSPACE_TRASH_DIR, `${id}.json`), JSON.stringify(record));
+
+    expect(await workspace.listTrash()).toMatchObject([{ id, path: 'kept/x.txt' }]);
+    await workspace.restoreFromTrash(id);
+    expect(readFileSync(join(root, 'kept', 'x.txt'), 'utf8')).toBe('x');
+  });
+
   it('empties the trash, or only what was trashed long enough ago', async () => {
     await workspace.remove('src/a.ts', { trash: true });
     expect(await workspace.emptyTrash({ olderThan: 60_000 })).toEqual({ deleted: [] });
@@ -352,12 +372,12 @@ describe('the trash of a LocalWorkspace', () => {
 
   it('refuses to empty the trash while a command runs', async () => {
     await workspace.remove('src/a.ts', { trash: true });
-    const running = workspace.exec('sleep 0.5');
-    await new Promise((done) => setTimeout(done, 50));
+    const { stop } = await commandRunning(workspace);
     await expect(workspace.emptyTrash()).rejects.toSatisfy((error: unknown) =>
       WorkspaceError.is(error, 'BUSY')
     );
-    await running;
+    await stop();
+    expect((await workspace.emptyTrash()).deleted).toHaveLength(1);
   });
 });
 

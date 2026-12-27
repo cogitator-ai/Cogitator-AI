@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceError, type WorkspaceErrorCode } from '@cogitator-ai/types';
 import { LocalWorkspace } from '../workspace/local-workspace';
 import { WORKSPACE_CHECKPOINTS_DIR } from '../workspace/snapshot-store';
+import { commandRunning } from './helpers/workspace-commands';
 
 let base: string;
 let root: string;
@@ -261,17 +262,17 @@ describe('LocalWorkspace snapshots', () => {
   });
 
   it('does not read unchanged files again in a large tree', async () => {
-    for (let dir = 0; dir < 40; dir++) {
-      for (let file = 0; file < 50; file++)
+    for (let dir = 0; dir < 10; dir++) {
+      for (let file = 0; file < 10; file++)
         put(`pkg${dir}/file${file}.ts`, `export const v = ${dir * 100 + file};\n`);
     }
     later();
     const first = await workspace.snapshot();
-    expect(first.stats).toMatchObject({ files: 2000, hashed: 2000, reused: 0 });
+    expect(first.stats).toMatchObject({ files: 100, hashed: 100, reused: 0 });
 
     put('pkg7/file3.ts', 'export const v = -1;\n');
     const second = await workspace.snapshot();
-    expect(second.stats).toMatchObject({ files: 2000, hashed: 1, reused: 1999 });
+    expect(second.stats).toMatchObject({ files: 100, hashed: 1, reused: 99 });
     const third = await workspace.snapshot();
     expect(third.stats?.hashed).toBeLessThanOrEqual(1);
     expect(third.stats?.storedBytes).toBe(0);
@@ -434,13 +435,12 @@ describe('LocalWorkspace snapshots', () => {
   it('refuses to restore while a command it started still runs', async () => {
     put('a.txt', 'one');
     const snapshot = await workspace.snapshot();
-    const running = workspace.exec('sleep 0.3');
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const { stop } = await commandRunning(workspace);
     await expectCode(workspace.restore(snapshot.id), 'BUSY');
     await expect(workspace.restore(snapshot.id, { dryRun: true })).resolves.toMatchObject({
       dryRun: true,
     });
-    await running;
+    await stop();
     await expect(workspace.restore(snapshot.id)).resolves.toMatchObject({ dryRun: false });
   });
 

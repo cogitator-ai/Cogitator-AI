@@ -10,6 +10,7 @@ import {
   sandboxPolicyOf,
   sandboxSettingsPath,
 } from '../permissions/index';
+import { untrustedSandbox } from '../permissions/sandbox-settings';
 
 const HOME = '/home/dev';
 const PROJECT = '/work/project';
@@ -69,6 +70,61 @@ describe('readSandboxSection', () => {
     expect(warnings.join('\n')).toMatch(/bwrapPath is not an absolute path/);
   });
 
+  it('reads every setting it supports', () => {
+    const section = {
+      failIfUnavailable: false,
+      allowUnsandboxedCommands: false,
+      ignoreViolations: { 'npm *': ['/tmp'] },
+      bwrapPath: '/opt/bwrap',
+      socatPath: '/opt/socat',
+      filesystem: {
+        denyWrite: ['a'],
+        denyRead: ['b'],
+        allowRead: ['c'],
+        allowManagedReadPathsOnly: false,
+        disabled: true,
+      },
+      network: {
+        deniedDomains: ['a.com'],
+        allowUnixSockets: ['/s'],
+        strictAllowlist: true,
+        allowManagedDomainsOnly: false,
+        allowLocalBinding: true,
+        allowAllUnixSockets: false,
+      },
+      credentials: { files: [{ path: '~/.aws', mode: 'deny' }] },
+    };
+    const warnings: string[] = [];
+    expect(readSandboxSection(section, 'f.json', warnings)).toStrictEqual(section);
+    expect(warnings).toEqual([]);
+  });
+
+  it.each<[string, unknown, unknown]>([
+    ['sandbox', 'on', undefined],
+    ['sandbox', ['on'], undefined],
+    ['sandbox.excludedCommands', { excludedCommands: 'npm *' }, {}],
+    ['sandbox.excludedCommands', { excludedCommands: [' '] }, { excludedCommands: [] }],
+    ['sandbox.ignoreViolations', { ignoreViolations: ['x'] }, {}],
+    ['sandbox.ignoreViolations.npm', { ignoreViolations: { npm: 1 } }, { ignoreViolations: {} }],
+    ['sandbox.filesystem', { filesystem: ['/'] }, {}],
+    ['sandbox.filesystem.denyRead', { filesystem: { denyRead: '/' } }, { filesystem: {} }],
+    ['sandbox.network', { network: null }, {}],
+    ['sandbox.network.strictAllowlist', { network: { strictAllowlist: 1 } }, { network: {} }],
+    ['sandbox.credentials', { credentials: 'x' }, {}],
+    ['sandbox.credentials.files', { credentials: { files: '~/.aws' } }, { credentials: {} }],
+    ['sandbox.credentials.files', { credentials: { files: ['~/.aws'] } }, { credentials: {} }],
+    [
+      'sandbox.credentials.envVars',
+      { credentials: { envVars: [{ name: 'A', mode: 'show' }, { mode: 'deny' }] } },
+      { credentials: {} },
+    ],
+  ])('says that it ignores a wrong %s: %j', (field, raw, expected) => {
+    const warnings: string[] = [];
+    expect(readSandboxSection(raw, 'f.json', warnings)).toStrictEqual(expected);
+    expect(warnings[0]).toContain(`${field} `);
+    expect(warnings[0]).toContain('f.json');
+  });
+
   it('makes a layer of a file with only a sandbox section', () => {
     const warnings: string[] = [];
     const read = readPermissionLayer(
@@ -90,6 +146,7 @@ describe('readSandboxSection', () => {
     expect(sandboxSettingsPath('/tmp/build', PROJECT, HOME)).toBe('/tmp/build');
     expect(sandboxSettingsPath('//tmp/build', PROJECT, HOME)).toBe('/tmp/build');
     expect(sandboxSettingsPath('~/.kube', PROJECT, HOME)).toBe('/home/dev/.kube');
+    expect(sandboxSettingsPath(' ~ ', PROJECT, HOME)).toBe('/home/dev');
     expect(sandboxSettingsPath('./output', PROJECT, HOME)).toBe('/work/project/output');
     expect(sandboxSettingsPath('output', PROJECT, HOME)).toBe('/work/project/output');
   });
@@ -144,6 +201,130 @@ describe('sandboxPolicyOf', () => {
     expect(policy.filesystem?.denyWrite).toEqual(['/etc/**']);
     expect(policy.network?.allowedDomains).toEqual(['npmjs.org', '*.npmjs.org']);
     expect(policy.network?.deniedDomains).toEqual(['*.evil.com']);
+  });
+
+  it.each([
+    ['Read(~)', ['/home/dev']],
+    ['Read(~/.aws/**)', ['/home/dev/.aws/**']],
+    ['Read(!public.pem)', []],
+    ['Read', []],
+    ['Read(', []],
+  ])('hides from the sandbox what a deny of %s names', (rule, denyRead) => {
+    const { filesystem } = policyOf([layer('project', {}, { deny: [rule] })]).policy;
+    expect(filesystem).toMatchObject({ denyRead, denyWrite: [], allowWrite: [] });
+  });
+
+  it('takes no path from a rule that allows reading or asks', () => {
+    const { filesystem } = policyOf([
+      layer('project', {}, { allow: ['Read(./a)'], ask: ['Edit(./a)', 'Read(./a)'] }),
+    ]).policy;
+    expect(filesystem).toMatchObject({ allowRead: [], allowWrite: [], denyRead: [] });
+  });
+
+  it.each([
+    ['WebFetch(domain:*)', ['*']],
+    ['WebFetch(domain: Evil.com )', ['evil.com', '*.evil.com']],
+    ['WebFetch(domain:evil*.com)', []],
+    ['WebFetch(domain:evil com)', []],
+    ['WebFetch(domain:)', []],
+    ['WebFetch(url:evil.com)', []],
+    ['WebFetch(evil.com)', []],
+  ])('refuses the sandbox the hosts a deny of %s names', (rule, deniedDomains) => {
+    const { network } = policyOf([layer('project', {}, { deny: [rule] })]).policy;
+    expect(network).toMatchObject({ deniedDomains, allowedDomains: [] });
+  });
+
+  it('counts only the rules of managed settings when those say so', () => {
+    const rules = { allow: ['Edit(./out)'], deny: ['Read(//secret)', 'Edit(//etc)'] };
+    const project = layer(
+      'project',
+      { filesystem: { allowRead: ['/secret/a'] } },
+      { allow: ['Edit(./b)', 'WebFetch(domain:a.com)'], deny: ['WebFetch(domain:b.com)'] }
+    );
+    const locked = policyOf([
+      layer('managed', {}, { ...rules, allowManagedPermissionRulesOnly: true }),
+      layer('user', {}, { deny: ['Read(//other)'] }),
+      project,
+    ]).policy;
+    expect(locked.filesystem).toEqual({
+      allowWrite: ['/managed-dir/out'],
+      denyWrite: ['/etc'],
+      denyRead: ['/secret'],
+      allowRead: [],
+    });
+    expect(locked.network).toMatchObject({ allowedDomains: [], deniedDomains: [] });
+    const claimed = policyOf([
+      layer('user', {}, { allowManagedPermissionRulesOnly: true }),
+      project,
+    ]).policy;
+    expect(claimed.network?.deniedDomains).toEqual(['b.com', '*.b.com']);
+  });
+
+  it('takes every loosening of a repository only while no admin requires the sandbox', () => {
+    const loose = layer(
+      'project',
+      {
+        ignoreViolations: { npm: ['/a'] },
+        network: { allowUnixSockets: ['./s'], allowLocalBinding: true, allowAllUnixSockets: true },
+      },
+      { additionalDirectories: ['../shared', '/opt'] }
+    );
+    const user = layer('user', {
+      ignoreViolations: { npm: ['/b'] },
+      network: { allowLocalBinding: false },
+    });
+    expect(policyOf([loose, user]).policy).toMatchObject({
+      ignoreViolations: { npm: ['/a', '/b'] },
+      filesystem: { allowWrite: ['/work/shared', '/opt'] },
+      network: {
+        allowUnixSockets: ['/work/project/s'],
+        allowLocalBinding: true,
+        allowAllUnixSockets: true,
+      },
+    });
+    const required = policyOf([layer('managed', { allowUnsandboxedCommands: false }), loose]);
+    expect(required.policy).not.toHaveProperty('ignoreViolations');
+    expect(required.policy.filesystem?.allowWrite).toEqual([]);
+    expect(required.policy.network).toStrictEqual({
+      allowedDomains: [],
+      deniedDomains: [],
+      strictAllowlist: false,
+      allowUnixSockets: [],
+    });
+  });
+
+  it('lets a repository tighten a required sandbox, and switch it on', () => {
+    const managed = layer('managed', { network: { allowManagedDomainsOnly: true } });
+    const tight = policyOf([
+      managed,
+      layer('user', { network: { allowLocalBinding: true } }),
+      layer('local', {
+        enabled: true,
+        network: { allowLocalBinding: false, allowAllUnixSockets: false },
+      }),
+    ]).policy;
+    expect(tight.enabled).toBe(true);
+    expect(tight.network).toMatchObject({ allowLocalBinding: false, allowAllUnixSockets: false });
+    const enabled = (user: SandboxSettingsFile, own?: SandboxSettingsFile) =>
+      policyOf([
+        ...(own ? [layer('local', own)] : [managed]),
+        layer('user', user),
+        layer('project', { enabled: false }),
+      ]).policy.enabled;
+    expect(enabled({ enabled: true })).toBe(true);
+    expect(enabled({ enabled: true }, {})).toBe(false);
+  });
+
+  it('counts filesystem.disabled only from managed settings once they set the filesystem', () => {
+    const { policy, warnings } = policyOf([
+      layer('managed', { filesystem: { disabled: false } }),
+      layer('user', { filesystem: { disabled: true } }),
+    ]);
+    expect(policy.filesystem?.disabled).toBe(false);
+    expect(warnings).toEqual([
+      'user.json: sandbox.filesystem.disabled cannot be set here, it is ignored',
+    ]);
+    expect(policyOf([layer('user', { filesystem: { disabled: true } })]).warnings).toEqual([]);
   });
 
   it('keeps a false allowUnsandboxedCommands of user settings against a project true', () => {
@@ -258,6 +439,22 @@ describe('sandboxPolicyOf', () => {
     expect(policy.filesystem?.allowWrite).toEqual([]);
   });
 
+  it('counts a Read deny and a credential file for that, but not those of a repository', () => {
+    const kept = (denying: PermissionLayerSettings) =>
+      policyOf([
+        denying,
+        layer('local', { filesystem: { allowRead: ['/keys/a', '/other'] } }),
+        layer('user', { filesystem: { allowRead: ['/keys/b'] } }),
+      ]).policy.filesystem?.allowRead;
+    expect(kept(layer('managed', {}, { deny: ['Read(//keys/**)'] }))).toEqual([
+      '/other',
+      '/keys/b',
+    ]);
+    const credentials = { files: [{ path: '/keys', mode: 'deny' as const }] };
+    expect(kept(layer('managed', { credentials }))).toEqual(['/other', '/keys/b']);
+    expect(kept(layer('project', { credentials }))).toEqual(['/keys/a', '/other', '/keys/b']);
+  });
+
   it('drops a repository allowRead that lies under a wildcard trusted denyRead', () => {
     const kept = (deny: string, allow: string) =>
       policyOf([
@@ -272,6 +469,13 @@ describe('sandboxPolicyOf', () => {
     expect(kept('/proj/**/.env', '/proj/public')).toEqual(['/proj/public']);
     expect(kept('/proj/secrets', '/proj/*.md')).toEqual(['/proj/*.md']);
     expect(kept('/secrets/[!a]*', '/secrets/account/token')).toEqual(['/secrets/account/token']);
+    expect(kept('/secrets/[^b]*', '/secrets/account/token')).toEqual([]);
+    expect(kept('/secrets/a.*', '/secrets/axb')).toEqual(['/secrets/axb']);
+    expect(kept('/secrets/[a', '/secrets/a')).toEqual(['/secrets/a']);
+    expect(kept('/secrets/a/**', '/secrets/a')).toEqual([]);
+    expect(kept('/secrets/a', '/**/b')).toEqual([]);
+    expect(kept('/secrets/a*', '/secrets/*b')).toEqual([]);
+    expect(kept('/secrets/a/b', '/secrets/a')).toEqual(['/secrets/a']);
   });
 
   it('takes bwrapPath and socatPath from managed settings only, and credential files as denyRead', () => {
@@ -290,6 +494,42 @@ describe('sandboxPolicyOf', () => {
     expect(warnings.join('\n')).toMatch(/socatPath counts only from managed/);
     expect(policy.filesystem?.denyRead).toEqual(['/home/dev/.aws/credentials']);
     expect(policy.credentials?.envVars).toEqual(['NPM_TOKEN']);
+  });
+});
+
+describe('untrustedSandbox', () => {
+  it('keeps every setting that tightens the sandbox', () => {
+    const tight: SandboxSettingsFile = {
+      enabled: true,
+      failIfUnavailable: true,
+      autoAllowBashIfSandboxed: false,
+      allowUnsandboxedCommands: false,
+      filesystem: { denyRead: ['a'] },
+      network: { allowLocalBinding: false, allowAllUnixSockets: false },
+      credentials: { envVars: [{ name: 'A', mode: 'deny' }] },
+    };
+    expect(untrustedSandbox(tight)).toStrictEqual(tight);
+  });
+
+  it('keeps none that loosens it', () => {
+    expect(
+      untrustedSandbox({
+        enabled: false,
+        failIfUnavailable: false,
+        autoAllowBashIfSandboxed: true,
+        allowUnsandboxedCommands: true,
+        excludedCommands: ['a'],
+        ignoreViolations: { a: ['b'] },
+        bwrapPath: '/a',
+        filesystem: { allowWrite: ['/'], allowRead: ['/'], disabled: true },
+        network: {
+          allowedDomains: ['*'],
+          allowUnixSockets: ['/s'],
+          allowLocalBinding: true,
+          allowAllUnixSockets: true,
+        },
+      })
+    ).toStrictEqual({});
   });
 });
 
@@ -357,6 +597,47 @@ describe('loadSandboxPolicy', () => {
       managedDirs: [],
     });
     expect(policy.filesystem?.allowRead).toEqual([join(dir, 'project', 'public')]);
+  });
+
+  it('drops one under a wildcard denyRead whose folder is a symlink', async () => {
+    mkdirSync(join(dir, 'secrets'));
+    symlinkSync(join(dir, 'secrets'), join(dir, 'alias'));
+    writeFileSync(
+      join(dir, 'user', 'settings.json'),
+      JSON.stringify({ sandbox: { filesystem: { denyRead: [join(dir, 'alias', '*.key')] } } })
+    );
+    writeFileSync(
+      join(dir, 'project', '.claude', 'settings.json'),
+      JSON.stringify({
+        sandbox: { filesystem: { allowRead: ['../secrets/a.key', '../secrets/a.txt'] } },
+      })
+    );
+    const { policy } = await loadSandboxPolicy(join(dir, 'project'), {
+      userDirs: [join(dir, 'user')],
+      managedDirs: [],
+    });
+    expect(policy.filesystem?.allowRead).toEqual([join(dir, 'secrets', 'a.txt')]);
+  });
+
+  it('gives the problems of the files and of their merge together', async () => {
+    writeFileSync(join(dir, 'user', 'settings.json'), 'not json');
+    writeFileSync(
+      join(dir, 'project', '.claude', 'settings.json'),
+      JSON.stringify({
+        permissions: { deny: ['Read(~/.aws)'] },
+        sandbox: { network: { strictAllowlist: true } },
+      })
+    );
+    const { policy, warnings } = await loadSandboxPolicy(join(dir, 'project'), {
+      userDirs: [join(dir, 'user')],
+      managedDirs: [],
+      home: HOME,
+    });
+    expect(warnings).toEqual([
+      expect.stringContaining('not valid JSON'),
+      expect.stringContaining('strictAllowlist counts only'),
+    ]);
+    expect(policy.filesystem?.denyRead).toEqual(['/home/dev/.aws']);
   });
 
   it('keeps only what tightens the sandbox from an untrusted project', async () => {

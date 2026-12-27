@@ -1,6 +1,6 @@
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { gzipSync } from 'node:zlib';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createHttpRequestTool } from '../tools/http';
 import { createTranscribeAudioTool } from '../tools/audio-transcribe';
@@ -100,6 +100,10 @@ describe('assertPublicUrl', () => {
     expect(() => assertPublicUrl('gopher://example.com/')).toThrow(TypeError);
   });
 
+  it('refuses what is not a URL', () => {
+    expect(() => assertPublicUrl('not a url')).toThrow('Invalid URL: not a url');
+  });
+
   it('lets a public URL through', () => {
     expect(assertPublicUrl('https://example.com/page?q=1').href).toBe(
       'https://example.com/page?q=1'
@@ -108,14 +112,20 @@ describe('assertPublicUrl', () => {
 });
 
 describe('createGuardedLookup', () => {
-  const lookupWith = (addresses: { address: string; family: number }[]) =>
+  const lookupWith = (
+    addresses: { address: string; family: number }[],
+    options: { all?: boolean; family?: number } = {},
+    failure: NodeJS.ErrnoException | null = null
+  ) =>
     new Promise<{ error: Error | null; address: unknown }>((resolve) => {
-      createGuardedLookup((_hostname, callback) => callback(null, addresses))(
+      createGuardedLookup((_hostname, callback) => callback(failure, addresses))(
         'example.com',
-        {},
+        options,
         (error, address) => resolve({ error, address })
       );
     });
+  const v4 = { address: '93.184.215.14', family: 4 };
+  const v6 = { address: '2606:4700::1111', family: 6 };
 
   it('refuses a name with any private address among its public ones', async () => {
     const { error } = await lookupWith([
@@ -127,9 +137,20 @@ describe('createGuardedLookup', () => {
   });
 
   it('answers with the first address of a public name', async () => {
-    const { error, address } = await lookupWith([{ address: '93.184.215.14', family: 4 }]);
+    const { error, address } = await lookupWith([v4]);
     expect(error).toBeNull();
     expect(address).toBe('93.184.215.14');
+  });
+
+  it('answers with every address when asked, of one family when asked', async () => {
+    expect((await lookupWith([v4, v6], { all: true })).address).toEqual([v4, v6]);
+    expect((await lookupWith([v4, v6], { family: 6 })).address).toBe(v6.address);
+  });
+
+  it('fails for a name with no address of the family, and as its resolver does', async () => {
+    expect((await lookupWith([v4], { family: 6 })).error).toMatchObject({ code: 'ENOTFOUND' });
+    const failure = Object.assign(new Error('no DNS'), { code: 'ESERVFAIL' });
+    expect((await lookupWith([v4], {}, failure)).error).toBe(failure);
   });
 });
 
@@ -148,12 +169,24 @@ describe('assertPublicHost', () => {
       'https://example.com/a'
     );
   });
+
+  it('asks no resolver about an address', async () => {
+    const resolver = vi.fn<Resolver>();
+    await assertPublicHost('https://[2606:4700::1111]/', { resolver });
+    expect(resolver).not.toHaveBeenCalled();
+  });
 });
 
 describe('createPublicFetch', () => {
   let main: { server: http.Server; port: number };
   let other: { server: http.Server; port: number };
-  const seen: { path: string; method: string; authorization?: string; body: string }[] = [];
+  const seen: {
+    path: string;
+    method: string;
+    authorization?: string;
+    cookie?: string;
+    body: string;
+  }[] = [];
 
   beforeAll(async () => {
     other = await listen((req, res) => {
@@ -161,6 +194,7 @@ describe('createPublicFetch', () => {
         path: `other${req.url}`,
         method: req.method ?? '',
         authorization: req.headers.authorization,
+        cookie: req.headers.cookie,
         body: '',
       });
       res.end('other');
@@ -170,6 +204,7 @@ describe('createPublicFetch', () => {
         path: req.url ?? '',
         method: req.method ?? '',
         authorization: req.headers.authorization,
+        cookie: req.headers.cookie,
         body,
       });
       switch (req.url) {
@@ -187,8 +222,27 @@ describe('createPublicFetch', () => {
           res.setHeader('content-encoding', 'gzip');
           res.end(gzipSync('unzipped'));
           return;
-        case '/see-other':
-          res.writeHead(303, { location: '/echo' }).end();
+        case '/deflate':
+          res.setHeader('content-encoding', 'deflate');
+          res.end(deflateSync('unzipped'));
+          return;
+        case '/br':
+          res.setHeader('content-encoding', 'br');
+          res.end(brotliCompressSync('unzipped'));
+          return;
+        case '/moved-301':
+        case '/moved-302':
+        case '/moved-303':
+        case '/moved-307':
+        case '/moved-308':
+          res.writeHead(Number(req.url.slice(-3)), { location: '/echo' }).end();
+          return;
+        case '/hop-1':
+        case '/hop-2':
+          res.writeHead(302, { location: req.url === '/hop-1' ? '/hop-2' : '/echo' }).end();
+          return;
+        case '/stalls':
+          res.write('first');
           return;
         case '/to-metadata':
           res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' }).end();
@@ -202,8 +256,7 @@ describe('createPublicFetch', () => {
         case '/empty':
           res.writeHead(204).end();
           return;
-        case '/slow':
-          setTimeout(() => res.end('late'), 2000);
+        case '/silent':
           return;
         default:
           res.end('ok');
@@ -212,8 +265,10 @@ describe('createPublicFetch', () => {
   });
 
   afterAll(() => {
-    main.server.close();
-    other.server.close();
+    for (const { server } of [main, other]) {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 
   it('refuses a private address written in the URL', async () => {
@@ -262,14 +317,64 @@ describe('createPublicFetch', () => {
     expect(await custom.json()).toEqual({ userAgent: 'MyAgent/2.0', accept: 'application/json' });
   });
 
-  it('decompresses gzip and turns a 303 into a GET', async () => {
+  it.each(['gzip', 'deflate', 'br'])('decompresses %s', async (encoding) => {
     const open = createPublicFetch({ allowPrivateNetwork: true });
-    expect(await (await open(`http://127.0.0.1:${main.port}/gzip`)).text()).toBe('unzipped');
-    const response = await open(`http://127.0.0.1:${main.port}/see-other`, {
-      method: 'POST',
+    expect(await (await open(`http://127.0.0.1:${main.port}/${encoding}`)).text()).toBe('unzipped');
+  });
+
+  it.each([
+    [303, 'POST', { method: 'GET', body: '' }],
+    [301, 'POST', { method: 'GET', body: '' }],
+    [302, 'POST', { method: 'GET', body: '' }],
+    [302, 'PUT', { method: 'PUT', body: 'form' }],
+    [307, 'POST', { method: 'POST', body: 'form' }],
+    [308, 'POST', { method: 'POST', body: 'form' }],
+  ])('follows a %i of a %s', async (status, method, expected) => {
+    const open = createPublicFetch({ allowPrivateNetwork: true });
+    const response = await open(`http://127.0.0.1:${main.port}/moved-${status}`, {
+      method,
       body: 'form',
     });
-    expect(await response.json()).toEqual({ method: 'GET', body: '' });
+    expect(await response.json()).toEqual(expected);
+  });
+
+  it('keeps a HEAD a HEAD through a redirect', async () => {
+    const open = createPublicFetch({ allowPrivateNetwork: true });
+    seen.length = 0;
+    await open(`http://127.0.0.1:${main.port}/moved-303`, { method: 'HEAD' });
+    expect(seen.map((entry) => entry.method)).toEqual(['HEAD', 'HEAD']);
+  });
+
+  it('follows only as many redirects as it may, and none when told to fail on one', async () => {
+    const url = `http://127.0.0.1:${main.port}/hop-1`;
+    const open = (maxRedirects: number) =>
+      createPublicFetch({ allowPrivateNetwork: true, maxRedirects })(url);
+    expect((await open(2)).status).toBe(200);
+    await expect(open(1)).rejects.toThrow('Too many redirects (max 1)');
+    await expect(
+      createPublicFetch({ allowPrivateNetwork: true })(url, { redirect: 'error' })
+    ).rejects.toThrow('Redirected to /hop-2');
+  });
+
+  it.each<[string, () => RequestInit['body']]>([
+    ['URLSearchParams', () => new URLSearchParams({ text: 'a b' })],
+    ['an ArrayBuffer', () => new TextEncoder().encode('text=a+b').buffer],
+    ['a part of a buffer', () => new TextEncoder().encode('--text=a+b--').subarray(2, 10)],
+    ['a Blob', () => new Blob(['text=a+b'])],
+  ])('sends %s as the body', async (_kind, body) => {
+    const open = createPublicFetch({ allowPrivateNetwork: true });
+    const response = await open(`http://127.0.0.1:${main.port}/echo`, {
+      method: 'POST',
+      body: body(),
+    });
+    expect(await response.json()).toMatchObject({ body: 'text=a+b' });
+  });
+
+  it('refuses a body it cannot send instead of sending nothing', async () => {
+    const open = createPublicFetch({ allowPrivateNetwork: true });
+    await expect(
+      open(`http://127.0.0.1:${main.port}/echo`, { method: 'POST', body: new FormData() })
+    ).rejects.toThrow(TypeError);
   });
 
   it('hands back a redirect as it is with redirect: manual', async () => {
@@ -285,13 +390,22 @@ describe('createPublicFetch', () => {
     const guarded = createPublicFetch({ resolver: toLoopback, isBlocked: loopbackIsPublic });
     seen.length = 0;
     const response = await guarded(`http://public.test:${main.port}/to-other`, {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: 'Bearer secret', cookie: 'id=1' },
     });
     expect(await response.text()).toBe('other');
-    expect(seen.map((entry) => [entry.path, entry.authorization])).toEqual([
-      ['/to-other', 'Bearer secret'],
-      ['other/landing', undefined],
+    expect(seen.map((entry) => [entry.path, entry.authorization, entry.cookie])).toEqual([
+      ['/to-other', 'Bearer secret', 'id=1'],
+      ['other/landing', undefined, undefined],
     ]);
+  });
+
+  it('keeps the credentials when a redirect stays on the origin', async () => {
+    const open = createPublicFetch({ allowPrivateNetwork: true });
+    seen.length = 0;
+    await open(`http://127.0.0.1:${main.port}/moved-302`, {
+      headers: { authorization: 'Bearer secret' },
+    });
+    expect(seen.at(-1)).toMatchObject({ path: '/echo', authorization: 'Bearer secret' });
   });
 
   it('answers HEAD and 204 without a body', async () => {
@@ -301,11 +415,19 @@ describe('createPublicFetch', () => {
     expect(head.body).toBeNull();
   });
 
-  it('stops a request when its signal aborts', async () => {
+  it('stops a request, and a body half read, when its signal aborts', async () => {
     const open = createPublicFetch({ allowPrivateNetwork: true });
     await expect(
-      open(`http://127.0.0.1:${main.port}/slow`, { signal: AbortSignal.timeout(50) })
+      open(`http://127.0.0.1:${main.port}/silent`, { signal: AbortSignal.timeout(50) })
     ).rejects.toMatchObject({ name: expect.stringMatching(/AbortError|TimeoutError/) as unknown });
+
+    const controller = new AbortController();
+    const response = await open(`http://127.0.0.1:${main.port}/stalls`, {
+      signal: controller.signal,
+    });
+    const reading = response.text();
+    controller.abort(new Error('changed my mind'));
+    await expect(reading).rejects.toThrow('changed my mind');
   });
 });
 
