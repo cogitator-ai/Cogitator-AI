@@ -1,10 +1,9 @@
 import { defineConfig } from 'vitest/config';
+import { unitTests } from '../../vitest.shared.ts';
 
 export default defineConfig({
   test: {
-    environment: 'node',
+    ...unitTests,
     include: ['src/**/*.test.ts'],
-    testTimeout: 30000,
-    server: { deps: { external: [/\/packages\/[^/]+\/dist\//] } },
   },
 });
