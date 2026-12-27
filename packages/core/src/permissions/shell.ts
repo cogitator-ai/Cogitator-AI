@@ -984,6 +984,9 @@ function placed(child: ShellCommand, base: string | undefined): ShellCommand {
   return { ...rest, dir: posix.join(base, own) };
 }
 
+/** The `env` of the system. One at another path may be any program, so nothing is read through it */
+const SYSTEM_ENV = new Set(['env', '/usr/bin/env', '/bin/env']);
+
 /** Commands that change the directory the commands after them run in */
 const MOVERS = new Set(['cd', 'pushd', 'popd', 'chdir']);
 
@@ -1036,7 +1039,7 @@ export function parseCommandLine(
     }
     if (rest.some((word) => word.expands || word.globbed)) understood = false;
     const takeEnv = (words: string[]): string[] => {
-      if (basename(words[0] ?? '') !== 'env') return words;
+      if (!SYSTEM_ENV.has(words[0] ?? '')) return words;
       let i = 1;
       while (words[i] !== undefined && ASSIGNMENT.test(words[i])) {
         assigned.push(words[i].slice(0, words[i].indexOf('=')));
