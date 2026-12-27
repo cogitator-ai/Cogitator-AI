@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/ai-sdk",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "Vercel AI SDK adapter for Cogitator - bidirectional compatibility",
   "type": "module",
   "exports": {
@@ -35,7 +35,7 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@cogitator-ai/core": "workspace:>=0.86.4",
+    "@cogitator-ai/core": "workspace:>=0.86.5",
     "@cogitator-ai/types": "workspace:>=0.94.0",
     "ai": "^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0"
   },
