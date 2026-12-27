@@ -136,6 +136,22 @@ describe('model fallback in a run', () => {
     expect(second.modelUsed).toBe('backup/steady');
   });
 
+  it('tries a model that failed for longer again after 30 seconds, without any setting', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { cog, agent, primary } = setup([failure('openai', 429, 'quota')]);
+      await cog.run(agent, { input: 'First' });
+
+      vi.setSystemTime(Date.now() + 29_000);
+      expect((await cog.run(agent, { input: 'Second' })).modelUsed).toBe('backup/steady');
+      vi.setSystemTime(Date.now() + 1_000);
+      expect((await cog.run(agent, { input: 'Third' })).output).toBe('primary answer');
+      expect(primary.chat).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('retries a rate limit on the same model before falling back', async () => {
     const { cog, agent, primary, backup } = setup([failure('openai', 429, 'rate_limit')]);
 

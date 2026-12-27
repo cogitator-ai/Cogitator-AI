@@ -47,6 +47,12 @@ describe('AzureOpenAIBackend', () => {
     });
   });
 
+  it('calls the deployment an agent names over the default one', async () => {
+    await backend({ deployment: 'prod-chat' }).chat({ model: 'cheap-chat', messages });
+
+    expect(azure.requests[0].path).toContain('/openai/deployments/cheap-chat/');
+  });
+
   it('falls back to the default deployment for a request without a model, on the configured API version', async () => {
     await backend({ deployment: 'prod-chat', apiVersion: '2024-10-01' }).chat({
       model: '',

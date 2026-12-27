@@ -279,14 +279,7 @@ export async function buildInitialMessages(
     const entries =
       leafId === null
         ? ({ success: true, data: [] } as const)
-        : memoryAdapter.getPath
-          ? await memoryAdapter.getPath({
-              threadId,
-              limit: 20,
-              types: HISTORY_ENTRY_TYPES,
-              ...(leafId !== undefined && { leafId }),
-            })
-          : await memoryAdapter.getEntries({ threadId, limit: 20 });
+        : await recentEntries(memoryAdapter, threadId, leafId);
     const messages: Message[] = [{ role: 'system', content: agent.instructions }];
     if (entries.success) {
       const thread = await memoryAdapter.getThread(threadId);
@@ -312,6 +305,47 @@ export async function buildInitialMessages(
     { role: 'system', content: agent.instructions },
     { role: 'user', content: withIndex(turnInput, userContent, index, options) },
   ];
+}
+
+/** How many of a thread's entries a run without a context builder starts from */
+const HISTORY_WINDOW = 20;
+
+/** How many entries are read to find where a turn longer than the window began */
+const LONG_TURN_WINDOW = 200;
+
+/**
+ * The newest entries of a thread, from the start of a turn on: a window that cuts a turn in half
+ * would open the conversation with the model's own words or tool calls, which providers refuse,
+ * so the half is left out. When one turn fills the window, all of that turn is read.
+ */
+async function recentEntries(
+  memory: MemoryAdapter,
+  threadId: string,
+  leafId: string | undefined
+): Promise<MemoryResult<MemoryEntry[]>> {
+  const read = (limit: number) =>
+    memory.getPath
+      ? memory.getPath({
+          threadId,
+          limit,
+          types: HISTORY_ENTRY_TYPES,
+          ...(leafId !== undefined && { leafId }),
+        })
+      : memory.getEntries({ threadId, limit });
+  const entries = await read(HISTORY_WINDOW);
+  if (!entries.success || entries.data.length < HISTORY_WINDOW) return entries;
+  const start = entries.data.findIndex(opensTurn);
+  if (start !== -1) return { success: true, data: entries.data.slice(start) };
+
+  const longer = await read(LONG_TURN_WINDOW);
+  if (!longer.success) return longer;
+  const turn = longer.data.map(opensTurn).lastIndexOf(true);
+  return turn === -1 ? entries : { success: true, data: longer.data.slice(turn) };
+}
+
+/** Whether a conversation can start at `entry`: at what the user said, or at a summary of before */
+function opensTurn(entry: MemoryEntry): boolean {
+  return entry.type === 'compaction' || entry.message.role === 'user';
 }
 
 /**

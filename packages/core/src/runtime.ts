@@ -3097,6 +3097,8 @@ export class Cogitator implements ToolInvoker {
       let model: string;
       let input: string;
       let messages: Message[];
+      /** The last thing the run's model said, apart from the answers of earlier runs in `messages` */
+      let said: Message | undefined;
       let contextPartitions: BuiltContext['partitions'] | undefined;
       let sentItemIds: string[] = [];
 
@@ -3117,6 +3119,7 @@ export class Cogitator implements ToolInvoker {
         routeProvider = checkpoint.provider;
         ({ backend, model } = this.turnRoute(effectiveModel, routeProvider, pluginSnapshot));
         messages = [...checkpoint.messages];
+        if (iterations > 0) said = lastAnswerIn(messages);
         if (checkpoint.instructions) harness.restoreInstructions(checkpoint.instructions);
         if (checkpoint.context) pendingContext.push(...checkpoint.context);
         if (pipeline.startsRuns) {
@@ -5284,7 +5287,7 @@ export class Cogitator implements ToolInvoker {
       let answeredBeforeStop = resumeFrom?.recovered?.answered === 'stopped';
       if (resumeFrom?.recovered?.answered === 'stopping') {
         stopping = true;
-        const last = messages.filter((message) => message.role === 'assistant').pop();
+        const last = lastAnswerIn(messages);
         answeredBeforeStop = (await atStop(getTextContent(last?.content ?? ''))) === 'stop';
       }
       while (
@@ -5730,7 +5733,7 @@ export class Cogitator implements ToolInvoker {
         if (stopRequest) {
           inputLedger.settle([]);
           if (!isStoppedTurn(response) && response.content.trim() !== '') {
-            const said: Message = { role: 'assistant', content: response.content };
+            said = { role: 'assistant', content: response.content };
             messages.push(said);
             await runMemory.save(active.id, said);
           }
@@ -5775,6 +5778,7 @@ export class Cogitator implements ToolInvoker {
             } as Message & { toolCalls: ToolCall[] })
           : ({ role: 'assistant', content: outputContent } as Message);
         messages.push(assistantMessage);
+        said = assistantMessage;
 
         const finalAnswer = !requestsTools;
         const structuredProblem =
@@ -5936,9 +5940,8 @@ export class Cogitator implements ToolInvoker {
             rootSpanId
           )
         );
-        const lastAssistant = messages.filter((message) => message.role === 'assistant').pop();
         const paused: RunResult = {
-          output: getTextContent(lastAssistant?.content ?? ''),
+          output: getTextContent(said?.content ?? ''),
           runId,
           agentId: agent.id,
           threadId,
@@ -6009,8 +6012,7 @@ export class Cogitator implements ToolInvoker {
         );
       }
       const endTime = Date.now();
-      const lastAssistantMessage = messages.filter((m) => m.role === 'assistant').pop();
-      const finalOutput = lastAssistantMessage ? getTextContent(lastAssistantMessage.content) : '';
+      const finalOutput = getTextContent(said?.content ?? '');
       const structured = parseStructuredOutput(active.config.responseFormat, finalOutput);
       const structuredError =
         structured === undefined
@@ -9115,7 +9117,8 @@ export class Cogitator implements ToolInvoker {
     const threads = new Set<string>();
     for (const entryId of entryIds) {
       const entry = await memory.getEntry(entryId);
-      if (entry.success && entry.data) threads.add(entry.data.threadId);
+      if (!entry.success) throw this.unreadThreads(entry.error);
+      if (entry.data) threads.add(entry.data.threadId);
     }
     return [...threads];
   }
@@ -9135,7 +9138,8 @@ export class Cogitator implements ToolInvoker {
     const seen = new Set(queue);
     for (let threadId = queue.pop(); threadId !== undefined; threadId = queue.pop()) {
       const thread = await memory?.getThread(threadId);
-      if (!thread?.success || !thread.data) continue;
+      if (thread && !thread.success) throw this.unreadThreads(thread.error);
+      if (!thread?.data) continue;
       this.addThreadAgents(all, thread.data, agentIds.length === 0);
       for (const fork of stringsOf(thread.data.metadata[FORKS_KEY])) {
         if (seen.has(fork)) continue;
@@ -9160,7 +9164,8 @@ export class Cogitator implements ToolInvoker {
         limit: 500,
         ...(cursor !== undefined && { cursor }),
       });
-      if (!page?.success) break;
+      if (!page) break;
+      if (!page.success) throw this.unreadThreads(page.error);
       for (const thread of page.data.threads) {
         const wrote =
           thread.metadata.userId === userId ||
@@ -9170,6 +9175,15 @@ export class Cogitator implements ToolInvoker {
       cursor = page.data.nextCursor;
     } while (cursor !== undefined);
     return this.withThreadAgents(agentIds, touched);
+  }
+
+  /** Why a forget stops before it removes anything: what it cannot find it would leave behind */
+  private unreadThreads(error: string): CogitatorError {
+    return new CogitatorError({
+      message: `Could not read the threads to find every agent that remembers, nothing was forgotten: ${error}`,
+      code: ErrorCode.MEMORY_READ_FAILED,
+      retryable: true,
+    });
   }
 
   /**
@@ -9339,6 +9353,10 @@ function notify(callback: string, call: () => void): void {
       error: error instanceof Error ? error.message : String(error),
     });
   }
+}
+
+function lastAnswerIn(messages: readonly Message[]): Message | undefined {
+  return messages.filter((message) => message.role === 'assistant').at(-1);
 }
 
 /**

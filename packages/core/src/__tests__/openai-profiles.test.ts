@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { ChatRequest, ChatStreamChunk } from '@cogitator-ai/types';
+import type { ChatRequest, ChatStreamChunk, Message, ToolCall } from '@cogitator-ai/types';
 import { OpenAIBackend } from '../llm/openai';
 import { buildResponsesParams } from '../llm/openai-responses';
 import {
@@ -89,6 +89,92 @@ describe('OpenAI-compatible server profiles', () => {
 
     expect(params).not.toHaveProperty('stream_options');
     expect(params).toMatchObject({ max_tokens: 100, reasoning_effort: 'high' });
+  });
+
+  describe('reasoning before tool calls', () => {
+    const call = {
+      index: 0,
+      id: 'c1',
+      type: 'function',
+      function: { name: 'pay', arguments: '{}' },
+    };
+    const thinks = {
+      ...completion,
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: '',
+            reasoning_content: 'They owe five.',
+            tool_calls: [call],
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+    };
+    async function* thinksAloud(): AsyncGenerator<unknown> {
+      const part = (delta: object, finish_reason?: string) => ({
+        id: 'c1',
+        choices: [{ index: 0, delta, ...(finish_reason && { finish_reason }) }],
+      });
+      yield part({ reasoning_content: 'They owe ' });
+      yield part({ reasoning_content: 'five.' });
+      yield part({ tool_calls: [call] });
+      yield part({}, 'tool_calls');
+    }
+
+    async function calls(backend: OpenAIBackend, how: 'chat' | 'stream'): Promise<ToolCall[]> {
+      if (how === 'chat') {
+        mockCreate.mockResolvedValueOnce(thinks);
+        return (await backend.chat(request())).toolCalls ?? [];
+      }
+      mockCreate.mockResolvedValueOnce(thinksAloud());
+      const found: ToolCall[] = [];
+      for await (const { delta } of backend.chatStream(request())) {
+        found.push(...((delta.toolCalls as ToolCall[] | undefined) ?? []));
+      }
+      return found;
+    }
+
+    async function assistants(backend: OpenAIBackend, toolCalls: ToolCall[]) {
+      const kept = JSON.parse(JSON.stringify(toolCalls)) as ToolCall[];
+      const sent = await sentChat(backend, {
+        messages: [
+          { role: 'user', content: 'Hi' },
+          { role: 'assistant', content: 'Hello.' },
+          { role: 'user', content: 'Pay' },
+          { role: 'assistant', content: '', toolCalls: kept } as Message,
+          { role: 'tool', content: 'paid', toolCallId: 'c1', name: 'pay' },
+        ],
+      });
+      return (sent.messages as Array<Record<string, unknown>>).filter(
+        (message) => message.role === 'assistant'
+      );
+    }
+
+    it.each(['chat', 'stream'] as const)(
+      'goes back to DeepSeek, which refuses a conversation without it (%s)',
+      async (how) => {
+        const backend = server('deepseek');
+
+        const [plain, turn] = await assistants(backend, await calls(backend, how));
+
+        expect(turn).toMatchObject({ reasoning_content: 'They owe five.' });
+        expect(plain).toMatchObject({ content: 'Hello.', reasoning_content: '' });
+      }
+    );
+
+    it('goes back to another server only when its profile says so', async () => {
+      const other = server('openai');
+      for (const message of await assistants(other, await calls(other, 'chat'))) {
+        expect(message).not.toHaveProperty('reasoning_content');
+      }
+
+      const asking = server('openai', { replayReasoning: true });
+      const [, turn] = await assistants(asking, await calls(asking, 'chat'));
+      expect(turn).toMatchObject({ reasoning_content: 'They owe five.' });
+    });
   });
 
   it('sends DeepSeek the nearest effort it takes', async () => {

@@ -342,7 +342,7 @@ llm:
         X-Gateway-Key: xxx
 ```
 
-The official endpoint uses the OpenAI Responses API by default, a `baseUrl` pointing at another OpenAI-compatible server uses Chat Completions. Set `api` to force either wire API. Requests with stop sequences always go through Chat Completions. `profile` names the server (`openai`, `generic`, `vllm`, `ollama`, `lmstudio`, `llamacpp`, `groq`, `together`, `deepseek`, `mistral`, `openrouter`) or sets `server`, `maxTokensField`, `streamUsage` and `reasoningEffort` over a preset, see [Server Profiles](/docs/core/llm-backends#server-profiles). Without it the official endpoint gets `openai` and any other server `generic`.
+The official endpoint uses the OpenAI Responses API by default, a `baseUrl` pointing at another OpenAI-compatible server uses Chat Completions. Set `api` to force either wire API. Requests with stop sequences always go through Chat Completions. `profile` names the server (`openai`, `generic`, `vllm`, `ollama`, `lmstudio`, `llamacpp`, `groq`, `together`, `deepseek`, `mistral`, `openrouter`) or sets `server`, `maxTokensField`, `streamUsage`, `reasoningEffort` and `replayReasoning` over a preset, see [Server Profiles](/docs/core/llm-backends#server-profiles). Without it the official endpoint gets `openai` and any other server `generic`.
 
 ### Anthropic
 

@@ -73,6 +73,46 @@ describe('createToolMessage', () => {
   });
 });
 
+describe('what the model reads of an unusual outcome', () => {
+  const outcome = async (execute: () => Promise<unknown>) => {
+    const lookup = tool({ name: 'lookup', description: 'L', parameters: z.object({}), execute });
+    const call = { id: 'c1', name: 'lookup', arguments: {} };
+    const registry = new ToolRegistry();
+    registry.register(lookup);
+    return createToolMessage(
+      call,
+      await executeTool(
+        registry,
+        call,
+        'run',
+        'agent',
+        undefined,
+        undefined,
+        false,
+        async () => undefined
+      )
+    ).content;
+  };
+
+  it('writes big integers as digits and names a cycle', async () => {
+    const order: Record<string, unknown> = { id: 9007199254740993n };
+    order.self = order;
+
+    expect(await outcome(async () => order)).toBe('{"id":"9007199254740993","self":"[Circular]"}');
+  });
+
+  it.each([
+    ['an error without a message', new TypeError(), 'TypeError'],
+    ['an empty text', '', 'The tool failed without saying why'],
+  ])('tells a tool that threw %s from one that returned nothing', async (_name, thrown, said) => {
+    const content = await outcome(async () => {
+      throw thrown;
+    });
+
+    expect(JSON.parse(String(content))).toEqual({ error: said });
+  });
+});
+
 describe('executeTool', () => {
   it('preserves run context when sandbox fallback executes natively', async () => {
     let capturedContext: ToolContext | undefined;

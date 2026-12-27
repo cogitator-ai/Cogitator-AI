@@ -35,7 +35,7 @@ The defaults follow the [memory benchmarks](/docs/memory/benchmarks): a stage is
 | Extraction (`memory.extraction`)                 | off, start with `mode: 'shadow'`                | Gained 5 to 16 points over `recent` (most on preferences), below `hybrid` everywhere, and its calls cost three times the answers                                                                            |
 | Memory files, brief, observations, consolidation | off                                             | Not measured by the benchmarks                                                                                                                                                                              |
 
-Without `contextBuilder`, a run loads the last 20 entries of the thread's active branch. A `strategy` you set is always kept, so set `strategy: 'recent'` to keep the newest turns only with embeddings configured. The memory stages (compaction chapters, extraction) were measured with `claude-haiku-5-5` only.
+Without `contextBuilder`, a run loads the last 20 entries of the thread's active branch, from the first whole turn among them on, or all of the last turn when that one alone is longer (up to 200 entries). A `strategy` you set is always kept, so set `strategy: 'recent'` to keep the newest turns only with embeddings configured. The memory stages (compaction chapters, extraction) were measured with `claude-haiku-5-5` only.
 
 ## Results and `unwrap()`
 

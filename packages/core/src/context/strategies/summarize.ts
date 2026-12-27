@@ -5,6 +5,7 @@ import type {
   LLMBackend,
   Message,
 } from '@cogitator-ai/types';
+import { splitRecent } from './recent';
 import { countMessagesTokens, countTokens } from './token-utils';
 
 const SUMMARY_SYSTEM_PROMPT = `You are a conversation summarizer. Your task is to create a concise but comprehensive summary of a conversation that preserves:
@@ -55,23 +56,16 @@ export class SummarizeStrategy implements CompressionStrategyHandler {
       windowSize,
       Math.max(2, Math.floor(conversationMessages.length * 0.2))
     );
-    const recentMessages = conversationMessages.slice(-keepRecent);
-    const olderMessages = conversationMessages.slice(0, -keepRecent);
-
-    if (olderMessages.length === 0) {
-      return {
-        messages: [...systemMessages, ...recentMessages],
-        originalTokens,
-        compressedTokens: originalTokens,
-        strategy: this.name,
-        summarized: 0,
-      };
-    }
+    const { older: olderMessages, recent: recentMessages } = splitRecent(
+      conversationMessages,
+      keepRecent,
+      targetTokens - systemTokens
+    );
 
     const recentTokens = countMessagesTokens(recentMessages);
     const availableForSummary = targetTokens - systemTokens - recentTokens - 100;
 
-    if (availableForSummary <= 50) {
+    if (olderMessages.length === 0 || availableForSummary <= 50) {
       return {
         messages: [...systemMessages, ...recentMessages],
         originalTokens,

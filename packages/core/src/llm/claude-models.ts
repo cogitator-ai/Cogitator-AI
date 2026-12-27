@@ -332,6 +332,27 @@ export function forcedToolChoiceInstruction(toolName?: string): string {
     : 'You must respond by calling one of the provided tools.';
 }
 
+/** System-prompt instruction for a turn that may not call tools, where the provider has no setting for it. */
+export const NO_TOOLS_INSTRUCTION =
+  'You must not call any tool in this turn. Respond with text only.';
+
+/** Claude models from before Bedrock cached prompts, which refuse a cache point */
+const WITHOUT_CACHE_POINTS = /claude-(?:v2|instant|3-(?:haiku|sonnet|opus)|3-5-sonnet-20240620)/;
+
+/**
+ * Whether a model on Bedrock takes cache points in a Converse request: Claude and Amazon Nova do,
+ * other models refuse the request. An ARN that names no model, such as one of an application
+ * inference profile, is taken to stand for one that does.
+ */
+export function takesCachePoints(modelId: string): boolean {
+  const id = modelId.toLowerCase();
+  if (id.includes('claude')) return !WITHOUT_CACHE_POINTS.test(id);
+  if (id.includes('amazon.nova')) return true;
+  return /^arn:.*:(?:application-inference-profile|provisioned-model|custom-model-deployment)\//.test(
+    id
+  );
+}
+
 /**
  * System-prompt instruction for JSON output when the provider cannot enforce a schema natively.
  */

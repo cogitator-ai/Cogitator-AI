@@ -10,35 +10,79 @@ export type ResolvedOpenAICompatibleProfile = Required<Omit<OpenAICompatibleProf
 /**
  * What each known OpenAI-compatible server understands, from its API reference (2026-10):
  * Mistral rejects unknown fields, so it gets neither `stream_options` nor efforts it lacks.
- * Together streams usage without being asked, DeepSeek takes `none`, `low`, `high` and `max`.
+ * Together streams usage without being asked, DeepSeek takes `none`, `low`, `high` and `max`
+ * and refuses a conversation with tools whose reasoning is not sent back.
  * vLLM keeps `max_tokens`, which every version takes.
  */
 export const OPENAI_COMPATIBLE_PROFILES: Readonly<
   Record<OpenAICompatibleServer, ResolvedOpenAICompatibleProfile>
 > = {
-  openai: { maxTokensField: 'max_completion_tokens', streamUsage: true, reasoningEffort: true },
-  generic: { maxTokensField: 'max_tokens', streamUsage: true, reasoningEffort: true },
-  vllm: { maxTokensField: 'max_tokens', streamUsage: true, reasoningEffort: true },
-  ollama: { maxTokensField: 'max_tokens', streamUsage: true, reasoningEffort: true },
-  lmstudio: { maxTokensField: 'max_tokens', streamUsage: true, reasoningEffort: true },
-  llamacpp: { maxTokensField: 'max_tokens', streamUsage: true, reasoningEffort: true },
-  groq: { maxTokensField: 'max_completion_tokens', streamUsage: true, reasoningEffort: true },
+  openai: {
+    maxTokensField: 'max_completion_tokens',
+    streamUsage: true,
+    reasoningEffort: true,
+    replayReasoning: false,
+  },
+  generic: {
+    maxTokensField: 'max_tokens',
+    streamUsage: true,
+    reasoningEffort: true,
+    replayReasoning: false,
+  },
+  vllm: {
+    maxTokensField: 'max_tokens',
+    streamUsage: true,
+    reasoningEffort: true,
+    replayReasoning: false,
+  },
+  ollama: {
+    maxTokensField: 'max_tokens',
+    streamUsage: true,
+    reasoningEffort: true,
+    replayReasoning: false,
+  },
+  lmstudio: {
+    maxTokensField: 'max_tokens',
+    streamUsage: true,
+    reasoningEffort: true,
+    replayReasoning: false,
+  },
+  llamacpp: {
+    maxTokensField: 'max_tokens',
+    streamUsage: true,
+    reasoningEffort: true,
+    replayReasoning: false,
+  },
+  groq: {
+    maxTokensField: 'max_completion_tokens',
+    streamUsage: true,
+    reasoningEffort: true,
+    replayReasoning: false,
+  },
   together: {
     maxTokensField: 'max_tokens',
     streamUsage: false,
     reasoningEffort: ['low', 'medium', 'high'],
+    replayReasoning: false,
   },
   deepseek: {
     maxTokensField: 'max_tokens',
     streamUsage: true,
     reasoningEffort: ['none', 'low', 'high', 'max'],
+    replayReasoning: true,
   },
   mistral: {
     maxTokensField: 'max_tokens',
     streamUsage: false,
     reasoningEffort: ['none', 'minimal', 'low', 'medium', 'high'],
+    replayReasoning: false,
   },
-  openrouter: { maxTokensField: 'max_tokens', streamUsage: true, reasoningEffort: true },
+  openrouter: {
+    maxTokensField: 'max_tokens',
+    streamUsage: true,
+    reasoningEffort: true,
+    replayReasoning: false,
+  },
 };
 
 /**
@@ -56,6 +100,7 @@ export function resolveOpenAICompatibleProfile(
     maxTokensField: fields.maxTokensField ?? preset.maxTokensField,
     streamUsage: fields.streamUsage ?? preset.streamUsage,
     reasoningEffort: fields.reasoningEffort ?? preset.reasoningEffort,
+    replayReasoning: fields.replayReasoning ?? preset.replayReasoning,
   };
 }
 

@@ -16,6 +16,7 @@ import type {
 import { ErrorCode, isToolOutputResult, WorkspaceError } from '@cogitator-ai/types';
 import { ToolRegistry } from '../registry';
 import { getLogger } from '../logger';
+import { safeJson } from '../observability/genai';
 import type { SandboxManager } from './initializers';
 
 type SandboxRunOutput = NonNullable<Awaited<ReturnType<SandboxManager['execute']>>['data']>;
@@ -595,7 +596,7 @@ async function executeNatively(
       callId: toolCall.id,
       name: toolCall.name,
       result: null,
-      error: error instanceof Error ? error.message : String(error),
+      error: failureText(error),
       ...(abort?.timedOut && { errorCode: ErrorCode.TOOL_TIMEOUT }),
     };
   } finally {
@@ -777,6 +778,12 @@ async function executeInSandbox(
   };
 }
 
+/** What `error` says, or what it is when it says nothing: an empty text would read as no error. */
+function failureText(error: unknown): string {
+  if (error instanceof Error) return error.message || error.name || 'Error';
+  return String(error) || 'The tool failed without saying why';
+}
+
 /**
  * Why a WASM tool's run produced no usable result: it timed out, exited with an error (a panic
  * or a trap), or wrote more than the sandbox keeps, which leaves its JSON cut off.
@@ -807,12 +814,13 @@ export function createToolMessage(
   result: ToolResult,
   maxLength = DEFAULT_TOOL_RESULT_MAX_LENGTH
 ): Message {
-  const parts = result.error ? undefined : toolResultParts(result.result);
-  const content: MessageContent = result.error
-    ? JSON.stringify({ error: truncateToolResultText(result.error, maxLength) })
-    : parts
-      ? toolPartsToMessageContent(parts, maxLength)
-      : truncateToolResultText(JSON.stringify(result.result ?? null), maxLength);
+  const parts = result.error === undefined ? toolResultParts(result.result) : undefined;
+  const content: MessageContent =
+    result.error !== undefined
+      ? JSON.stringify({ error: truncateToolResultText(result.error, maxLength) })
+      : parts
+        ? toolPartsToMessageContent(parts, maxLength)
+        : truncateToolResultText(safeJson(result.result ?? null), maxLength);
   return {
     role: 'tool',
     content,
@@ -859,20 +867,20 @@ export async function createToolMessageWithOffload(
   maxLength = DEFAULT_TOOL_RESULT_MAX_LENGTH,
   offload?: ToolResultOffload
 ): Promise<Message> {
-  if (!offload || result.error || !Number.isFinite(maxLength)) {
+  if (!offload || result.error !== undefined || !Number.isFinite(maxLength)) {
     return createToolMessage(toolCall, result, maxLength);
   }
   const parts = toolResultParts(result.result);
   const modelText = parts
     ? toolPartsToText(parts.filter((part) => part.type !== 'image'))
-    : JSON.stringify(result.result ?? null);
+    : safeJson(result.result ?? null);
   if (modelText.length <= maxLength) return createToolMessage(toolCall, result, maxLength);
 
   const full = parts
     ? toolPartsToText(parts)
     : typeof result.result === 'string'
       ? result.result
-      : JSON.stringify(result.result ?? null, null, 2);
+      : safeJson(result.result ?? null, 2);
   const path = toolResultPath(offload.runId, toolCall.id);
   const { workspace } = offload;
   try {

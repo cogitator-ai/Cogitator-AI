@@ -236,7 +236,7 @@ const restored = Agent.deserialize(saved, {
 
 Tools are stored by name in the snapshot. During deserialization, each tool name is resolved from `toolRegistry` (any `{ get(name) }`, such as a `ToolRegistry`) when given, otherwise from the `tools` array; a missing tool throws `AgentDeserializationError`. `overrides` replaces any config field of the restored agent.
 
-A snapshot keeps the model, `fallbackModels`, instructions, sampling parameters, `reasoning`, `maxIterations`, `onIterationLimit`, `timeout` and `todos`, but not `handoffs`, `skills` (their tools are kept by name) or `middleware`. A `json_schema` response format is saved by name only, so pass the Zod schema back as `overrides.responseFormat`. `Agent.validateSnapshot(value)` checks a parsed snapshot, it rejects snapshots without a `model`, so give agents you serialize an explicit model.
+A snapshot keeps the model, `fallbackModels`, instructions, sampling parameters, `reasoning`, `maxIterations`, `onIterationLimit`, `timeout`, `timeouts`, `completionWindow`, `todos`, `deferredTools`, `permissions` and `budget`, but not `handoffs`, `skills` (their tools are kept by name) or `middleware`. A `json_schema` response format is saved by name only, so pass the Zod schema back as `overrides.responseFormat`. `Agent.validateSnapshot(value)` checks a parsed snapshot, it rejects snapshots without a `model`, so give agents you serialize an explicit model.
 
 ### Sending an agent to another process
 

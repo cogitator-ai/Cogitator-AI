@@ -5,6 +5,7 @@ import type {
   LLMBackend,
   Message,
 } from '@cogitator-ai/types';
+import { splitRecent } from './recent';
 import { countMessagesTokens, countTokens } from './token-utils';
 
 const SUMMARY_PROMPT = `Summarize the following conversation history concisely, preserving key facts, decisions, and context that would be important for continuing the conversation. Be brief but include all important details.
@@ -42,24 +43,16 @@ export class SlidingWindowStrategy implements CompressionStrategyHandler {
     }
 
     const systemTokens = countMessagesTokens(systemMessages);
-    const effectiveWindowSize = Math.min(windowSize, conversationMessages.length);
-    const recentMessages = conversationMessages.slice(-effectiveWindowSize);
-    const olderMessages = conversationMessages.slice(0, -effectiveWindowSize);
-
-    if (olderMessages.length === 0) {
-      return {
-        messages: [...systemMessages, ...recentMessages],
-        originalTokens,
-        compressedTokens: originalTokens,
-        strategy: this.name,
-        summarized: 0,
-      };
-    }
+    const { older: olderMessages, recent: recentMessages } = splitRecent(
+      conversationMessages,
+      windowSize,
+      targetTokens - systemTokens
+    );
 
     const recentTokens = countMessagesTokens(recentMessages);
     const availableForSummary = targetTokens - systemTokens - recentTokens;
 
-    if (availableForSummary <= 100) {
+    if (olderMessages.length === 0 || availableForSummary <= 100) {
       return {
         messages: [...systemMessages, ...recentMessages],
         originalTokens,

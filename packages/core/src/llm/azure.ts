@@ -10,6 +10,7 @@ interface AzureOpenAIConfig {
   endpoint: string;
   apiKey: string;
   apiVersion?: string;
+  /** The deployment of requests that name no model. A named model is the deployment to call */
   deployment?: string;
   /**
    * The model the deployments serve, e.g. `gpt-6.2-sol`, when their names do not say. Reasoning models
@@ -34,7 +35,6 @@ export class AzureOpenAIBackend extends OpenAICompatibleBackend {
       endpoint: config.endpoint,
       apiKey: config.apiKey,
       apiVersion: config.apiVersion ?? DEFAULT_AZURE_API_VERSION,
-      deployment: config.deployment,
       maxRetries: config.maxRetries,
     });
   }

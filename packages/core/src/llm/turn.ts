@@ -1,4 +1,4 @@
-import { ErrorCode, type FinishReason, type ToolCall } from '@cogitator-ai/types';
+import { ErrorCode, type FinishReason, type Message, type ToolCall } from '@cogitator-ai/types';
 import { LLMError, type LLMErrorContext } from './errors';
 
 /** The end of a model turn: why it stopped and the tool calls it made. */
@@ -45,6 +45,18 @@ export function normalizeTurn<T extends TurnEnd>(turn: T): T {
   if (toolCalls) settled.toolCalls = toolCalls;
   else delete settled.toolCalls;
   return settled;
+}
+
+/**
+ * Whether `message` is an answer that says nothing and calls nothing. Claude and Gemini refuse a
+ * conversation with an empty turn in it, so their backends leave it out.
+ */
+export function isBlankAnswer(message: Message): boolean {
+  if (message.role !== 'assistant') return false;
+  if ((message as Message & { toolCalls?: ToolCall[] }).toolCalls?.length) return false;
+  const { content } = message;
+  if (typeof content === 'string') return content.trim() === '';
+  return content.every((part) => part.type === 'text' && part.text.trim() === '');
 }
 
 /** The arguments of a tool call as a backend reads them: an object, or why there is none. */

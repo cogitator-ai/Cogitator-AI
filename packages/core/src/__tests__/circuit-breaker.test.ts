@@ -49,6 +49,24 @@ describe('CircuitBreaker', () => {
     expect(fn).not.toHaveBeenCalled();
   });
 
+  it('takes a setting given as undefined for one left out', async () => {
+    const breaker = new CircuitBreaker({
+      failureThreshold: undefined,
+      resetTimeout: undefined,
+      halfOpenRequests: undefined,
+    });
+    const fail = () => breaker.execute(async () => Promise.reject(new Error('ECONNRESET')));
+    for (let i = 0; i < 5; i++) {
+      expect(breaker.getState()).toBe('closed');
+      await expect(fail()).rejects.toThrow('ECONNRESET');
+    }
+    expect(breaker.getState()).toBe('open');
+
+    vi.setSystemTime(Date.now() + 30_000);
+    await breaker.execute(async () => 'ok');
+    expect(breaker.getState()).toBe('half-open');
+  });
+
   it('does not count an error that says nothing about the health of the service', async () => {
     const breaker = new CircuitBreaker({ failureThreshold: 1 });
     await fail(

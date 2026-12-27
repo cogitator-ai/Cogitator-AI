@@ -15,6 +15,7 @@ import type {
 import { BaseLLMBackend } from './base';
 import { ToolInputStream } from './tool-input';
 import {
+  llmStreamCutOff,
   LLMError,
   abortReason,
   wrapSDKError,
@@ -102,7 +103,7 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
       model,
       messages: this.markPromptCache(messages, request, model),
       response_format,
-      tools: request.tools
+      tools: request.tools?.length
         ? request.tools.map((t) => ({
             type: 'function' as const,
             function: {
@@ -112,7 +113,7 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
             },
           }))
         : undefined,
-      tool_choice: this.convertToolChoice(request.toolChoice),
+      tool_choice: request.tools?.length ? this.convertToolChoice(request.toolChoice) : undefined,
       ...(!reasoning && { temperature: request.temperature, top_p: request.topP }),
       ...(maxTokensField === 'max_completion_tokens'
         ? { max_completion_tokens: request.maxTokens }
@@ -206,13 +207,18 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
     return normalizeTurn({
       id: response.id,
       content: message.content || refusal || '',
-      toolCalls,
+      toolCalls: toolCalls && this.withReasoning(toolCalls, reasoning ?? ''),
       finishReason,
       usage: toChatUsage(response.usage),
       ...(reasoning && { reasoning }),
     });
   }
 
+  /**
+   * The stream of a turn. One that ends with neither a `finish_reason` nor the usage that closes
+   * a whole stream was cut off on the way and fails, since half an answer looks like a whole one.
+   * A server that sends the usage but never a reason has finished its turn.
+   */
   async *chatStream(request: ChatRequest): AsyncGenerator<ChatStreamChunk> {
     const model = this.resolveModel(request);
     const ctx: LLMErrorContext = {
@@ -238,6 +244,9 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
 
     const toolInputs = new ToolInputStream();
     let refused = false;
+    let finished = false;
+    let usageChunk: string | undefined;
+    let reasoning = '';
 
     for await (const chunk of this.guardStream(stream, request.signal, (error) =>
       this.wrapAPIError(error, ctx)
@@ -246,7 +255,9 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
       if (failure) throw failure;
       const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
 
+      if (choice?.finish_reason) finished = true;
       if (!choice && chunk.usage) {
+        usageChunk = chunk.id;
         yield { id: chunk.id, delta: {}, usage: toChatUsage(chunk.usage) };
         continue;
       }
@@ -258,6 +269,7 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
       const reasoningDelta = reasoningTextOf(delta);
       const refusalDelta = refusalOf(delta);
       if (refusalDelta) refused = true;
+      if (reasoningDelta) reasoning += reasoningDelta;
 
       const toolInput: ToolInputStreamPart[] = [];
       for (const tc of delta.tool_calls ?? []) {
@@ -278,7 +290,7 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
           : this.mapFinishReason(choice.finish_reason)
         : undefined;
       if (reason && finishRunsTools(reason)) toolInput.push(...toolInputs.endAll());
-      const end = reason ? this.streamEnd(reason, toolInputs) : undefined;
+      const end = reason ? this.streamEnd(reason, toolInputs, reasoning) : undefined;
 
       yield {
         id: chunk.id,
@@ -292,13 +304,21 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
         ...(usage ? { usage } : {}),
       };
     }
+    if (finished) return;
+    if (usageChunk === undefined) throw llmStreamCutOff(ctx);
+    const end = this.streamEnd(refused ? 'refusal' : 'stop', toolInputs, reasoning);
+    yield { id: usageChunk, delta: { toolCalls: end.toolCalls }, finishReason: end.finishReason };
   }
 
   /**
    * The end of a streamed turn: the calls assembled from the deltas, their arguments parsed only
    * when the turn may run tools, so a call cut off at the token limit is dropped, not misread.
    */
-  private streamEnd(reason: ChatResponse['finishReason'], calls: ToolInputStream): TurnEnd {
+  private streamEnd(
+    reason: ChatResponse['finishReason'],
+    calls: ToolInputStream,
+    reasoning: string
+  ): TurnEnd {
     const toolCalls = finishRunsTools(reason)
       ? calls.entries().map((call) => ({
           id: call.id,
@@ -306,7 +326,10 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
           ...toolCallArguments(call.arguments),
         }))
       : [];
-    return normalizeTurn({ finishReason: reason, toolCalls });
+    return normalizeTurn({
+      finishReason: reason,
+      toolCalls: this.withReasoning(toolCalls, reasoning),
+    });
   }
 
   /**
@@ -343,6 +366,9 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
             content: this.getTextContent(m.content),
           };
           const toolCalls = (m as Message & { toolCalls?: ToolCall[] }).toolCalls;
+          if (this.profile.replayReasoning) {
+            Object.assign(assistantMsg, { reasoning_content: reasoningBefore(toolCalls) });
+          }
           if (toolCalls && toolCalls.length > 0) {
             assistantMsg.tool_calls = toolCalls.map((tc) => ({
               id: tc.id,
@@ -376,6 +402,17 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
     }
     flushToolImages();
     return converted;
+  }
+
+  /**
+   * `calls` with the reasoning the model wrote before them on the first, for a server that wants
+   * it back with the conversation (`replayReasoning`)
+   */
+  private withReasoning(calls: ToolCall[], reasoning: string): ToolCall[] {
+    const [first, ...rest] = calls;
+    if (!first || !reasoning || !this.profile.replayReasoning) return calls;
+    const item = { type: REASONING_ITEM, text: reasoning };
+    return [{ ...first, replay: { precedingItems: [item] } }, ...rest];
   }
 
   protected convertContent(
@@ -486,6 +523,19 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
 }
 
 export { parseToolCallArguments };
+
+/** Marks the reasoning text of a turn among the `ToolCall.replay.precedingItems` of its first call */
+const REASONING_ITEM = 'reasoning_content';
+
+/**
+ * The reasoning kept with a turn's calls, empty when there is none, such as in a plain answer or
+ * a turn of another provider: DeepSeek refuses an assistant message without the field.
+ */
+function reasoningBefore(calls: readonly ToolCall[] | undefined): string {
+  const items = calls?.[0]?.replay?.precedingItems ?? [];
+  const text = items.find((item) => item.type === REASONING_ITEM)?.text;
+  return typeof text === 'string' ? text : '';
+}
 
 function toChatUsage(usage: OpenAI.CompletionUsage | null | undefined): ChatUsage {
   const cached = usage?.prompt_tokens_details?.cached_tokens;

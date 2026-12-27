@@ -95,6 +95,28 @@ describe('withFallback', () => {
   });
 });
 
+describe('withFallback with retries and breakers', () => {
+  it('goes to the next operation at once when a breaker is open, whatever retryIf says', async () => {
+    const { order, op } = operations({ primary: rateLimited, backup: 'backup' });
+    const circuitBreakers = new CircuitBreakerRegistry();
+    circuitBreakers.get('primary').open();
+    const start = Date.now();
+
+    for (const retryIf of [undefined, () => true]) {
+      const result = await withFallback({
+        primary: op('primary').fn,
+        fallbacks: [op('backup')],
+        retry: { maxRetries: 2, retryIf },
+        circuitBreakers,
+      });
+      expect(result).toBe('backup');
+    }
+
+    expect(order).toEqual(['backup', 'backup']);
+    expect(Date.now()).toBe(start);
+  });
+});
+
 describe('withGracefulDegradation', () => {
   it('returns the result while the operation works', async () => {
     const result = await withGracefulDegradation(async () => 'data', { defaultValue: 'fallback' });
@@ -138,6 +160,20 @@ describe('createLLMFallbackExecutor', () => {
 
     expect(await result).toBe('response from anthropic');
     expect(calls).toEqual(['openai:gpt-4', 'openai:gpt-4', 'openai:gpt-4', 'anthropic:claude-3']);
+  });
+
+  it('keeps a breaker for each model by its name, so executors can share a registry', async () => {
+    const breakers = new CircuitBreakerRegistry({ failureThreshold: 1 });
+    const executor = (provider: string, model: string) =>
+      createLLMFallbackExecutor({ providers: [{ provider, model }] }, breakers);
+    const failing = executor('openai', 'a')(async () => Promise.reject(rateLimited));
+    const failed = expect(failing).rejects.toThrow('All fallback options exhausted');
+    await vi.runAllTimersAsync();
+    await failed;
+
+    expect(await executor('anthropic', 'b')(async () => 'ok')).toBe('ok');
+    expect(Object.keys(breakers.getAllStats())).toEqual(['openai:a', 'anthropic:b']);
+    expect(breakers.get('openai:a').getState()).toBe('open');
   });
 
   it('refuses an empty list of models', async () => {

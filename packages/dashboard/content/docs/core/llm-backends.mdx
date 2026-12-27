@@ -169,13 +169,15 @@ providers: {
     endpoint: 'https://your-resource.openai.azure.com',
     apiKey: process.env.AZURE_OPENAI_API_KEY!,
     apiVersion: '2025-04-01-preview', // optional, the default
-    deployment: 'prod-chat', // optional default deployment
+    deployment: 'prod-chat', // optional: the deployment of an agent without a model
     model: 'gpt-6.2-sol', // optional: the model the deployments serve, when their names do not say
   },
 }
 ```
 
 A deployment that serves a reasoning model (o-series, GPT-5 and later) gets no `temperature` / `top_p` and its token limit as `max_completion_tokens`, as Azure requires. The backend tells by the deployment name (`azure/gpt-6.2-sol`) or, when the name is your own, by `model`. Other deployments keep sampling parameters and `max_tokens`.
+
+A model string names the deployment to call: `azure/cheap-chat` runs on the deployment `cheap-chat`, also when `deployment` is set, which only serves requests that name no model.
 
 ### AWS Bedrock
 
@@ -234,6 +236,7 @@ OpenAI-compatible servers take different parts of the Chat Completions API, and 
 | `maxTokensField`  | Whether the token limit goes in `max_tokens` or `max_completion_tokens`                                                                                                                       |
 | `streamUsage`     | Whether streams ask for usage with `stream_options: { include_usage: true }`                                                                                                                  |
 | `reasoningEffort` | Whether `reasoning.effort` is sent as `reasoning_effort`: `true` as it is, `false` never, or the efforts the server takes, an effort it lacks sent as the nearest one (ties go to the higher) |
+| `replayReasoning` | Whether the reasoning written before tool calls goes back with them as `reasoning_content`, on for DeepSeek, which refuses a conversation with tools without it                               |
 
 `profile` on `llm.providers.openai` and `llm.providers.vllm` is a preset name (`openai`, `generic`, `vllm`, `ollama`, `lmstudio`, `llamacpp`, `groq`, `together`, `deepseek`, `mistral`, `openrouter`) or an object of these fields over a preset:
 
@@ -255,7 +258,7 @@ The built-in providers use their own preset: Mistral gets no `stream_options` an
 
 ### Message Conversion
 
-All backends receive the same `Message[]`. Every `system` message (the agent instructions plus any later ones, such as reflection hints or context summaries) is combined into the provider's system prompt for Anthropic, Gemini and Bedrock, and consecutive tool results are sent together in a single turn, as those APIs expect for parallel tool calls. Images in tool results are placed where each API accepts them (see [Images in Tool Results](/docs/core/tools#images-in-tool-results)).
+All backends receive the same `Message[]`. Every `system` message (the agent instructions plus any later ones, such as reflection hints or context summaries) is combined into the provider's system prompt for Anthropic, Gemini and Bedrock, and consecutive tool results are sent together in a single turn, as those APIs expect for parallel tool calls. An assistant message with neither text nor tool calls is left out for them, since they refuse an empty turn. Images in tool results are placed where each API accepts them (see [Images in Tool Results](/docs/core/tools#images-in-tool-results)).
 
 ### Turn Outcomes
 
@@ -263,7 +266,8 @@ Every backend reports why a turn ended with the same `finishReason`: `stop`, `to
 
 - Only a `tool_calls` turn runs tools. A finished turn with complete tool calls is one even when the provider reported `stop`, as vLLM, LM Studio and other OpenAI-compatible servers do for a forced tool.
 - A turn cut at the token limit (`length`), filtered, refused or failed carries no tool calls, so a call cut off in the middle of its arguments never runs with partial or empty ones.
-- A finished turn whose tool arguments are not valid JSON fails with `LLM_INVALID_RESPONSE`, streamed or not.
+- A tool call whose arguments are not a JSON object never runs: the model reads why and can call again.
+- A stream that ends before the provider said the answer was complete fails with `LLM_UNAVAILABLE`, so half an answer never passes for a whole one. Before the first chunk the call is retried and moves on to `fallbackModels` like any lost connection. An OpenAI-compatible server that sends no `finish_reason` counts as done once it sent the usage that closes the stream.
 - `content_filter` covers OpenAI and Azure `content_filter`, Gemini `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT` and `SPII`, and Bedrock or Anthropic `guardrail_intervened` and `content_filtered`. `refusal` covers the OpenAI `refusal` message (its text becomes the content) and the Anthropic `refusal` stop reason.
 
 A run reports a filtered or refused last answer as `result.blocked` and a cut-off one as `result.truncated` (see [Agents](/docs/core/agents)). The built-in backends settle each turn with `normalizeTurn()` from `@cogitator-ai/core`, and the runtime applies it to every turn, so a backend of your own only has to report the provider's reason and the complete tool calls.
@@ -375,7 +379,7 @@ Claude Opus, Sonnet and Haiku 5.5, Fable 5.1 and later also tie each thinking bl
 
 ## Prompt Caching
 
-Agent runs cache their prompt by default. Anthropic and Bedrock cache only what the request marks, so their backends mark the stable prefix (tools, system prompt, history); OpenAI and Gemini cache on their own. Every provider reports what it served from cache, and the run's cost prices those tokens at the model's cache price:
+Agent runs cache their prompt by default. Anthropic and Bedrock cache only what the request marks, so their backends mark the stable prefix (tools, system prompt, history); OpenAI and Gemini cache on their own. On Bedrock only Claude (3.5 Haiku and later) and Amazon Nova requests are marked, other models there refuse a cache point. Every provider reports what it served from cache, and the run's cost prices those tokens at the model's cache price:
 
 ```typescript
 const result = await cog.run(agent, { input });
