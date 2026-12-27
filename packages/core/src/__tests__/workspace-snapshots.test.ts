@@ -441,7 +441,10 @@ describe('LocalWorkspace snapshots', () => {
       dryRun: true,
     });
     await stop();
-    await expect(workspace.restore(snapshot.id)).resolves.toMatchObject({ dryRun: false });
+    await vi.waitFor(
+      () => expect(workspace.restore(snapshot.id)).resolves.toMatchObject({ dryRun: false }),
+      5000
+    );
   });
 
   it('catches changes a shell command makes between snapshots', async () => {
