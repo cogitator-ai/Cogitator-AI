@@ -431,6 +431,44 @@ describe('ContextManager', () => {
     expect(names(result.messages)).toEqual(['[Previous', 'question', '', 'r10', '', 'r11']);
   });
 
+  describe.each(['truncate', 'sliding-window', 'summarize', 'hybrid'] as const)(
+    'instructions that fill the window (%s)',
+    (strategy) => {
+      const look = { id: 'a', name: 'look', arguments: {} };
+      const compress = (left: number) =>
+        manage({ strategy }).compress(
+          [
+            message(WINDOW - left, 'rules', 'system'),
+            message(50, 'question '),
+            { role: 'assistant', content: '', toolCalls: [look] } as Message,
+            { ...message(50, 'result '), role: 'tool', toolCallId: 'a', name: 'look' },
+          ],
+          MODEL
+        );
+
+      it('keep some text of every message while there is room for it', async () => {
+        const result = await compress(24);
+
+        expect(names(result.messages)).toEqual(['rules', 'question', '', 'result']);
+        expect(result.compressedTokens).toBeLessThanOrEqual(WINDOW);
+      });
+
+      it.each([6, 12, 13])('keep the question alone in the last %i tokens', async (left) => {
+        const result = await compress(left);
+
+        expect(result.messages).toHaveLength(2);
+        expect(text(result.messages[1])).toMatch(/^q/);
+        expect(result.compressedTokens).toBeLessThanOrEqual(WINDOW);
+      });
+    }
+  );
+
+  it('cuts nothing when not even the question fits, for the provider to say so', async () => {
+    const conversation = [message(WINDOW - 4, 'rules', 'system'), message(50, 'question ')];
+
+    expect((await manage({}).compress(conversation, MODEL)).messages).toEqual(conversation);
+  });
+
   it('drops a tool call at the end that never got its result', async () => {
     const calls = [{ id: 'a', name: 'weather', arguments: { city: 'a' } }];
     const result = await manage({ strategy: 'truncate' }).compress(
