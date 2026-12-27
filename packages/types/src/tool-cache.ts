@@ -43,10 +43,12 @@ export interface ToolCacheStorage {
   delete(key: string): Promise<void>;
   has(key: string): Promise<boolean>;
   clear(): Promise<void>;
+  /** The entries closest in meaning, of those whose key is `keyPrefix` and a hash when it is given */
   findSimilar?(
     embedding: number[],
     threshold: number,
-    limit?: number
+    limit?: number,
+    keyPrefix?: string
   ): Promise<Array<CacheEntry & { score: number }>>;
   getOldest(): Promise<CacheEntry | null>;
   size(): Promise<number>;

@@ -211,9 +211,7 @@ describe('OTLPExporter', () => {
     queue(exporter, 99, 'old');
     const failing = exporter.flush();
     const refuseOld = refuse;
-    collector.respond = () => Promise.reject(new TypeError('fetch failed'));
     queue(exporter, 9_950, 'new');
-    await vi.waitFor(() => expect(errors.length).toBeGreaterThanOrEqual(99));
     refuseOld();
     await failing;
 
@@ -246,6 +244,69 @@ describe('OTLPExporter', () => {
 
     exporter.stop();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('asks a collector that failed again after 5 seconds, not with every span', async () => {
+    vi.useFakeTimers();
+    const exporter = exporterOf();
+    collector.respond = () => new Response(null, { status: 503 });
+    queue(exporter, 100, 'a');
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 50; i++) {
+      queue(exporter, 1, `b${i}-`);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(collector.requests).toHaveLength(1);
+
+    collector.respond = () => new Response(null, { status: 200 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    queue(exporter, 1, 'c');
+    expect(collector.requests).toHaveLength(2);
+    expect(collector.requests[1].spans).toHaveLength(151);
+  });
+
+  it('gives a collector 10 seconds to answer', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    await exported(span('a'));
+
+    expect(timeout).toHaveBeenCalledWith(10_000);
+    expect(collector.requests[0].init.signal).toBe(timeout.mock.results[0].value);
+  });
+
+  it('exports an attribute JSON cannot hold', async () => {
+    const loop: Record<string, unknown> = { n: 1n };
+    loop.self = loop;
+
+    const [sent] = await exported(span('a', { attributes: { loop, big: 2n } }));
+
+    expect(sent.attributes.slice(0, 2)).toEqual([
+      { key: 'loop', value: { stringValue: '{"n":"1","self":"[Circular]"}' } },
+      { key: 'big', value: { stringValue: '2' } },
+    ]);
+  });
+
+  it('closes once the batch under way and what came after it are sent', async () => {
+    const exporter = exporterOf();
+    let answerFirst = () => {};
+    collector.respond = () =>
+      new Promise((resolve) => {
+        answerFirst = () => resolve(new Response(null, { status: 200 }));
+      });
+    queue(exporter, 100, 'a');
+    queue(exporter, 1, 'b');
+    let closed = false;
+    const closing = Promise.resolve(exporter.observer().close?.()).then(() => {
+      closed = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toBe(false);
+    expect(collector.requests).toHaveLength(1);
+
+    collector.respond = () => new Response(null, { status: 200 });
+    answerFirst();
+    await closing;
+
+    expect(namesSent()[1]).toEqual(['span-b0']);
   });
 
   it('as an observer sends what waits when the runtime closes, and nothing after', async () => {

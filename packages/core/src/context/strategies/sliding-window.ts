@@ -112,7 +112,7 @@ export class SlidingWindowStrategy implements CompressionStrategyHandler {
         temperature: 0.3,
       });
 
-      return response.content;
+      return response.content.trim() || this.createBasicSummary(messages);
     } catch {
       return this.createBasicSummary(messages);
     }

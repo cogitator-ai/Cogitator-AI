@@ -16,6 +16,8 @@ export function generateCacheKey(options: CacheKeyOptions): string {
 }
 
 export function stableStringify(obj: unknown): string {
+  if (typeof obj === 'bigint') return `${obj}n`;
+
   if (obj === null || typeof obj !== 'object') {
     return JSON.stringify(obj);
   }
@@ -28,11 +30,20 @@ export function stableStringify(obj: unknown): string {
     return '[' + obj.map(stableStringify).join(',') + ']';
   }
 
+  if (obj instanceof Map || obj instanceof Set) {
+    return `${obj instanceof Map ? 'Map' : 'Set'}${stableStringify([...obj])}`;
+  }
+
   const keys = Object.keys(obj).sort();
   const pairs = keys.map(
     (k) => `${JSON.stringify(k)}:${stableStringify((obj as Record<string, unknown>)[k])}`
   );
   return '{' + pairs.join(',') + '}';
+}
+
+/** The part of a cache key before its hash, the same for every call of one tool */
+export function toolKeyPrefix(cacheKey: string): string {
+  return cacheKey.slice(0, cacheKey.lastIndexOf(':') + 1);
 }
 
 export function paramsToQueryString(params: unknown): string {

@@ -4,7 +4,7 @@ import type {
   ToolCacheStorage,
   RedisClientLike,
 } from '@cogitator-ai/types';
-import { cosineSimilarity } from '../cache-key';
+import { cosineSimilarity, toolKeyPrefix } from '../cache-key';
 
 const PRUNE_BATCH_SIZE = 100;
 const SCAN_BATCH_SIZE = 100;
@@ -86,43 +86,38 @@ export class RedisToolCacheStorage implements ToolCacheStorage {
 
     const ttlSeconds = Math.ceil((entry.expiresAt - Date.now()) / 1000);
     if (ttlSeconds > 0) {
-      await this.client.setex(this.entryKey(key), ttlSeconds, JSON.stringify(entry));
-      await this.client.zadd(this.lruKey, entry.lastAccessedAt, key);
+      await this.write(key, entry, ttlSeconds);
     }
 
     return entry;
   }
 
+  /** Writes an entry and counts it when it joins the use order, where an expired one still is */
+  private async write(key: string, entry: CacheEntry, ttlSeconds: number): Promise<void> {
+    await this.client.setex(this.entryKey(key), ttlSeconds, JSON.stringify(entry));
+    const added = await this.client.zadd(this.lruKey, entry.lastAccessedAt, key);
+    if (added > 0) await this.client.incr(this.counterKey);
+  }
+
   async set(key: string, entry: CacheEntry): Promise<void> {
-    let currentSize = await this.size();
-    if (currentSize >= this.maxSize) {
+    const isKnown = (await this.client.exists(this.entryKey(key))) > 0;
+    if (!isKnown && (await this.size()) >= this.maxSize) {
       await this.pruneExpired();
-      currentSize = await this.size();
-    }
-    if (currentSize >= this.maxSize) {
-      await this.evictOldest();
+      if ((await this.size()) >= this.maxSize) await this.evictOldest();
     }
 
     const ttlSeconds = Math.ceil((entry.expiresAt - Date.now()) / 1000);
     if (ttlSeconds > 0) {
-      const isNew = !(await this.client.exists(this.entryKey(key)));
-      await this.client.setex(this.entryKey(key), ttlSeconds, JSON.stringify(entry));
-      await this.client.zadd(this.lruKey, entry.lastAccessedAt, key);
-      if (isNew) {
-        await this.client.incr(this.counterKey);
-      }
+      await this.write(key, entry, ttlSeconds);
     }
 
     this.stats.size = await this.size();
   }
 
   async delete(key: string): Promise<void> {
-    const existed = await this.client.exists(this.entryKey(key));
     await this.client.del(this.entryKey(key));
-    await this.client.zrem(this.lruKey, key);
-    if (existed) {
-      await this.client.decr(this.counterKey);
-    }
+    const removed = await this.client.zrem(this.lruKey, key);
+    if (removed > 0) await this.client.decr(this.counterKey);
     this.stats.size = await this.size();
   }
 
@@ -163,7 +158,8 @@ export class RedisToolCacheStorage implements ToolCacheStorage {
   async findSimilar(
     embedding: number[],
     threshold: number,
-    limit: number = 1
+    limit: number = 1,
+    keyPrefix?: string
   ): Promise<Array<CacheEntry & { score: number }>> {
     const results: Array<CacheEntry & { score: number }> = [];
     const now = Date.now();
@@ -189,6 +185,7 @@ export class RedisToolCacheStorage implements ToolCacheStorage {
         const entry = JSON.parse(data) as CacheEntry;
         if (now > entry.expiresAt) continue;
         if (!entry.embedding) continue;
+        if (keyPrefix !== undefined && toolKeyPrefix(entry.key) !== keyPrefix) continue;
 
         const score = cosineSimilarity(embedding, entry.embedding);
         if (score >= threshold) {
@@ -208,8 +205,8 @@ export class RedisToolCacheStorage implements ToolCacheStorage {
       const expired = batch.filter((_, index) => values[index] === null);
       if (expired.length === 0) continue;
 
-      await this.client.zrem(this.lruKey, ...expired);
-      await Promise.all(expired.map(() => this.client.decr(this.counterKey)));
+      const removed = await this.client.zrem(this.lruKey, ...expired);
+      await Promise.all(Array.from({ length: removed }, () => this.client.decr(this.counterKey)));
     }
   }
 

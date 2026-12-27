@@ -197,6 +197,31 @@ describe('LangfuseExporter', () => {
     expect(call.parentObservationId).toBe(parent.id);
   });
 
+  it('sends finished spans with their own times, nested though children come first', async () => {
+    const exporter = await langfuse();
+    const observer = exporter.observer();
+    observer.onRunStart?.(start('run-1'));
+    const failed = { status: 'error', attributes: { 'tool.error': 'no such file' } } as const;
+    for (const one of [
+      span('read', { parentId: 'run', startTime: 1000, endTime: 4000, ...failed }),
+      span('run', { name: 'agent.run', parentId: 'tool of another run' }),
+    ]) {
+      observer.onSpan?.(one, { runId: 'run-1' } as never);
+    }
+
+    const { read, 'agent.run': run } = await received(exporter);
+
+    expect(read).toMatchObject({
+      startTime: new Date(1000).toISOString(),
+      endTime: new Date(4000).toISOString(),
+      parentObservationId: run.id,
+      level: 'ERROR',
+      statusMessage: 'no such file',
+    });
+    expect(run).not.toHaveProperty('parentObservationId');
+    expect(run).not.toHaveProperty('level');
+  });
+
   it('sends a model call with its settings, its answer and the tokens it used', async () => {
     const exporter = await langfuse();
     exporter.onRunStart(start('run-1'));

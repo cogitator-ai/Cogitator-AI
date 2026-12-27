@@ -267,3 +267,23 @@ describe('memory from config', () => {
     expect(captured[0]?.embeddingService).toBe(service);
   });
 });
+
+it('closes the rest when a part of the runtime fails to close, and says what failed', async () => {
+  const closed: string[] = [];
+  const closing = (name: string, error?: string) => async () => {
+    closed.push(name);
+    if (error) throw new Error(error);
+  };
+  const state = {
+    messageIndex: { close: closing('index', 'index is gone') },
+    memoryAdapter: { disconnect: closing('memory', 'pool is gone') },
+    embeddingStore: { disconnect: closing('embeddings') },
+    sandboxManager: { shutdown: closing('sandbox') },
+  } as unknown as InitializerState;
+
+  await expect(cleanupState(state)).rejects.toThrow('index is gone');
+  expect(closed).toEqual(['index', 'memory', 'embeddings', 'sandbox']);
+
+  await cleanupState(state);
+  expect(closed).toHaveLength(4);
+});

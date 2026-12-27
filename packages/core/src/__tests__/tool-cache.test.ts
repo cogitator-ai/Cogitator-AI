@@ -9,6 +9,7 @@ import {
   parseDuration,
   withCache,
 } from '../cache/index';
+import { getLogger } from '../logger';
 import { FakeRedis } from './helpers/fake-redis';
 import { createToolContext } from './helpers/tool-context';
 
@@ -55,6 +56,25 @@ describe('generateCacheKey', () => {
     expect(generateCacheKey({ toolName: 't', params: { a: 1, b: { c: 2, d: 3 } } })).toBe(
       generateCacheKey({ toolName: 't', params: { b: { d: 3, c: 2 }, a: 1 } })
     );
+  });
+
+  it('tells apart what JSON cannot hold', () => {
+    const values = [
+      new Map([['a', 1]]),
+      new Map([['b', 1]]),
+      new Set(['a']),
+      new Set(['b']),
+      [['a', 1]],
+      1n,
+      2n,
+      1,
+      '1n',
+      {},
+    ];
+
+    const keys = values.map((ids) => generateCacheKey({ toolName: 't', params: { ids } }));
+
+    expect(new Set(keys).size).toBe(values.length);
   });
 
   it('differs for every other call', () => {
@@ -221,6 +241,18 @@ describe.each(['memory', 'redis'] as const)('withCache in %s', (storage) => {
     expect(await flaky.ask('a')).toBe('a #2');
   });
 
+  it('gives everyone an answer of their own to change', async () => {
+    const { cached } = setup({}, () => ({ items: ['a'], at: new Date(0) }));
+    const read = async () =>
+      (await cached.execute({ query: 'a' }, context)) as { items: string[]; at: unknown };
+
+    for (let i = 0; i < 3; i++) {
+      const answer = await read();
+      expect(answer.items).toEqual(['a']);
+      answer.items.push('mine');
+    }
+  });
+
   it('needs none of the callbacks, and keeps its keys under toolcache', async () => {
     const redisClient = new FakeRedis();
     const { ask, calls, cached } = setup({
@@ -313,6 +345,26 @@ describe.each(['memory', 'redis'] as const)('withCache in %s', (storage) => {
       expect(await strict.ask('9')).toBe('9 #2');
     });
 
+    it('never takes the answer of another tool that shares the cache', async () => {
+      const shared = { redisClient: new FakeRedis(), embeddingService: angles() };
+      const { ask } = semantic(shared);
+      const named = (name: string) =>
+        withCache(
+          tool({
+            name,
+            description: name,
+            parameters: z.object({ query: z.string() }),
+            execute: async () => `from ${name}`,
+          }),
+          { strategy: 'semantic', ttl: '10m', maxSize: 100, storage, ...shared }
+        );
+      await ask('0');
+      await named('search_news').execute({ query: '1' }, context);
+
+      expect(await named('news').execute({ query: '2' }, context)).toBe('from news');
+      expect(await ask('3')).toBe('0 #1');
+    });
+
     it('takes the closest of the answers that would do', async () => {
       const { ask, cached } = semantic({ similarity: 0.5, onHit: undefined });
       await cached.cache.warmup(
@@ -373,6 +425,34 @@ describe.each(['memory', 'redis'] as const)('withCache in %s', (storage) => {
     });
   });
 });
+
+it.each(['get', 'setex', 'zadd'] as const)(
+  'answers from the tool when the %s of Redis fails, and says so',
+  async (command) => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    const redisClient = new FakeRedis();
+    redisClient[command] = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as never;
+    let runs = 0;
+    const cached = withCache(
+      tool({
+        name: 'search',
+        description: 'Searches',
+        parameters: z.object({}),
+        execute: async () => ++runs,
+      }),
+      { strategy: 'exact', ttl: '1h', maxSize: 1, storage: 'redis', redisClient }
+    );
+
+    expect(await cached.execute({}, createToolContext())).toBe(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('going on without it'), {
+      tool: 'search',
+      error: 'ECONNREFUSED',
+    });
+    warn.mockRestore();
+  }
+);
 
 it('refuses a Redis cache without a client', () => {
   const now = tool({

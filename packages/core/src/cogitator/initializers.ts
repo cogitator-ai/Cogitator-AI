@@ -492,29 +492,40 @@ export function initializeContextManager(
   state.contextManagerInitialized = true;
 }
 
+/** Closes all the runtime opened. What fails to close does not keep the rest open, and is thrown last */
 export async function cleanupState(state: InitializerState): Promise<void> {
+  const failures: unknown[] = [];
+  const close = async (resource: () => Promise<unknown>): Promise<void> => {
+    try {
+      await resource();
+    } catch (error) {
+      failures.push(error);
+    }
+  };
+
   for (let pending = state.retrievalCounts; pending; pending = state.retrievalCounts) {
     await pending;
     if (state.retrievalCounts === pending) state.retrievalCounts = undefined;
   }
-  if (state.messageIndex) {
-    await state.messageIndex.close();
+  const { messageIndex, memoryAdapter, embeddingStore, sandboxManager } = state;
+  if (messageIndex) {
+    await close(() => messageIndex.close());
     state.messageIndex = undefined;
   }
   state.memoryItems = undefined;
   state.embeddingService = undefined;
-  if (state.memoryAdapter) {
-    await state.memoryAdapter.disconnect();
+  if (memoryAdapter) {
+    await close(() => memoryAdapter.disconnect());
     state.memoryAdapter = undefined;
     state.contextBuilder = undefined;
     state.memoryInitialized = false;
   }
-  if (state.embeddingStore) {
-    await state.embeddingStore.disconnect();
+  if (embeddingStore) {
+    await close(() => embeddingStore.disconnect());
     state.embeddingStore = undefined;
   }
-  if (state.sandboxManager) {
-    await state.sandboxManager.shutdown();
+  if (sandboxManager) {
+    await close(() => sandboxManager.shutdown());
     state.sandboxManager = undefined;
     state.sandboxInitialized = false;
   }
@@ -529,6 +540,8 @@ export async function cleanupState(state: InitializerState): Promise<void> {
   state.securityInitialized = false;
   state.contextManager = undefined;
   state.contextManagerInitialized = false;
+
+  if (failures.length > 0) throw failures[0];
 }
 
 export function isFactAdapter(adapter: MemoryAdapter): adapter is MemoryAdapter & FactAdapter {
