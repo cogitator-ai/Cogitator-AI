@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ConstitutionalPrinciple,
   FilterResult,
@@ -159,6 +159,10 @@ describe.each(checks)('checking %s', (_, check) => {
       expect(requests).toEqual([]);
     }
   });
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe('what is blocked without asking a model', () => {
@@ -435,6 +439,16 @@ describe('guarding tool calls', () => {
     }
     expect((await guard(toolOf({ name: 'read_file' }), { path })).approved).toBe(false);
   });
+
+  it.each(['/root/.bashrc', '~/.bashrc', '/root', '~/.ssh/id_rsa'])(
+    'refuses the path %j also for root, whose home it is in',
+    async (path) => {
+      vi.stubEnv('HOME', '/root');
+
+      const { approved } = await guard(toolOf({ sideEffects: ['filesystem'] }), { path });
+      expect(approved).toBe(false);
+    }
+  );
 
   it.each([
     '/home/me/boot/x',
