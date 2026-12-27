@@ -112,21 +112,12 @@ describe('observers attached later', () => {
 
     expect(seen).toEqual(['hi']);
   });
-
-  it('are closed with the runtime', async () => {
-    const closed = vi.fn();
-    const cog = new Cogitator({ llm: { backends: { test: backend('hi') } } });
-    cog.observe({ close: closed });
-
-    await cog.close();
-
-    expect(closed).toHaveBeenCalledOnce();
-  });
 });
 
 describe('closing observers', () => {
-  it('lets every observer flush on close, even when one fails', async () => {
+  it('lets every observer flush on close, one attached later too, even when one fails', async () => {
     const closed = vi.fn();
+    const closedLater = vi.fn();
     const cog = new Cogitator({
       llm: { backends: { test: backend('hi') } },
       observers: [
@@ -139,8 +130,11 @@ describe('closing observers', () => {
       ],
     });
 
+    cog.observe({ close: closedLater });
+
     await expect(cog.close()).resolves.toBeUndefined();
     expect(closed).toHaveBeenCalledOnce();
+    expect(closedLater).toHaveBeenCalledOnce();
   });
 });
 

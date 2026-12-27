@@ -151,9 +151,10 @@ describe('what a rewind waits for and what it undoes', () => {
       name: 'stubborn',
       description: 'Ignores its abort signal, then writes',
       parameters: z.object({}),
-      execute: async () => {
+      execute: async (_args, { signal }) => {
         slowStarted.resolve();
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+        await new Promise((resolve) => setTimeout(resolve, 20));
         writeFileSync(join(root, 'a.txt'), 'late write');
         wrote.resolve();
         return 'written';
@@ -201,7 +202,7 @@ describe('what a rewind waits for and what it undoes', () => {
       .catch((error: unknown) => error);
     expect(codeOf(plain)).toBe(ErrorCode.WORKSPACE_BUSY);
     const waited = await cog
-      .rewind('t', later.id, { files: true, agents: [agent], force: true, toolSettleMs: 100 })
+      .rewind('t', later.id, { files: true, agents: [agent], force: true, toolSettleMs: 1 })
       .catch((error: unknown) => error);
     expect(codeOf(waited)).toBe(ErrorCode.WORKSPACE_BUSY);
     expect((waited as Error).message).toContain('have not ended');

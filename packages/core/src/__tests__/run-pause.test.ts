@@ -158,6 +158,18 @@ describe('AgentRunPausedError', () => {
     expect(error.message).toContain('answers to choose_size');
     expect(error.message).toContain('in the responses of cogitator.resume()');
     expect(error.details).toMatchObject({ runId: 'run_1', interrupts: [question] });
+    expect(error.interrupts).toEqual([question]);
+    const both = new AgentRunPausedError(
+      {
+        threadId: 't1',
+        pendingApprovals: [
+          { toolCallId: 'c1', toolName: 'refund', arguments: {}, description: 'Refunds' },
+        ],
+        interrupts: [approval, question],
+      },
+      'support'
+    );
+    expect(both.message).toContain('approval of refund');
     expect(
       pendingQuestions({ status: 'paused', interrupts: [approval, question] }).map((q) => q.id)
     ).toEqual(['q1']);
@@ -173,6 +185,9 @@ describe('AgentRunPausedError', () => {
     expect(findAgentRunPausedError(wrapped)).toBe(paused);
     expect(findAgentRunPausedError(new Error('other'))).toBeUndefined();
     expect(findAgentRunPausedError('text')).toBeUndefined();
+    const looped = new Error('wraps itself');
+    looped.cause = new Error('inner', { cause: looped });
+    expect(findAgentRunPausedError(looped)).toBeUndefined();
   });
 });
 

@@ -11,6 +11,9 @@ import type {
   Message,
   ToolContext,
 } from '@cogitator-ai/types';
+import { stayOffline } from './helpers/offline-models';
+
+stayOffline();
 
 const createMockBackend = () => {
   const responses: ChatResponse[] = [];

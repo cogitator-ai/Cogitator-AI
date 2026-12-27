@@ -1133,11 +1133,11 @@ describe('run middleware', () => {
       const cog = runtime(backend);
       const slow: RunMiddleware = {
         name: 'slow',
-        afterModel: () => new Promise((resolve) => setTimeout(resolve, 500)),
+        afterModel: () => new Promise(() => undefined),
       };
 
       await expect(
-        cog.run(agentWith([slow]), { input: 'Hello', timeout: 50 })
+        cog.run(agentWith([slow]), { input: 'Hello', timeout: 20 })
       ).rejects.toMatchObject({
         code: ErrorCode.RUN_TIMEOUT,
       });

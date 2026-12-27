@@ -198,6 +198,95 @@ describe('a streamed model turn', () => {
     await expect(stream([{ delta: { content: 'x' } }], controller.signal)).rejects.toThrow(message);
   });
 
+  describe('hands the input of a tool call on as the model writes it', () => {
+    async function inputsOf(chunks: Array<Omit<ChatStreamChunk, 'id'>>) {
+      const seen: unknown[] = [];
+      await streamChatRequest(backendOf(chunks), request, {
+        onToken: () => undefined,
+        onToolInputStart: ({ toolCallId, toolName }) => seen.push(['start', toolCallId, toolName]),
+        onToolInputDelta: ({ toolCallId, toolName, delta }) =>
+          seen.push(['delta', toolCallId, toolName, delta]),
+        onToolInputAvailable: ({ toolCallId, toolName, input }) =>
+          seen.push(['available', toolCallId, toolName, input]),
+      });
+      return seen;
+    }
+    const start = { type: 'start', toolCallId: 'a', toolName: 'search' } as const;
+    const delta = (text: string) => ({ type: 'delta', toolCallId: 'a', delta: text }) as const;
+    const end = { type: 'end', toolCallId: 'a' } as const;
+    const done = { delta: {}, finishReason: 'tool_calls', usage } as const;
+    const whole = { id: 'a', name: 'search', arguments: { q: 'cats' } };
+
+    it('in pieces, each event once although the whole call follows', async () => {
+      const seen = await inputsOf([
+        { delta: { toolInput: [start, start, delta('{"q":')] } },
+        { delta: { toolInput: [delta(''), delta('"cats"}'), end, end, delta(' ')] } },
+        { delta: { toolCalls: [whole] } },
+        done,
+      ]);
+
+      expect(seen).toEqual([
+        ['start', 'a', 'search'],
+        ['delta', 'a', 'search', '{"q":'],
+        ['delta', 'a', 'search', '"cats"}'],
+        ['available', 'a', 'search', { q: 'cats' }],
+      ]);
+    });
+
+    it('never as available when its arguments could not be read', async () => {
+      const cut = { ...whole, arguments: {}, argumentsError: 'cut' };
+      const seen = await inputsOf([
+        { delta: { toolInput: [start, delta('{"q":'), end] } },
+        { delta: { toolCalls: [cut, { ...cut, id: 'b' }] } },
+        done,
+      ]);
+
+      expect(seen).toEqual([
+        ['start', 'a', 'search'],
+        ['delta', 'a', 'search', '{"q":'],
+        ['start', 'b', 'search'],
+      ]);
+    });
+
+    it('not at all for a call that never started', async () => {
+      expect(await inputsOf([{ delta: { toolInput: [delta('{}'), end] } }, done])).toEqual([]);
+    });
+  });
+
+  it('takes nothing more of a stream aborted halfway', async () => {
+    const controller = new AbortController();
+    const tokens: string[] = [];
+    const backend = backendOf([{ delta: { content: 'one' } }, { delta: { content: 'two' } }]);
+
+    await expect(
+      streamChatRequest(
+        backend,
+        { ...request, signal: controller.signal },
+        {
+          onToken: (token) => {
+            tokens.push(token);
+            controller.abort('enough');
+          },
+        }
+      )
+    ).rejects.toThrow('enough');
+    expect(tokens).toEqual(['one']);
+  });
+
+  it('leaves no timer behind when it ends before the chunk timeout', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { content } = await streamChatRequest(
+      backendOf([{ delta: { content: 'a' } }, { delta: { content: 'b' }, finishReason: 'stop' }]),
+      request,
+      { onToken: () => undefined },
+      undefined,
+      { chunkTimeout: 60_000 }
+    );
+
+    expect(content).toBe('ab');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('closes a stream that goes quiet for longer than the chunk timeout', async () => {
     vi.useFakeTimers();
     const seen: string[] = [];

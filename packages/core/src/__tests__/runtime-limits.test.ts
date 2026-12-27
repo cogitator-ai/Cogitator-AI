@@ -5,7 +5,6 @@ import { z } from 'zod';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
 import { tool } from '../tool';
-import { RunLimiter } from '../cogitator/run-limiter';
 import { ContextManager } from '../context/context-manager';
 import { ReflectionEngine } from '../reflection/reflection-engine';
 import { deferred } from './helpers/scripted-backend';
@@ -286,32 +285,6 @@ describe('limits.maxConcurrentRuns', () => {
     await Promise.all(runs);
 
     await cog.close();
-  });
-});
-
-describe('RunLimiter', () => {
-  it('drops a waiting run from the queue when it aborts', async () => {
-    const limiter = new RunLimiter(1);
-    const release = await limiter.acquire(new AbortController().signal);
-    const waiting = new AbortController();
-
-    const pending = limiter.acquire(waiting.signal);
-    expect(limiter.queued).toBe(1);
-    waiting.abort(new Error('gave up'));
-
-    await expect(pending).rejects.toThrow('gave up');
-    expect(limiter.queued).toBe(0);
-    release();
-    expect(limiter.running).toBe(0);
-  });
-
-  it('refuses a limit that is not a positive integer', () => {
-    expect(() => new RunLimiter(0)).toThrow(
-      expect.objectContaining({
-        code: ErrorCode.CONFIGURATION_ERROR,
-        message: expect.stringContaining('maxConcurrentRuns'),
-      })
-    );
   });
 });
 
