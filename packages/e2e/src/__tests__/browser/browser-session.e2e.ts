@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BrowserSession } from '@cogitator-ai/browser';
 
+const TITLES: Record<string, string> = { '/one': 'First tab', '/two': 'Second tab' };
+
 describe.skipIf(!process.env.TEST_BROWSER)('Browser: sessions of a real Chromium', () => {
   let server: http.Server;
   let baseUrl: string;
@@ -16,7 +18,7 @@ describe.skipIf(!process.env.TEST_BROWSER)('Browser: sessions of a real Chromium
       const path = req.url ?? '/';
       cookies.set(path, req.headers.cookie);
       res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(`<html><head><title>${path}</title></head><body></body></html>`);
+      res.end(`<title>${TITLES[path] ?? 'Page'}</title>`);
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -101,12 +103,12 @@ describe.skipIf(!process.env.TEST_BROWSER)('Browser: sessions of a real Chromium
       await session.page.goto(`${baseUrl}/one`);
       await session.newTab(`${baseUrl}/two`);
 
-      expect(await session.page.title()).toBe('/two');
+      expect(await session.page.title()).toBe('Second tab');
       session.switchTab(0);
-      expect(await session.page.title()).toBe('/one');
+      expect(await session.page.title()).toBe('First tab');
       await session.closeTab(0);
       expect(session.tabs).toHaveLength(1);
-      expect(await session.page.title()).toBe('/two');
+      expect(await session.page.title()).toBe('Second tab');
     } finally {
       await session.close();
     }
