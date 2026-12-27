@@ -58,7 +58,7 @@ describe('fetchAudioAsBuffer', () => {
     expect(full.buffer).toHaveLength(LIMIT);
     await expect(
       fetchAudioAsBuffer('https://a.test/a', serving(new Uint8Array(LIMIT + MB)))
-    ).rejects.toThrow('Audio file exceeds 25MB limit (got 26.0MB)');
+    ).rejects.toThrow('Audio file exceeds 25MB limit');
   });
 
   it('refuses a file declared too large before it reads the body', async () => {
@@ -131,6 +131,8 @@ describe('audioInputToBuffer', () => {
       [{ data, format: 'flac' as const }, 'flac'],
       [`data:audio/wav;base64,${data}`, 'wav'],
       [`data:audio/mpeg;base64,${data}`, 'mp3'],
+      [`data:audio/x-wav;base64,${data}`, 'wav'],
+      [`data:audio/webm;codecs=opus;base64,${data}`, 'webm'],
     ] as const) {
       expect(await audioInputToBuffer(input, unreachable)).toEqual({
         buffer: Buffer.from('test audio'),

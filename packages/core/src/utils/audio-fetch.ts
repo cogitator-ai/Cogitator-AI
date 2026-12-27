@@ -1,5 +1,6 @@
 import type { AudioFormat, AudioInput } from '@cogitator-ai/types';
 import { createLinkedAbortController, getAbortErrorMessage } from './abort';
+import { readLimited } from './body';
 import type { FetchFunction } from './public-network';
 
 export interface FetchedAudio {
@@ -87,13 +88,9 @@ export async function fetchAudioAsBuffer(
 
     const contentType = response.headers.get('content-type');
     const format = detectAudioFormat(contentType, url);
-    const buffer = Buffer.from(await response.arrayBuffer());
-
-    if (buffer.length > MAX_FILE_SIZE) {
-      throw new Error(
-        `Audio file exceeds 25MB limit (got ${(buffer.length / 1024 / 1024).toFixed(1)}MB)`
-      );
-    }
+    const { bytes, truncated } = await readLimited(response, MAX_FILE_SIZE);
+    if (truncated) throw new Error('Audio file exceeds 25MB limit');
+    const buffer = Buffer.from(bytes);
 
     return { buffer, format, filename: `audio.${format}` };
   } catch (err) {
@@ -113,10 +110,12 @@ export async function audioInputToBuffer(
 ): Promise<{ buffer: Buffer; filename: string; format: AudioFormat }> {
   if (typeof input === 'string') {
     if (input.startsWith('data:audio/')) {
-      const match = /^data:audio\/([^;]+);base64,(.+)$/.exec(input);
-      if (match) {
-        const format = (match[1] === 'mpeg' ? 'mp3' : match[1]) as AudioFormat;
-        const buffer = Buffer.from(match[2], 'base64');
+      const comma = input.indexOf(',');
+      const [mimeType, ...parameters] = input.slice('data:'.length, comma).toLowerCase().split(';');
+      if (comma !== -1 && parameters.at(-1) === 'base64') {
+        const format =
+          AUDIO_MIME_TYPES[mimeType] ?? (mimeType.slice('audio/'.length) as AudioFormat);
+        const buffer = Buffer.from(input.slice(comma + 1), 'base64');
         if (buffer.length > MAX_FILE_SIZE) {
           throw new Error(`Audio file exceeds 25MB limit`);
         }

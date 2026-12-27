@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { tool } from '../tool';
-import { createLinkedAbortController, getAbortErrorMessage } from '../utils/abort';
+import { withDeadline } from '../utils/abort';
 import { readEnv } from '../utils/env';
 
 const IMAGE_GENERATION_TIMEOUT_MS = 180_000;
@@ -40,7 +40,9 @@ export type ImageOutputFormat = (typeof IMAGE_OUTPUT_FORMATS)[number];
 export type ImageBackground = (typeof IMAGE_BACKGROUNDS)[number];
 
 export interface GenerateImageConfig {
+  /** Default: `OPENAI_API_KEY`, for a server of OpenAI only */
   apiKey?: string;
+  /** A server with the image API of OpenAI, `https://api.openai.com/v1` by default */
   baseUrl?: string;
   /**
    * Image model. Defaults to `gpt-image-2.5-flare`. `dall-e-*` ids keep the legacy
@@ -121,6 +123,12 @@ function buildRequestBody(
   };
 }
 
+/** Whether the server is one of OpenAI, the only ones that may get `OPENAI_API_KEY` */
+function isOpenAI(baseUrl: string): boolean {
+  const { protocol, hostname } = new URL(baseUrl);
+  return protocol === 'https:' && (hostname === 'openai.com' || hostname.endsWith('.openai.com'));
+}
+
 export function createGenerateImageTool(config: GenerateImageConfig = {}) {
   const { apiKey, baseUrl = 'https://api.openai.com/v1', model = DEFAULT_IMAGE_MODEL } = config;
 
@@ -166,8 +174,9 @@ export function createGenerateImageTool(config: GenerateImageConfig = {}) {
       { prompt, size, quality, style, outputFormat, background },
       context
     ): Promise<GeneratedImage> => {
-      const key = apiKey || readEnv('OPENAI_API_KEY');
-      if (!key) {
+      const openai = isOpenAI(baseUrl);
+      const key = apiKey || (openai ? readEnv('OPENAI_API_KEY') : undefined);
+      if (!key && openai) {
         throw new Error(
           'OpenAI API key required for image generation. Set OPENAI_API_KEY environment variable.'
         );
@@ -182,38 +191,27 @@ export function createGenerateImageTool(config: GenerateImageConfig = {}) {
         background,
       });
 
-      const abort = createLinkedAbortController(context?.signal, IMAGE_GENERATION_TIMEOUT_MS);
-
-      let response: Response;
-      try {
-        response = await fetch(`${baseUrl}/images/generations`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${key}`,
-          },
-          body: JSON.stringify(request.body),
-          signal: abort.signal,
-        });
-      } catch (err) {
-        const error = err as Error;
-        if (error.name === 'AbortError') {
-          throw new Error(
-            getAbortErrorMessage('Image generation request', abort, IMAGE_GENERATION_TIMEOUT_MS),
-            { cause: err }
-          );
+      const data = await withDeadline(
+        'Image generation request',
+        context?.signal,
+        IMAGE_GENERATION_TIMEOUT_MS,
+        async (signal) => {
+          const response = await fetch(`${baseUrl}/images/generations`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(key && { Authorization: `Bearer ${key}` }),
+            },
+            body: JSON.stringify(request.body),
+            signal,
+          });
+          if (!response.ok) {
+            const error = await response.text();
+            throw new Error(`Image generation failed: ${response.status} ${error}`);
+          }
+          return (await response.json()) as ImageGenerationResponse;
         }
-        throw err;
-      } finally {
-        abort.cleanup();
-      }
-
-      if (!response.ok) {
-        const error = await response.text();
-        throw new Error(`Image generation failed: ${response.status} ${error}`);
-      }
-
-      const data = (await response.json()) as ImageGenerationResponse;
+      );
       const image = data.data?.[0];
 
       if (!image || (!image.b64_json && !image.url)) {

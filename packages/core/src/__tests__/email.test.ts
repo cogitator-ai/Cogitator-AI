@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createServer, type AddressInfo, type Server } from 'node:net';
 import { sendEmail } from '../tools/email';
+import { stalledResponse } from './helpers/stalled-response';
 import { createToolContext } from './helpers/tool-context';
 
 type Args = Parameters<typeof sendEmail.execute>[0];
@@ -101,6 +102,16 @@ describe('send_email through Resend', () => {
     ]);
   });
 
+  it('reports a mail the API took as sent, whatever its answer says', async () => {
+    const sent = { success: true, provider: 'resend', to: ['ann@example.com'] };
+    answer(() => new Response('', { status: 200 }));
+    expect(await send()).toEqual(sent);
+
+    const controller = new AbortController();
+    answer((init) => stalledResponse(init, () => controller.abort()));
+    expect(await send({}, controller.signal)).toEqual(sent);
+  });
+
   it('sends HTML, copies, the reply address and the configured sender', async () => {
     vi.stubEnv('RESEND_FROM_EMAIL', 'team@example.com');
     const args = {
@@ -163,10 +174,12 @@ describe('send_email through SMTP', () => {
   let server: Server;
   let received: Received[];
   let refuse: string | undefined;
+  let refused: string | undefined;
 
   beforeEach(async () => {
     received = [];
     refuse = undefined;
+    refused = undefined;
     server = createServer((socket) => {
       const mail: Received = { to: [], headers: [], body: '' };
       let content: string[] | undefined;
@@ -180,7 +193,7 @@ describe('send_email through SMTP', () => {
         }
         if (line.startsWith('MAIL FROM:')) mail.from = /<(.*?)>/.exec(line)?.[1];
         if (line.startsWith('RCPT TO:')) {
-          if (refuse) return reply(refuse);
+          if (refuse && (!refused || line.includes(refused))) return reply(refuse);
           mail.to.push(/<(.*?)>/.exec(line)?.[1] ?? '');
         }
         if (line === 'DATA') {
@@ -244,6 +257,16 @@ describe('send_email through SMTP', () => {
         body: 'World',
       },
     ]);
+  });
+
+  it('says which addresses the server refused', async () => {
+    refuse = '550 no such user';
+    refused = 'gone@example.com';
+    expect(await send({ to: ['ann@example.com', refused] })).toMatchObject({
+      success: true,
+      to: ['ann@example.com'],
+      rejected: ['gone@example.com'],
+    });
   });
 
   it('delivers to hidden copies without naming them', async () => {

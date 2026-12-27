@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { tool, toolset } from '../tool';
 import { parseDuration } from '../cache/cache-key';
-import type { CronEngine, TimerEntry, TimerStore } from '@cogitator-ai/types';
+import type { BaseToolContext, CronEngine, TimerEntry, TimerStore } from '@cogitator-ai/types';
 import { experimental_loadCronEngine, isKnownTimezone } from '../triggers/cron';
 
 export interface SchedulerToolsConfig {
@@ -95,7 +95,7 @@ const cancelParams = z.object({
  * The tools never show or cancel the schedules of routines kept in the same store.
  *
  * A task is for the user of the run that scheduled it (`defaultUserId` when the run has none): the
- * model cannot name another. At most `maxTasks` (default {@link DEFAULT_MAX_TASKS}) wait at once,
+ * model cannot name another, and sees and cancels only the tasks of that user. At most `maxTasks` (default {@link DEFAULT_MAX_TASKS}) wait at once,
  * and a cron task runs at most once a minute
  */
 export function createSchedulerTools(config: SchedulerToolsConfig) {
@@ -110,6 +110,12 @@ export function createSchedulerTools(config: SchedulerToolsConfig) {
     config.agent !== undefined
       ? entry.trigger?.agent === config.agent
       : entry.trigger?.routineId === undefined && entry.trigger?.agent === undefined;
+
+  /** Whether the task is for the run's user. One kept without a user is anyone's */
+  const isFor = (entry: TimerEntry, context: BaseToolContext | undefined): boolean => {
+    const owner = entry.metadata?.userId;
+    return owner === undefined || owner === null || owner === (context?.userId ?? defaultUserId);
+  };
 
   const scheduleTask = tool({
     name: 'schedule_task',
@@ -205,11 +211,13 @@ export function createSchedulerTools(config: SchedulerToolsConfig) {
 
   const listTasks = tool({
     name: 'list_tasks',
-    description: 'List all pending scheduled tasks.',
+    description: 'List the pending scheduled tasks of the user.',
     parameters: listParams,
     annotations: { readOnlyHint: true },
-    execute: async () => {
-      const pending: TimerEntry[] = (await store.getPending()).filter(ownTask);
+    execute: async (_args, context) => {
+      const pending: TimerEntry[] = (await store.getPending()).filter(
+        (entry) => ownTask(entry) && isFor(entry, context)
+      );
       return {
         tasks: pending.map((entry) => ({
           id: entry.id,
@@ -226,9 +234,9 @@ export function createSchedulerTools(config: SchedulerToolsConfig) {
     name: 'cancel_task',
     description: 'Cancel a scheduled task by its ID.',
     parameters: cancelParams,
-    execute: async ({ id }) => {
+    execute: async ({ id }, context) => {
       const entry = await store.get(id);
-      if (entry && !ownTask(entry)) {
+      if (!entry || !ownTask(entry) || !isFor(entry, context)) {
         throw new Error(`Task ${id} is not one of the scheduled tasks this agent can cancel`);
       }
       await store.cancel(id);

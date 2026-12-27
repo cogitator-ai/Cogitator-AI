@@ -60,6 +60,29 @@ export function getAbortErrorMessage(
   return `${action} aborted`;
 }
 
+/**
+ * Runs a request that ends with `parentSignal` or after `timeoutMs`, the reading of its answer
+ * included: `run` must read the body before it returns
+ */
+export async function withDeadline<T>(
+  action: string,
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const abort = createLinkedAbortController(parentSignal, timeoutMs);
+  try {
+    return await run(abort.signal);
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') {
+      throw new Error(getAbortErrorMessage(action, abort, timeoutMs), { cause: err });
+    }
+    throw err;
+  } finally {
+    abort.cleanup();
+  }
+}
+
 /** `reason` of an aborted signal as an error: itself when it is one, else an error saying it */
 export function toAbortError(reason: unknown, fallbackMessage: string): Error {
   if (reason instanceof Error) return reason;

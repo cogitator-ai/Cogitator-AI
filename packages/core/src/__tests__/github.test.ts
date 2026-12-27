@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { githubApi } from '../tools/github';
+import { stalledResponse } from './helpers/stalled-response';
 import { createToolContext } from './helpers/tool-context';
 
 type Args = Parameters<typeof githubApi.execute>[0];
@@ -186,6 +187,23 @@ describe('github_api reads', () => {
     });
   });
 
+  it('a directory as a list, and no empty text for a file too large to have one', async () => {
+    const entry = { name: 'a.ts', path: 'src/a.ts', type: 'file', size: 3 };
+    answer(() => Response.json([{ ...entry, sha: 'abc' }]));
+    expect(await run({ action: 'get_file', path: 'src' })).toEqual({
+      path: 'src',
+      directory: true,
+      entries: [entry],
+    });
+
+    answer(() => Response.json({ ...entry, size: 2_000_000, content: '', encoding: 'none' }));
+    expect(await run({ action: 'get_file', path: 'src/a.ts' })).toMatchObject({
+      error: expect.stringContaining('2000000 bytes'),
+    });
+    answer(() => Response.json({ ...entry, size: 0, content: '', encoding: 'base64' }));
+    expect(await run({ action: 'get_file', path: 'src/a.ts' })).toMatchObject({ content: '' });
+  });
+
   it('commits of a ref by their first line', async () => {
     answer(() =>
       Response.json([
@@ -321,6 +339,19 @@ describe('github_api arguments', () => {
   });
 });
 
+describe('github_api and a path that climbs', () => {
+  it.each<Partial<Args> & Pick<Args, 'action'>>([
+    { action: 'get_file', path: '../../secret/contents/.env' },
+    { action: 'get_file', path: 'src/./a.ts' },
+    { action: 'create_issue', owner: 'gists', repo: '..', title: 't' },
+    { action: 'get_repo', owner: '..' },
+  ])('sends nothing for %j', async (args) => {
+    answer(() => Response.json({}));
+    expect(await run(args)).toMatchObject({ error: expect.stringContaining('not allowed') });
+    expect(requests).toEqual([]);
+  });
+});
+
 describe('github_api failures', () => {
   it('asks for a token before any request', async () => {
     vi.stubEnv('GITHUB_TOKEN', '');
@@ -364,6 +395,14 @@ describe('github_api failures', () => {
     expect(await run({ action: 'get_repo' }, controller.signal)).toEqual({
       error: 'GitHub API request aborted',
       action: 'get_repo',
+    });
+  });
+
+  it('stops with the run while the body is still coming', async () => {
+    const controller = new AbortController();
+    answer((init) => stalledResponse(init, () => controller.abort()));
+    expect(await run({ action: 'get_repo' }, controller.signal)).toMatchObject({
+      error: 'GitHub API request aborted',
     });
   });
 

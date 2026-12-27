@@ -176,6 +176,29 @@ describe('scheduler tools', () => {
     expect(await store.getPending()).toHaveLength(21);
   });
 
+  it('show and cancel only the tasks of the user, and those kept for nobody', async () => {
+    const ann = createToolContext({ userId: 'ann' });
+    const bo = createToolContext({ userId: 'bo' });
+    const { schedule, list, cancel } = tools();
+    const { id } = await schedule.execute({ description: 'Call the clinic', delay: '1h' }, ann);
+    const shared = await schedule.execute({ description: 'x', delay: '1h' }, createToolContext());
+    const listed = async (context: typeof ann, kit = list) =>
+      (await kit.execute({}, context)).tasks.map((task) => task.id).sort();
+
+    expect(await listed(ann)).toEqual([id, shared.id].sort());
+    expect(await listed(bo)).toEqual([shared.id]);
+    expect(await listed(createToolContext(), tools({ defaultUserId: 'ann' }).list)).toEqual(
+      [id, shared.id].sort()
+    );
+    for (const unknown of [id, 'nope']) {
+      await expect(cancel.execute({ id: unknown }, bo)).rejects.toThrow(
+        'not one of the scheduled tasks'
+      );
+    }
+    expect(await cancel.execute({ id }, ann)).toEqual({ cancelled: true, id });
+    expect(await listed(ann)).toEqual([shared.id]);
+  });
+
   it('show and cancel only the tasks of their agent', async () => {
     const context = createToolContext();
     const task = { description: 'x', delay: '1m' };

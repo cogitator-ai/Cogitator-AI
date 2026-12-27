@@ -114,7 +114,7 @@ describe('createSelfTools', () => {
     expect(readdirSync(testDir)).toEqual(['stable.mjs']);
   });
 
-  it.each(['../escape', 'nested/tool', '.hidden'])(
+  it.each(['../escape', 'nested/tool', '.hidden', '', ' '])(
     'reaches no file by the name %j',
     async (name) => {
       const toolsDir = join(testDir, 'tools');

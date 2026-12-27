@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { tool } from '../tool';
 import { createLinkedAbortController, getAbortErrorMessage } from '../utils/abort';
 import { readEnv } from '../utils/env';
+import { withPostgres } from '../utils/postgres';
 
 const EMBEDDING_TIMEOUT_MS = 30_000;
 
@@ -164,11 +165,16 @@ function configuredOllamaUrl(): string | undefined {
   return undefined;
 }
 
+/** The URL of Ollama, a value without a scheme read as Ollama reads `OLLAMA_HOST`: port 11434 */
 function resolveOllamaBaseUrl(): string {
   const configured = configuredOllamaUrl();
   if (!configured) return 'http://localhost:11434';
-  const withScheme = /^https?:\/\//i.test(configured) ? configured : `http://${configured}`;
-  return trimTrailingSlashes(withScheme);
+  if (/^https?:\/\//i.test(configured)) return trimTrailingSlashes(configured);
+  const [authority, ...path] = trimTrailingSlashes(configured).split('/');
+  const port = /:(\d+)$/.exec(authority)?.[1];
+  const host = port === undefined ? authority : authority.slice(0, -port.length - 1);
+  const reachable = ['', '0.0.0.0', '[::]'].includes(host) ? 'localhost' : host;
+  return [`http://${reachable}:${port ?? '11434'}`, ...path].join('/');
 }
 
 function detectEmbeddingProvider(): 'openai' | 'ollama' | 'google' | null {
@@ -186,7 +192,8 @@ async function searchPgVector(
   collection: string,
   topK: number,
   threshold: number,
-  filter?: Record<string, unknown>
+  filter: Record<string, unknown> | undefined,
+  signal: AbortSignal
 ): Promise<VectorSearchResult[]> {
   if (!VALID_IDENTIFIER.test(collection)) {
     throw new Error(
@@ -194,18 +201,7 @@ async function searchPgVector(
     );
   }
 
-  let pg: typeof import('pg');
-  try {
-    pg = await import('pg');
-  } catch {
-    throw new Error('pg package not installed. Run: pnpm add pg');
-  }
-
-  const client = new pg.default.Client({ connectionString });
-
-  try {
-    await client.connect();
-
+  return withPostgres(connectionString, signal, async (client) => {
     const vectorStr = `[${embedding.join(',')}]`;
 
     let filterClause = '';
@@ -240,9 +236,7 @@ async function searchPgVector(
       metadata: (row.metadata as Record<string, unknown>) ?? {},
       similarity: Number(row.similarity),
     }));
-  } finally {
-    await client.end();
-  }
+  });
 }
 
 export const vectorSearch = tool({
@@ -281,15 +275,19 @@ export const vectorSearch = tool({
       };
     }
 
+    const signal = context?.signal ?? new AbortController().signal;
     try {
-      const embedding = await getEmbedding(
-        query,
-        provider,
-        embeddingModel,
-        context?.signal ?? new AbortController().signal
-      );
+      const embedding = await getEmbedding(query, provider, embeddingModel, signal);
 
-      const results = await searchPgVector(connStr, embedding, collection, topK, threshold, filter);
+      const results = await searchPgVector(
+        connStr,
+        embedding,
+        collection,
+        topK,
+        threshold,
+        filter,
+        signal
+      );
 
       const response: VectorSearchResponse = {
         query,

@@ -572,7 +572,7 @@ function toInputPart(part: ContentPart): ResponseInputContent {
       return {
         type: 'input_image',
         image_url: `data:${part.image_base64.media_type};base64,${part.image_base64.data}`,
-        detail: 'auto',
+        detail: part.image_base64.detail ?? 'auto',
       };
   }
 }

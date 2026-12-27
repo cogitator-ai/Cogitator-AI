@@ -50,6 +50,58 @@ describe('web_scrape', () => {
     expect((await scrape('<p>a \n\t b<nav>x</nav>c</p>')).content).toBe('a b c');
   });
 
+  it('puts blocks on lines of their own', async () => {
+    const html = `<h1>Prices</h1><p>From
+      today</p>Tea:<ul><li>green</li><li>black</li></ul>
+      <table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>so<br>on`;
+    expect((await scrape(html)).content).toBe(
+      'Prices\n\nFrom today\n\nTea:\ngreen\nblack\n\n1 2\n3\n\nso\non'
+    );
+  });
+
+  it.each([
+    ['its headers', '', 'text/html; charset="windows-1251"'],
+    ['a meta tag', '<meta charset=windows-1251>', 'text/html'],
+    [
+      'the older meta tag',
+      '<meta http-equiv="Content-Type" content="text/html; charset=windows-1251">',
+      'text/html',
+    ],
+  ])('reads a page in the charset of %s', async (_where, meta, type) => {
+    const bytes = [0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2];
+    const body = Buffer.concat([Buffer.from(meta), Buffer.from(bytes)]);
+    const response = new Response(body, { headers: { 'content-type': type } });
+    expect(await answer(response)).toMatchObject({ content: 'Привет' });
+  });
+
+  it('reads a page of a charset nobody knows as UTF-8', async () => {
+    expect(await answer(page('é', 'text/html; charset=nope'))).toMatchObject({ content: 'é' });
+  });
+
+  it('resolves links from where a redirect led', async () => {
+    const response = page('<a href="next">Next</a><img src="a.png">');
+    Object.defineProperty(response, 'url', { value: 'https://example.com/new/place/' });
+    expect(await answer(response, { includeLinks: true, includeImages: true })).toMatchObject({
+      url: URL_OF_PAGE,
+      links: [{ href: 'https://example.com/new/place/next' }],
+      images: [{ src: 'https://example.com/new/place/a.png' }],
+    });
+  });
+
+  it('downloads no more than 10 MB of a page', async () => {
+    const piece = new Uint8Array(1024 * 1024).fill(97);
+    let sent = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull: (controller) => {
+        sent++;
+        controller.enqueue(piece);
+      },
+    });
+    const response = new Response(endless, { headers: { 'content-type': 'text/html' } });
+    expect(await answer(response)).toMatchObject({ truncated: true, length: 50_000 });
+    expect(sent).toBeLessThan(14);
+  });
+
   it('takes the first heading for the title of a page without one', async () => {
     expect((await scrape('<h1>Main <i>Heading</i></h1><h1>Second</h1>')).title).toBe(
       'Main Heading'
@@ -86,6 +138,11 @@ describe('web_scrape', () => {
     ['code', 'run <code>npm test</code>', 'run `npm test`'],
     ['lists', '<ul><li>one</li><li>two</li></ul>', '- one\n- two'],
     ['blocks', '<p>a</p><div>b</div>c<br>d', 'a\n\nb\nc\nd'],
+    [
+      'tables',
+      '<table><tr><th>Item</th><th>Price</th></tr><tr><td>Tea</td><td>2</td></tr></table>',
+      'Item | Price\nTea | 2',
+    ],
     ['long gaps', '<p>a</p>\n\n\n<p>b</p>', 'a\n\nb'],
     ['a link over two lines', '<a href="/docs">Read\n  the docs</a>', '[Read the docs](/docs)'],
     ['a link without text', 'a <a href="/"><img src="l.png"></a>b', 'a b'],

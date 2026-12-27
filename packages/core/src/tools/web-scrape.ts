@@ -11,6 +11,7 @@ import {
   type HtmlTagToken,
   type HtmlToken,
 } from '../utils/html';
+import { charsetOf, decodeText, readLimited } from '../utils/body';
 import {
   assertPublicHost,
   createPublicFetch,
@@ -73,6 +74,14 @@ const TEXT_BREAKS: Record<string, string> = {
   p: '\n\n',
   div: '\n',
   li: '\n',
+  tr: '\n',
+  ul: '\n',
+  ol: '\n',
+  table: '\n',
+  section: '\n',
+  article: '\n',
+  blockquote: '\n',
+  pre: '\n',
   h1: '\n\n',
   h2: '\n\n',
   h3: '\n\n',
@@ -92,16 +101,26 @@ function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+/** The text of a page, a block on lines of its own and the cells of a table row apart */
 function renderText(tokens: readonly HtmlToken[]): string {
-  let text = '';
+  const parts: string[] = [];
+  let lineStart = true;
+  const push = (part: string) => {
+    parts.push(part);
+    if (part.endsWith('\n')) lineStart = true;
+    else if (part !== ' ') lineStart = false;
+  };
   for (const token of removeElements(tokens, TEXT_NON_CONTENT)) {
-    if (token.type === 'text') text += decodeEntities(token.text);
-    else if (token.name === 'br') text += '\n';
-    else text += (token.closing && TEXT_BREAKS[token.name]) || ' ';
+    if (token.type === 'text') push(decodeEntities(token.text).replace(/\s+/g, ' '));
+    else if (token.name === 'br') push('\n');
+    else if (token.closing) push(TEXT_BREAKS[token.name] ?? ' ');
+    else push(token.name in TEXT_BREAKS && !lineStart ? '\n' : ' ');
   }
-  return text
-    .replace(/\s+/g, ' ')
-    .replace(/\n\s+/g, '\n')
+  return parts
+    .join('')
+    .split('\n')
+    .map(collapseWhitespace)
+    .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -121,6 +140,7 @@ function renderMarkdownTag(tag: HtmlTagToken): string {
     case 'p':
       return tag.closing ? '\n\n' : '';
     case 'div':
+    case 'tr':
       return tag.closing ? '\n' : '';
     default:
       return '';
@@ -136,6 +156,7 @@ function renderMarkdownTag(tag: HtmlTagToken): string {
 function renderMarkdown(tokens: readonly HtmlToken[]): string {
   const parts: string[] = [];
   let link: { href: string; start: number } | null = null;
+  let cells = 0;
 
   const closeLink = () => {
     if (!link) return;
@@ -149,6 +170,10 @@ function renderMarkdown(tokens: readonly HtmlToken[]): string {
     if (token.type === 'text') {
       parts.push(decodeEntities(token.text));
     } else if (token.name !== 'a') {
+      if (token.name === 'tr') cells = 0;
+      if ((token.name === 'td' || token.name === 'th') && !token.closing && cells++ > 0) {
+        parts.push(' | ');
+      }
       parts.push(renderMarkdownTag(token));
     } else {
       closeLink();
@@ -322,6 +347,26 @@ export interface WebScrapeOptions {
 
 const MAX_REDIRECTS = 5;
 
+/** Most of a page that is downloaded */
+const MAX_PAGE_BYTES = 10 * 1024 * 1024;
+
+/** How far into a page its `<meta>` with the charset is looked for, as browsers do */
+const CHARSET_LOOKUP_BYTES = 1024;
+
+/** A page in the charset its headers name, else its `<meta>`, else UTF-8 */
+function decodePage(bytes: Uint8Array, contentType: string): string {
+  let charset = charsetOf(contentType);
+  if (!charset) {
+    const start = new TextDecoder('latin1').decode(bytes.subarray(0, CHARSET_LOOKUP_BYTES));
+    for (const token of tokenizeHtml(start)) {
+      if (token.type !== 'tag' || token.closing || token.name !== 'meta') continue;
+      charset = getAttribute(token, 'charset') ?? charsetOf(getAttribute(token, 'content'));
+      if (charset) break;
+    }
+  }
+  return decodeText(bytes, charset);
+}
+
 /**
  * A `web_scrape` tool with its own User-Agent and, optionally, a robots.txt checker. With a
  * checker the tool follows redirects itself so every hop is checked. It reaches only public
@@ -391,7 +436,9 @@ export function createWebScrapeTool(options: WebScrapeOptions = {}) {
           return { error: `Not an HTML page: ${contentType}`, url };
         }
 
-        const page = await response.text();
+        const download = await readLimited(response, MAX_PAGE_BYTES);
+        const page = decodePage(download.bytes, contentType);
+        const pageUrl = response.url || current;
         const pageTokens = tokenizeHtml(page);
         const title = extractTitle(pageTokens);
 
@@ -418,8 +465,8 @@ export function createWebScrapeTool(options: WebScrapeOptions = {}) {
             content = renderText(tokens);
         }
 
-        const truncated = content.length > maxLength;
-        if (truncated) {
+        const truncated = download.truncated || content.length > maxLength;
+        if (content.length > maxLength) {
           content = content.slice(0, maxLength);
         }
 
@@ -433,11 +480,11 @@ export function createWebScrapeTool(options: WebScrapeOptions = {}) {
         };
 
         if (includeLinks) {
-          result.links = extractLinks(tokens, url).slice(0, 50);
+          result.links = extractLinks(tokens, pageUrl).slice(0, 50);
         }
 
         if (includeImages) {
-          result.images = extractImages(tokens, url).slice(0, 20);
+          result.images = extractImages(tokens, pageUrl).slice(0, 20);
         }
 
         return result;

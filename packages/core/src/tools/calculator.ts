@@ -31,10 +31,15 @@ type Token =
 function tokenize(expr: string): Token[] {
   const tokens: Token[] = [];
   let i = 0;
-  const str = expr.replace(/\s+/g, '');
+  const str = expr;
 
   while (i < str.length) {
     const char = str[i];
+
+    if (/\s/.test(char)) {
+      i++;
+      continue;
+    }
 
     if (/[0-9.]/.test(char)) {
       let num = '';
@@ -123,7 +128,7 @@ function parseAddSub(tokens: Token[], pos: number): ParseResult {
 }
 
 function parseMulDiv(tokens: Token[], pos: number): ParseResult {
-  let result = parsePower(tokens, pos);
+  let result = parseUnary(tokens, pos);
 
   while (
     result.pos < tokens.length &&
@@ -131,7 +136,7 @@ function parseMulDiv(tokens: Token[], pos: number): ParseResult {
     ['*', '/'].includes((tokens[result.pos] as { type: 'operator'; value: string }).value)
   ) {
     const op = (tokens[result.pos] as { type: 'operator'; value: string }).value;
-    const right = parsePower(tokens, result.pos + 1);
+    const right = parseUnary(tokens, result.pos + 1);
     result = {
       value: op === '*' ? result.value * right.value : result.value / right.value,
       pos: right.pos,
@@ -142,14 +147,14 @@ function parseMulDiv(tokens: Token[], pos: number): ParseResult {
 }
 
 function parsePower(tokens: Token[], pos: number): ParseResult {
-  const base = parseUnary(tokens, pos);
+  const base = parsePrimary(tokens, pos);
 
   if (
     base.pos < tokens.length &&
     tokens[base.pos].type === 'operator' &&
     (tokens[base.pos] as { type: 'operator'; value: string }).value === '^'
   ) {
-    const exponent = parsePower(tokens, base.pos + 1);
+    const exponent = parseUnary(tokens, base.pos + 1);
     return {
       value: Math.pow(base.value, exponent.value),
       pos: exponent.pos,
@@ -159,6 +164,7 @@ function parsePower(tokens: Token[], pos: number): ParseResult {
   return base;
 }
 
+/** A sign binds weaker than a power: -2^2 is -(2^2) */
 function parseUnary(tokens: Token[], pos: number): ParseResult {
   if (!tokens[pos]) throw new Error('Unexpected end of expression');
   if (
@@ -169,7 +175,7 @@ function parseUnary(tokens: Token[], pos: number): ParseResult {
     return { value: -result.value, pos: result.pos };
   }
 
-  return parsePrimary(tokens, pos);
+  return parsePower(tokens, pos);
 }
 
 function parsePrimary(tokens: Token[], pos: number): ParseResult {

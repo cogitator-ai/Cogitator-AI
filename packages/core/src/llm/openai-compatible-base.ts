@@ -442,6 +442,7 @@ export abstract class OpenAICompatibleBackend extends BaseLLMBackend {
           type: 'image_url',
           image_url: {
             url: `data:${part.image_base64.media_type};base64,${part.image_base64.data}`,
+            ...(part.image_base64.detail && { detail: part.image_base64.detail }),
           },
         };
     }

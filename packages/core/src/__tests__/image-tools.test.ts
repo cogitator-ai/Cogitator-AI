@@ -2,6 +2,7 @@ import type { ChatRequest, LLMBackend } from '@cogitator-ai/types';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createAnalyzeImageTool } from '../tools/image-analyze';
 import { createGenerateImageTool, type GenerateImageConfig } from '../tools/image-generate';
+import { stalledResponse } from './helpers/stalled-response';
 import { createToolContext } from './helpers/tool-context';
 
 describe('analyzeImage', () => {
@@ -22,11 +23,16 @@ describe('analyzeImage', () => {
     return { llm, requests };
   }
 
-  it('asks the vision model about a URL', async () => {
+  const PNG = Buffer.from('png');
+  const fetch = async () => new Response(PNG, { headers: { 'content-type': 'image/png' } });
+  const picture = { data: PNG.toString('base64'), media_type: 'image/png' };
+
+  it('downloads the image of a URL and asks the vision model about it', async () => {
     const { llm, requests } = backend();
-    const result = await createAnalyzeImageTool({ llm }).execute(
+    const context = createToolContext();
+    const result = await createAnalyzeImageTool({ llm, fetch }).execute(
       { image: 'https://example.com/cat.jpg', prompt: 'What animal is this?' },
-      createToolContext()
+      context
     );
     expect(result).toEqual({ analysis: 'A cat', model: 'gpt-6.1-sol', usage });
     expect(requests).toEqual([
@@ -37,15 +43,32 @@ describe('analyzeImage', () => {
             role: 'user',
             content: [
               { type: 'text', text: 'What animal is this?' },
-              {
-                type: 'image_url',
-                image_url: { url: 'https://example.com/cat.jpg', detail: 'auto' },
-              },
+              { type: 'image_base64', image_base64: picture },
             ],
           },
         ],
+        signal: context.signal,
       },
     ]);
+  });
+
+  it('takes a data URL as it is', async () => {
+    const { llm, requests } = backend();
+    const image = `data:image/png;base64,${picture.data}`;
+    await createAnalyzeImageTool({ llm }).execute({ image }, createToolContext());
+    expect(requests).toMatchObject([
+      { messages: [{ content: [{}, { type: 'image_base64', image_base64: picture }] }] },
+    ]);
+  });
+
+  it('reaches no private host for an image, and asks no model then', async () => {
+    const { llm, requests } = backend();
+    for (const image of ['http://127.0.0.1:1/a.png', 'http://169.254.169.254/latest']) {
+      await expect(
+        createAnalyzeImageTool({ llm }).execute({ image }, createToolContext())
+      ).rejects.toThrow('Refused to reach');
+    }
+    expect(requests).toEqual([]);
   });
 
   it('asks for a description of base64 data when there is no question', async () => {
@@ -62,7 +85,7 @@ describe('analyzeImage', () => {
 
   it('takes the model and the detail of the call before the defaults', async () => {
     const { llm, requests } = backend();
-    const tool = createAnalyzeImageTool({ llm, defaultModel: 'llava' });
+    const tool = createAnalyzeImageTool({ llm, defaultModel: 'llava', fetch });
     const image = 'https://example.com/chart.png';
     const chosen = { model: 'claude-opus-4-5', detail: 'high' as const };
 
@@ -74,7 +97,7 @@ describe('analyzeImage', () => {
       { model: 'llava' },
       {
         model: 'claude-opus-4-5',
-        messages: [{ content: [{}, { image_url: { url: image, detail: 'high' } }] }],
+        messages: [{ content: [{}, { image_base64: { ...picture, detail: 'high' } }] }],
       },
     ]);
   });
@@ -160,6 +183,25 @@ describe('generateImage', () => {
       output_format: 'webp',
       background: 'transparent',
     });
+  });
+
+  it.each([
+    [{}, 'Bearer env-key'],
+    [{ baseUrl: 'https://eu.api.openai.com/v1' }, 'Bearer env-key'],
+    [{ baseUrl: 'https://images.example/v1' }, undefined],
+    [{ baseUrl: 'https://openai.com.example/v1' }, undefined],
+    [{ baseUrl: 'https://images.example/v1', apiKey: 'theirs' }, 'Bearer theirs'],
+  ])('sends the key of OpenAI to OpenAI only: %j', async (config, sent) => {
+    await generate({}, config);
+    expect((requests[0]?.headers as Record<string, string>).Authorization).toBe(sent);
+  });
+
+  it('stops with the run while the image is still coming', async () => {
+    const controller = new AbortController();
+    answer((init) => stalledResponse(init, () => controller.abort()));
+    await expect(generate({}, {}, controller.signal)).rejects.toThrow(
+      'Image generation request aborted'
+    );
   });
 
   it('names the format the server says it made', async () => {

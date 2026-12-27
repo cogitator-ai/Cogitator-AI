@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { tool } from '../tool';
-import { createLinkedAbortController, getAbortErrorMessage } from '../utils/abort';
+import { withDeadline } from '../utils/abort';
 import { readEnv } from '../utils/env';
 
 const githubParams = z.object({
@@ -41,8 +41,16 @@ type GitHubAction = z.infer<typeof githubParams>['action'];
 
 const GITHUB_API = 'https://api.github.com';
 
+/** One part of an endpoint. A dot segment would climb to another repository or endpoint */
+function encodeSegment(segment: string): string {
+  if (segment === '.' || segment === '..') {
+    throw new Error('"." and ".." are not allowed in an owner, a repository or a path');
+  }
+  return encodeURIComponent(segment);
+}
+
 function encodePath(filePath: string): string {
-  return filePath.split('/').map(encodeURIComponent).join('/');
+  return filePath.split('/').map(encodeSegment).join('/');
 }
 
 async function githubFetch(
@@ -51,12 +59,10 @@ async function githubFetch(
   options: RequestInit = {},
   signal?: AbortSignal
 ): Promise<unknown> {
-  const abort = createLinkedAbortController(signal, 30_000);
-
-  try {
+  return withDeadline('GitHub API request', signal, 30_000, async (linked) => {
     const response = await fetch(`${GITHUB_API}${endpoint}`, {
       ...options,
-      signal: abort.signal,
+      signal: linked,
       headers: {
         Accept: 'application/vnd.github+json',
         Authorization: `Bearer ${token}`,
@@ -70,16 +76,8 @@ async function githubFetch(
       throw new Error(`GitHub API error ${response.status}: ${error}`);
     }
 
-    return response.json();
-  } catch (err) {
-    const error = err as Error;
-    if (error.name === 'AbortError') {
-      throw new Error(getAbortErrorMessage('GitHub API request', abort, 30_000), { cause: err });
-    }
-    throw err;
-  } finally {
-    abort.cleanup();
-  }
+    return (await response.json()) as unknown;
+  });
 }
 
 interface RepoInfo {
@@ -124,6 +122,13 @@ interface FileContent {
   html_url: string;
   content: string;
   encoding: string;
+}
+
+interface DirectoryEntry {
+  name: string;
+  path: string;
+  type: string;
+  size: number;
 }
 
 interface CommitInfo {
@@ -171,8 +176,8 @@ async function executeAction(
   } = params;
 
   const enc = {
-    owner: encodeURIComponent(owner),
-    repo: encodeURIComponent(repo),
+    owner: encodeSegment(owner),
+    repo: encodeSegment(repo),
   };
 
   const queryParams = new URLSearchParams();
@@ -340,7 +345,20 @@ async function executeAction(
       const refParam = ref ? `?ref=${encodeURIComponent(ref)}` : '';
       const data = (await request(
         `/repos/${enc.owner}/${enc.repo}/contents/${encodePath(path)}${refParam}`
-      )) as FileContent;
+      )) as FileContent | DirectoryEntry[];
+
+      if (Array.isArray(data)) {
+        return {
+          path,
+          directory: true,
+          entries: data.map(({ name, path, type, size }) => ({ name, path, type, size })),
+        };
+      }
+      if (!data.content && data.size > 0) {
+        throw new Error(
+          `${data.path ?? path} has ${data.size} bytes, GitHub gives the text of files up to 1 MB only: ${data.html_url}`
+        );
+      }
 
       const content =
         data.encoding === 'base64'

@@ -1,6 +1,7 @@
-import { getEventListeners } from 'node:events';
+import { getEventListeners, once } from 'node:events';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { gzipSync } from 'node:zlib';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createHttpRequestTool } from '../tools/http';
 import { createToolContext } from './helpers/tool-context';
@@ -92,6 +93,38 @@ describe('http_request', () => {
     expect(await request()).toMatchObject({ body: 'x'.repeat(100_000), truncated: true });
   });
 
+  it('compacts JSON and leaves its numbers and strings as they are', async () => {
+    const answers = [
+      ['{ "id": 9007199254740993,\n "rate": 1.10 }', '{"id":9007199254740993,"rate":1.10}'],
+      ['[ "a  \\" b\\\\", "c  d" ]', '["a  \\" b\\\\","c  d"]'],
+      ['{ not json }', '{ not json }'],
+      ['', ''],
+    ];
+    for (const [json, body] of answers) {
+      respond = (res) => res.writeHead(200, { 'content-type': 'application/json' }).end(json);
+      expect(await request()).toMatchObject({ body });
+    }
+  });
+
+  it('reads text in the charset the server names', async () => {
+    respond = (res) =>
+      res
+        .writeHead(200, { 'content-type': 'text/plain; charset=windows-1251' })
+        .end(Buffer.from([0xcf, 0xf0]));
+    expect(await request()).toMatchObject({ body: 'Пр' });
+  });
+
+  it('unpacks no more than it needs of a body that grows a thousand times', async () => {
+    const bomb = gzipSync(Buffer.alloc(64 * 1024 * 1024, 'a'));
+    let closed: Promise<unknown> | undefined;
+    respond = (res) => {
+      closed = once(res, 'close');
+      res.writeHead(200, { 'content-encoding': 'gzip' }).write(bomb);
+    };
+    expect(await request()).toMatchObject({ truncated: true, body: 'a'.repeat(100_000) });
+    await closed;
+  });
+
   it('lets no second header in through a value or a name', async () => {
     for (const [name, value] of [
       ['X-A', 'a\r\nX-Admin: true'],
@@ -138,10 +171,17 @@ describe('http_request', () => {
     respond = (res) => res.writeHead(302, { location }).end();
     try {
       const result = await request({
-        headers: { Authorization: 'Bearer secret', Cookie: 'session=1', 'X-Other': 'kept' },
+        headers: {
+          Authorization: 'Bearer secret',
+          'Proxy-Authorization': 'Basic secret',
+          Cookie: 'session=1',
+          Host: 'first.example',
+          'X-Other': 'kept',
+        },
       });
       const sent = JSON.parse((result as { body: string }).body) as Record<string, string>;
-      expect(sent).toMatchObject({ 'x-other': 'kept' });
+      expect(sent).toMatchObject({ 'x-other': 'kept', host: new URL(location).host });
+      expect(sent).not.toHaveProperty('proxy-authorization');
       expect(sent).not.toHaveProperty('authorization');
       expect(sent).not.toHaveProperty('cookie');
     } finally {
@@ -183,6 +223,12 @@ describe('http_request', () => {
     const result = silent.execute({ url: 'https://a.test/', timeout }, createToolContext());
     await vi.advanceTimersByTimeAsync(ms);
     expect(await result).toMatchObject({ error: `Request timed out after ${ms}ms` });
+  });
+
+  it('says why every address of a host failed', async () => {
+    server.close();
+    const failed = await request({ url: origin.replace('127.0.0.1', 'localhost') });
+    expect(failed).toMatchObject({ error: expect.stringContaining('ECONNREFUSED') });
   });
 
   it('says why a connection failed', async () => {

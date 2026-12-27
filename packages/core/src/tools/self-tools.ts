@@ -15,7 +15,7 @@ async function importFresh(filePath: string): Promise<unknown> {
 function resolveToolFile(toolsDir: string, name: string): string | null {
   const filePath = resolve(toolsDir, `${name}.mjs`);
   const rel = relative(resolve(toolsDir), filePath);
-  if (!rel || name.startsWith('.') || isAbsolute(rel) || basename(rel) !== rel) {
+  if (!rel || !name.trim() || name.startsWith('.') || isAbsolute(rel) || basename(rel) !== rel) {
     return null;
   }
   return filePath;

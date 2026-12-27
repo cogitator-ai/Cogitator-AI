@@ -1,4 +1,5 @@
 import type { RobotsChecker } from '@cogitator-ai/types';
+import { decodeText, readLimited } from '../utils/body';
 import type { FetchFunction } from '../utils/public-network';
 
 interface Rule {
@@ -17,7 +18,13 @@ interface Group {
 /** How long a site's robots.txt is trusted before it is read again. */
 const DEFAULT_CACHE_MS = 60 * 60 * 1000;
 
-/** Groups of a robots.txt: consecutive user-agent lines share the rules that follow them. */
+/** How much of a robots.txt is read, RFC 9309 asks for at least 500 KiB */
+const MAX_ROBOTS_BYTES = 1024 * 1024;
+
+/**
+ * Groups of a robots.txt: consecutive user-agent lines share the rules that follow them. Lines
+ * of other kinds (a sitemap) belong to no group and end none.
+ */
 function parseGroups(text: string): Group[] {
   const groups: Group[] = [];
   let current: Group | undefined;
@@ -42,8 +49,6 @@ function parseGroups(text: string): Group[] {
       lastWasAgent = false;
       if (key === 'disallow' && value === '') continue;
       current.rules.push({ allow: key === 'allow', pattern: value });
-    } else {
-      lastWasAgent = false;
     }
   }
   return groups;
@@ -59,6 +64,21 @@ export function robotsRulesFor(text: string, token: string): Rule[] {
   const own = groups.filter((group) => group.agents.includes(name));
   const chosen = own.length > 0 ? own : groups.filter((group) => group.agents.includes('*'));
   return chosen.flatMap((group) => group.rules);
+}
+
+/**
+ * A path or a pattern with its characters written one way, as RFC 9309 compares them: those
+ * outside ASCII percent-encoded, an encoded letter, digit, `-`, `.`, `_` or `~` as itself
+ */
+function normalizeOctets(text: string): string {
+  return text
+    .replace(/[^ -~]+/g, (run) =>
+      [...Buffer.from(run)].map((byte) => `%${byte.toString(16).padStart(2, '0')}`).join('')
+    )
+    .replace(/%[0-9a-f]{2}/gi, (octet) => {
+      const char = String.fromCharCode(parseInt(octet.slice(1), 16));
+      return /[A-Za-z0-9\-._~]/.test(char) ? char : octet.toUpperCase();
+    });
 }
 
 /**
@@ -95,9 +115,11 @@ function patternMatches(pattern: string, path: string): boolean {
 export function robotsAllowsPath(rules: RobotsRules, pathWithQuery: string): boolean {
   if (rules === 'allow-all') return true;
   if (rules === 'disallow-all') return false;
+  const path = normalizeOctets(pathWithQuery);
   let best: Rule | undefined;
-  for (const rule of rules) {
-    if (!patternMatches(rule.pattern, pathWithQuery)) continue;
+  for (const { allow, pattern } of rules) {
+    const rule = { allow, pattern: normalizeOctets(pattern) };
+    if (!patternMatches(rule.pattern, path)) continue;
     if (
       !best ||
       rule.pattern.length > best.pattern.length ||
@@ -161,7 +183,11 @@ export class RobotsPolicy implements RobotsChecker {
         redirect: 'follow',
         signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
       });
-      if (response.ok) rules = robotsRulesFor(await response.text(), this.token);
+      if (response.ok)
+        rules = robotsRulesFor(
+          decodeText((await readLimited(response, MAX_ROBOTS_BYTES)).bytes),
+          this.token
+        );
       else if (response.status >= 400 && response.status < 500) rules = 'allow-all';
       else rules = 'disallow-all';
     } catch {

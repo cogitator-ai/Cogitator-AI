@@ -28,6 +28,8 @@ export interface ImageBase64ContentPart {
   image_base64: {
     data: string;
     media_type: 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
+    /** How closely a model of OpenAI looks at it, other providers ignore it */
+    detail?: 'auto' | 'low' | 'high';
   };
 }
 

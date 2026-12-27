@@ -2,7 +2,7 @@ import { lookup as dnsLookup, type LookupAddress, type LookupOptions } from 'nod
 import http, { type IncomingMessage } from 'node:http';
 import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
-import { Readable } from 'node:stream';
+import { pipeline, Readable } from 'node:stream';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 
 /** The User-Agent requests carry unless the caller sets one. */
@@ -244,11 +244,11 @@ function decoded(response: IncomingMessage): Readable {
   switch ((response.headers['content-encoding'] ?? '').toLowerCase().trim()) {
     case 'gzip':
     case 'x-gzip':
-      return response.pipe(createGunzip());
+      return pipeline(response, createGunzip(), () => undefined);
     case 'deflate':
-      return response.pipe(createInflate());
+      return pipeline(response, createInflate(), () => undefined);
     case 'br':
-      return response.pipe(createBrotliDecompress());
+      return pipeline(response, createBrotliDecompress(), () => undefined);
     default:
       return response;
   }
@@ -284,12 +284,30 @@ function send(
       ...(lookup && { lookup }),
     });
     request.once('response', resolve);
-    request.once('error', reject);
+    request.once('error', (error) => reject(describedError(error)));
     request.end(body);
   });
 }
 
-function toResponse(message: IncomingMessage, method: string, signal?: AbortSignal): Response {
+/** The error of a connection every address of the host refused, which comes without a message */
+function describedError(error: Error): Error {
+  if (error.message || !(error instanceof AggregateError)) return error;
+  error.message = error.errors.map((each: Error) => each.message).join(', ');
+  return error;
+}
+
+function toResponse(
+  message: IncomingMessage,
+  url: URL,
+  method: string,
+  signal?: AbortSignal
+): Response {
+  const response = bodyOf(message, method, signal);
+  Object.defineProperty(response, 'url', { value: url.href });
+  return response;
+}
+
+function bodyOf(message: IncomingMessage, method: string, signal?: AbortSignal): Response {
   const status = message.statusCode ?? 0;
   const init = {
     status,
@@ -338,7 +356,7 @@ export function createPublicFetch(options: PublicFetchOptions = {}): FetchFuncti
       const status = message.statusCode ?? 0;
       const location = message.headers.location;
       if (redirect === 'manual' || !REDIRECTS.has(status) || !location) {
-        return toResponse(message, method, signal);
+        return toResponse(message, url, method, signal);
       }
       message.resume();
       if (redirect === 'error')
@@ -354,6 +372,8 @@ export function createPublicFetch(options: PublicFetchOptions = {}): FetchFuncti
       if (next.origin !== url.origin) {
         headers.delete('authorization');
         headers.delete('cookie');
+        headers.delete('proxy-authorization');
+        headers.delete('host');
       }
       url = next;
     }
