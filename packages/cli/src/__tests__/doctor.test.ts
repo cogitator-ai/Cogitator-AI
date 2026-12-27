@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type Server } from 'node:net';
+import { createServer, Socket, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { planProject, writeFiles, type ProjectSpecInput } from 'create-cogitator-app';
@@ -297,10 +297,12 @@ describe('runDoctor', () => {
     expect(checks).toMatchObject([{ id: 'project', status: 'fail' }]);
   });
 
-  it('times out on an unreachable host instead of hanging', async () => {
+  it('gives up on a host that never answers instead of hanging', async () => {
+    const connect = vi.spyOn(Socket.prototype, 'connect').mockReturnThis();
     const started = Date.now();
-    expect(await canConnect('10.255.255.1', 9, 200)).toBe(false);
-    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(await canConnect('10.255.255.1', 9, 50)).toBe(false);
+    expect(connect).toHaveBeenCalledOnce();
+    expect(Date.now() - started).toBeGreaterThanOrEqual(45);
   });
 });
 

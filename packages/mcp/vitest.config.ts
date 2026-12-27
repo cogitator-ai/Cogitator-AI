@@ -1,8 +1,10 @@
 import { defineConfig } from 'vitest/config';
+import { unitTests } from '../../vitest.shared.ts';
 
 export default defineConfig({
   test: {
-    server: { deps: { external: [/\/packages\/[^/]+\/dist\//] } },
-    setupFiles: ['src/__tests__/support/runtime.ts'],
+    ...unitTests,
+    include: ['src/**/*.test.ts'],
+    setupFiles: [...unitTests.setupFiles, 'src/__tests__/support/runtime.ts'],
   },
 });

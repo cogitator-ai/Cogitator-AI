@@ -1,15 +1,11 @@
 import { defineConfig } from 'vitest/config';
+import { unitTests } from '../../vitest.shared.ts';
 
 export default defineConfig({
   test: {
+    ...unitTests,
     globals: true,
-    environment: 'node',
-    include: ['src/**/*.test.ts', 'src/__tests__/**/*.test.ts'],
-    coverage: {
-      provider: 'v8',
-      reporter: ['text', 'json', 'html'],
-      exclude: ['**/node_modules/**', '**/dist/**'],
-    },
-    testTimeout: 120000,
+    include: ['src/**/*.test.ts'],
+    testTimeout: 120_000,
   },
 });
