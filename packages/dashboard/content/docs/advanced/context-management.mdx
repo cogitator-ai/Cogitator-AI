@@ -42,7 +42,7 @@ The `compressionThreshold` controls when compression kicks in. At `0.8`, compres
 
 Which strategies call a model depends on `summaryModel`: with it, sliding-window, summarize and hybrid compression summarize older messages with that model. Without it, only `strategy: 'summarize'` calls a model (the running agent's); sliding-window and hybrid fall back to an extractive summary without an LLM call.
 
-Whatever the strategy, the messages kept as they are open with the user message of the turn they begin in, so the model never loses the question it is working on, and tool calls stay together with all their results. When what is kept is still too long, its oldest exchanges go first, then the longest texts of the last exchange are cut to an equal length.
+Whatever the strategy, the messages kept as they are open with the user message of the turn they begin in, so the model never loses the question it is working on, and tool calls stay together with all their results. When what is kept is still too long, its oldest exchanges go first, then the longest texts of the last exchange are cut to an equal length. When the instructions leave too little room even for that, only the question is kept, and when it does not fit either, nothing is cut and the provider reports the overflow.
 
 ## Clearing Old Tool Outputs
 

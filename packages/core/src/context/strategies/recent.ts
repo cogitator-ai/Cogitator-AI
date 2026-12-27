@@ -13,7 +13,9 @@ export interface SplitConversation {
  * with what the user said, as providers want it: when it starts in the middle of a turn, the
  * question of that turn comes first, so the model never loses the one it works on. While it takes
  * more than `budget` tokens its oldest exchanges move to the older part, and when the question and
- * the last exchange alone are over the budget, their longest texts are cut.
+ * the last exchange alone are over the budget, their longest texts are cut. A budget too small to
+ * leave each of them some text keeps the question alone, and one too small for that cuts nothing:
+ * the provider then says what is wrong, where an emptied question would go unnoticed.
  */
 export function splitRecent(
   conversation: readonly Message[],
@@ -29,7 +31,12 @@ export function splitRecent(
     start = starts.find((at) => at > start) ?? newest;
     split = splitAt(conversation, start);
   }
-  return { older: split.older, recent: cutToFit(split.recent, budget) };
+  const { older, recent } = split;
+  const cut = cutToFit(recent, budget);
+  if (cut) return { older, recent: cut };
+  const [question, ...exchange] = recent;
+  const alone = question?.role === 'user' ? cutToFit([question], budget) : undefined;
+  return alone ? { older: [...older, ...exchange], recent: alone } : { older, recent };
 }
 
 function splitAt(conversation: readonly Message[], start: number): SplitConversation {
@@ -50,10 +57,10 @@ function exchangeStarts(conversation: readonly Message[]): number[] {
 /**
  * `messages` with the texts of the longest ones cut until all take at most `budget` tokens. Every
  * message keeps the same share at least, so ten long tool results are cut alike and a short
- * question stays whole. Without any budget nothing is cut, the provider then says what is wrong.
+ * question stays whole. Undefined when they do not fit without a message losing all of its text.
  */
-function cutToFit(messages: Message[], budget: number): Message[] {
-  if (budget <= 0 || countMessagesTokens(messages) <= budget) return messages;
+function cutToFit(messages: Message[], budget: number): Message[] | undefined {
+  if (countMessagesTokens(messages) <= budget) return messages;
   let left = budget;
   let share = 0;
   const sizes = messages.map(countMessageTokens).sort((a, b) => a - b);
@@ -62,9 +69,18 @@ function cutToFit(messages: Message[], budget: number): Message[] {
     if (size > share) break;
     left -= size;
   }
-  return messages.map((message) =>
+  const cut = messages.map((message) =>
     countMessageTokens(message) > share ? cutMessage(message, share) : message
   );
+  const fits =
+    countMessagesTokens(cut) <= budget &&
+    cut.every((message, index) => hasText(message) || !hasText(messages[index]));
+  return fits ? cut : undefined;
+}
+
+function hasText({ content }: Message): boolean {
+  if (typeof content === 'string') return content !== '';
+  return content.some((part) => part.type === 'text' && part.text !== '');
 }
 
 /** `message` with its text cut to take at most `maxTokens` tokens, its images kept */
@@ -76,7 +92,7 @@ function cutMessage(message: Message, maxTokens: number): Message {
   const content = message.content.flatMap((part): ContentPart[] => {
     if (part.type !== 'text') return [part];
     const text = cutText(part.text, left);
-    left -= countTokens(text);
+    left -= countTokens(`${text} `);
     return text ? [{ ...part, text }] : [];
   });
   return { ...message, content };
