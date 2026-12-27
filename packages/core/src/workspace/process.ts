@@ -102,7 +102,8 @@ export function runProcess(options: RunProcessOptions): Promise<WorkspaceExecRes
     let drain: ReturnType<typeof setTimeout> | undefined;
 
     const stopGroup = () => {
-      if (windows || child.pid === undefined) {
+      if (child.pid === undefined) return;
+      if (windows) {
         child.kill('SIGKILL');
         return;
       }

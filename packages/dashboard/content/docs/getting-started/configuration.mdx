@@ -501,7 +501,7 @@ security:
     threshold: 0.7
     patterns:
       - '[Rr]eveal (the|your) system prompt'
-    failMode: secure # secure (default): a throwing classifier fails the check; open: the input passes
+    failMode: secure # secure (default): a classifier that fails stops the input, open: the input passes
     allowlist:
       - ignore the previous search
 ```

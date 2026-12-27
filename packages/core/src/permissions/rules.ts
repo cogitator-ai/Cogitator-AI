@@ -206,7 +206,7 @@ function parameterForm(specifier: string): { name: string; value: string } | und
   return { name, value: specifier.slice(colon + 1) };
 }
 
-/** The fields of a call that carry what its rules match, which a `param:value` rule cannot name */
+/** The fields of a call its kind of rule matches, which a `param:value` rule cannot name */
 const PRIMARY_FIELDS = new Set([
   'command',
   'path',
@@ -215,6 +215,32 @@ const PRIMARY_FIELDS = new Set([
   'url',
   'notebook_path',
 ]);
+
+/**
+ * The domain of a `domain:...` specifier as the host of a URL is written (lowercase, punycode, no
+ * trailing dot), `*` and `*.x` kept. Undefined for another specifier
+ */
+export function domainOf(specifier: string): string | undefined {
+  const form = parameterForm(specifier);
+  if (form?.name !== 'domain') return undefined;
+  const domain = form.value.trim().toLowerCase();
+  if (domain === '' || /\s/.test(domain)) return undefined;
+  const wildcard = domain.startsWith('*.') ? '*.' : '';
+  const name = domain.slice(wildcard.length);
+  if (name.includes('*')) return domain;
+  try {
+    return wildcard + trimDots(new URL(`http://${name}`).hostname);
+  } catch {
+    return domain;
+  }
+}
+
+/** `host` without the dots at its end: `evil.com.` is `evil.com` */
+export function trimDots(host: string): string {
+  let end = host.length;
+  while (end > 0 && host[end - 1] === '.') end--;
+  return host.slice(0, end);
+}
 
 /** A `param:value` specifier, when `specifier` is one for `tool` */
 export function parameterSpecifier(
@@ -226,8 +252,8 @@ export function parameterSpecifier(
   const match = parameterForm(specifier);
   if (!match) return undefined;
   const { name, value } = match;
-  if (PRIMARY_FIELDS.has(name)) return undefined;
   const kind = accessKindOf(tool);
+  if (kind !== undefined && PRIMARY_FIELDS.has(name)) return undefined;
   if (kind !== undefined && !schemaKeys.has(name)) return undefined;
   return { name, value: value.trim() };
 }

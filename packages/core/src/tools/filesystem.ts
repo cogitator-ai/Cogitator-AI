@@ -2,11 +2,21 @@
  * Filesystem tools - read, write, list, check, and delete files
  */
 
-import { readFile, writeFile, readdir, stat, unlink, rm, mkdir } from 'node:fs/promises';
-import { dirname, join, resolve as resolvePath } from 'node:path';
+import {
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  rmdir,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { tool } from '../tool';
-import { fileLockKey } from './path-guard';
+import { absoluteFrom, fileLockKey } from './path-guard';
 
 const fileReadParams = z.object({
   path: z.string().describe('Path to the file to read'),
@@ -21,7 +31,7 @@ export const fileRead = tool({
   description: 'Read the contents of a file. Use base64 encoding for binary files.',
   parameters: fileReadParams,
   isConcurrencySafe: true,
-  access: { kind: 'read', paths: ({ path }) => [resolvePath(path)] },
+  access: { kind: 'read', paths: ({ path }) => [absoluteFrom(path)] },
   execute: async ({ path, encoding = 'utf-8' }) => {
     try {
       if (encoding === 'base64') {
@@ -60,7 +70,7 @@ export const fileWrite = tool({
   parameters: fileWriteParams,
   sideEffects: ['filesystem'],
   lockKeys: async ({ path }) => [await fileLockKey(path)],
-  access: { kind: 'edit', paths: ({ path }) => [resolvePath(path)] },
+  access: { kind: 'edit', paths: ({ path }) => [absoluteFrom(path)] },
   execute: async ({ path, content, encoding = 'utf-8', createDirs = true }) => {
     try {
       if (createDirs) {
@@ -111,7 +121,8 @@ async function listDir(
     }
 
     const fullPath = join(dirPath, item.name);
-    const stats = await stat(fullPath);
+    const stats = await stat(fullPath).catch(() => lstat(fullPath).catch(() => undefined));
+    if (!stats) continue;
 
     entries.push({
       name: item.name,
@@ -136,7 +147,7 @@ export const fileList = tool({
   isConcurrencySafe: true,
   access: {
     kind: 'read',
-    paths: ({ path }) => [resolvePath(path)],
+    paths: ({ path }) => [absoluteFrom(path)],
     subtree: ({ recursive }) => recursive === true,
   },
   execute: async ({ path, recursive = false, includeHidden = false }) => {
@@ -170,7 +181,7 @@ export const fileExists = tool({
   description: 'Check if a file or directory exists. Returns type (file/directory) if it exists.',
   parameters: fileExistsParams,
   isConcurrencySafe: true,
-  access: { kind: 'read', paths: ({ path }) => [resolvePath(path)] },
+  access: { kind: 'read', paths: ({ path }) => [absoluteFrom(path)] },
   execute: async ({ path }) => {
     try {
       const stats = await stat(path);
@@ -207,15 +218,15 @@ export const fileDelete = tool({
   lockKeys: async ({ path }) => [await fileLockKey(path)],
   access: {
     kind: 'edit',
-    paths: ({ path }) => [resolvePath(path)],
+    paths: ({ path }) => [absoluteFrom(path)],
     subtree: ({ recursive }) => recursive === true,
   },
   execute: async ({ path, recursive = false }) => {
     try {
-      const stats = await stat(path);
+      const stats = await lstat(path);
 
       if (stats.isDirectory()) {
-        await rm(path, { recursive });
+        await (recursive ? rm(path, { recursive }) : rmdir(path));
       } else {
         await unlink(path);
       }

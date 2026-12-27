@@ -4,11 +4,12 @@
  * workspace by a command that runs without the sandbox
  */
 
-import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Tool, Workspace, WorkspaceSandbox, WorkspaceSandboxRoute } from '@cogitator-ai/types';
-import type { ParsedCommandLine, ShellCommand } from './shell';
+import { absoluteFrom, resolveRealSync } from '../tools/path-guard';
+import { foldPath, segmentMatches } from './paths';
+import { programOf, type ParsedCommandLine, type ShellCommand } from './shell';
 
 /** How a command call runs with respect to the workspace's sandbox */
 export interface SandboxedCall {
@@ -66,7 +67,6 @@ export async function sandboxedCall(
   }
 }
 
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const MAKES = new Set(['make', 'gmake', 'bmake', 'pmake']);
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'yash', 'fish', 'csh', 'tcsh']);
 /** Builtins that run a file's code in the shell itself, or change what later commands run */
@@ -87,7 +87,7 @@ export function plainForSandbox(line: ParsedCommandLine): boolean {
     const args = command.argv.slice(1);
     if (command.assigned.length > 0 || program === 'eval') return false;
     if (SHELL_CHANGERS.has(program)) return false;
-    if (MAKES.has(program) && args.some((word) => ASSIGNMENT.test(word))) return false;
+    if (MAKES.has(program) && args.some((word) => /^[^-].*=/s.test(word))) return false;
     if (DECLARERS.has(program) && args.some((word) => /^[-+][A-Za-z]*x/.test(word))) return false;
     if (program === 'set' && args.some(exportsAll)) return false;
     if (program === 'hash' && args.some((word) => /^-[A-Za-z]*p/.test(word))) return false;
@@ -120,7 +120,7 @@ function readsStdin(args: readonly string[]): boolean {
 const REMOVERS = new Set(['rm', 'rmdir', 'unlink']);
 const FIND_EXECUTORS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 
-/** An operand of a removal: its absolute path, or undefined when the shell decides it */
+/** An operand of a removal: its absolute path, `..` kept, or undefined when the shell decides it */
 interface RemovalTarget {
   word: string;
   path?: string;
@@ -141,16 +141,15 @@ function decidedAtRunTime(word: string): boolean {
   );
 }
 
-/** Whether `word` holds a `{...}` with a comma or `..` and no brace inside, scanned once */
+/** Whether `word` holds a `{...}` with a comma or `..` in it, or in a list nested in it */
 function hasBraceExpansion(word: string): boolean {
   let open = -1;
   for (let i = 0; i < word.length; i++) {
     const char = word[i];
-    if (char === '{') open = i;
+    if (char === '{' && open === -1) open = i;
     else if (char === '}' && open !== -1) {
       const inner = word.slice(open + 1, i);
       if (inner.includes(',') || inner.includes('..')) return true;
-      open = -1;
     }
   }
   return false;
@@ -169,7 +168,7 @@ function removalTargets(
       targets.push({ word: generated });
       continue;
     }
-    const program = basename(command.argv[0] ?? '');
+    const program = programOf(command.argv[0] ?? '');
     const words = REMOVERS.has(program)
       ? operandsOf(command)
       : program === 'mv'
@@ -191,11 +190,11 @@ function removalTargets(
         const dir = parts.slice(0, first).join('/') || (isAbsolute(word) ? '/' : '.');
         const matchesGit = parts
           .slice(first)
-          .some((part) => part.startsWith('.') && wildcardRegExp(part, ignoreCase).test('.git'));
-        targets.push({ word, glob: { base: resolve(base, dir), matchesGit } });
+          .some((part) => part.startsWith('.') && mayBeGit(part, ignoreCase));
+        targets.push({ word, glob: { base: absoluteFrom(dir, base), matchesGit } });
         continue;
       }
-      targets.push({ word, path: resolve(base, word) });
+      targets.push({ word, path: absoluteFrom(word, base) });
     }
   }
   return targets;
@@ -206,14 +205,14 @@ function removalTargets(
  * running a remover, `find` with `-delete` or a remover under `-exec`. Undefined for anything else
  */
 function generatedRemoval(command: ShellCommand): string | undefined {
-  const program = basename(command.argv[0] ?? '');
+  const program = programOf(command.argv[0] ?? '');
   const args = command.argv.slice(1);
-  if (program === 'xargs' && args.some((word) => REMOVERS.has(basename(word)))) {
+  if (program === 'xargs' && args.some((word) => REMOVERS.has(programOf(word)))) {
     return command.text;
   }
   if (program !== 'find') return undefined;
   const runsRemover = args.some(
-    (word, index) => FIND_EXECUTORS.has(word) && REMOVERS.has(basename(args[index + 1] ?? ''))
+    (word, index) => FIND_EXECUTORS.has(word) && REMOVERS.has(programOf(args[index + 1] ?? ''))
   );
   return runsRemover || args.includes('-delete') ? command.text : undefined;
 }
@@ -239,7 +238,7 @@ function rsyncDeletes(command: ShellCommand): string[] {
   const operands = rsyncOperands(args);
   const removed: string[] = [];
   if (args.includes('--remove-source-files')) removed.push(...operands.slice(0, -1));
-  if (args.some((word) => word.startsWith('--delete')) && operands.length > 1) {
+  if (args.some((word) => word === '--del' || word.startsWith('--delete')) && operands.length > 1) {
     removed.push(operands[operands.length - 1]);
   }
   return removed;
@@ -335,18 +334,9 @@ function operandsOf(command: ShellCommand): string[] {
   return operands;
 }
 
-function wildcardRegExp(part: string, ignoreCase: boolean): RegExp {
-  const source = part
-    .split('')
-    .map((char) =>
-      char === '*' ? '.*' : char === '?' ? '.' : char === '[' || char === ']' ? char : `\\${char}`
-    )
-    .join('');
-  try {
-    return new RegExp(`^${source}$`, ignoreCase ? 'i' : '');
-  } catch {
-    return /^.*$/;
-  }
+/** Whether a shell wildcard may stand for `.git`: also one with a class not read here (`[[:alpha:]]`) */
+function mayBeGit(glob: string, ignoreCase: boolean): boolean {
+  return /\[(?:[:.=]|[^\]]*$)/.test(glob) || segmentMatches(foldPath(glob, ignoreCase), '.git');
 }
 
 /** Whether `ancestor` is `path` or a directory above it */
@@ -388,11 +378,16 @@ export function criticalRemoval(
 ): string | undefined {
   const { home = homedir(), ignoreCase = false } =
     typeof options === 'string' ? { home: options } : options;
-  const realRoot = realOf(root);
-  const realHome = realOf(home);
+  const realRoot = resolveRealSync(root);
+  const realHome = resolveRealSync(home);
   const critical = (path: string, entry: boolean) =>
     isCriticalPath(path, root, home, ignoreCase) ||
-    isCriticalPath(entry ? throughParents(path) : realOf(path), realRoot, realHome, ignoreCase);
+    isCriticalPath(
+      entry ? throughParents(path) : resolveRealSync(path),
+      realRoot,
+      realHome,
+      ignoreCase
+    );
   for (const target of removalTargets(line, cwd, ignoreCase)) {
     if (target.glob) {
       if (target.glob.matchesGit || critical(target.glob.base, false)) return target.word;
@@ -405,16 +400,6 @@ export function criticalRemoval(
   return undefined;
 }
 
-/** `path` with every symlink resolved, what does not exist kept after its nearest existing parent */
-function realOf(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    const parent = dirname(path);
-    return parent === path ? path : join(realOf(parent), basename(path));
-  }
-}
-
 /**
  * `path` with the symlinks of its parents resolved and its last name kept: what a removal of it
  * reaches, the link itself when it is one (`rm alias` removes the link, `rm -r alias/objects`
@@ -422,7 +407,7 @@ function realOf(path: string): string {
  */
 function throughParents(path: string): string {
   const parent = dirname(path);
-  return parent === path ? path : join(realOf(parent), basename(path));
+  return parent === path ? path : join(resolveRealSync(parent), basename(path));
 }
 
 /**
@@ -438,7 +423,7 @@ export async function removesOutside(
     const path = target.glob?.base ?? target.path;
     if (path === undefined || !(await inside(path))) return true;
     const entry = !target.glob && !/\/\.?$/.test(target.word);
-    if (!(await inside(entry ? throughParents(path) : realOf(path)))) return true;
+    if (!(await inside(entry ? throughParents(path) : resolveRealSync(path)))) return true;
   }
   return false;
 }

@@ -104,7 +104,7 @@ const WORD_ENDS = new Set([' ', '\t', '\n', ';', '&', '|', '(', ')', '<', '>']);
  */
 function startsTilde(word: Word): boolean {
   if (word.quoted || word.expands) return false;
-  return word.value === '' || /^[A-Za-z_][A-Za-z0-9_]*=(?:[^:]*:)*$/.test(word.value);
+  return word.value === '' || /^[A-Za-z_][A-Za-z0-9_]*\+?=(?:[^:]*:)*$/.test(word.value);
 }
 
 /** Reads the text between `(` at `open` and its `)`, quotes respected; -1 when it never closes */
@@ -181,31 +181,57 @@ const ANSI_ESCAPES: Record<string, string> = {
   '?': '?',
 };
 
+interface AnsiString {
+  value: string;
+  /** Where its closing `'` is, -1 when it never closes */
+  end: number;
+  /** Whether every shell reads it as `value`, else it is what bash reads */
+  certain: boolean;
+}
+
 /** The value of an ANSI-C quoted string (`$'...'`) starting after its `'`, and where it ends */
-function ansiC(line: string, from: number): { value: string; end: number } {
-  let value = '';
+function ansiC(line: string, from: number): AnsiString {
+  const bytes: Buffer[] = [];
+  let certain = true;
+  const read = (end: number): AnsiString => {
+    const all = Buffer.concat(bytes);
+    const nul = all.indexOf(0);
+    const value = (nul === -1 ? all : all.subarray(0, nul)).toString('utf8');
+    return { value, end, certain: certain && nul === -1 && !value.includes('\uFFFD') };
+  };
+  const add = (text: string) => bytes.push(Buffer.from(text));
   for (let i = from; i < line.length; i++) {
     const char = line[i];
-    if (char === "'") return { value, end: i };
+    if (char === "'") return read(i);
     if (char !== '\\') {
-      value += char;
+      const point = String.fromCodePoint(line.codePointAt(i) ?? 0);
+      add(point);
+      i += point.length - 1;
       continue;
     }
     const next = line[i + 1] ?? '';
     const escaped = ownValue(ANSI_ESCAPES, next);
     if (escaped !== undefined) {
-      value += escaped;
+      add(escaped);
       i++;
       continue;
     }
     if (next === 'x' || next === 'u' || next === 'U') {
-      const size = next === 'x' ? 2 : next === 'u' ? 4 : 8;
+      const braced = next === 'x' && line[i + 2] === '{';
+      const start = braced ? i + 3 : i + 2;
+      const size = braced ? line.length : next === 'x' ? 2 : next === 'u' ? 4 : 8;
       let digits = '';
-      while (digits.length < size && /[0-9A-Fa-f]/.test(line[i + 2 + digits.length] ?? '')) {
-        digits += line[i + 2 + digits.length];
+      while (digits.length < size && /[0-9A-Fa-f]/.test(line[start + digits.length] ?? '')) {
+        digits += line[start + digits.length];
       }
-      value += digits ? String.fromCodePoint(Number.parseInt(digits, 16)) : `\\${next}`;
-      i += 1 + digits.length;
+      const code = Number.parseInt(digits, 16);
+      if (braced) certain = false;
+      if (digits === '') add(`\\${next}`);
+      else if (next === 'x') bytes.push(Buffer.from([code & 255]));
+      else if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) certain = false;
+      else add(String.fromCodePoint(code));
+      i = start + digits.length - 1;
+      if (braced && line[i + 1] === '}') i++;
       continue;
     }
     if (/[0-7]/.test(next)) {
@@ -213,19 +239,19 @@ function ansiC(line: string, from: number): { value: string; end: number } {
       while (digits.length < 3 && /[0-7]/.test(line[i + 1 + digits.length] ?? '')) {
         digits += line[i + 1 + digits.length];
       }
-      value += String.fromCharCode(Number.parseInt(digits, 8));
+      bytes.push(Buffer.from([Number.parseInt(digits, 8) & 255]));
       i += digits.length;
       continue;
     }
     if (next === 'c') {
-      value += String.fromCharCode((line.charCodeAt(i + 2) || 0) & 31);
+      add(String.fromCharCode((line.charCodeAt(i + 2) || 0) & 31));
       i += 2;
       continue;
     }
-    value += `\\${next}`;
+    add(`\\${next}`);
     i++;
   }
-  return { value, end: -1 };
+  return read(-1);
 }
 
 function lex(line: string, home: string): Lexed {
@@ -286,13 +312,14 @@ function lex(line: string, home: string): Lexed {
   const expansion = (current: Word, at: number, quoted = false): number => {
     const next = line[at + 1];
     if (!quoted && next === "'") {
-      const { value, end } = ansiC(line, at + 2);
+      const { value, end, certain } = ansiC(line, at + 2);
       if (end === -1) {
         unfinished = true;
         return line.length;
       }
       current.value += value;
       current.quoted = true;
+      if (!certain) current.expands = true;
       return end + 1;
     }
     if (!quoted && next === '"') return at + 1;
@@ -455,7 +482,7 @@ function lex(line: string, home: string): Lexed {
       if (char === '*' || char === '?') current.globbed = true;
       if (char === '[') bracketAt = current.value.length;
       if (char === ']' && bracketAt !== undefined) current.globbed = true;
-      if (char === '{') braceAt = current.value.length;
+      if (char === '{') braceAt ??= current.value.length;
       if (char === '}' && braceAt !== undefined) {
         const inside = current.value.slice(braceAt + 1);
         if (inside.includes(',') || inside.includes('..')) current.globbed = true;
@@ -631,7 +658,13 @@ const FIND_ACTIONS = new Set([
   '-files0-from',
 ]);
 
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+/** A variable set in front of a command: `NAME=value`, `NAME+=value`, `NAME[0]=value` */
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
+
+/** Whether `env` and `sudo` take `word` for a variable: anything with a `=`, whatever its name */
+function setsVariable(word: string): boolean {
+  return word.includes('=') && !word.startsWith('-');
+}
 
 /** `git` options that come before its subcommand, and whether they take a value */
 const GIT_GLOBAL_OPTIONS: Record<string, boolean> = {
@@ -662,7 +695,7 @@ const GIT_GLOBAL_OPTIONS: Record<string, boolean> = {
 
 /** `argv` without the global options of `git`, or undefined when it is not `git` or has none */
 function withoutGitOptions(argv: readonly string[]): string[] | undefined {
-  if (basename(argv[0] ?? '') !== 'git') return undefined;
+  if (programOf(argv[0] ?? '') !== 'git') return undefined;
   let i = 1;
   while (i < argv.length && argv[i].startsWith('-')) {
     const option = argv[i];
@@ -809,7 +842,7 @@ function looseUnwrap(argv: readonly string[]): { variants: string[][]; lines: st
   let rest = [...argv];
   for (let guard = 0; guard < 16 && rest.length > 0; guard++) {
     variants.push(rest);
-    const program = basename(rest[0]);
+    const program = programOf(rest[0]);
     if (program !== rest[0]) variants.push([program, ...rest.slice(1)]);
     if (program === 'eval') {
       lines.push(rest.slice(1).join(' '));
@@ -871,7 +904,7 @@ function looseUnwrap(argv: readonly string[]): { variants: string[][]; lines: st
         i += valued.includes(name) && !word.includes('=') ? 2 : 1;
         continue;
       }
-      if ((program === 'env' || program === 'sudo') && ASSIGNMENT.test(word)) {
+      if ((program === 'env' || program === 'sudo') && setsVariable(word)) {
         i++;
         continue;
       }
@@ -929,13 +962,13 @@ const INTERPRETERS: Record<string, readonly string[]> = {
  * script operand), or `awk` and its kin, whose program is their first operand
  */
 export function runsInlineCode(argv: readonly string[]): boolean {
-  const program = basename(argv[0] ?? '');
+  const program = programOf(argv[0] ?? '');
   if (program === 'awk' || program === 'gawk' || program === 'mawk' || program === 'nawk')
     return true;
   const flags = ownValue(INTERPRETERS, program) ?? ownValue(INTERPRETERS, withoutVersion(program));
   if (!flags) return false;
   const operands = argv.slice(1).filter((word) => !word.startsWith('-'));
-  if (operands.length === 0 || operands[0] === '-') return true;
+  if (operands.length === 0 || readsProgramFromStdin(argv.slice(1))) return true;
   return argv
     .slice(1)
     .some((word) =>
@@ -950,6 +983,18 @@ export function runsInlineCode(argv: readonly string[]): boolean {
     );
 }
 
+/**
+ * Whether an interpreter is told to read its program from stdin: a `-` or `/dev/stdin` where its
+ * script would be. A word after an option may be the option's value, so the script may follow it
+ */
+function readsProgramFromStdin(args: readonly string[]): boolean {
+  for (const [index, word] of args.entries()) {
+    if (word === '-' || /^\/dev\/(?:stdin|fd\/\d+)$/.test(word)) return true;
+    if (!word.startsWith('-') && !args[index - 1]?.startsWith('-')) return false;
+  }
+  return false;
+}
+
 /** `python3.12` as `python`: the name without the digits and dots at its end */
 function withoutVersion(program: string): string {
   let end = program.length;
@@ -959,6 +1004,12 @@ function withoutVersion(program: string): string {
 
 /** Whether the file system compares names without case, so `TOUCH` runs `touch` */
 const CASE_INSENSITIVE = process.platform === 'darwin' || process.platform === 'win32';
+
+/** The name of the program a word runs: its base name, `BASH` as `bash` where names have no case */
+export function programOf(word: string): string {
+  const name = basename(word);
+  return CASE_INSENSITIVE ? name.toLowerCase() : name;
+}
 
 function command(
   argv: string[],
@@ -1041,7 +1092,7 @@ export function parseCommandLine(
     const takeEnv = (words: string[]): string[] => {
       if (!SYSTEM_ENV.has(words[0] ?? '')) return words;
       let i = 1;
-      while (words[i] !== undefined && ASSIGNMENT.test(words[i])) {
+      while (words[i] !== undefined && setsVariable(words[i])) {
         assigned.push(words[i].slice(0, words[i].indexOf('=')));
         i++;
       }
@@ -1071,15 +1122,14 @@ export function parseCommandLine(
       if (next.length === effective.length) break;
       effective = next;
     }
-    const program = effective[0] ?? '';
-    if (RUNS_OTHER_CODE.has(basename(program)) || runsInlineCode(effective)) understood = false;
-    if (basename(program) === 'git' && effective[1]?.startsWith('-')) {
+    const programName = programOf(effective[0] ?? '');
+    if (RUNS_OTHER_CODE.has(programName) || runsInlineCode(effective)) understood = false;
+    if (programName === 'git' && effective[1]?.startsWith('-')) {
       if (!['--version', '--help'].includes(effective[1])) understood = false;
     }
-    if (basename(program) === 'find' && effective.some((word) => FIND_ACTIONS.has(word))) {
+    if (programName === 'find' && effective.some((word) => FIND_ACTIONS.has(word))) {
       understood = false;
     }
-    const programName = basename(program);
     if (understood && touchesSubtrees(programName) && !subtreesOf(programName, effective).known) {
       understood = false;
     }
@@ -1106,14 +1156,8 @@ export function parseCommandLine(
     add(argv);
     add(effective);
     const loose = looseUnwrap(argv);
-    for (const variant of loose.variants) {
-      add(variant);
-      const name = basename(variant[0] ?? '');
-      if (CASE_INSENSITIVE && name.toLowerCase() !== name) {
-        add([name.toLowerCase(), ...variant.slice(1)]);
-      }
-    }
-    const runner = basename(argv[0] ?? '');
+    for (const variant of loose.variants) add(variant);
+    const runner = programOf(argv[0] ?? '');
     if (SHELLS.has(runner) || ownValue(INTERPRETERS, runner) !== undefined) {
       for (const redirect of redirects) {
         if (redirect.op === '<<<') loose.lines.push(redirect.target);
@@ -1376,29 +1420,88 @@ export function filesOf(command: ShellCommand): {
     if (redirect.reads) reads.push(redirect.target);
     if (redirect.writes) writes.push(redirect.target);
   }
-  const program = basename(command.argv[0] ?? '');
+  const program = programOf(command.argv[0] ?? '');
   const operands = operandsOf(command.argv);
   for (const word of command.argv.slice(1)) reads.push(...pathsIn(word));
   const subtrees = subtreesOf(program, command.argv);
   readsInto.push(...subtrees.readsInto);
   writesInto.push(...subtrees.writesInto);
-  if (
-    (program === 'sed' || program === 'gsed' || program === 'perl') &&
-    command.argv.some((word) => word.startsWith('-i') || word === '--in-place')
-  ) {
-    writes.push(...operands.slice(1));
+  if (editsInPlace(program, command.argv)) {
+    const attached = command.argv.some((word) =>
+      /^(?:--(?:expression|file)=|-[^-]*[eEf].)/.test(word)
+    );
+    writes.push(...(attached ? operands : operands.slice(1)));
   }
+  writes.push(...outputsOf(program, command.argv, operands));
   if (['cp', 'mv', 'install', 'ln', 'rsync', 'scp'].includes(program)) {
     const { sources, target } = copyOperands(program, command.argv) ?? looseCopy(command.argv);
     if (target) {
       writes.push(target);
-      for (const source of sources) writes.push(posix.join(target, posix.basename(source)));
+      for (const source of sources) writes.push(`${target}/${posix.basename(source)}`);
     }
     if (program === 'mv') writes.push(...sources);
   } else if (EDITORS.has(program)) {
     writes.push(...(['chmod', 'chown', 'chgrp'].includes(program) ? operands.slice(1) : operands));
   }
   return { reads, readsInto, writes, writesInto };
+}
+
+/** Programs that edit files in place with `-i`, and their short options whose value ends the word */
+const IN_PLACE: Record<string, string> = {
+  sed: 'efl',
+  gsed: 'efl',
+  perl: 'eEIMmFCDdxV',
+  ruby: 'eEIrFCKTWx',
+};
+
+/** Whether `sed`, `perl` or `ruby` changes its files: `-i`, `-Ei`, `-pi.bak`, `--in-place=.bak` */
+function editsInPlace(program: string, argv: readonly string[]): boolean {
+  const valued = ownValue(IN_PLACE, program);
+  if (valued === undefined) return false;
+  return argv.slice(1).some((word) => {
+    if (word.startsWith('--')) return word.startsWith('--in-place');
+    if (!word.startsWith('-')) return false;
+    for (const flag of word.slice(1)) {
+      if (flag === 'i' || (flag === 'I' && program === 'sed')) return true;
+      if (valued.includes(flag)) return false;
+    }
+    return false;
+  });
+}
+
+/** Options that name the file a program writes */
+const OUTPUT_OPTIONS: Record<string, readonly string[]> = {
+  sort: ['-o', '--output'],
+  curl: ['-o', '--output'],
+  wget: ['-O', '--output-document'],
+};
+
+/** The files a program writes that its options or its subcommand name */
+function outputsOf(
+  program: string,
+  argv: readonly string[],
+  operands: readonly string[]
+): string[] {
+  if (program === 'dd') {
+    return operands.filter((word) => word.startsWith('of=')).map((word) => word.slice(3));
+  }
+  if (program === 'patch') return [...operands];
+  if (program === 'git' && (argv[1] === 'restore' || argv[1] === 'checkout')) {
+    return operands.slice(1);
+  }
+  const options = ownValue(OUTPUT_OPTIONS, program) ?? [];
+  return argv.flatMap((word, index) => {
+    for (const option of options) {
+      if (option.startsWith('--')) {
+        if (word === option) return argv[index + 1] ?? [];
+        if (word.startsWith(`${option}=`)) return word.slice(option.length + 1);
+        continue;
+      }
+      const at = /^-[^-]/.test(word) ? word.indexOf(option[1]) : -1;
+      if (at !== -1) return word.slice(at + 1) || (argv[index + 1] ?? []);
+    }
+    return [];
+  });
 }
 
 /**
@@ -1746,7 +1849,11 @@ const READ_ONLY_GIT: Record<string, ReadOnlySpec> = {
     operandsWith: ['-l', '--list'],
   },
   remote: { flags: 'v', long: ['--verbose'], maxOperands: 0 },
-  'stash list': { flags: 'p', long: ['--stat'], longValued: ['--format', '--pretty'] },
+  'stash list': {
+    flags: 'p',
+    long: ['--stat', '--patch', '--no-ext-diff', '--no-textconv'],
+    longValued: ['--format', '--pretty'],
+  },
   'worktree list': { long: ['--porcelain', '--verbose'], maxOperands: 0 },
 };
 
@@ -1823,7 +1930,8 @@ export function isReadOnlyCommand(
     const patches =
       sub === 'diff' ||
       sub === 'show' ||
-      (sub === 'log' && args.some((word) => word === '-p' || word === '--patch' || word === '-u'));
+      ((sub === 'log' || sub === 'stash') &&
+        args.some((word) => word === '--patch' || /^-[^-]*[pu]/.test(word)));
     if (patches && !(args.includes('--no-ext-diff') && args.includes('--no-textconv'))) {
       return false;
     }

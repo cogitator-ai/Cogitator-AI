@@ -1,21 +1,90 @@
-import { realpath } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { readlinkSync, realpathSync } from 'node:fs';
+import { readlink, realpath } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import type { Tool, ToolAccess, ToolContext } from '@cogitator-ai/types';
 import { executionFieldsOf, tool } from '../tool';
 
+/** Most symlinks followed on the way to one path, as the system allows before it gives up */
+const MAX_LINKS = 40;
+
 /**
- * `path` made absolute with every symlink followed, also for a file that does not exist yet: the
- * real path of its nearest existing parent, with the rest appended.
+ * `path` from `base` unless absolute, its `..` kept: the system goes through a symlink before it
+ * climbs, so `link/../key` is next to what `link` leads to and not next to `link`. Windows takes
+ * `..` out of the text first, and so does this there
+ */
+export function absoluteFrom(path: string, base: string = process.cwd()): string {
+  if (process.platform === 'win32') return resolve(base, path);
+  return isAbsolute(path) ? path : `${base}/${path}`;
+}
+
+type Lookup = { read: 'realpath' | 'readlink'; path: string };
+
+/** The steps of {@link resolveReal}: yields what to look up, and gets it or undefined */
+function* followLinks(path: string): Generator<Lookup, string, string | undefined> {
+  const absolute = absoluteFrom(path);
+  const existing = yield { read: 'realpath', path: absolute };
+  if (existing !== undefined) return existing;
+  const { root } = parse(absolute);
+  let current = root;
+  let links = 0;
+  const rest = absolute.slice(root.length).split(sep);
+  while (rest.length > 0) {
+    const name = rest.shift();
+    if (!name || name === '.') continue;
+    if (name === '..') {
+      current = dirname(current);
+      continue;
+    }
+    const next = join(current, name);
+    const target = links < MAX_LINKS ? yield { read: 'readlink', path: next } : undefined;
+    if (target === undefined) {
+      current = next;
+      continue;
+    }
+    links++;
+    if (isAbsolute(target)) current = parse(target).root;
+    rest.unshift(...target.split(sep));
+  }
+  const missing: string[] = [];
+  for (let parent = current; ; parent = dirname(parent)) {
+    const real = yield { read: 'realpath', path: parent };
+    if (real !== undefined) return join(real, ...missing);
+    if (dirname(parent) === parent) return current;
+    missing.unshift(basename(parent));
+  }
+}
+
+/**
+ * `path` made absolute with every symlink followed as the system follows it, also for a file that
+ * does not exist yet: the real path of its nearest existing parent, with the rest appended. A
+ * symlink to a missing file counts as that file, which a write through it creates.
  */
 export async function resolveReal(path: string): Promise<string> {
-  try {
-    return await realpath(resolve(path));
-  } catch {
-    const absolute = resolve(path);
-    const parent = dirname(absolute);
-    if (parent === absolute) return absolute;
-    return join(await resolveReal(parent), basename(absolute));
+  const steps = followLinks(path);
+  let step = steps.next();
+  while (!step.done) {
+    const { read, path: at } = step.value;
+    const found = await (read === 'realpath' ? realpath(at) : readlink(at)).catch(() => undefined);
+    step = steps.next(found);
   }
+  return step.value;
+}
+
+/** {@link resolveReal} without waiting. */
+export function resolveRealSync(path: string): string {
+  const steps = followLinks(path);
+  let step = steps.next();
+  while (!step.done) {
+    const { read, path: at } = step.value;
+    let found: string | undefined;
+    try {
+      found = read === 'realpath' ? realpathSync.native(at) : readlinkSync(at);
+    } catch {
+      found = undefined;
+    }
+    step = steps.next(found);
+  }
+  return step.value;
 }
 
 /**

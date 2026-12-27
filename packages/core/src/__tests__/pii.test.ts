@@ -69,6 +69,29 @@ describe('PII detection', () => {
     expect(custom.find('B1B2').map((f) => f.value)).toEqual(['B1', 'B2']);
   });
 
+  it('hides the whole of a value another one ends, and what no detector sees of either', () => {
+    const vault = new PiiVault();
+    const text = 'ann@corp.io, bob.ann@corp.io, _ann@corp.io_ and $1';
+
+    const masked = masker.mask(text, vault);
+
+    expect(masked).not.toMatch(/ann|bob/);
+    expect(vault.restore(masked)).toBe(text);
+  });
+
+  it('does not mask a placeholder it has just put in', () => {
+    const digits = new PiiMasker({
+      detect: ['email'],
+      custom: [{ type: 'pin', pattern: /\b1\b/ }],
+    });
+    const vault = new PiiVault();
+
+    const masked = digits.mask('a@b.io has 1', vault);
+
+    expect(masked).toBe('[EMAIL_1] has [PIN_1]');
+    expect(vault.restore(masked)).toBe('a@b.io has 1');
+  });
+
   it('gives a value the same placeholder every time and restores it', () => {
     const vault = new PiiVault();
     const masked = masker.mask('a@b.io wrote to c@d.io, then a@b.io again', vault);

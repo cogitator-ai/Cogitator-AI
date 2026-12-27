@@ -34,6 +34,12 @@ describe('the commands a line may run', () => {
     'find . -okdir touch x \\;',
     "git -c user.name=me -c alias.a='!touch x' a",
     'git -c alias.a=!touch\\ x a',
+    'env a.b=1 touch x',
+    '/usr/bin/env A-B=1 touch x',
+    'nice env a.b=1 touch x',
+    'sudo a.b=1 touch x',
+    'A+=1 touch x',
+    'A[0]=1 touch x',
   ])('sees it behind a wrapper: %s', (line) => {
     expect(parseCommandLine(line).candidates.map((entry) => entry.text)).toContain('touch x');
   });
@@ -71,6 +77,25 @@ describe('the commands a line may run', () => {
   });
 });
 
+describe.runIf(process.platform === 'darwin')('on a disk that ignores the case of names', () => {
+  it.each([
+    'TOUCH x',
+    'BASH -c "touch x"',
+    'SUDO touch x',
+    'ENV touch x',
+    'XARGS touch x',
+    'FIND . -exec TOUCH x \\;',
+  ])('sees it behind %s', (line) => {
+    expect(parseCommandLine(line).candidates.map((entry) => entry.text)).toContain('touch x');
+  });
+
+  it('understands no shell or interpreter by its other name', () => {
+    for (const line of ['BASH x.sh', 'Python3 -c x y']) {
+      expect(only(line).understood).toBe(false);
+    }
+  });
+});
+
 describe('the words of a command', () => {
   it.each([
     ['a "b\\"c" \'d"e\' f\\ g', ['a', 'b"c', 'd"e', 'f g']],
@@ -78,10 +103,21 @@ describe('the words of a command', () => {
     ["a $'\\x41\\u0042\\U00000043\\104'", ['a', 'ABCD']],
     ["a $'\\x4g\\1019\\tq\\'r'", ['a', "\x04gA9\tq'r"]],
     ["a $'\\cAb\\z'b", ['a', '\x01b\\zb']],
+    ["a $'\\xc3\\xa9\\303\\251é\\560'", ['a', 'ééép']],
     ['a $"b"', ['a', 'b']],
     ['a#b c# # d', ['a#b', 'c#']],
   ])('%j is read as the shell reads it', (line, argv) => {
     expect(only(line)).toMatchObject({ argv, understood: true });
+  });
+
+  it.each([
+    ["a $'b\\0c'd", 'bd'],
+    ["a $'b\\x00c'd", 'bd'],
+    ["a $'\\x{62}c'", 'bc'],
+    ["a $'b\\UFFFFFFFF'", 'b'],
+    ["a $'b\\xff'", 'b\uFFFD'],
+  ])('%s is read as bash reads it, and no rule may allow it as shells differ', (line, word) => {
+    expect(only(line)).toMatchObject({ argv: ['a', word], understood: false });
   });
 
   it.each(["echo 'a", 'echo `a', "echo $'a", 'echo a >', 'echo a &>', 'echo a )'])(
@@ -171,6 +207,9 @@ describe('what an allow rule may trust', () => {
     'env',
     'A=$B ls a',
     'then ls a',
+    'ls {a,{b}}',
+    'ls {{a},b}',
+    'ls {{1}..3}',
   ])('%s is not understood', (line) => {
     expect(only(line).understood).toBe(false);
   });
@@ -184,6 +223,13 @@ describe('what an allow rule may trust', () => {
 
   it.each([
     ['python3', false],
+    ['python3 -', false],
+    ['python3 - x', false],
+    ['python3 -W ignore - x', false],
+    ['python3 /dev/stdin x', false],
+    ['node - x', false],
+    ['python3 x.py -', true],
+    ['python3 -u x.py', true],
     ['python3.12 -c x y', false],
     ['node --eval=x y', false],
     ['node -pe x', false],
@@ -208,6 +254,25 @@ describe('the files a command names', () => {
     ['sed -i s/a/b/ f', ['f']],
     ['gsed --in-place s/a/b/ f', ['f']],
     ['perl -i -pe s/a/b/ f', ['f']],
+    ['perl -pi.bak -e s/a/b/ f', ['f']],
+    ['ruby -pi -e x f', ['f']],
+    ['perl -Mstrict x.pl f', []],
+    ['sed -ni s/a/b/ f', ['f']],
+    ['sed --in-place=.bak s/a/b/ f', ['f']],
+    ['sed -i -es/a/b/ f', ['f']],
+    ['sed -i --expression=s/a/b/ f', ['f']],
+    ['sed -e i f', []],
+    ['dd if=a of=b', ['b']],
+    ['sort -uo b a', ['b']],
+    ['sort --output=b a', ['b']],
+    ['sort --output b a', ['b']],
+    ['curl -sSLo b https://a.b', ['b']],
+    ['wget -Ob https://a.b', ['b']],
+    ['patch b a.diff', ['b', 'a.diff']],
+    ['git checkout -- b', ['b']],
+    ['git restore b', ['b']],
+    ['git status b', []],
+    ['cp a d/../b', ['d/../b', 'd/../b/a']],
     ['sed s/a/b/ f', []],
     ['grep -i a f', []],
     ['mv a/x b', ['b', 'b/x', 'a/x']],
@@ -332,6 +397,10 @@ describe('the commands plan mode runs', () => {
     'date --reference a',
     'date --reference=a',
     'git branch -al x',
+    'git log -n 5',
+    'git log -p --no-ext-diff --no-textconv',
+    'git stash list',
+    'git stash list -p --no-ext-diff --no-textconv',
     'ls 2>&1',
   ])('runs %s', (line) => {
     expect(reads(line)).toBe(true);
@@ -347,6 +416,10 @@ describe('the commands plan mode runs', () => {
     'date --rfc-3339=hours',
     'date -r',
     'git log --patch',
+    'git log -pn 1',
+    'git log -1p',
+    'git stash list -p',
+    'git stash list --patch',
     'git branch -a x',
     'git constructor',
     'git --version',
@@ -358,6 +431,8 @@ describe('the commands plan mode runs', () => {
 describe('command lines the sandbox may allow by itself', () => {
   it.each([
     ['make all', true],
+    ['make CC:=x', false],
+    ['make a.b=x', false],
     ['npm run CC=x', true],
     ['readonly A', true],
     ['ls -x', true],
@@ -386,6 +461,15 @@ describe('removals of what must not be lost', () => {
   it.each([
     ['rm -rf src/.gi?', 'src/.gi?'],
     ['rm -rf src/.[', 'src/.['],
+    ['rm -rf src/.g*t', 'src/.g*t'],
+    ['rm -rf src/.*t', 'src/.*t'],
+    ['rm -rf src/.[!.]*', 'src/.[!.]*'],
+    ['rm -rf src/.[[:alpha:]]it', 'src/.[[:alpha:]]it'],
+    ['rm -rf {/,{x}}', '{/,{x}}'],
+    ["rm -rf $'/\\0x'", '/'],
+    ['env a.b=1 rm -rf ~', '/home/dev'],
+    ['A+=1 rm -rf ~', '/home/dev'],
+    ['rsync -a --del x/ ./', './'],
     ['mv --target-directory /tmp .git', '.git'],
     ['mv --target-directory=/tmp .git', '.git'],
     ['mv -t/tmp .git', '.git'],
@@ -397,6 +481,8 @@ describe('removals of what must not be lost', () => {
 
   it.each([
     'rm -rf src/.[x]it',
+    'rm -rf src/.[!g]it',
+    'rm -rf src/.s*',
     'rsync --remove-source-files src/ /home/dev',
     'rsync --delete .',
     'find . -exec ls rm +',

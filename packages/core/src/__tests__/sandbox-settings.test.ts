@@ -24,7 +24,8 @@ function layer(
   return { layer: name, origin: `${name}.json`, anchor, sandbox, ...extra };
 }
 
-const policyOf = (layers: PermissionLayerSettings[]) => sandboxPolicyOf(layers, { home: HOME });
+const policyOf = (layers: PermissionLayerSettings[]) =>
+  sandboxPolicyOf(layers, { home: HOME, cwd: PROJECT });
 
 describe('readSandboxSection', () => {
   it('reads the keys Cogitator supports and warns about the others', () => {
@@ -207,11 +208,23 @@ describe('sandboxPolicyOf', () => {
     ['Read(~)', ['/home/dev']],
     ['Read(~/.aws/**)', ['/home/dev/.aws/**']],
     ['Read(!public.pem)', []],
+    ['Read(keys/**)', ['/work/project/**/keys/**']],
+    ['Read(keys/a)', ['/work/project/keys/a']],
     ['Read', []],
     ['Read(', []],
   ])('hides from the sandbox what a deny of %s names', (rule, denyRead) => {
     const { filesystem } = policyOf([layer('project', {}, { deny: [rule] })]).policy;
     expect(filesystem).toMatchObject({ denyRead, denyWrite: [], allowWrite: [] });
+  });
+
+  it('reads the relative paths of a user rule from the project, and /x from its folder', () => {
+    const { filesystem } = policyOf([
+      layer('user', {}, { deny: ['Read(.env)', 'Read(./key)', 'Edit(/own)'] }),
+    ]).policy;
+    expect(filesystem).toMatchObject({
+      denyRead: ['/work/project/**/.env', '/work/project/key'],
+      denyWrite: ['/user-dir/own'],
+    });
   });
 
   it('takes no path from a rule that allows reading or asks', () => {
@@ -225,6 +238,8 @@ describe('sandboxPolicyOf', () => {
     ['WebFetch(domain:*)', ['*']],
     ['WebFetch(domain: Evil.com )', ['evil.com', '*.evil.com']],
     ['WebFetch(domain:evil*.com)', []],
+    ['WebFetch(domain:evil.com.)', ['evil.com', '*.evil.com']],
+    ['WebFetch(domain:пример.com)', ['xn--e1afmkfd.com', '*.xn--e1afmkfd.com']],
     ['WebFetch(domain:evil com)', []],
     ['WebFetch(domain:)', []],
     ['WebFetch(url:evil.com)', []],
@@ -247,7 +262,7 @@ describe('sandboxPolicyOf', () => {
       project,
     ]).policy;
     expect(locked.filesystem).toEqual({
-      allowWrite: ['/managed-dir/out'],
+      allowWrite: ['/work/project/out'],
       denyWrite: ['/etc'],
       denyRead: ['/secret'],
       allowRead: [],
@@ -561,7 +576,10 @@ describe('loadSandboxPolicy', () => {
     );
     writeFileSync(
       join(dir, 'user', 'settings.json'),
-      JSON.stringify({ sandbox: { network: { deniedDomains: ['evil.com'] } } })
+      JSON.stringify({
+        permissions: { deny: ['Read(.env)'] },
+        sandbox: { network: { deniedDomains: ['evil.com'] } },
+      })
     );
     const { policy, warnings } = await loadSandboxPolicy(join(dir, 'project'), {
       userDirs: [join(dir, 'user')],
@@ -574,7 +592,7 @@ describe('loadSandboxPolicy', () => {
       excludedCommands: ['docker *'],
       filesystem: {
         allowWrite: [join(dir, 'project', 'out')],
-        denyRead: [join(dir, 'project', 'secrets', '**')],
+        denyRead: [join(dir, 'project', 'secrets', '**'), join(dir, 'project', '**', '.env')],
       },
       network: { allowedDomains: ['github.com', '*.npmjs.org'], deniedDomains: ['evil.com'] },
     });

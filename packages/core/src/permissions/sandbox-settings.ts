@@ -12,7 +12,7 @@ import type {
   PermissionLayerSettings,
   SandboxSettingsFile,
 } from '@cogitator-ai/types';
-import { parseRule } from './rules';
+import { domainOf, parseRule } from './rules';
 
 type FileLayer = Exclude<PermissionLayer, 'session'>;
 type Filesystem = NonNullable<SandboxSettingsFile['filesystem']>;
@@ -289,31 +289,41 @@ export function sandboxSettingsPath(entry: string, anchor: string, home = homedi
   return resolve(anchor, text);
 }
 
+/** Where the paths of rules start from */
+interface RulePlaces {
+  /** The directory of `/x`: the project root, or the directory of a user or managed file */
+  anchor: string;
+  /** The working directory, of `x` and `./x` */
+  cwd: string;
+  home: string;
+}
+
 /**
- * The path a `Read(...)` or `Edit(...)` rule names, for the sandbox: `//x` absolute, `~/x` in the
- * home directory, `/x` and `./x` from the file's anchor, and a pattern without a slash
- * (`*.env`) at any depth under it, as the rules match it
+ * The path a `Read(...)` or `Edit(...)` rule names, for the sandbox, as the rules match it: `//x`
+ * absolute, `~/x` in the home directory, `/x` from the file's anchor, `x/y` and `./x` from the
+ * working directory, and a pattern without a slash (`*.env`), or a denied `x/**`, at any depth
+ * under that
  */
-function rulePath(specifier: string, anchor: string, home: string): string | undefined {
+function rulePath(
+  specifier: string,
+  behavior: 'allow' | 'deny',
+  { anchor, cwd, home }: RulePlaces
+): string | undefined {
   const text = specifier.trim();
   if (text === '' || text.startsWith('!')) return undefined;
   if (text.startsWith('//')) return text.slice(1);
   if (text === '~') return home;
   if (text.startsWith('~/')) return join(home, text.slice(2));
   if (text.startsWith('/')) return join(anchor, text.slice(1));
-  if (text.startsWith('./')) return join(anchor, text.slice(2));
-  return text.includes('/') ? join(anchor, text) : join(anchor, '**', text);
+  if (text.startsWith('./')) return join(cwd, text.slice(2));
+  const anywhere = !text.includes('/') || (behavior === 'deny' && /^[^/*?[]+\/\*\*$/.test(text));
+  return anywhere ? join(cwd, '**', text) : join(cwd, text);
 }
 
 /** The sandbox domain entries a `WebFetch(domain:...)` rule stands for: the host and its subdomains */
 function ruleDomains(specifier: string): string[] {
-  const colon = specifier.indexOf(':');
-  if (colon === -1 || specifier.slice(0, colon).trim() !== 'domain') return [];
-  const domain = specifier
-    .slice(colon + 1)
-    .trim()
-    .toLowerCase();
-  if (domain === '' || /\s/.test(domain)) return [];
+  const domain = domainOf(specifier);
+  if (domain === undefined) return [];
   if (domain === '*' || domain.startsWith('*.')) return [domain];
   if (domain.includes('*')) return [];
   return [domain, `*.${domain}`];
@@ -322,8 +332,7 @@ function ruleDomains(specifier: string): string[] {
 /** The path and domain entries the permission rules of a layer add to the sandbox lists */
 function rulesOf(
   layer: PermissionLayerSettings,
-  anchor: string,
-  home: string
+  places: RulePlaces
 ): {
   allowWrite: string[];
   denyWrite: string[];
@@ -347,7 +356,7 @@ function rulesOf(
         (behavior === 'allow' ? out.allowedDomains : out.deniedDomains).push(...domains);
         continue;
       }
-      const path = rulePath(parsed.specifier, anchor, home);
+      const path = rulePath(parsed.specifier, behavior, places);
       if (path === undefined) continue;
       if (parsed.tool === 'Edit' && behavior === 'deny') out.denyWrite.push(path);
       if (parsed.tool === 'Read' && behavior === 'deny') out.denyRead.push(path);
@@ -467,14 +476,17 @@ function realOf(path: string): string {
  * - a repository's `allowRead`, `allowWrite` and extra directories at or under a path managed
  *   or user settings deny reading are left out
  *
+ * Relative paths of the rules start from `cwd` (default: the process's), as the rules match them.
+ *
  * Deviations from Claude Code: `failIfUnavailable` defaults to true once `enabled` is, and
  * `allowUnsandboxedCommands` to false
  */
 export function sandboxPolicyOf(
   layers: readonly PermissionLayerSettings[],
-  options: { home?: string } = {}
+  options: { home?: string; cwd?: string } = {}
 ): SandboxPolicyResult {
   const home = options.home ?? homedir();
+  const cwd = options.cwd ?? process.cwd();
   const warnings: string[] = [];
   const files = layers
     .filter(
@@ -598,7 +610,7 @@ export function sandboxPolicyOf(
       trustedDenyRead.push(sandboxSettingsPath(entry.path, anchor, home));
     }
     if (!managedRulesOnly || layer.layer === 'managed') {
-      trustedDenyRead.push(...rulesOf(layer, anchor, home).denyRead);
+      trustedDenyRead.push(...rulesOf(layer, { anchor, cwd, home }).denyRead);
     }
   }
   const trustedDenies = trustedDenyRead.map((denied) => ({ path: denied, real: realGlob(denied) }));
@@ -618,7 +630,7 @@ export function sandboxPolicyOf(
     const fromRules =
       managedRulesOnly && layer.layer !== 'managed'
         ? { allowWrite: [], denyWrite: [], denyRead: [], allowedDomains: [], deniedDomains: [] }
-        : rulesOf(layer, anchor, home);
+        : rulesOf(layer, { anchor, cwd, home });
     if (!loosensIgnored) {
       lists.excludedCommands.push(...(section.excludedCommands ?? []));
       for (const [key, values] of Object.entries(section.ignoreViolations ?? {})) {

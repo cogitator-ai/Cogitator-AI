@@ -25,6 +25,8 @@ describe('exec', () => {
       stdout: 'out\n',
       stderr: 'err\n',
       exitCode: 42,
+      truncatedStdout: false,
+      truncatedStderr: false,
       command: 'echo out; echo err >&2; exit 42',
     });
   });
@@ -52,6 +54,20 @@ describe('exec', () => {
     );
     expect(result).toMatchObject({ truncatedStdout: true, truncatedStderr: false });
     expect(result).toMatchObject({ stdout: 'x'.repeat(50_000), stderr: 'x'.repeat(50_000) });
+    expect(await exec.execute({ command: `${print(50_001)}; exit 3` }, context)).toMatchObject({
+      exitCode: 3,
+      stdout: 'x'.repeat(50_000),
+      truncatedStdout: true,
+    });
+  });
+
+  it('says a command that prints without end was stopped for that, not for its time', async () => {
+    const result = await exec.execute({ command: 'yes', timeout: 60_000 }, context);
+
+    expect(result).toMatchObject({
+      error: expect.stringContaining('more than 10 MB'),
+      truncatedStdout: true,
+    });
   });
 
   it('stops a command at its timeout', async () => {

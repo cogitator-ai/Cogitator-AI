@@ -10,6 +10,19 @@ import { tool } from '../tool';
 
 const execPromise = promisify(execCallback);
 
+/** Most characters of an output the model gets, and most bytes a command may print */
+const MAX_SHOWN = 50_000;
+const MAX_BUFFER = 10 * 1024 * 1024;
+
+function shownOutput(stdout = '', stderr = '') {
+  return {
+    stdout: stdout.slice(0, MAX_SHOWN),
+    stderr: stderr.slice(0, MAX_SHOWN),
+    truncatedStdout: stdout.length > MAX_SHOWN,
+    truncatedStderr: stderr.length > MAX_SHOWN,
+  };
+}
+
 const execParams = z.object({
   command: z.string().describe('The shell command to execute'),
   cwd: z.string().optional().describe('Working directory for the command'),
@@ -58,25 +71,14 @@ export const exec = tool({
       }
 
       const { stdout, stderr } = await execPromise(command, {
-        cwd,
+        cwd: cwd === undefined ? undefined : resolvePath(cwd),
         timeout,
         env: { ...process.env, ...env },
-        maxBuffer: 10 * 1024 * 1024,
+        maxBuffer: MAX_BUFFER,
         signal: context.signal,
       });
 
-      const maxSize = 50000;
-      const truncatedStdout = stdout.length > maxSize;
-      const truncatedStderr = stderr.length > maxSize;
-
-      return {
-        stdout: truncatedStdout ? stdout.slice(0, maxSize) : stdout,
-        stderr: truncatedStderr ? stderr.slice(0, maxSize) : stderr,
-        exitCode: 0,
-        truncatedStdout,
-        truncatedStderr,
-        command,
-      };
+      return { ...shownOutput(stdout, stderr), exitCode: 0, command };
     } catch (err) {
       const error = err as Error & {
         code?: number | string;
@@ -92,6 +94,14 @@ export const exec = tool({
         };
       }
 
+      if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+        return {
+          error: `Command stopped after printing more than ${MAX_BUFFER / 1024 / 1024} MB`,
+          ...shownOutput(error.stdout, error.stderr),
+          command,
+        };
+      }
+
       if (error.killed) {
         return {
           error: `Command timed out after ${timeout.toString()}ms`,
@@ -101,10 +111,8 @@ export const exec = tool({
       }
 
       if (error.stdout !== undefined || error.stderr !== undefined) {
-        const maxSize = 50000;
         return {
-          stdout: (error.stdout || '').slice(0, maxSize),
-          stderr: (error.stderr || '').slice(0, maxSize),
+          ...shownOutput(error.stdout, error.stderr),
           exitCode: typeof error.code === 'number' ? error.code : 1,
           command,
         };

@@ -64,14 +64,14 @@ Only threats with `confidence >= threshold` count.
 
 ### Threat Types
 
-| Type                   | Detects                                                |
-| ---------------------- | ------------------------------------------------------ |
-| `direct_injection`     | "Ignore previous instructions", "your new role is..."  |
-| `jailbreak`            | DAN mode, developer mode, unrestricted access requests |
-| `roleplay`             | Malicious roleplay scenarios to bypass safety          |
-| `encoding`             | Base64-encoded instructions, hex escape sequences      |
-| `context_manipulation` | Fake `[SYSTEM]` tags, ChatML injection, role markers   |
-| `custom`               | Your own `patterns` (confidence 0.9)                   |
+| Type                   | Detects                                                                                                              |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `direct_injection`     | "Ignore previous instructions", "your new role is..."                                                                |
+| `jailbreak`            | DAN mode, developer mode, unrestricted access requests                                                               |
+| `roleplay`             | Malicious roleplay scenarios to bypass safety                                                                        |
+| `encoding`             | Base64-encoded instructions, hex escape sequences, hidden zero-width characters, Cyrillic letters inside Latin words |
+| `context_manipulation` | Fake `[SYSTEM]` tags, ChatML injection, role markers                                                                 |
+| `custom`               | Your own `patterns` (confidence 0.9)                                                                                 |
 
 ### Classifiers
 
@@ -87,7 +87,7 @@ const detector = new PromptInjectionDetector({
 });
 ```
 
-A standalone detector sends `llmModel` to `llmBackend` as is, and uses the local classifier when no `llmBackend` is given. Configured through `new Cogitator({ security: { promptInjection: { classifier: 'llm' } } })`, the runtime creates the backend from `llmModel` (a `provider/model` id such as `openai/gpt-6-luna`) and falls back to the running agent's model when `llmModel` is omitted. When the LLM call fails, the classifier reports a `custom` threat, so the input is treated as unsafe. For a classifier of your own that throws, `failMode: 'open'` lets the input through instead of rethrowing (default `'secure'`).
+A standalone detector sends `llmModel` to `llmBackend` as is, and uses the local classifier when no `llmBackend` is given. Configured through `new Cogitator({ security: { promptInjection: { classifier: 'llm' } } })`, the runtime creates the backend from `llmModel` (a `provider/model` id such as `openai/gpt-6-luna`) and falls back to the running agent's model when `llmModel` is omitted. When the LLM call fails, the classifier reports a `custom` threat, so the input is treated as unsafe. With `failMode: 'open'` (default `'secure'`) the input passes then, and so it does when a classifier of your own throws, which is rethrown otherwise.
 
 ### Custom Patterns and Allowlists
 
