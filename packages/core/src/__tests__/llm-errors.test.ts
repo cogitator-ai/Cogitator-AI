@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { ErrorCode } from '@cogitator-ai/types';
+import { ErrorCode, type LLMErrorKind } from '@cogitator-ai/types';
 import { abortReason, createLLMError, providerErrorIn, wrapSDKError } from '../llm/errors';
 
 const ctx = { provider: 'openai', model: 'gpt-5' };
@@ -168,6 +168,88 @@ describe('provider error tables', () => {
       JSON.stringify({ type: 'error', error: { type, message: 'Something' } })
     );
     expect(error).toMatchObject({ kind, retryable, code });
+  });
+
+  it.each<[number, LLMErrorKind, boolean]>([
+    [401, 'authentication', false],
+    [402, 'quota', false],
+    [403, 'permission', false],
+    [404, 'not_found', false],
+    [408, 'timeout', true],
+    [409, 'invalid_response', false],
+    [413, 'invalid_request', false],
+    [422, 'invalid_request', false],
+    [429, 'rate_limit', true],
+    [500, 'server_error', true],
+    [502, 'server_error', true],
+    [503, 'overloaded', true],
+    [504, 'timeout', true],
+    [529, 'overloaded', true],
+  ])('reads a %i without a body it knows by its status', (status, kind, retryable) => {
+    expect(createLLMError(openai, status, '<html>Error</html>')).toMatchObject({ kind, retryable });
+    expect(createLLMError(openai, status)).toMatchObject({ kind, retryable });
+  });
+
+  it.each<[string, LLMErrorKind, boolean]>([
+    ['rate_limit_exceeded', 'rate_limit', true],
+    ['slow_down', 'rate_limit', true],
+    ['tokens_exceeded', 'rate_limit', true],
+    ['vector_store_timeout', 'timeout', true],
+    ['invalid_api_key', 'authentication', false],
+    ['unsupported_country_region_territory', 'permission', false],
+    ['model_not_found', 'not_found', false],
+    ['context_length_exceeded', 'context_overflow', false],
+    ['content_policy_violation', 'content_filter', false],
+    ['invalid_prompt', 'invalid_request', false],
+  ])('reads the OpenAI code %s, which comes without a status in a stream', (code, kind, retry) => {
+    expect(
+      wrapSDKError(Object.assign(new Error('failed'), { error: { code, message: 'x' } }), openai)
+    ).toMatchObject({ kind, retryable: retry });
+  });
+
+  it.each<[string, string, LLMErrorKind, boolean]>([
+    ['an account out of credits', 'You are out of credits', 'quota', false],
+    ['a server over capacity', 'Server busy, try later', 'overloaded', true],
+  ])('reads %s by its words in a stream without codes', (_name, message, kind, retryable) => {
+    expect(
+      wrapSDKError(Object.assign(new Error('failed'), { error: { message } }), {
+        provider: 'deepseek',
+      })
+    ).toMatchObject({ kind, retryable });
+  });
+
+  it.each<[string, number, string, LLMErrorKind, boolean]>([
+    ['INVALID_ARGUMENT', 400, 'Unknown field', 'invalid_request', false],
+    [
+      'INVALID_ARGUMENT',
+      400,
+      'The input token count (2000000) exceeds the maximum number of tokens allowed',
+      'context_overflow',
+      false,
+    ],
+    ['FAILED_PRECONDITION', 400, 'Not available in your country', 'permission', false],
+    ['PERMISSION_DENIED', 403, 'No access', 'permission', false],
+    ['UNAUTHENTICATED', 401, 'No key', 'authentication', false],
+    ['NOT_FOUND', 404, 'No such model', 'not_found', false],
+    ['INTERNAL', 500, 'Internal', 'server_error', true],
+  ])('reads the Gemini %s (%i, %s)', (status, code, message, kind, retryable) => {
+    expect(createLLMError(google, code, body({ code, status, message }))).toMatchObject({
+      kind,
+      retryable,
+    });
+  });
+
+  it.each([
+    [{ retry_after: 7 }, 7_000],
+    [{ error: { message: 'Slow down', retry_after: 1.5 } }, 1_500],
+    ['Too many requests, retry after 12 seconds', 12_000],
+  ])('takes the wait a rate limit names in its body %j', (said, retryAfter) => {
+    const error = createLLMError(
+      { provider: 'mistral' },
+      429,
+      typeof said === 'string' ? said : JSON.stringify(said)
+    );
+    expect(error.retryAfter).toBe(retryAfter);
   });
 
   it('reads an Anthropic 429 for a reached spend limit as quota', () => {

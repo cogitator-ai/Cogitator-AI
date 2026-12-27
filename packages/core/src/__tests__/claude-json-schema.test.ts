@@ -116,6 +116,38 @@ describe('toClaudeStrictJsonSchema', () => {
     });
   });
 
+  it.each(['anyOf', 'allOf', 'prefixItems'])('recurses into the schemas of %s', (keyword) => {
+    expect(
+      toClaudeStrictJsonSchema({
+        [keyword]: [{ properties: { n: { type: 'number', maximum: 9 } } }, { type: 'null' }],
+      })
+    ).toEqual({
+      [keyword]: [
+        {
+          properties: { n: { type: 'number', description: '{maximum: 9}' } },
+          additionalProperties: false,
+        },
+        { type: 'null' },
+      ],
+    });
+  });
+
+  it('closes a nullable object, and an object that was open to other keys', () => {
+    expect(
+      toClaudeStrictJsonSchema({
+        type: ['object', 'null'],
+        properties: { a: { type: 'string' } },
+        additionalProperties: { type: 'string' },
+        not: { type: 'array', maxItems: 2 },
+      })
+    ).toEqual({
+      type: ['object', 'null'],
+      properties: { a: { type: 'string' } },
+      additionalProperties: false,
+      not: { type: 'array', description: '{maxItems: 2}' },
+    });
+  });
+
   it('does not treat property names as keywords', () => {
     expect(
       toClaudeStrictJsonSchema({

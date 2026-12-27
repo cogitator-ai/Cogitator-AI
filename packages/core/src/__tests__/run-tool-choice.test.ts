@@ -121,4 +121,31 @@ describe('RunOptions.toolChoice', () => {
     expect(seen).toEqual([]);
     await cog.close();
   });
+
+  it.each<[string, ToolChoice]>([
+    ['a named tool', { type: 'function', function: { name: 'weather' } }],
+    ['any tool', 'required'],
+  ])('does not force %s when the permissions leave the turn no tools', async (_name, choice) => {
+    const seen: Array<Pick<ChatRequest, 'tools' | 'toolChoice'>> = [];
+    const backend: LLMBackend = {
+      provider: 'openai',
+      chat: async ({ tools = [], toolChoice }) => {
+        seen.push({ tools, toolChoice });
+        return { id: 'r', content: 'I cannot look.', finishReason: 'stop', usage };
+      },
+      chatStream: () => {
+        throw new Error('not streamed');
+      },
+    };
+    const cog = new Cogitator({
+      llm: { backends: { scripted: backend } },
+      permissions: { deny: ['weather'] },
+    });
+
+    const result = await cog.run(weatherAgent(), { input: 'Weather?', toolChoice: choice });
+
+    expect(seen).toEqual([{ tools: [], toolChoice: 'none' }]);
+    expect(result.output).toBe('I cannot look.');
+    await cog.close();
+  });
 });

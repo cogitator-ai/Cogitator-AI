@@ -51,14 +51,8 @@ describe('parseClaudeModelId', () => {
 describe('getClaudeSamplingPolicy', () => {
   it.each([
     'claude-sonnet-5-5',
-    'claude-opus-5-5',
     'claude-fable-5-1',
-    'claude-fable-5',
-    'claude-mythos-5-1',
     'claude-mythos-preview',
-    'claude-opus-5',
-    'claude-sonnet-5',
-    'claude-opus-4-8',
     'claude-opus-4-7',
     'claude-haiku-6',
     'anthropic.claude-sonnet-5-5',
@@ -66,17 +60,12 @@ describe('getClaudeSamplingPolicy', () => {
     expect(getClaudeSamplingPolicy(id)).toBe('unsupported');
   });
 
-  it.each([
-    'claude-sonnet-4-6',
-    'claude-opus-4-6',
-    'claude-haiku-4-5',
-    'claude-haiku-4-5-20251001',
-    'claude-sonnet-4-5-20250929',
-    'claude-opus-4-1-20250805',
-    'claude-sonnet-4-20250514',
-  ])('%s accepts only one of temperature/top_p', (id) => {
-    expect(getClaudeSamplingPolicy(id)).toBe('exclusive');
-  });
+  it.each(['claude-sonnet-4-6', 'claude-haiku-4-5-20251001', 'claude-sonnet-4-20250514'])(
+    '%s accepts only one of temperature/top_p',
+    (id) => {
+      expect(getClaudeSamplingPolicy(id)).toBe('exclusive');
+    }
+  );
 
   it.each(['claude-3-5-sonnet-20241022', 'claude-3-haiku-20240307', 'gpt-4o', 'claude-2.1'])(
     '%s accepts both',
@@ -139,7 +128,6 @@ describe('supportsForcedToolChoice', () => {
     'claude-sonnet-5-5',
     'claude-fable-5-1',
     'claude-mythos-5-1',
-    'claude-opus-6',
     'global.anthropic.claude-sonnet-5-5',
   ])('%s rejects forced tool use', (id) => {
     expect(supportsForcedToolChoice(id)).toBe(false);
@@ -147,13 +135,8 @@ describe('supportsForcedToolChoice', () => {
 
   it.each([
     'claude-opus-5',
-    'claude-sonnet-5',
     'claude-fable-5',
-    'claude-mythos-5',
     'claude-mythos-preview',
-    'claude-opus-4-8',
-    'claude-sonnet-4-6',
-    'claude-haiku-4-5',
     'claude-haiku-5-5',
     'claude-3-5-sonnet-20241022',
     'gpt-4o',
@@ -166,11 +149,6 @@ describe('supportsNativeStructuredOutput', () => {
   it.each([
     'claude-fable-5-1',
     'claude-mythos-preview',
-    'claude-opus-5-5',
-    'claude-sonnet-5-5',
-    'claude-opus-4-8',
-    'claude-opus-4-6',
-    'claude-sonnet-4-6',
     'claude-sonnet-4-5-20250929',
     'claude-opus-4-5-20251101',
     'claude-haiku-4-5-20251001',

@@ -4,6 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { z } from 'zod';
 import type {
   AgentConfig,
+  AgentWireRunResult,
   ChatRequest,
   ChatStreamChunk,
   Handoff,
@@ -295,6 +296,128 @@ describe('agent wire format', () => {
     const wire = { name: 'a', instructions: 'i', model: 'llama-4', provider: 'nowhere', tools: [] };
 
     expect(() => fromAgentWire(wire, runtime)).toThrow('"nowhere"');
+  });
+
+  it.each([
+    [
+      'an agent filed under another name',
+      { handoffAgents: { billing: { name: 'sales', instructions: 'i', model: 'm', tools: [] } } },
+      'handoffAgents.billing holds an agent named "sales"',
+    ],
+    [
+      'a second entry agent',
+      { handoffAgents: { a: { name: 'a', instructions: 'other', model: 'm', tools: [] } } },
+      'repeats the entry agent "a"',
+    ],
+    [
+      'a handoff to an agent it does not carry',
+      { handoffs: [{ agent: 'ghost' }] },
+      '"a" hands over to "ghost"',
+    ],
+  ])('refuses %s', (_name, extra, message) => {
+    const wire = { name: 'a', instructions: 'i', model: 'openai/x', tools: [], ...extra };
+
+    expect(() => fromAgentWire(wire, runtime)).toThrow(message);
+  });
+
+  it('carries the agents behind the agents it hands over to', () => {
+    const last = new Agent({ name: 'last', model: 'openai/x', instructions: 'l' });
+    const middle = new Agent({
+      name: 'middle',
+      model: 'openai/x',
+      instructions: 'm',
+      handoffs: [{ agent: last, description: 'When stuck' }],
+    });
+    const entry = new Agent({
+      name: 'entry',
+      model: 'openai/x',
+      instructions: 'e',
+      handoffs: [middle],
+    });
+
+    const [received] = sendAndReceive(entry).config.handoffs ?? [];
+    const [next] = (received as IAgent).config.handoffs ?? [];
+
+    expect((next as Handoff).agent.instructions).toBe('l');
+    expect((next as Handoff).description).toBe('When stuck');
+    expect((next as Handoff).toolName).toBeUndefined();
+  });
+
+  it('gives each call of a run its own output, and takes no arguments that are not an object', () => {
+    const result: RunResult = {
+      output: 'done',
+      runId: 'run_1',
+      agentId: 'agent_1',
+      threadId: 'thread_1',
+      structuredError: 'verdict is missing',
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cost: 0, duration: 1 },
+      handoffs: [{ from: 'a', to: 'b' }],
+      toolCalls: [
+        { id: 'c1', name: 'search', arguments: { query: 'q' } },
+        { id: 'c2', name: 'cite', arguments: { url: 'u' } },
+        { id: 'c3', name: 'look', arguments: {} },
+        { id: 'c4', name: 'lost', arguments: {} },
+      ],
+      messages: [
+        { role: 'tool', toolCallId: 'c2', name: 'cite', content: '[u]' },
+        { role: 'tool', toolCallId: 'c1', name: 'search', content: '{"hits":1}' },
+        { role: 'tool', toolCallId: 'c3', name: 'look', content: [{ type: 'text', text: 'seen' }] },
+      ],
+      trace: { traceId: 't', spans: [] },
+    };
+
+    const wire = JSON.parse(JSON.stringify(toAgentWireRunResult(result))) as AgentWireRunResult;
+
+    expect(wire.toolCalls.map((call) => call.output)).toEqual([
+      { hits: 1 },
+      '[u]',
+      [{ type: 'text', text: 'seen' }],
+      undefined,
+    ]);
+    expect(fromAgentWireRunResult(wire, { agentId: 'agent_1' })).toMatchObject({
+      structuredError: 'verdict is missing',
+      handoffs: [{ from: 'a', to: 'b' }],
+    });
+    const odd = ['text', null, ['a']].map((input, i) => ({
+      id: `o${i}`,
+      name: 'odd',
+      input,
+      output: null,
+    }));
+    expect(
+      fromAgentWireRunResult({ ...wire, toolCalls: odd }, { agentId: 'agent_1' }).toolCalls.map(
+        (call) => call.arguments
+      )
+    ).toEqual([{}, {}, {}]);
+  });
+
+  it('keeps the questions a paused run waits on, and joins the trace it is given', () => {
+    const question = {
+      id: 'q1',
+      kind: 'input' as const,
+      reason: 'choose_size',
+      message: 'Which size?',
+      toolCallId: 'c1',
+    };
+    const wire = toAgentWireRunResult({
+      output: '',
+      runId: 'run_1',
+      agentId: 'agent_1',
+      threadId: 'thread_1',
+      status: 'paused',
+      interrupts: [question],
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cost: 0, duration: 1 },
+      toolCalls: [],
+      messages: [],
+      trace: { traceId: 't', spans: [] },
+    });
+    const back = fromAgentWireRunResult(JSON.parse(JSON.stringify(wire)) as AgentWireRunResult, {
+      agentId: 'agent_1',
+      traceId: 'trace_of_caller',
+    });
+
+    expect(back.interrupts).toEqual([question]);
+    expect(back.trace.traceId).toBe('trace_of_caller');
   });
 
   it('keeps cost, flags and tool outputs of a run', () => {

@@ -1,95 +1,124 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
 import {
+  createLLMFallbackExecutor,
   withFallback,
   withGracefulDegradation,
-  createLLMFallbackExecutor,
 } from '../utils/fallback';
 import { CircuitBreakerRegistry } from '../utils/circuit-breaker';
-import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
+
+const rateLimited = new CogitatorError({
+  message: 'rate limited',
+  code: ErrorCode.LLM_RATE_LIMITED,
+  retryable: true,
+});
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** Operations that keep the order they were called in and answer or fail as told */
+function operations(outcomes: Record<string, string | Error>) {
+  const order: string[] = [];
+  const op = (name: string) => ({
+    name,
+    fn: async () => {
+      order.push(name);
+      const outcome = outcomes[name];
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    },
+  });
+  return { order, op };
+}
 
 describe('withFallback', () => {
-  it('returns primary result on success', async () => {
-    const result = await withFallback({
-      primary: () => Promise.resolve('primary'),
-      fallbacks: [{ name: 'backup', fn: () => Promise.resolve('backup') }],
-    });
+  it('leaves the fallbacks alone while the primary works', async () => {
+    const { order, op } = operations({ primary: 'primary', backup: 'backup' });
+    const result = await withFallback({ primary: op('primary').fn, fallbacks: [op('backup')] });
+
     expect(result).toBe('primary');
+    expect(order).toEqual(['primary']);
   });
 
-  it('falls back when primary fails', async () => {
-    const onFallback = vi.fn();
-    const result = await withFallback({
-      primary: () => Promise.reject(new Error('down')),
-      fallbacks: [{ name: 'backup', fn: () => Promise.resolve('backup') }],
-      onFallback,
+  it('goes down the list until one works, telling each step', async () => {
+    const { order, op } = operations({
+      primary: new Error('p down'),
+      first: new Error('f down'),
+      second: 'ok',
+      third: 'never',
     });
-
-    expect(result).toBe('backup');
-    expect(onFallback).toHaveBeenCalledWith('primary', 'backup', expect.any(Error));
-  });
-
-  it('tries fallbacks in order', async () => {
-    const order: string[] = [];
+    const steps: string[] = [];
     const result = await withFallback({
-      primary: () => {
-        order.push('primary');
-        return Promise.reject(new Error('fail'));
-      },
-      fallbacks: [
-        {
-          name: 'first',
-          fn: () => {
-            order.push('first');
-            return Promise.reject(new Error('fail'));
-          },
-        },
-        {
-          name: 'second',
-          fn: () => {
-            order.push('second');
-            return Promise.resolve('ok');
-          },
-        },
-      ],
+      primary: op('primary').fn,
+      fallbacks: [op('first'), op('second'), op('third')],
+      onFallback: (from, to, error) => steps.push(`${from} > ${to}: ${error.message}`),
     });
 
     expect(result).toBe('ok');
     expect(order).toEqual(['primary', 'first', 'second']);
+    expect(steps).toEqual(['primary > first: p down', 'first > second: f down']);
   });
 
-  it('throws when all fail', async () => {
+  it('throws with the last error and what was tried when all fail', async () => {
+    const last = new Error('b-fail');
+    const { op } = operations({ primary: new Error('p-fail'), backup: last });
+    const steps: string[] = [];
+
     await expect(
       withFallback({
-        primary: () => Promise.reject(new Error('p-fail')),
-        fallbacks: [{ name: 'backup', fn: () => Promise.reject(new Error('b-fail')) }],
+        primary: op('primary').fn,
+        fallbacks: [op('backup')],
+        onFallback: (from, to) => steps.push(`${from} > ${to}`),
       })
-    ).rejects.toThrow('All fallback options exhausted');
+    ).rejects.toMatchObject({
+      message: 'All fallback options exhausted: b-fail',
+      cause: last,
+      details: { triedOperations: ['primary', 'backup'] },
+    });
+    expect(steps).toEqual(['primary > backup']);
+  });
+
+  it('skips a primary whose circuit is open', async () => {
+    const { order, op } = operations({ primary: rateLimited, backup: 'backup' });
+    const circuitBreakers = new CircuitBreakerRegistry({ failureThreshold: 1 });
+    const run = () =>
+      withFallback({ primary: op('primary').fn, fallbacks: [op('backup')], circuitBreakers });
+
+    expect(await run()).toBe('backup');
+    expect(await run()).toBe('backup');
+    expect(order).toEqual(['primary', 'backup', 'backup']);
   });
 });
 
 describe('withGracefulDegradation', () => {
-  it('returns primary on success', async () => {
-    const result = await withGracefulDegradation(() => Promise.resolve('data'), {
-      defaultValue: 'fallback',
-    });
+  it('returns the result while the operation works', async () => {
+    const result = await withGracefulDegradation(async () => 'data', { defaultValue: 'fallback' });
     expect(result).toBe('data');
   });
 
-  it('returns degraded result on failure', async () => {
+  it('answers with the default once the retries are used up', async () => {
     const onDegraded = vi.fn();
-    const result = await withGracefulDegradation(() => Promise.reject(new Error('boom')), {
+    const fn = vi.fn().mockRejectedValue(rateLimited);
+    const result = withGracefulDegradation(fn, {
       defaultValue: 'cached',
+      retry: { maxRetries: 2 },
       onDegraded,
     });
+    await vi.runAllTimersAsync();
 
-    expect(result).toBe('cached');
-    expect(onDegraded).toHaveBeenCalledWith(expect.any(Error));
+    expect(await result).toBe('cached');
+    expect(fn).toHaveBeenCalledTimes(3);
+    expect(onDegraded.mock.calls).toEqual([[rateLimited]]);
   });
 });
 
 describe('createLLMFallbackExecutor', () => {
-  it('tries models in order', async () => {
-    const registry = new CircuitBreakerRegistry();
+  it('moves to the next model after two retries of the first', async () => {
     const executor = createLLMFallbackExecutor(
       {
         providers: [
@@ -97,23 +126,22 @@ describe('createLLMFallbackExecutor', () => {
           { provider: 'anthropic', model: 'claude-3' },
         ],
       },
-      registry
+      new CircuitBreakerRegistry()
     );
-
     const calls: string[] = [];
-    const result = await executor(async (provider, model) => {
+    const result = executor(async (provider, model) => {
       calls.push(`${provider}:${model}`);
-      if (provider === 'openai')
-        throw new CogitatorError({
-          message: 'rate limited',
-          code: ErrorCode.LLM_RATE_LIMITED,
-          retryable: true,
-        });
+      if (provider === 'openai') throw rateLimited;
       return `response from ${provider}`;
     });
+    await vi.runAllTimersAsync();
 
-    expect(result).toBe('response from anthropic');
-    expect(calls.filter((c) => c.startsWith('openai')).length).toBeGreaterThanOrEqual(1);
-    expect(calls).toContain('anthropic:claude-3');
+    expect(await result).toBe('response from anthropic');
+    expect(calls).toEqual(['openai:gpt-4', 'openai:gpt-4', 'openai:gpt-4', 'anthropic:claude-3']);
+  });
+
+  it('refuses an empty list of models', async () => {
+    const executor = createLLMFallbackExecutor({ providers: [] }, new CircuitBreakerRegistry());
+    await expect(executor(async () => 'x')).rejects.toThrow('At least one provider');
   });
 });

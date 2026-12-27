@@ -288,6 +288,39 @@ describe('parallel tool calls in a run', () => {
     await cog.close();
   });
 
+  it('keeps the pool of the run and its size over a pause', async () => {
+    const log: string[] = [];
+    const slow = gatedTool('slow', log, { safe: true });
+    const ask = tool({
+      name: 'ask',
+      description: 'Asks',
+      parameters: z.object({}),
+      execute: async (_params, context) =>
+        context.interrupt!({ reason: 'confirm', message: 'Sure?' }),
+    });
+    const agent = agentWith([ask, slow.tool]);
+    const { cog } = setup([
+      callTools([{ id: 'q', name: 'ask', arguments: {} }]),
+      callTools(
+        ['a', 'b', 'c'].map((id, at) => ({ id: `c${at}`, name: 'slow', arguments: { id } }))
+      ),
+      answer('Done.'),
+    ]);
+    const paused = await cog.run(agent, {
+      input: 'Go',
+      parallelToolCalls: true,
+      maxParallelToolCalls: 2,
+    });
+
+    const resumed = cog.resume(agent, paused.checkpoint!, { responses: { 'q#0': 'yes' } });
+    await vi.waitFor(() => expect(log).toHaveLength(2));
+    await settle();
+    expect(log).toEqual(['start a', 'start b']);
+    for (const id of ['a', 'b', 'c']) slow.open(id);
+    expect((await resumed).output).toBe('Done.');
+    await cog.close();
+  });
+
   it('starts no call after one that asks a question, and runs it once resumed', async () => {
     const lookup = vi.fn(async () => 'looked up');
     const agent = agentWith([

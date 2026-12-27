@@ -1,170 +1,61 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { LLMBackend } from '@cogitator-ai/types';
 import {
+  createLLMBackendFromPlugin,
+  defineBackend,
+  hasLLMPlugin,
+  listLLMPlugins,
+  llmPluginRegistry,
   registerLLMBackend,
   unregisterLLMBackend,
-  createLLMBackendFromPlugin,
-  listLLMPlugins,
-  hasLLMPlugin,
-  defineBackend,
-  llmPluginRegistry,
 } from '../llm/plugin';
 
-function makeFakeBackend(provider = 'openai'): LLMBackend {
-  return {
-    provider: provider as LLMBackend['provider'],
-    chat: async () => ({
-      id: 'test',
-      content: '',
-      finishReason: 'stop' as const,
-      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-    }),
-    async *chatStream() {},
-  };
-}
-
-let registeredProviders: string[] = [];
-
-afterEach(() => {
-  for (const p of registeredProviders) {
-    llmPluginRegistry.unregister(p);
-  }
-  registeredProviders = [];
+const backendFor = (url: string): LLMBackend => ({
+  provider: url,
+  chat: async () => ({
+    id: 'test',
+    content: '',
+    finishReason: 'stop',
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+  }),
+  async *chatStream() {},
 });
 
-function registerWithCleanup(provider: string, factory?: () => LLMBackend) {
-  registerLLMBackend({
+const plugin = (provider: string) =>
+  defineBackend({
     metadata: { name: provider },
     provider,
-    factory: factory ?? (() => makeFakeBackend(provider)),
-  });
-  registeredProviders.push(provider);
-}
-
-describe('registerLLMBackend', () => {
-  it('registers a new backend', () => {
-    registerWithCleanup('custom-llm-1');
-    expect(hasLLMPlugin('custom-llm-1')).toBe(true);
+    create: (config: { url: string }) => backendFor(config.url),
+    validateConfig: (config: unknown): config is { url: string } =>
+      typeof config === 'object' && config !== null && 'url' in config,
   });
 
-  it('throws on duplicate name', () => {
-    registerWithCleanup('custom-llm-2');
-    expect(() => registerWithCleanup('custom-llm-2')).toThrow('already registered');
-  });
-});
+describe('LLM plugins', () => {
+  afterEach(() => llmPluginRegistry.clear());
 
-describe('unregisterLLMBackend', () => {
-  it('removes a registered backend', () => {
-    registerWithCleanup('custom-llm-3');
-    expect(hasLLMPlugin('custom-llm-3')).toBe(true);
+  it('creates a backend with its config once registered, until unregistered', () => {
+    registerLLMBackend(plugin('acme'));
 
-    const result = unregisterLLMBackend('custom-llm-3');
-    registeredProviders = registeredProviders.filter((p) => p !== 'custom-llm-3');
+    expect(createLLMBackendFromPlugin('acme', { url: 'http://acme' }).provider).toBe('http://acme');
+    expect(listLLMPlugins()).toEqual([{ provider: 'acme', metadata: { name: 'acme' } }]);
 
-    expect(result).toBe(true);
-    expect(hasLLMPlugin('custom-llm-3')).toBe(false);
-  });
-
-  it('returns false for non-existent provider', () => {
-    expect(unregisterLLMBackend('nonexistent')).toBe(false);
-  });
-});
-
-describe('createLLMBackendFromPlugin', () => {
-  it('creates backend from registered plugin', () => {
-    registerWithCleanup('custom-llm-4', () => makeFakeBackend('openai'));
-
-    const backend = createLLMBackendFromPlugin('custom-llm-4', {});
-    expect(backend.provider).toBe('openai');
-  });
-
-  it('throws for unknown plugin', () => {
-    expect(() => createLLMBackendFromPlugin('unknown-provider', {})).toThrow(
-      "No plugin registered for provider 'unknown-provider'"
+    expect(unregisterLLMBackend('acme')).toBe(true);
+    expect(unregisterLLMBackend('acme')).toBe(false);
+    expect(hasLLMPlugin('acme')).toBe(false);
+    expect(() => createLLMBackendFromPlugin('acme', { url: 'http://acme' })).toThrow(
+      "No plugin registered for provider 'acme'"
     );
   });
 
-  it('validates config when validateConfig is provided', () => {
-    registerLLMBackend({
-      metadata: { name: 'validated-llm' },
-      provider: 'validated-llm',
-      factory: (config: { apiKey: string }) => makeFakeBackend(config.apiKey ? 'openai' : 'ollama'),
-      validateConfig: (c: unknown): c is { apiKey: string } =>
-        typeof c === 'object' && c !== null && 'apiKey' in c,
-    });
-    registeredProviders.push('validated-llm');
+  it('refuses a config the plugin does not take', () => {
+    registerLLMBackend(plugin('acme'));
 
-    expect(() => createLLMBackendFromPlugin('validated-llm', {})).toThrow('Invalid configuration');
-    const backend = createLLMBackendFromPlugin('validated-llm', { apiKey: 'test' });
-    expect(backend).toBeDefined();
-  });
-});
-
-describe('listLLMPlugins', () => {
-  it('returns registered plugins', () => {
-    registerWithCleanup('list-test-a');
-    registerWithCleanup('list-test-b');
-
-    const plugins = listLLMPlugins();
-    const providers = plugins.map((p) => p.provider);
-    expect(providers).toContain('list-test-a');
-    expect(providers).toContain('list-test-b');
-
-    const pluginA = plugins.find((p) => p.provider === 'list-test-a');
-    expect(pluginA!.metadata.name).toBe('list-test-a');
+    expect(() => createLLMBackendFromPlugin('acme', {})).toThrow('Invalid configuration');
   });
 
-  it('returns empty array when no plugins registered', () => {
-    llmPluginRegistry.clear();
-    expect(listLLMPlugins()).toEqual([]);
-  });
-});
+  it('refuses a provider name that is taken', () => {
+    registerLLMBackend(plugin('acme'));
 
-describe('hasLLMPlugin', () => {
-  it('returns true for registered plugin', () => {
-    registerWithCleanup('has-test-1');
-    expect(hasLLMPlugin('has-test-1')).toBe(true);
-  });
-
-  it('returns false for unregistered plugin', () => {
-    expect(hasLLMPlugin('does-not-exist')).toBe(false);
-  });
-});
-
-describe('defineBackend', () => {
-  it('returns a plugin definition object', () => {
-    const plugin = defineBackend({
-      metadata: { name: 'my-backend', version: '1.0.0', description: 'Test backend' },
-      provider: 'my-provider',
-      create: (config: { url: string }) => makeFakeBackend(config.url ? 'openai' : 'ollama'),
-    });
-
-    expect(plugin.metadata.name).toBe('my-backend');
-    expect(plugin.metadata.version).toBe('1.0.0');
-    expect(plugin.provider).toBe('my-provider');
-    expect(typeof plugin.factory).toBe('function');
-  });
-
-  it('maps create to factory', () => {
-    const createFn = () => makeFakeBackend();
-    const plugin = defineBackend({
-      metadata: { name: 'test' },
-      provider: 'test-provider',
-      create: createFn,
-    });
-
-    expect(plugin.factory).toBe(createFn);
-  });
-
-  it('passes through validateConfig', () => {
-    const validator = (c: unknown): c is { key: string } => typeof c === 'object' && c !== null;
-    const plugin = defineBackend({
-      metadata: { name: 'test' },
-      provider: 'test-provider',
-      create: () => makeFakeBackend(),
-      validateConfig: validator,
-    });
-
-    expect(plugin.validateConfig).toBe(validator);
+    expect(() => registerLLMBackend(plugin('acme'))).toThrow('already registered');
   });
 });

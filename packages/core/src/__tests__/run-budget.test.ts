@@ -221,6 +221,64 @@ describe('who may raise a limit', () => {
     await cog.close();
   });
 
+  it('keeps a limit lifted when the run pauses again', async () => {
+    const { cog, agent } = setup(
+      [
+        toolTurn(1, 'a'),
+        { ...toolTurn(1), toolCalls: [{ id: 'q', name: 'ask', arguments: {} }] },
+        answer(0),
+      ],
+      { budget: { session: { maxCostUsd: 0.5 }, allowRaise: true } }
+    );
+    const asking = agent.clone({
+      tools: [
+        lookup,
+        tool({
+          name: 'ask',
+          description: 'Asks the person',
+          parameters: z.object({}),
+          execute: async (_args, context) =>
+            context.interrupt?.({ reason: 'which', message: 'Which one?' }),
+        }),
+      ],
+    });
+    const threadId = 'b-again';
+    await cog.run(asking, { input: 'find', threadId });
+
+    const asked = await cog.resume(asking, threadId, {
+      responses: { 'budget:session.cost': { action: 'continue' } },
+    });
+    expect(asked.interrupts?.map((entry) => entry.id)).toEqual(['q#0']);
+    const done = await cog.resume(asking, threadId, { responses: { 'q#0': 'the first' } });
+
+    expect(done.status).toBe('completed');
+    expect(done.output).toBe('done');
+    await cog.close();
+  });
+
+  it('warns the runtime and the run, also when one of them throws', async () => {
+    const warned: string[] = [];
+    const { cog, agent } = setup([toolTurn(0.85, 'a'), answer(0.01), answer(0.01)], {
+      budget: {
+        session: { maxCostUsd: 1 },
+        onWarning: () => {
+          warned.push('runtime');
+          throw new Error('pager is down');
+        },
+      },
+    });
+
+    const result = await cog.run(agent, {
+      input: 'find',
+      threadId: 'b-warn-both',
+      onBudgetWarning: ({ scope, metric }) => warned.push(`run ${scope}.${metric}`),
+    });
+
+    expect(result.output).toBe('done');
+    expect(warned).toEqual(['runtime', 'run session.cost']);
+    await cog.close();
+  });
+
   it('keeps the run budget of a paused run for its resume', async () => {
     const { cog, agent } = setup([toolTurn(0, 'a'), answer(0), answer(0)]);
     const paused = await cog.run(agent, {

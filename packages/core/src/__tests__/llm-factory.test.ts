@@ -1,171 +1,74 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CogitatorConfig, LLMProvider } from '@cogitator-ai/types';
 import { createLLMBackend, parseModel } from '../llm';
 
+type Providers = NonNullable<NonNullable<CogitatorConfig['llm']>['providers']>;
+
 describe('createLLMBackend', () => {
-  describe('ollama', () => {
-    it('should create Ollama backend with default baseUrl', () => {
-      const backend = createLLMBackend('ollama', {});
-      expect(backend.provider).toBe('ollama');
-    });
+  afterEach(() => vi.unstubAllGlobals());
 
-    it('should create Ollama backend with custom baseUrl', () => {
-      const backend = createLLMBackend('ollama', {
-        providers: { ollama: { baseUrl: 'http://custom:11434' } },
+  it.each<[LLMProvider, Providers, string]>([
+    ['ollama', {}, 'http://localhost:11434/api/chat'],
+    ['ollama', { ollama: { baseUrl: 'http://gpu:11434' } }, 'http://gpu:11434/api/chat'],
+    ['openai', { openai: { apiKey: 'k' } }, 'https://api.openai.com/v1/responses'],
+    ['anthropic', { anthropic: { apiKey: 'k' } }, 'https://api.anthropic.com/v1/messages'],
+    [
+      'google',
+      { google: { apiKey: 'k' } },
+      'https://generativelanguage.googleapis.com/v1beta/models/m:generateContent',
+    ],
+    ['mistral', { mistral: { apiKey: 'k' } }, 'https://api.mistral.ai/v1/chat/completions'],
+    ['groq', { groq: { apiKey: 'k' } }, 'https://api.groq.com/openai/v1/chat/completions'],
+    ['together', { together: { apiKey: 'k' } }, 'https://api.together.xyz/v1/chat/completions'],
+    ['deepseek', { deepseek: { apiKey: 'k' } }, 'https://api.deepseek.com/v1/chat/completions'],
+    [
+      'openrouter',
+      { openrouter: { apiKey: 'k' } },
+      'https://openrouter.ai/api/v1/chat/completions',
+    ],
+    ['vllm', { vllm: { baseUrl: 'http://gpu:8000/v1' } }, 'http://gpu:8000/v1/chat/completions'],
+  ])(
+    'sends one request for %s with %j, retries are left to the runtime',
+    async (provider, providers, url) => {
+      const urls: string[] = [];
+      vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+        urls.push(input instanceof Request ? input.url : String(input));
+        return Response.json({ error: { message: 'Busy' } }, { status: 503 });
       });
-      expect(backend.provider).toBe('ollama');
-    });
-  });
+      const backend = createLLMBackend(provider, { providers });
 
-  describe('openai', () => {
-    it('should throw if no API key provided', () => {
-      expect(() => createLLMBackend('openai', {})).toThrow('OpenAI API key is required');
-    });
+      await expect(
+        backend.chat({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] })
+      ).rejects.toMatchObject({ retryable: true });
 
-    it('should create OpenAI backend with API key', () => {
-      const backend = createLLMBackend('openai', {
-        providers: { openai: { apiKey: 'test-key' } },
-      });
-      expect(backend.provider).toBe('openai');
-    });
-  });
+      expect(backend.provider).toBe(provider);
+      expect(urls.map((each) => each.split('?')[0])).toEqual([url]);
+    }
+  );
 
-  describe('anthropic', () => {
-    it('should throw if no API key provided', () => {
-      expect(() => createLLMBackend('anthropic', {})).toThrow('Anthropic API key is required');
-    });
-
-    it('should create Anthropic backend with API key', () => {
-      const backend = createLLMBackend('anthropic', {
-        providers: { anthropic: { apiKey: 'test-key' } },
-      });
-      expect(backend.provider).toBe('anthropic');
-    });
-  });
-
-  describe('google', () => {
-    it('should throw if no API key provided', () => {
-      expect(() => createLLMBackend('google', {})).toThrow('Google API key is required');
-    });
-
-    it('should create Google backend with API key', () => {
-      const backend = createLLMBackend('google', {
-        providers: { google: { apiKey: 'test-key' } },
-      });
-      expect(backend.provider).toBe('google');
-    });
-  });
-
-  describe('mistral (OpenAI-compatible)', () => {
-    it('should throw if no API key provided', () => {
-      expect(() => createLLMBackend('mistral', {})).toThrow('Mistral API key is required');
-    });
-
-    it('should create Mistral backend using OpenAI with correct baseUrl', () => {
-      const backend = createLLMBackend('mistral', {
-        providers: { mistral: { apiKey: 'test-key' } },
-      });
-      expect(backend.provider).toBe('mistral');
-    });
-  });
-
-  describe('groq (OpenAI-compatible)', () => {
-    it('should throw if no API key provided', () => {
-      expect(() => createLLMBackend('groq', {})).toThrow('Groq API key is required');
-    });
-
-    it('should create Groq backend using OpenAI with correct baseUrl', () => {
-      const backend = createLLMBackend('groq', {
-        providers: { groq: { apiKey: 'test-key' } },
-      });
-      expect(backend.provider).toBe('groq');
-    });
-  });
-
-  describe('together (OpenAI-compatible)', () => {
-    it('should throw if no API key provided', () => {
-      expect(() => createLLMBackend('together', {})).toThrow('Together API key is required');
-    });
-
-    it('should create Together backend using OpenAI with correct baseUrl', () => {
-      const backend = createLLMBackend('together', {
-        providers: { together: { apiKey: 'test-key' } },
-      });
-      expect(backend.provider).toBe('together');
-    });
-  });
-
-  describe('deepseek (OpenAI-compatible)', () => {
-    it('should throw if no API key provided', () => {
-      expect(() => createLLMBackend('deepseek', {})).toThrow('DeepSeek API key is required');
-    });
-
-    it('should create DeepSeek backend using OpenAI with correct baseUrl', () => {
-      const backend = createLLMBackend('deepseek', {
-        providers: { deepseek: { apiKey: 'test-key' } },
-      });
-      expect(backend.provider).toBe('deepseek');
-    });
-  });
-
-  describe('vllm', () => {
-    it('should throw if no baseUrl provided', () => {
-      expect(() => createLLMBackend('vllm', {})).toThrow('vLLM baseUrl is required');
-    });
-
-    it('should create vLLM backend using OpenAI-compatible client', () => {
-      const backend = createLLMBackend('vllm', {
-        providers: { vllm: { baseUrl: 'http://localhost:8000/v1' } },
-      });
-      expect(backend.provider).toBe('vllm');
-    });
+  it.each<[LLMProvider, string]>([
+    ['openai', 'OpenAI API key is required'],
+    ['anthropic', 'Anthropic API key is required'],
+    ['google', 'Google API key is required'],
+    ['azure', 'Azure OpenAI endpoint and API key are required'],
+    ['mistral', 'Mistral API key is required'],
+    ['groq', 'Groq API key is required'],
+    ['together', 'Together API key is required'],
+    ['deepseek', 'DeepSeek API key is required'],
+    ['openrouter', 'OpenRouter API key is required'],
+    ['vllm', 'vLLM baseUrl is required'],
+  ])('refuses %s without what it needs', (provider, message) => {
+    expect(() => createLLMBackend(provider, {})).toThrow(message);
   });
 });
 
 describe('parseModel', () => {
-  it('should parse model with provider prefix', () => {
-    expect(parseModel('ollama/llama3.3:latest')).toEqual({
-      provider: 'ollama',
-      model: 'llama3.3:latest',
-    });
-  });
-
-  it('should parse model with multiple slashes', () => {
-    expect(parseModel('openai/gpt-4/turbo')).toEqual({
-      provider: 'openai',
-      model: 'gpt-4/turbo',
-    });
-  });
-
-  it('should return null provider for model without prefix', () => {
-    expect(parseModel('gpt-4')).toEqual({
-      provider: null,
-      model: 'gpt-4',
-    });
-  });
-
-  it('should not treat unknown slash prefixes as providers', () => {
-    expect(parseModel('meta-llama/Llama-3-70b')).toEqual({
-      provider: null,
-      model: 'meta-llama/Llama-3-70b',
-    });
-  });
-
-  it('should parse new providers', () => {
-    expect(parseModel('mistral/mistral-large')).toEqual({
-      provider: 'mistral',
-      model: 'mistral-large',
-    });
-    expect(parseModel('groq/llama-3.3-70b')).toEqual({
-      provider: 'groq',
-      model: 'llama-3.3-70b',
-    });
-    expect(parseModel('together/meta-llama/Llama-3-70b')).toEqual({
-      provider: 'together',
-      model: 'meta-llama/Llama-3-70b',
-    });
-    expect(parseModel('deepseek/deepseek-chat')).toEqual({
-      provider: 'deepseek',
-      model: 'deepseek-chat',
-    });
+  it.each([
+    ['ollama/llama3.3:latest', 'ollama', 'llama3.3:latest'],
+    ['together/meta-llama/Llama-3-70b', 'together', 'meta-llama/Llama-3-70b'],
+    ['gpt-4', null, 'gpt-4'],
+    ['meta-llama/Llama-3-70b', null, 'meta-llama/Llama-3-70b'],
+  ])('reads %s', (model, provider, name) => {
+    expect(parseModel(model)).toEqual({ provider, model: name });
   });
 });

@@ -86,6 +86,7 @@ describe.each([false, true])('Ollama request headers (stream: %s)', (stream) => 
       expect(headers.get('x-gateway-key')).toBe('gateway-secret');
       expect(headers.get('x-team')).toBe('research');
       expect(headers.get('content-type')).toBe('application/json');
+      expect(headers.has('authorization')).toBe(false);
       expect(JSON.parse(options?.body as string)).toMatchObject({ stream });
     }
   );

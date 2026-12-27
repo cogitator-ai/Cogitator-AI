@@ -15,7 +15,12 @@ import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
 import { tool } from '../tool';
 import { fromAgentWireRunResult, toAgentWireRunResult } from '../agent-wire';
-import { AgentRunPausedError, findAgentRunPausedError, isPausedRun } from '../run-pause';
+import {
+  AgentRunPausedError,
+  findAgentRunPausedError,
+  isPausedRun,
+  pendingQuestions,
+} from '../run-pause';
 
 const refundImpl = vi.fn(async ({ order }: { order: string }) => ({ refunded: order }));
 const refund = tool({
@@ -134,6 +139,29 @@ describe('AgentRunPausedError', () => {
     expect(error.checkpoint).toEqual(paused.checkpoint);
     expect(error.pendingApprovals.map((p) => p.toolCallId)).toEqual(['c1']);
     await cog.close();
+  });
+
+  it('says which questions wait and how to answer them when no approval does', () => {
+    const question = {
+      id: 'q1',
+      kind: 'input' as const,
+      reason: 'choose_size',
+      message: 'Which size?',
+    };
+    const approval = { ...question, id: 'c1', kind: 'approval' as const, reason: 'tool_approval' };
+
+    const error = new AgentRunPausedError(
+      { threadId: 't1', runId: 'run_1', interrupts: [question] },
+      'support'
+    );
+
+    expect(error.message).toContain('answers to choose_size');
+    expect(error.message).toContain('in the responses of cogitator.resume()');
+    expect(error.details).toMatchObject({ runId: 'run_1', interrupts: [question] });
+    expect(
+      pendingQuestions({ status: 'paused', interrupts: [approval, question] }).map((q) => q.id)
+    ).toEqual(['q1']);
+    expect(pendingQuestions({ status: 'completed', interrupts: [question] })).toEqual([]);
   });
 
   it('is found behind the errors that wrap it', () => {

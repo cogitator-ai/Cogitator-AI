@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { Message } from '@cogitator-ai/types';
+import type { ChatRequest, Message, ToolCall } from '@cogitator-ai/types';
 
 const mockSend = vi.fn();
 
@@ -92,6 +92,49 @@ describe('Bedrock thinking and caching', () => {
       outputTokens: 10,
       totalTokens: 530,
       cachedInputTokens: 500,
+    });
+  });
+
+  it('thinks within a token budget on older models, but not when a tool is forced', async () => {
+    mockSend.mockResolvedValue(toolTurn);
+    const request: ChatRequest = {
+      model: 'us.anthropic.claude-opus-4-5-20251101-v1:0',
+      messages: [{ role: 'user', content: '?' }],
+      reasoning: { effort: 'low' },
+      temperature: 0.2,
+      tools: [
+        { name: 'weather', description: 'w', parameters: { type: 'object', properties: {} } },
+      ],
+    };
+
+    await backend.chat(request);
+    expect(sent()).toMatchObject({
+      additionalModelRequestFields: { thinking: { type: 'enabled', budget_tokens: 2048 } },
+      inferenceConfig: { maxTokens: 6144 },
+    });
+    expect(sent().inferenceConfig).not.toHaveProperty('temperature');
+
+    await backend.chat({ ...request, toolChoice: 'required' });
+    expect(sent()).not.toHaveProperty('additionalModelRequestFields');
+    expect(sent().inferenceConfig).toEqual({ temperature: 0.2 });
+  });
+
+  it('counts what it wrote to the cache apart', async () => {
+    mockSend.mockResolvedValue({
+      ...toolTurn,
+      usage: { inputTokens: 20, outputTokens: 10, cacheWriteInputTokens: 300 },
+    });
+
+    const { usage } = await backend.chat({
+      model: MODEL,
+      messages: [{ role: 'user', content: '?' }],
+    });
+
+    expect(usage).toEqual({
+      inputTokens: 320,
+      outputTokens: 10,
+      totalTokens: 330,
+      cacheWriteTokens: 300,
     });
   });
 
@@ -191,33 +234,49 @@ describe('Bedrock thinking and caching', () => {
       expect(thinkingSent()).toEqual([1, 0]);
     });
 
-    it('keeps streamed thinking so that it goes back on the next turn', async () => {
+    it.each([
+      ['streamed thinking goes back on the next turn', false, 2],
+      ['thinking after the text stays out, a message does not keep its place', true, 0],
+    ])('%s', async (_name, textFirst, kept) => {
+      const at = (contentBlockIndex: number, ...deltas: object[]) => [
+        ...deltas.map((delta) => ({ contentBlockDelta: { contentBlockIndex, delta } })),
+        { contentBlockStop: { contentBlockIndex } },
+      ];
+      const thinking = (index: number) => [
+        ...at(
+          index,
+          { reasoningContent: { text: 'Look ' } },
+          { reasoningContent: { text: 'it up.' } },
+          { reasoningContent: { signature: 'sig-b' } }
+        ),
+        ...at(index + 1, { reasoningContent: { redactedContent: Buffer.from('hidden') } }),
+      ];
+      const text = (index: number) => at(index, { text: 'Check' }, { text: 'ing.' });
       mockSend.mockResolvedValueOnce({
         stream: (async function* () {
-          const at = (contentBlockIndex: number, delta: object) => ({
-            contentBlockDelta: { contentBlockIndex, delta },
-          });
-          yield at(0, { reasoningContent: { text: 'Look it up.' } });
-          yield at(0, { reasoningContent: { signature: 'sig-b' } });
-          yield { contentBlockStop: { contentBlockIndex: 0 } };
-          yield at(1, { text: 'Checking.' });
-          yield { contentBlockStop: { contentBlockIndex: 1 } };
+          yield* textFirst ? [...text(0), ...thinking(1)] : [...thinking(0), ...text(2)];
           yield {
             contentBlockStart: {
-              contentBlockIndex: 2,
+              contentBlockIndex: 3,
               start: { toolUse: { toolUseId: 't1', name: 'weather' } },
             },
           };
-          yield at(2, { toolUse: { input: '{"city":"Oslo"}' } });
-          yield { contentBlockStop: { contentBlockIndex: 2 } };
+          yield* at(3, { toolUse: { input: '{"city":"Oslo"}' } });
           yield { messageStop: { stopReason: 'tool_use' } };
         })(),
       });
       const question: Message = { role: 'user', content: '?' };
-      let toolCalls;
+      const reasoning: string[] = [];
+      let toolCalls: Array<Partial<ToolCall>> | undefined;
       for await (const chunk of backend.chatStream({ model: BOUND, messages: [question] })) {
         toolCalls = chunk.delta.toolCalls ?? toolCalls;
+        if (chunk.delta.reasoning) reasoning.push(chunk.delta.reasoning);
       }
+      expect(reasoning).toEqual(['Look ', 'it up.']);
+      expect(toolCalls?.[0].replay?.precedingItems).toEqual([
+        { type: 'thinking', thinking: 'Look it up.', signature: 'sig-b' },
+        { type: 'redacted_thinking', data: Buffer.from('hidden').toString('base64') },
+      ]);
       mockSend.mockClear();
       mockSend.mockResolvedValueOnce(answer);
 
@@ -230,7 +289,7 @@ describe('Bedrock thinking and caching', () => {
         ],
       });
 
-      expect(thinkingSent()).toEqual([1]);
+      expect(thinkingSent()).toEqual([kept]);
     });
   });
 });

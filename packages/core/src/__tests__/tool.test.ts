@@ -1,204 +1,143 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { tool, toolToSchema, withParsedArguments } from '../tool';
+import type { ToolConfig } from '@cogitator-ai/types';
 import { Cogitator } from '../cogitator';
+import { tool, toolToSchema, withParsedArguments } from '../tool';
+import { createToolContext } from './helpers/tool-context';
+
+const parameters = z.object({ count: z.string().transform((value) => Number(value)) });
+
+const full: Required<ToolConfig<{ count: number }, number>> = {
+  name: 'double',
+  title: 'Double',
+  description: 'Doubles a number',
+  category: 'math',
+  tags: ['math'],
+  parameters,
+  outputSchema: z.number(),
+  annotations: { idempotentHint: true },
+  execute: async ({ count }) => count * 2,
+  sideEffects: ['network'],
+  requiresApproval: ({ count }) => count > 100,
+  access: { kind: 'read', paths: () => ['/a'] },
+  mcp: { server: 'math', tool: 'double' },
+  app: {
+    resourceUri: 'ui://double',
+    read: async () => ({ uri: 'ui://double', mimeType: 'text/html', html: '<p>2</p>' }),
+  },
+  timeout: 5000,
+  sandbox: { type: 'native' },
+  maxResultLength: 50,
+  providerTypes: { anthropic: 'double_1' },
+  deferred: true,
+  isConcurrencySafe: () => true,
+  lockKeys: ({ count }) => [`n${count}`],
+  background: { afterMs: 1000 },
+  presentation: { label: 'Doubling' },
+  onInputStart: () => undefined,
+  onInputDelta: () => undefined,
+  onInputAvailable: () => undefined,
+  onInputAbandoned: () => undefined,
+};
 
 describe('tool()', () => {
-  it('creates a tool with required properties', () => {
-    const calculator = tool({
-      name: 'calculate',
-      description: 'Perform a calculation',
-      parameters: z.object({
-        expression: z.string(),
-      }),
-      execute: ({ expression }) => Promise.resolve(eval(expression) as number),
-    });
+  it('keeps every field of its config', () => {
+    const { toJSON, ...fields } = tool(full);
 
-    expect(calculator.name).toBe('calculate');
-    expect(calculator.description).toBe('Perform a calculation');
-    expect(calculator.parameters).toBeDefined();
-    expect(calculator.execute).toBeInstanceOf(Function);
+    expect(fields).toEqual(full);
+    expect(toJSON.call(tool(full))).toEqual(toolToSchema(tool(full)));
   });
 
-  it('creates a tool with optional properties', () => {
-    const dangerousTool = tool({
-      name: 'dangerous',
-      description: 'A dangerous tool',
-      parameters: z.object({ action: z.string() }),
-      execute: () => Promise.resolve('done'),
-      sideEffects: ['network', 'filesystem'],
-      requiresApproval: true,
-      timeout: 5000,
-    });
+  it('keeps every field when its arguments are parsed already, all but the schema', async () => {
+    const calls: string[] = [];
+    const events = [
+      'onInputStart',
+      'onInputDelta',
+      'onInputAvailable',
+      'onInputAbandoned',
+    ] as const;
+    const noted = Object.fromEntries(events.map((name) => [name, () => calls.push(name)]));
+    const parsed = withParsedArguments(tool({ ...full, ...noted }));
 
-    expect(dangerousTool.sideEffects).toEqual(['network', 'filesystem']);
-    expect(dangerousTool.requiresApproval).toBe(true);
-    expect(dangerousTool.timeout).toBe(5000);
+    expect(Object.keys(parsed).sort()).toEqual(Object.keys(tool(full)).sort());
+    expect(parsed).toMatchObject(
+      Object.fromEntries(
+        Object.entries(full).filter(
+          ([name, value]) =>
+            name !== 'parameters' && (typeof value !== 'function' || name === 'requiresApproval')
+        )
+      )
+    );
+    expect(parsed.toJSON()).toEqual(tool(full).toJSON());
+    expect(await parsed.execute({ count: 21 }, createToolContext())).toBe(42);
+    expect(parsed.lockKeys?.({ count: 7 }, createToolContext())).toEqual(['n7']);
+    for (const name of events) (parsed[name] as (event: unknown) => void)({});
+    expect(calls).toEqual(events);
   });
 
-  it('executes the tool function correctly', async () => {
-    const greet = tool({
-      name: 'greet',
-      description: 'Greet someone',
-      parameters: z.object({
-        name: z.string(),
-      }),
-      execute: ({ name }) => Promise.resolve(`Hello, ${name}!`),
+  it('runs parsed arguments through invokeTool without parsing them again', async () => {
+    const cogitator = new Cogitator();
+    const double = tool({
+      name: 'double',
+      description: 'Doubles',
+      parameters,
+      execute: full.execute,
     });
 
-    const mockContext = {
-      agentId: 'agent_test',
-      runId: 'run_test',
-      signal: new AbortController().signal,
-    };
-    const result = await greet.execute({ name: 'World' }, mockContext);
-    expect(result).toBe('Hello, World!');
-  });
+    const parsed = await cogitator.invokeTool(withParsedArguments(double), { count: 21 });
+    const again = await cogitator.invokeTool(double, { count: 21 });
 
-  it('provides toJSON method that returns schema', () => {
-    const myTool = tool({
-      name: 'test',
-      description: 'Test tool',
-      parameters: z.object({
-        input: z.string(),
-      }),
-      execute: () => Promise.resolve('result'),
-    });
-
-    const schema = myTool.toJSON();
-    expect(schema.name).toBe('test');
-    expect(schema.description).toBe('Test tool');
-    expect(schema.parameters.type).toBe('object');
+    expect(parsed).toMatchObject({ result: 42 });
+    expect(parsed.error).toBeUndefined();
+    expect(again.error).toContain('Invalid arguments');
+    await cogitator.close();
   });
 });
 
 describe('toolToSchema()', () => {
-  it('converts a tool to JSON Schema format', () => {
-    const myTool = tool({
+  afterEach(() => vi.restoreAllMocks());
+
+  const schemaOf = (shape: z.ZodType) =>
+    toolToSchema(
+      tool({ name: 'search', description: 'Searches', parameters: shape, execute: async () => [] })
+    );
+
+  it('describes the arguments as the model writes them, before defaults and transforms', () => {
+    expect(
+      schemaOf(
+        z.object({
+          query: z.string().describe('The search query'),
+          limit: z.number().default(10),
+          since: z.string().transform((value) => new Date(value)),
+          user: z.object({ name: z.string(), age: z.number().optional() }),
+          tags: z.array(z.string()).optional(),
+        })
+      )
+    ).toEqual({
       name: 'search',
-      description: 'Search for something',
-      parameters: z.object({
-        query: z.string().describe('The search query'),
-        limit: z.number().optional().describe('Max results'),
-      }),
-      execute: () => Promise.resolve([]),
-    });
-
-    const schema = toolToSchema(myTool);
-
-    expect(schema.name).toBe('search');
-    expect(schema.description).toBe('Search for something');
-    expect(schema.parameters.type).toBe('object');
-    expect(schema.parameters.properties).toHaveProperty('query');
-    expect(schema.parameters.properties).toHaveProperty('limit');
-    expect(schema.parameters.required).toContain('query');
-    expect(schema.parameters.required).not.toContain('limit');
-  });
-
-  it('does not require parameters that have a default', () => {
-    const paged = tool({
-      name: 'list',
-      description: 'List items',
-      parameters: z.object({ query: z.string(), limit: z.number().default(10) }),
-      execute: () => Promise.resolve([]),
-    });
-
-    const schema = toolToSchema(paged);
-
-    expect(schema.parameters.required).toEqual(['query']);
-    expect(schema.parameters.properties.limit).toMatchObject({ default: 10 });
-  });
-
-  it('handles complex nested schemas', () => {
-    const complexTool = tool({
-      name: 'complex',
-      description: 'Complex tool',
-      parameters: z.object({
-        user: z.object({
-          name: z.string(),
-          age: z.number(),
-        }),
-        tags: z.array(z.string()),
-      }),
-      execute: () => Promise.resolve(null),
-    });
-
-    const schema = toolToSchema(complexTool);
-
-    expect(schema.parameters.properties).toHaveProperty('user');
-    expect(schema.parameters.properties).toHaveProperty('tags');
-  });
-});
-
-describe('tool metadata', () => {
-  it('keeps title, outputSchema and annotations', () => {
-    const outputSchema = z.object({ celsius: z.number() });
-    const weather = tool({
-      name: 'weather',
-      title: 'Weather',
-      description: 'Weather of a city',
-      parameters: z.object({ city: z.string() }),
-      outputSchema,
-      annotations: { readOnlyHint: true, openWorldHint: true },
-      execute: async () => ({ celsius: 20 }),
-    });
-
-    expect(weather.title).toBe('Weather');
-    expect(weather.outputSchema).toBe(outputSchema);
-    expect(weather.annotations).toEqual({ readOnlyHint: true, openWorldHint: true });
-    expect(weather.toJSON().outputSchema).toMatchObject({
-      type: 'object',
-      properties: { celsius: { type: 'number' } },
+      description: 'Searches',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'The search query' },
+          limit: { type: 'number', default: 10 },
+          since: { type: 'string' },
+          user: {
+            type: 'object',
+            properties: { name: { type: 'string' }, age: { type: 'number' } },
+            required: ['name'],
+          },
+          tags: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['query', 'since', 'user'],
+      },
     });
   });
-});
 
-describe('withParsedArguments()', () => {
-  const double = tool({
-    name: 'double',
-    title: 'Double',
-    description: 'Double a number',
-    parameters: z.object({ count: z.string().transform((value) => Number(value)) }),
-    requiresApproval: true,
-    timeout: 1000,
-    maxResultLength: 50,
-    annotations: { idempotentHint: true },
-    execute: async ({ count }) => count * 2,
-  });
+  it('takes a JSON Schema as it is, and a value JSON Schema cannot name as anything', () => {
+    const jsonSchema = { type: 'object', properties: { q: { type: 'string' } } };
 
-  it('keeps everything that decides how the call runs', () => {
-    const parsed = withParsedArguments(double);
-    expect(parsed).toMatchObject({
-      name: 'double',
-      title: 'Double',
-      description: 'Double a number',
-      requiresApproval: true,
-      timeout: 1000,
-      maxResultLength: 50,
-      annotations: { idempotentHint: true },
-    });
-    expect(parsed.toJSON()).toEqual(double.toJSON());
-  });
-
-  it('runs already parsed arguments through invokeTool without parsing them again', async () => {
-    const cogitator = new Cogitator();
-    try {
-      const result = await cogitator.invokeTool(
-        withParsedArguments(double),
-        { count: 21 },
-        { onApproval: async () => ({ approved: true }) }
-      );
-      expect(result.error).toBeUndefined();
-      expect(result.result).toBe(42);
-
-      const reparsed = await cogitator.invokeTool(
-        double,
-        { count: 21 },
-        { onApproval: async () => ({ approved: true }) }
-      );
-      expect(reparsed.error).toBeDefined();
-    } finally {
-      await cogitator.close();
-    }
+    expect(schemaOf(jsonSchema as unknown as z.ZodType).parameters).toEqual(jsonSchema);
+    expect(schemaOf(z.object({ when: z.date() })).parameters.properties).toEqual({ when: {} });
   });
 });

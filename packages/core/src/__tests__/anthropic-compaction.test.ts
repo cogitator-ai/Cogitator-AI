@@ -32,6 +32,7 @@ describe('anthropicCompactionSummarizer', () => {
         messages: [{ role: 'user', content: '[0] user: hello' }],
         compaction: { type: 'summarize', instructions: 'List the atoms' },
         betas: [ANTHROPIC_COMPACTION_BETA],
+        max_tokens: 8192,
       })
     );
   });
@@ -50,7 +51,14 @@ describe('anthropicCompactionSummarizer', () => {
     };
     await summarize([
       { role: 'system', content: '[Conversation summary]\nUser is Ana' },
-      { role: 'user', content: 'Read a.ts' },
+      { role: 'assistant', content: ' ' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Read a.ts' },
+          { type: 'image_url', image_url: { url: 'https://example.com/a.png' } },
+        ],
+      },
       call,
       { role: 'tool', content: 'export {}', toolCallId: 'c1', name: 'read' },
       { role: 'assistant', content: 'It is empty.' },
@@ -59,7 +67,7 @@ describe('anthropicCompactionSummarizer', () => {
     expect(create).toHaveBeenCalledWith(
       expect.objectContaining({
         messages: [
-          { role: 'user', content: '[Conversation summary]\nUser is Ana\n\nRead a.ts' },
+          { role: 'user', content: '[Conversation summary]\nUser is Ana\n\nRead a.ts\n' },
           { role: 'assistant', content: '[calls read {"path":"a.ts"}]' },
           { role: 'user', content: '[read result] export {}' },
           { role: 'assistant', content: 'It is empty.' },

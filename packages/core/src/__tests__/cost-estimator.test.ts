@@ -1,473 +1,170 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { TokenEstimator } from '../cost-routing/token-estimator';
-import { CostEstimator } from '../cost-routing/cost-estimator';
-import { Agent } from '../agent';
-import { tool } from '../tool';
+import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import type { EstimateOptions } from '@cogitator-ai/types';
+import { ErrorCode } from '@cogitator-ai/types';
+import { Agent } from '../agent';
+import { CostEstimator } from '../cost-routing/cost-estimator';
+import { TokenEstimator } from '../cost-routing/token-estimator';
+import { tool } from '../tool';
+
+const PRICE = { input: 1, output: 10 };
+
+const agent = (model: string | undefined, tools = 0) =>
+  new Agent({
+    name: 'priced',
+    ...(model && { model }),
+    instructions: 'x'.repeat(40),
+    tools: Array.from({ length: tools }, (_, i) =>
+      tool({
+        name: `tool${i}`,
+        description: 'A tool',
+        parameters: z.object({ x: z.string() }),
+        execute: async () => 'ok',
+      })
+    ),
+  });
+
+const estimate = (input: string, options: EstimateOptions = {}, tools = 0) =>
+  new CostEstimator({ pricing: () => PRICE }).estimate({
+    agent: agent('openai/some-model', tools),
+    input,
+    options,
+  });
 
 describe('TokenEstimator', () => {
-  let estimator: TokenEstimator;
+  const estimator = new TokenEstimator();
+  const base = { systemPrompt: 'x'.repeat(8), userInput: 'y'.repeat(5), iterations: 1 };
 
-  beforeEach(() => {
-    estimator = new TokenEstimator();
+  it('counts four characters as a token, a started one in full', () => {
+    expect(['', 'Hi', 'Hello world'].map((text) => estimator.estimateFromText(text))).toEqual([
+      0, 1, 3,
+    ]);
   });
 
-  describe('estimateFromText', () => {
-    it('estimates tokens based on character count', () => {
-      const text = 'Hello world';
-      expect(estimator.estimateFromText(text)).toBe(3);
+  it('sends the prompt, the input, the memory and the tool schemas in every iteration', () => {
+    const schemas = [
+      { name: 'search', description: 'd', parameters: { type: 'object' as const, properties: {} } },
+    ];
+    const tools = Math.ceil(JSON.stringify(schemas).length / 4);
+
+    expect(estimator.estimateInputTokens({ ...base, includeMemory: false })).toEqual({
+      min: 4,
+      max: 4,
+      expected: 4,
     });
-
-    it('handles empty string', () => {
-      expect(estimator.estimateFromText('')).toBe(0);
-    });
-
-    it('rounds up', () => {
-      const text = 'Hi';
-      expect(estimator.estimateFromText(text)).toBe(1);
-    });
-  });
-
-  describe('estimateInputTokens', () => {
-    it('estimates basic input tokens', () => {
-      const result = estimator.estimateInputTokens({
-        systemPrompt: 'You are a helpful assistant.',
-        userInput: 'What is 2+2?',
-        iterations: 1,
-        includeMemory: false,
-      });
-
-      expect(result.min).toBeGreaterThan(0);
-      expect(result.max).toBeGreaterThanOrEqual(result.min);
-      expect(result.expected).toBeGreaterThanOrEqual(result.min);
-      expect(result.expected).toBeLessThanOrEqual(result.max);
-    });
-
-    it('scales with iterations', () => {
-      const single = estimator.estimateInputTokens({
-        systemPrompt: 'Test',
-        userInput: 'Test',
-        iterations: 1,
-        includeMemory: false,
-      });
-
-      const double = estimator.estimateInputTokens({
-        systemPrompt: 'Test',
-        userInput: 'Test',
-        iterations: 2,
-        includeMemory: false,
-      });
-
-      expect(double.expected).toBe(single.expected * 2);
-    });
-
-    it('includes memory tokens by default', () => {
-      const withMemory = estimator.estimateInputTokens({
-        systemPrompt: 'Test',
-        userInput: 'Test',
-        iterations: 1,
-      });
-
-      const withoutMemory = estimator.estimateInputTokens({
-        systemPrompt: 'Test',
-        userInput: 'Test',
-        iterations: 1,
-        includeMemory: false,
-      });
-
-      expect(withMemory.expected).toBeGreaterThan(withoutMemory.expected);
-    });
-
-    it('uses provided memory estimate', () => {
-      const result = estimator.estimateInputTokens({
-        systemPrompt: 'Test',
-        userInput: 'Test',
-        iterations: 1,
-        includeMemory: true,
-        memoryTokenEstimate: 500,
-      });
-
-      const baseResult = estimator.estimateInputTokens({
-        systemPrompt: 'Test',
-        userInput: 'Test',
-        iterations: 1,
-        includeMemory: false,
-      });
-
-      expect(result.expected).toBe(baseResult.expected + 500);
-    });
-
-    it('includes tool schema tokens', () => {
-      const withTools = estimator.estimateInputTokens({
-        systemPrompt: 'Test',
-        userInput: 'Test',
-        iterations: 1,
-        includeMemory: false,
-        toolSchemas: [
-          {
-            name: 'search',
-            description: 'Search the web',
-            parameters: { type: 'object', properties: { query: { type: 'string' } } },
-          },
-        ],
-      });
-
-      const withoutTools = estimator.estimateInputTokens({
-        systemPrompt: 'Test',
-        userInput: 'Test',
-        iterations: 1,
-        includeMemory: false,
-      });
-
-      expect(withTools.expected).toBeGreaterThan(withoutTools.expected);
-    });
-  });
-
-  describe('estimateOutputTokens', () => {
-    it('returns higher estimates for complex tasks', () => {
-      const simple = estimator.estimateOutputTokens({
-        complexity: 'simple',
-        hasTools: false,
-        toolCallCount: 0,
-        iterations: 1,
-      });
-
-      const complex = estimator.estimateOutputTokens({
-        complexity: 'complex',
-        hasTools: false,
-        toolCallCount: 0,
-        iterations: 1,
-      });
-
-      expect(complex.expected).toBeGreaterThan(simple.expected);
-    });
-
-    it('adds tokens for tool calls', () => {
-      const withoutTools = estimator.estimateOutputTokens({
-        complexity: 'moderate',
-        hasTools: false,
-        toolCallCount: 0,
-        iterations: 1,
-      });
-
-      const withTools = estimator.estimateOutputTokens({
-        complexity: 'moderate',
-        hasTools: true,
-        toolCallCount: 3,
-        iterations: 1,
-      });
-
-      expect(withTools.expected).toBeGreaterThan(withoutTools.expected);
-    });
-
-    it('scales with iterations', () => {
-      const single = estimator.estimateOutputTokens({
-        complexity: 'moderate',
-        hasTools: false,
-        toolCallCount: 0,
-        iterations: 1,
-      });
-
-      const triple = estimator.estimateOutputTokens({
-        complexity: 'moderate',
-        hasTools: false,
-        toolCallCount: 0,
+    expect(
+      estimator.estimateInputTokens({
+        ...base,
         iterations: 3,
+        memoryTokenEstimate: 500,
+        toolSchemas: schemas,
+      }).expected
+    ).toBe(3 * (504 + tools));
+    expect(estimator.estimateInputTokens({ ...base, memoryContext: 'z'.repeat(40) }).max).toBe(14);
+    expect(estimator.estimateInputTokens(base)).toEqual({ min: 204, max: 1504, expected: 804 });
+  });
+
+  it('adds the tool calls to the answer of every iteration', () => {
+    const output = (hasTools: boolean) =>
+      estimator.estimateOutputTokens({
+        complexity: 'moderate',
+        hasTools,
+        toolCallCount: 3,
+        iterations: 2,
       });
 
-      expect(triple.expected).toBe(single.expected * 3);
-    });
+    expect(output(false)).toEqual({ min: 600, max: 3000, expected: 1600 });
+    expect(output(true)).toEqual({ min: 900, max: 4200, expected: 2200 });
   });
 
-  describe('estimateIterations', () => {
-    it('returns 1 for simple tasks without tools', () => {
-      expect(estimator.estimateIterations('simple', false)).toBe(1);
-    });
+  it('expects more iterations and calls of a harder task, at most two calls a tool', () => {
+    const levels = ['simple', 'moderate', 'complex'] as const;
 
-    it('increases with complexity', () => {
-      const simple = estimator.estimateIterations('simple', false);
-      const complex = estimator.estimateIterations('complex', false);
-
-      expect(complex).toBeGreaterThan(simple);
-    });
-
-    it('increases with tools', () => {
-      const withoutTools = estimator.estimateIterations('moderate', false);
-      const withTools = estimator.estimateIterations('moderate', true);
-
-      expect(withTools).toBeGreaterThan(withoutTools);
-    });
-  });
-
-  describe('estimateToolCalls', () => {
-    it('returns 0 when no tools available', () => {
-      expect(estimator.estimateToolCalls('complex', 0)).toBe(0);
-    });
-
-    it('returns more calls for complex tasks', () => {
-      const simple = estimator.estimateToolCalls('simple', 5);
-      const complex = estimator.estimateToolCalls('complex', 5);
-
-      expect(complex).toBeGreaterThan(simple);
-    });
-
-    it('limits calls based on available tools', () => {
-      const result = estimator.estimateToolCalls('complex', 1);
-      expect(result).toBeLessThanOrEqual(2);
-    });
+    expect(levels.map((level) => estimator.estimateIterations(level, false))).toEqual([1, 1, 2]);
+    expect(levels.map((level) => estimator.estimateIterations(level, true))).toEqual([2, 3, 5]);
+    expect(levels.map((level) => estimator.estimateToolCalls(level, 5))).toEqual([1, 2, 4]);
+    expect(estimator.estimateToolCalls('complex', 1)).toBe(2);
+    expect(estimator.estimateToolCalls('complex', 0)).toBe(0);
   });
 });
 
 describe('CostEstimator', () => {
-  let estimator: CostEstimator;
+  it('prices input and output tokens per million', async () => {
+    const result = await estimate('Hi', { includeMemory: false });
 
-  beforeEach(() => {
-    estimator = new CostEstimator();
-  });
-
-  describe('estimate', () => {
-    it('returns zero cost for local models', async () => {
-      const agent = new Agent({
-        name: 'local-agent',
-        model: 'ollama/llama3.2',
-        instructions: 'Test',
-      });
-
-      const result = await estimator.estimate({
-        agent,
-        input: 'Hello',
-      });
-
-      expect(result.expectedCost).toBe(0);
-      expect(result.minCost).toBe(0);
-      expect(result.maxCost).toBe(0);
-      expect(result.confidence).toBe(1.0);
-      expect(result.warnings).toContain('Local model (Ollama) - no API cost');
-    });
-
-    it('estimates cost for cloud models', async () => {
-      const agent = new Agent({
-        name: 'cloud-agent',
-        model: 'openai/gpt-4o',
-        instructions: 'You are a helpful assistant.',
-      });
-
-      const result = await estimator.estimate({
-        agent,
-        input: 'What is the meaning of life?',
-      });
-
-      expect(result.expectedCost).toBeGreaterThan(0);
-      expect(result.minCost).toBeLessThanOrEqual(result.expectedCost);
-      expect(result.maxCost).toBeGreaterThanOrEqual(result.expectedCost);
-      expect(result.confidence).toBeGreaterThan(0);
-      expect(result.confidence).toBeLessThanOrEqual(1);
-    });
-
-    it('provides breakdown information', async () => {
-      const agent = new Agent({
-        name: 'test-agent',
-        model: 'openai/gpt-4o-mini',
-        instructions: 'Test instructions',
-      });
-
-      const result = await estimator.estimate({
-        agent,
-        input: 'Simple question',
-      });
-
-      expect(result.breakdown).toBeDefined();
-      expect(result.breakdown.inputTokens).toBeDefined();
-      expect(result.breakdown.outputTokens).toBeDefined();
-      expect(result.breakdown.model).toBe('gpt-4o-mini');
-      expect(result.breakdown.provider).toBe('openai');
-      expect(result.breakdown.pricePerMInputTokens).toBeGreaterThan(0);
-      expect(result.breakdown.pricePerMOutputTokens).toBeGreaterThan(0);
-    });
-
-    it('respects assumeIterations option', async () => {
-      const agent = new Agent({
-        name: 'test-agent',
-        model: 'openai/gpt-4o-mini',
-        instructions: 'Test',
-      });
-
-      const auto = await estimator.estimate({
-        agent,
-        input: 'Simple task',
-      });
-
-      const forced = await estimator.estimate({
-        agent,
-        input: 'Simple task',
-        options: { assumeIterations: 5 },
-      });
-
-      expect(forced.breakdown.iterationCount).toBe(5);
-      expect(forced.expectedCost).toBeGreaterThan(auto.expectedCost);
-    });
-
-    it('respects assumeToolCalls option', async () => {
-      const searchTool = tool({
-        name: 'search',
-        description: 'Search the web',
-        parameters: z.object({ query: z.string() }),
-        execute: async () => 'result',
-      });
-
-      const agent = new Agent({
-        name: 'test-agent',
-        model: 'openai/gpt-4o-mini',
-        instructions: 'Test',
-        tools: [searchTool],
-      });
-
-      const auto = await estimator.estimate({
-        agent,
-        input: 'Search for something',
-      });
-
-      const forced = await estimator.estimate({
-        agent,
-        input: 'Search for something',
-        options: { assumeToolCalls: 10 },
-      });
-
-      expect(forced.breakdown.toolCallCount).toBe(10);
-      expect(forced.expectedCost).toBeGreaterThan(auto.expectedCost);
-    });
-
-    it('excludes memory when requested', async () => {
-      const agent = new Agent({
-        name: 'test-agent',
-        model: 'openai/gpt-4o-mini',
-        instructions: 'Test',
-      });
-
-      const withMemory = await estimator.estimate({
-        agent,
-        input: 'Test',
-        options: { includeMemory: true },
-      });
-
-      const withoutMemory = await estimator.estimate({
-        agent,
-        input: 'Test',
-        options: { includeMemory: false },
-      });
-
-      expect(withMemory.expectedCost).toBeGreaterThan(withoutMemory.expectedCost);
-    });
-
-    it('warns about complex tasks', async () => {
-      const agent = new Agent({
-        name: 'test-agent',
-        model: 'openai/gpt-4o',
-        instructions: 'You are an expert analyst.',
-      });
-
-      const complexInput = Array(30)
-        .fill(
-          'Analyze this data thoroughly. Compare all aspects. ' +
-            'Synthesize the findings. Create a comprehensive report.'
-        )
-        .join(' ');
-
-      const result = await estimator.estimate({
-        agent,
-        input: complexInput,
-      });
-
-      expect(result.warnings.some((w) => w.includes('Complex task'))).toBe(true);
-    });
-
-    it('warns about many tool calls', async () => {
-      const tools = Array(5)
-        .fill(null)
-        .map((_, i) =>
-          tool({
-            name: `tool${i}`,
-            description: 'A tool',
-            parameters: z.object({ x: z.string() }),
-            execute: async () => 'ok',
-          })
-        );
-
-      const agent = new Agent({
-        name: 'test-agent',
-        model: 'openai/gpt-4o',
-        instructions: 'Use tools extensively.',
-        tools,
-      });
-
-      const result = await estimator.estimate({
-        agent,
-        input: 'Complex task requiring many tool calls',
-        options: { assumeToolCalls: 10 },
-      });
-
-      expect(result.warnings.some((w) => w.includes('Tool calls are unpredictable'))).toBe(true);
-    });
-
-    it('calculates reasonable confidence scores', async () => {
-      const simpleAgent = new Agent({
-        name: 'simple',
-        model: 'openai/gpt-4o-mini',
-        instructions: 'Be brief.',
-      });
-
-      const simpleResult = await estimator.estimate({
-        agent: simpleAgent,
-        input: 'Hi',
-        options: { includeMemory: false },
-      });
-
-      expect(simpleResult.confidence).toBeGreaterThan(0.7);
-
-      const complexAgent = new Agent({
-        name: 'complex',
-        model: 'openai/gpt-4o',
-        instructions: 'Analyze everything in detail.',
-        tools: [
-          tool({
-            name: 'analyze',
-            description: 'Analyze data',
-            parameters: z.object({ data: z.string() }),
-            execute: async () => 'result',
-          }),
-        ],
-      });
-
-      const complexResult = await estimator.estimate({
-        agent: complexAgent,
-        input:
-          'Analyze this comprehensive dataset and provide detailed insights across multiple dimensions',
-        options: { assumeToolCalls: 5 },
-      });
-
-      expect(complexResult.confidence).toBeLessThan(simpleResult.confidence);
-    });
-
-    it('handles unknown models with fallback pricing', async () => {
-      const agent = new Agent({
-        name: 'unknown-model-agent',
-        model: 'openai/some-future-model',
-        instructions: 'Test',
-      });
-
-      const result = await estimator.estimate({
-        agent,
-        input: 'Test input',
-      });
-
-      expect(result.expectedCost).toBeGreaterThan(0);
-      expect(result.warnings.some((w) => w.includes('pricing not available'))).toBe(true);
+    expect(result).toEqual({
+      minCost: 0.000511,
+      maxCost: 0.003011,
+      expectedCost: 0.001511,
+      confidence: 0.9,
+      breakdown: {
+        inputTokens: { min: 11, max: 11, expected: 11 },
+        outputTokens: { min: 50, max: 300, expected: 150 },
+        model: 'some-model',
+        provider: 'openai',
+        pricePerMInputTokens: 1,
+        pricePerMOutputTokens: 10,
+        iterationCount: 1,
+        toolCallCount: 0,
+      },
+      warnings: [],
     });
   });
-});
 
-describe('cost estimates with llm.pricing', () => {
-  const agent = (model: string) => new Agent({ name: 'priced', model, instructions: 'Answer.' });
+  it('takes the iterations, tool calls and memory it is told', async () => {
+    const plain = await estimate('Hi', { includeMemory: false }, 1);
+    const told = await estimate(
+      'Hi',
+      { assumeIterations: 5, assumeToolCalls: 10, memoryTokenEstimate: 1000 },
+      1
+    );
+
+    expect(plain.breakdown).toMatchObject({ iterationCount: 2, toolCallCount: 1 });
+    expect(told.breakdown).toMatchObject({ iterationCount: 5, toolCallCount: 10 });
+    expect(told.breakdown.outputTokens.expected).toBe(5 * (150 + 10 * 100));
+    expect(told.breakdown.inputTokens.expected).toBe(
+      5 * (plain.breakdown.inputTokens.expected / 2 + 1000)
+    );
+  });
+
+  it('trusts an estimate less the harder the task and the more tools it has, and says why', async () => {
+    const complex = 'First, then unless it fails. One. Two. Three. Four. Five. '.repeat(10);
+
+    const [easy, tools, hard] = [
+      await estimate('Hi'),
+      await estimate('Hi', { assumeToolCalls: 4 }, 1),
+      await estimate(complex, { assumeToolCalls: 4 }, 1),
+    ];
+
+    expect([easy, tools, hard].map((each) => each.confidence)).toEqual([
+      0.9,
+      expect.closeTo(0.7, 9),
+      expect.closeTo(0.45, 9),
+    ]);
+    expect(easy.warnings).toEqual(['Memory context estimation is approximate']);
+    expect(hard.warnings).toEqual([
+      'Complex task may require more iterations than estimated',
+      'Tool calls are unpredictable, actual cost may vary significantly',
+      'Memory context estimation is approximate',
+    ]);
+  });
+
+  it('guesses the price of a model nobody prices, and says so', async () => {
+    const result = await new CostEstimator().estimate({
+      agent: agent('openai/some-future-model'),
+      input: 'Hi',
+    });
+
+    expect(result.expectedCost).toBeGreaterThan(0);
+    expect(result.confidence).toBeCloseTo(0.6, 9);
+    expect(result.warnings[0]).toContain('pricing not available');
+  });
+
+  it('refuses to estimate an agent without a model', async () => {
+    await expect(
+      new CostEstimator().estimate({ agent: agent(undefined), input: 'Hi' })
+    ).rejects.toMatchObject({ code: ErrorCode.CONFIGURATION_ERROR });
+  });
 
   it('prices a model by llm.pricing over the registry', async () => {
     const { Cogitator } = await import('../cogitator');
@@ -475,11 +172,12 @@ describe('cost estimates with llm.pricing', () => {
       llm: { pricing: { 'openai/gpt-4o-mini': { input: 1000, output: 1000 } } },
     });
 
-    const estimate = await cog.estimateCost({ agent: agent('openai/gpt-4o-mini'), input: 'Hi' });
+    const estimated = await cog.estimateCost({ agent: agent('openai/gpt-4o-mini'), input: 'Hi' });
 
-    expect(estimate.breakdown.pricePerMInputTokens).toBe(1000);
-    expect(estimate.breakdown.pricePerMOutputTokens).toBe(1000);
-    expect(estimate.expectedCost).toBeGreaterThan(0);
+    expect(estimated.breakdown).toMatchObject({
+      pricePerMInputTokens: 1000,
+      pricePerMOutputTokens: 1000,
+    });
     await cog.close();
   });
 
@@ -493,6 +191,6 @@ describe('cost estimates with llm.pricing', () => {
 
     expect(priced.breakdown.pricePerMInputTokens).toBe(5);
     expect(priced.expectedCost).toBeGreaterThan(0);
-    expect(free.expectedCost).toBe(0);
+    expect(free).toMatchObject({ minCost: 0, maxCost: 0, expectedCost: 0, confidence: 1 });
   });
 });

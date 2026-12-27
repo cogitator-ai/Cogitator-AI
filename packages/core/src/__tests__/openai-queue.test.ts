@@ -99,6 +99,34 @@ describe('OpenAI completion windows', () => {
     ]);
   });
 
+  it('gives a stream the reasoning and the tool calls of the answer too', async () => {
+    api.retrieve.mockResolvedValue(
+      answer('completed', {
+        output: [
+          { type: 'reasoning', id: 'rs', summary: [{ type: 'summary_text', text: 'Look it up.' }] },
+          {
+            type: 'function_call',
+            id: 'fc',
+            call_id: 'call_1',
+            name: 'lookup',
+            status: 'completed',
+            arguments: '{"id":7}',
+          },
+        ],
+      })
+    );
+    const chunks = await settle(collect(backend().chatStream(request())));
+    expect(chunks).toMatchObject([
+      {
+        delta: {
+          reasoning: 'Look it up.',
+          toolCalls: [{ id: 'call_1', name: 'lookup', arguments: { id: 7 } }],
+        },
+        finishReason: 'tool_calls',
+      },
+    ]);
+  });
+
   it('stores the answer when asked to, and reports its id before it waits', async () => {
     const order: string[] = [];
     api.retrieve.mockImplementation(async () => {
@@ -144,6 +172,18 @@ describe('OpenAI completion windows', () => {
     expect(api.create).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['cancelled', () => Promise.resolve(answer('cancelled'))],
+    ['deleted', () => Promise.reject(httpError(404))],
+  ])('fails when the answer it waits for was %s', async (how, gone) => {
+    api.retrieve.mockImplementation(gone);
+    await expect(settle(backend().chat(request()))).rejects.toMatchObject({
+      code: ErrorCode.LLM_INVALID_RESPONSE,
+      message: expect.stringContaining(`resp_1 was ${how}`) as unknown,
+    });
+    expect(api.create).toHaveBeenCalledTimes(1);
+  });
+
   it('outlasts failing polls, and a retry goes on waiting for the same answer', async () => {
     for (let at = 0; at < 12; at++) api.retrieve.mockRejectedValueOnce(httpError(503));
     api.retrieve.mockResolvedValue(answer('completed'));
@@ -186,6 +226,48 @@ describe('OpenAI completion windows', () => {
     controller.abort(new Error('enough'));
     await expect(waiting).rejects.toThrow('enough');
     expect(api.cancel).toHaveBeenCalledTimes(cancelled);
+  });
+
+  it('orders nothing for a call aborted before', async () => {
+    const waiting = backend().chat(request({}, { signal: AbortSignal.abort(new Error('enough')) }));
+    await expect(settle(waiting)).rejects.toThrow('enough');
+    expect(api.create).not.toHaveBeenCalled();
+  });
+
+  it('cancels an answer ordered before when the call that fetches it is aborted', async () => {
+    api.retrieve.mockResolvedValue(answer('in_progress'));
+    const controller = new AbortController();
+    const waiting = backend().chat(
+      request({ responseId: 'resp_old' }, { signal: controller.signal })
+    );
+    waiting.catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(10_000);
+    controller.abort(new Error('enough'));
+    await expect(waiting).rejects.toThrow('enough');
+    expect(api.cancel.mock.calls).toEqual([['resp_old']]);
+  });
+
+  it('fails with the abort even when OpenAI refuses the cancel', async () => {
+    api.retrieve.mockResolvedValue(answer('queued'));
+    api.cancel.mockRejectedValue(httpError(409));
+    const controller = new AbortController();
+    const waiting = backend().chat(request({}, { signal: controller.signal }));
+    waiting.catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(10_000);
+    controller.abort(new Error('enough'));
+    await expect(waiting).rejects.toThrow('enough');
+  });
+
+  it('cancels an answer ordered while its request was abandoned', async () => {
+    let ordered: (value: unknown) => void = () => undefined;
+    api.create.mockReturnValue(new Promise((resolve) => (ordered = resolve)));
+    api.retrieve.mockResolvedValue(answer('cancelled'));
+    const abandoned = new AbortController();
+    const waiting = backend().chat(request({ abandoned: abandoned.signal }));
+    abandoned.abort();
+    ordered(answer('queued'));
+    await expect(settle(waiting)).rejects.toThrow('was cancelled');
+    expect(api.cancel.mock.calls).toEqual([['resp_1']]);
   });
 
   it('cancels an answer that was ordered while the call was aborted', async () => {

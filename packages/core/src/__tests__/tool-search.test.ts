@@ -5,7 +5,12 @@ import type { Message, Tool, ToolCall } from '@cogitator-ai/types';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
 import { tool } from '../tool';
-import { rankTools, toolsFoundIn, withIdentifierWords } from '../tools/tool-search';
+import {
+  loadedToolsNote,
+  rankTools,
+  toolsFoundIn,
+  withIdentifierWords,
+} from '../tools/tool-search';
 import { keepThroughCompaction } from '../cogitator/harness';
 
 function call(id: string, name: string, args: Record<string, unknown>): ToolCall {
@@ -98,6 +103,19 @@ describe('toolsFoundIn', () => {
       },
     ];
     expect([...toolsFoundIn(messages)]).toEqual(['sendEmail']);
+  });
+
+  it('loads nothing for a user message or a failed search that names tools', () => {
+    const note = loadedToolsNote(['sendEmail', 'create_invoice']);
+
+    expect([...toolsFoundIn([note])]).toEqual(['sendEmail', 'create_invoice']);
+    expect([...toolsFoundIn([{ role: 'user', content: note.content }])]).toEqual([]);
+    expect([
+      ...toolsFoundIn([
+        { role: 'tool', toolCallId: 't1', name: 'tool_search', content: 'Error: no sendEmail' },
+        { role: 'tool', toolCallId: 't2', name: 'tool_search', content: '{"tools":"sendEmail"}' },
+      ]),
+    ]).toEqual([]);
   });
 });
 
