@@ -179,13 +179,23 @@ const plainObject = (value: unknown, what: string): Record<string, unknown> => {
   return JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
 };
 
+/** `details` as JSON keeps them, or their text: a log line never fails the plugin */
+const loggable = (details: unknown): unknown => {
+  try {
+    const json = JSON.stringify(details) as string | undefined;
+    return json === undefined ? String(details) : (JSON.parse(json) as unknown);
+  } catch {
+    return String(details);
+  }
+};
+
 const logger =
   (level: 'debug' | 'info' | 'warn' | 'error') => (message: unknown, details?: unknown) =>
     send({
       t: 'log',
       level,
       message: String(message),
-      ...(details !== undefined && { details: JSON.parse(JSON.stringify(details)) as unknown }),
+      ...(details !== undefined && { details: loggable(details) }),
     });
 
 function contextOf(

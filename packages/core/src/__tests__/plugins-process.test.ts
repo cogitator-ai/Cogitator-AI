@@ -46,6 +46,15 @@ const TOOLS = `
     context.logger.info('long', { text: 'z'.repeat(300_000) });
     return 'done';
   });
+  tool('oddities', () => {
+    const cycle = { name: 'cycle' };
+    cycle.self = cycle;
+    for (const [message, details] of [['cycle', cycle], ['big', { size: 10n }]]) {
+      process.send({ t: 'log', level: 'info', message: 'sent ' + message, details });
+      context.logger.info('logged ' + message, details);
+    }
+    return 'done';
+  });
   tool('garbage', () => {
     for (const message of [null, 'text', { t: 'nonsense' }, { t: 'register', handle: 'x' }, { t: 'log', level: 'loud', message: '' }, { t: 'result', id: 999, ok: true }, { t: 'end', id: 999 }])
       process.send(message);
@@ -198,6 +207,18 @@ describe('the process of an isolated plugin', () => {
     });
     expect(context('list')).toEqual({ plugin: 'rough@inline', details: ['a'] });
     expect(JSON.stringify(context('long')).length).toBeLessThan(5000);
+  });
+
+  it('may log what JSON cannot keep, without harm to the host or itself', async () => {
+    await load(TOOLS);
+    expect(await run('oddities')).toBe('done');
+    for (const message of ['cycle', 'big']) {
+      const details = (how: string) =>
+        logs.find((entry) => entry.message === `${how} ${message}`)?.context?.details;
+      expect(details('sent')).toBe('[not JSON]');
+      expect(details('logged')).toBe('[object Object]');
+    }
+    expect(await run('details')).toBe('done');
   });
 
   it('may not signal its host', async () => {

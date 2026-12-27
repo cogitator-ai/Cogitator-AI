@@ -36,13 +36,20 @@ const DISPOSE_GRACE_MS = 3_000;
 const MAX_LOG_LINE = 4_000;
 
 /**
- * What a plugin logs next to a message, as fields of the log line: cut to {@link MAX_LOG_LINE},
- * and never under the name that says which plugin speaks
+ * What a plugin logs next to a message, as fields of the log line: as JSON keeps it (a process can
+ * send cycles and big integers past its logger), cut to {@link MAX_LOG_LINE}, and never under the
+ * name that says which plugin speaks
  */
-function logDetails(details: unknown): Record<string, unknown> | undefined {
-  if (details === undefined) return undefined;
-  const json = JSON.stringify(details);
+function logDetails(sent: unknown): Record<string, unknown> | undefined {
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(sent);
+  } catch {
+    return { details: '[not JSON]' };
+  }
+  if (json === undefined) return undefined;
   if (json.length > MAX_LOG_LINE) return { details: json.slice(0, MAX_LOG_LINE) };
+  const details = JSON.parse(json) as unknown;
   if (typeof details !== 'object' || details === null || Array.isArray(details)) return { details };
   const { plugin, ...fields } = details as Record<string, unknown>;
   return { ...fields, ...(plugin !== undefined && { details: { plugin } }) };
