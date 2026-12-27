@@ -1,809 +1,258 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { vectorSearch } from '../tools/vector-search';
+import { vectorSearch, type VectorSearchResponse } from '../tools/vector-search';
+import { startFakePostgres } from './helpers/fake-postgres';
+import { createToolContext } from './helpers/tool-context';
 
-vi.mock('pg', () => {
-  const mockQuery = vi.fn();
-  const mockConnect = vi.fn().mockResolvedValue(undefined);
-  const mockEnd = vi.fn().mockResolvedValue(undefined);
+type Args = Parameters<typeof vectorSearch.execute>[0];
 
-  class Client {
-    query = mockQuery;
-    connect = mockConnect;
-    end = mockEnd;
+const OPENAI = { data: [{ embedding: [0.5, -1] }] };
+const OLLAMA = { embedding: [0.5, -1] };
+const GOOGLE = { embedding: { values: [0.5, -1] } };
+
+describe('vector_search', () => {
+  let postgres: Awaited<ReturnType<typeof startFakePostgres>>;
+  let answer: Parameters<typeof startFakePostgres>[0];
+  let requests: { url: string; headers: Record<string, string>; body: Record<string, unknown> }[];
+
+  beforeEach(async () => {
+    answer = () => [];
+    requests = [];
+    postgres = await startFakePostgres((statement) => answer!(statement));
+    vi.stubEnv('DATABASE_URL', postgres.url);
+    for (const name of [
+      'OPENAI_API_KEY',
+      'GOOGLE_API_KEY',
+      'OLLAMA_BASE_URL',
+      'OLLAMA_URL',
+      'OLLAMA_HOST',
+    ]) {
+      vi.stubEnv(name, undefined);
+    }
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    await postgres.close();
+  });
+
+  function embeddings(body: unknown, init?: ResponseInit) {
+    vi.stubGlobal('fetch', async (url: string, request: RequestInit) => {
+      requests.push({
+        url,
+        headers: request.headers as Record<string, string>,
+        body: JSON.parse(String(request.body)),
+      });
+      return typeof body === 'string' ? new Response(body, init) : Response.json(body, init);
+    });
   }
 
-  return {
-    default: { Client },
-    Client,
-  };
-});
-
-describe('vector-search tool', () => {
-  const originalEnv = { ...process.env };
-  let mockFetch: ReturnType<typeof vi.fn>;
-  const ctx = { agentId: 'test', runId: 'run1', signal: new AbortController().signal };
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    process.env = { ...originalEnv };
-    delete process.env.OLLAMA_BASE_URL;
-    delete process.env.OLLAMA_URL;
-    delete process.env.OLLAMA_HOST;
-    mockFetch = vi.fn();
-    vi.stubGlobal('fetch', mockFetch);
-  });
-
-  afterEach(() => {
-    process.env = originalEnv;
-    vi.unstubAllGlobals();
-  });
-
-  it('has correct metadata', () => {
-    expect(vectorSearch.name).toBe('vector_search');
-    expect(vectorSearch.description).toContain('semantic search');
-    expect(vectorSearch.category).toBe('database');
-    expect(vectorSearch.tags).toContain('vector');
-    expect(vectorSearch.tags).toContain('embedding');
-  });
-
-  describe('provider detection', () => {
-    it('returns error when no embedding provider detected', async () => {
-      delete process.env.OPENAI_API_KEY;
-      delete process.env.GOOGLE_API_KEY;
-      delete process.env.OLLAMA_BASE_URL;
-      delete process.env.OLLAMA_HOST;
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-
-      const result = await vectorSearch.execute({ query: 'test query' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('No embedding provider');
-    });
-
-    it('detects OpenAI provider from API key', async () => {
-      process.env.OPENAI_API_KEY = 'sk-test-key';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: [{ embedding: Array(1536).fill(0.1) }],
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect((result as { provider: string }).provider).toBe('openai');
-      expect(mockFetch).toHaveBeenCalledWith(
-        'https://api.openai.com/v1/embeddings',
-        expect.objectContaining({
-          method: 'POST',
-          headers: expect.objectContaining({
-            Authorization: 'Bearer sk-test-key',
-          }),
-        })
-      );
-    });
-
-    it('detects Ollama provider from OLLAMA_BASE_URL', async () => {
-      delete process.env.OPENAI_API_KEY;
-      process.env.OLLAMA_BASE_URL = 'http://localhost:11434';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            embedding: Array(768).fill(0.1),
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect((result as { provider: string }).provider).toBe('ollama');
-      expect(mockFetch).toHaveBeenCalledWith(
-        'http://localhost:11434/api/embeddings',
-        expect.any(Object)
-      );
-    });
-
-    it('reads an OLLAMA_BASE_URL with a long run of slashes in linear time', async () => {
-      delete process.env.OPENAI_API_KEY;
-      const base = `http://gpu${'/'.repeat(50_000)}a`;
-      process.env.OLLAMA_BASE_URL = `${base}/`;
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ embedding: Array(768).fill(0.1) }),
-      });
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const started = performance.now();
-      await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect(performance.now() - started).toBeLessThan(500);
-      expect(mockFetch).toHaveBeenCalledWith(`${base}/api/embeddings`, expect.any(Object));
-    });
-
-    it('detects Google provider from API key', async () => {
-      delete process.env.OPENAI_API_KEY;
-      delete process.env.OLLAMA_BASE_URL;
-      process.env.GOOGLE_API_KEY = 'google-test-key';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            embedding: { values: Array(768).fill(0.1) },
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect((result as { provider: string }).provider).toBe('google');
-      expect(mockFetch).toHaveBeenCalledWith(
-        expect.stringContaining('generativelanguage.googleapis.com'),
-        expect.any(Object)
-      );
-    });
-
-    it('allows explicit provider override', async () => {
-      process.env.OPENAI_API_KEY = 'sk-test';
-      process.env.GOOGLE_API_KEY = 'google-key';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            embedding: { values: Array(768).fill(0.1) },
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute(
-        {
-          query: 'test',
-          embeddingProvider: 'google',
-        },
-        ctx
-      );
-
-      expect((result as { provider: string }).provider).toBe('google');
-    });
-  });
-
-  describe('database connection', () => {
-    it('returns error when no database connection', async () => {
-      process.env.OPENAI_API_KEY = 'sk-test';
-      delete process.env.DATABASE_URL;
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('No database connection');
-    });
-
-    it('uses DATABASE_URL env var', async () => {
-      process.env.OPENAI_API_KEY = 'sk-test';
-      process.env.DATABASE_URL = 'postgres://user:pass@localhost/db';
-
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: [{ embedding: Array(1536).fill(0.1) }],
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect(mockInstance.connect).toHaveBeenCalled();
-    });
-
-    it('uses provided connectionString', async () => {
-      process.env.OPENAI_API_KEY = 'sk-test';
-
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: [{ embedding: Array(1536).fill(0.1) }],
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      await vectorSearch.execute(
-        {
-          query: 'test',
-          connectionString: 'postgres://custom:conn@host/db',
-        },
-        ctx
-      );
-
-      expect(mockInstance.connect).toHaveBeenCalled();
-    });
-  });
-
-  describe('OpenAI embeddings', () => {
-    beforeEach(() => {
-      process.env.OPENAI_API_KEY = 'sk-test-key';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-    });
-
-    it('uses default model text-embedding-3-small', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: [{ embedding: Array(1536).fill(0.1) }],
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect((result as { model: string }).model).toBe('text-embedding-3-small');
-
-      const fetchBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(fetchBody.model).toBe('text-embedding-3-small');
-    });
-
-    it('allows custom embedding model', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: [{ embedding: Array(3072).fill(0.1) }],
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute(
-        {
-          query: 'test',
-          embeddingModel: 'text-embedding-3-large',
-        },
-        ctx
-      );
-
-      expect((result as { model: string }).model).toBe('text-embedding-3-large');
-    });
-
-    it('handles OpenAI API errors', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        text: () => Promise.resolve('Invalid API key'),
-      });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('OpenAI embedding error');
-    });
-
-    it('honors the tool context abort signal', async () => {
-      const controller = new AbortController();
-      controller.abort();
-      mockFetch.mockImplementationOnce((_url: string, init?: RequestInit) => {
-        expect(init?.signal?.aborted).toBe(true);
-        const error = new Error('Aborted');
-        error.name = 'AbortError';
-        return Promise.reject(error);
-      });
-
-      const result = await vectorSearch.execute(
-        { query: 'test' },
-        { ...ctx, signal: controller.signal }
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('aborted');
-    });
-  });
-
-  describe('Ollama embeddings', () => {
-    beforeEach(() => {
-      delete process.env.OPENAI_API_KEY;
-      process.env.OLLAMA_BASE_URL = 'http://localhost:11434';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-    });
-
-    it('uses default model nomic-embed-text', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            embedding: Array(768).fill(0.1),
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect((result as { model: string }).model).toBe('nomic-embed-text');
-
-      const fetchBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-      expect(fetchBody.model).toBe('nomic-embed-text');
-      expect(fetchBody.prompt).toBe('test');
-    });
-
-    it('handles Ollama API errors', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        text: () => Promise.resolve('Model not found'),
-      });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Ollama embedding error');
-    });
-  });
-
-  describe('Google embeddings', () => {
-    beforeEach(() => {
-      delete process.env.OPENAI_API_KEY;
-      delete process.env.OLLAMA_BASE_URL;
-      process.env.GOOGLE_API_KEY = 'google-test-key';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-    });
-
-    it('uses default model gemini-embedding-001', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            embedding: { values: Array(768).fill(0.1) },
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect((result as { model: string }).model).toBe('gemini-embedding-001');
-    });
-
-    it('constructs correct Google API URL', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            embedding: { values: Array(768).fill(0.1) },
-          }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      await vectorSearch.execute({ query: 'test' }, ctx);
-
-      const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-      expect(url).toBe(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent'
-      );
-      expect(url).not.toContain('google-test-key');
-      expect(init.headers).toMatchObject({ 'x-goog-api-key': 'google-test-key' });
-    });
-
-    it('resolves the Ollama endpoint from OLLAMA_HOST when OLLAMA_BASE_URL is unset', async () => {
-      delete process.env.GOOGLE_API_KEY;
-      process.env.OLLAMA_HOST = 'gpu-box:11434';
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ embedding: Array(768).fill(0.1) }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect((result as { provider: string }).provider).toBe('ollama');
-      expect(mockFetch.mock.calls[0][0]).toBe('http://gpu-box:11434/api/embeddings');
-    });
-
-    it('resolves the Ollama endpoint from OLLAMA_URL, as the config loader does', async () => {
-      delete process.env.OPENAI_API_KEY;
-      delete process.env.GOOGLE_API_KEY;
-      process.env.OLLAMA_URL = 'https://ollama.example.com/';
-      process.env.OLLAMA_HOST = 'ignored:11434';
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () => Promise.resolve({ embedding: Array(768).fill(0.1) }),
-      });
-
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect((result as { provider: string }).provider).toBe('ollama');
-      expect(mockFetch.mock.calls[0][0]).toBe('https://ollama.example.com/api/embeddings');
-    });
-
-    it('handles Google API errors', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        text: () => Promise.resolve('Invalid API key'),
-      });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Google embedding error');
-    });
-  });
-
-  describe('pgvector search', () => {
-    beforeEach(() => {
-      process.env.OPENAI_API_KEY = 'sk-test';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: [{ embedding: Array(1536).fill(0.1) }],
-          }),
-      });
-    });
-
-    it('searches default collection "documents"', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({
-        rows: [{ id: '1', content: 'test doc', metadata: {}, similarity: 0.9 }],
-      });
-
-      await vectorSearch.execute({ query: 'test' }, ctx);
-
-      const queryCall = (mockInstance.query as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(queryCall).toContain('FROM documents');
-    });
-
-    it('uses custom collection name', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      await vectorSearch.execute(
-        {
-          query: 'test',
-          collection: 'my_vectors',
-        },
-        ctx
-      );
-
-      const queryCall = (mockInstance.query as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(queryCall).toContain('FROM my_vectors');
-    });
-
-    it('applies topK limit', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      await vectorSearch.execute(
-        {
-          query: 'test',
-          topK: 10,
-        },
-        ctx
-      );
-
-      const queryParams = (mockInstance.query as ReturnType<typeof vi.fn>).mock.calls[0][1];
-      expect(queryParams).toContain(10);
-    });
-
-    it('applies similarity threshold as parameterized query', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      await vectorSearch.execute(
-        {
-          query: 'test',
-          threshold: 0.8,
-        },
-        ctx
-      );
-
-      const queryCall = (mockInstance.query as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(queryCall).toContain('>= $3');
-      const queryParams = (mockInstance.query as ReturnType<typeof vi.fn>).mock.calls[0][1];
-      expect(queryParams[2]).toBe(0.8);
-    });
-
-    it('applies metadata filter', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      await vectorSearch.execute(
-        {
-          query: 'test',
-          filter: { category: 'science' },
-        },
-        ctx
-      );
-
-      const queryCall = (mockInstance.query as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(queryCall).toContain('metadata @>');
-    });
-
-    it('returns formatted search results', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({
-        rows: [
-          {
-            id: 'doc-1',
-            content: 'First document content',
-            metadata: { source: 'web' },
-            similarity: 0.95,
-          },
-          {
-            id: 'doc-2',
-            content: 'Second document',
-            metadata: { source: 'pdf' },
-            similarity: 0.85,
-          },
-        ],
-      });
-
-      const result = await vectorSearch.execute({ query: 'search query' }, ctx);
-
-      expect(result).toMatchObject({
-        query: 'search query',
+  const search = (args: Partial<Args> = {}, signal?: AbortSignal) =>
+    vectorSearch.execute({ query: 'cats', ...args }, createToolContext(signal && { signal }));
+
+  describe('embedding providers', () => {
+    it('asks OpenAI first, with its key and default model', async () => {
+      vi.stubEnv('OPENAI_API_KEY', 'openai-key');
+      vi.stubEnv('GOOGLE_API_KEY', 'google-key');
+      vi.stubEnv('OLLAMA_BASE_URL', 'http://127.0.0.1:11434');
+      embeddings(OPENAI);
+
+      expect(await search()).toEqual({
+        query: 'cats',
+        results: [],
         provider: 'openai',
         model: 'text-embedding-3-small',
-        results: [
-          {
-            id: 'doc-1',
-            content: 'First document content',
-            metadata: { source: 'web' },
-            similarity: 0.95,
+      });
+      expect(requests).toEqual([
+        {
+          url: 'https://api.openai.com/v1/embeddings',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer openai-key' },
+          body: { input: 'cats', model: 'text-embedding-3-small' },
+        },
+      ]);
+    });
+
+    it('asks Google with the key in a header, not in the URL', async () => {
+      vi.stubEnv('GOOGLE_API_KEY', 'google-key');
+      embeddings(GOOGLE);
+
+      expect(await search()).toMatchObject({ provider: 'google', model: 'gemini-embedding-001' });
+      expect(requests).toEqual([
+        {
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': 'google-key' },
+          body: {
+            model: 'models/gemini-embedding-001',
+            content: { parts: [{ text: 'cats' }] },
           },
-          {
-            id: 'doc-2',
-            content: 'Second document',
-            metadata: { source: 'pdf' },
-            similarity: 0.85,
-          },
-        ],
+        },
+      ]);
+    });
+
+    it('asks Ollama before Google when its address is set', async () => {
+      vi.stubEnv('GOOGLE_API_KEY', 'google-key');
+      vi.stubEnv('OLLAMA_BASE_URL', 'http://127.0.0.1:11434');
+      embeddings(OLLAMA);
+
+      expect(await search()).toMatchObject({ provider: 'ollama', model: 'nomic-embed-text' });
+      expect(requests[0]).toMatchObject({
+        url: 'http://127.0.0.1:11434/api/embeddings',
+        body: { model: 'nomic-embed-text', prompt: 'cats' },
       });
     });
 
-    it('handles database errors', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockRejectedValue(
-        new Error('relation "documents" does not exist')
-      );
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('does not exist');
-      expect((result as { query: string }).query).toBe('test');
+    it.each([
+      [{ OLLAMA_HOST: 'gpu-box:11434' }, 'http://gpu-box:11434'],
+      [
+        { OLLAMA_URL: 'https://ollama.example.com/', OLLAMA_HOST: 'ignored:1' },
+        'https://ollama.example.com',
+      ],
+      [{ OLLAMA_BASE_URL: '  ', OLLAMA_URL: 'http://b' }, 'http://b'],
+      [{}, 'http://localhost:11434'],
+    ])('finds Ollama by %j', async (env, base) => {
+      for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+      embeddings(OLLAMA);
+      await search({ embeddingProvider: 'ollama' });
+      expect(requests[0]?.url).toBe(`${base}/api/embeddings`);
     });
 
-    it('cleans up connection after search', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
+    it('takes the provider and the model of the call', async () => {
+      vi.stubEnv('OPENAI_API_KEY', 'openai-key');
+      vi.stubEnv('GOOGLE_API_KEY', 'google-key');
+      embeddings(GOOGLE);
 
-      await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect(mockInstance.end).toHaveBeenCalled();
+      const args = { embeddingProvider: 'google', embeddingModel: 'text-embedding-005' } as const;
+      expect(await search(args)).toMatchObject({ provider: 'google', model: 'text-embedding-005' });
+      expect(requests[0]?.url).toContain('/models/text-embedding-005:embedContent');
     });
 
-    it('cleans up connection on error', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('DB error'));
+    it.each([
+      ['openai', 'OpenAI'],
+      ['google', 'Google'],
+      ['ollama', 'Ollama'],
+    ] as const)(
+      'says why %s refused and leaves the database alone',
+      async (embeddingProvider, name) => {
+        vi.stubEnv('OPENAI_API_KEY', 'k');
+        vi.stubEnv('GOOGLE_API_KEY', 'k');
+        embeddings('model not found', { status: 404 });
 
-      await vectorSearch.execute({ query: 'test' }, ctx);
+        expect(await search({ embeddingProvider })).toEqual({
+          error: `${name} embedding error: model not found`,
+          query: 'cats',
+        });
+        expect(postgres.statements).toEqual([]);
+      }
+    );
 
-      expect(mockInstance.end).toHaveBeenCalled();
+    it.each([
+      ['openai', 'OPENAI_API_KEY not set'],
+      ['google', 'GOOGLE_API_KEY not set'],
+      [undefined, 'No embedding provider detected'],
+    ] as const)(
+      'asks nobody without the key of provider %s',
+      async (embeddingProvider, message) => {
+        embeddings(OPENAI);
+        expect(await search({ embeddingProvider })).toMatchObject({
+          error: expect.stringContaining(message),
+        });
+        expect(requests).toEqual([]);
+      }
+    );
+
+    it('stops with the run', async () => {
+      vi.stubEnv('OPENAI_API_KEY', 'k');
+      const controller = new AbortController();
+      vi.stubGlobal('fetch', (_url: string, { signal }: RequestInit) => {
+        controller.abort();
+        signal?.throwIfAborted();
+      });
+
+      expect(await search({}, controller.signal)).toEqual({
+        error: 'openai embedding request aborted',
+        query: 'cats',
+      });
     });
   });
 
-  describe('edge cases', () => {
+  describe('the search in pgvector', () => {
     beforeEach(() => {
-      process.env.OPENAI_API_KEY = 'sk-test';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
+      vi.stubEnv('OPENAI_API_KEY', 'k');
+      embeddings(OPENAI);
+    });
 
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: [{ embedding: Array(1536).fill(0.1) }],
-          }),
+    const sent = () => {
+      const [statement] = postgres.statements;
+      return { ...statement, text: statement?.text.replace(/\s+/g, ' ').trim() };
+    };
+
+    it('binds the vector, the limit and the threshold', async () => {
+      await search();
+      expect(sent()).toEqual({
+        text: 'SELECT id, content, metadata, 1 - (embedding <=> $1::vector) as similarity FROM documents WHERE 1 - (embedding <=> $1::vector) >= $3 ORDER BY embedding <=> $1::vector LIMIT $2',
+        values: ['[0.5,-1]', '5', '0.7'],
       });
+      await postgres.allClosed();
     });
 
-    it('handles empty search results', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute({ query: 'very obscure query' }, ctx);
-
-      expect((result as { results: unknown[] }).results).toHaveLength(0);
-    });
-
-    it('handles null content in results', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({
-        rows: [{ id: '1', content: null, metadata: null, similarity: 0.9 }],
+    it('binds the filter too, names and values alike', async () => {
+      await search({
+        collection: 'app.notes_2',
+        topK: 10,
+        threshold: 0,
+        filter: { "a' OR 1=1 --": "x'; DROP TABLE notes", year: 2026 },
       });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect((result as { results: Array<{ content: string }> }).results[0].content).toBe('');
-      expect((result as { results: Array<{ metadata: object }> }).results[0].metadata).toEqual({});
+      expect(sent().text).toContain(
+        'FROM app.notes_2 WHERE 1 - (embedding <=> $1::vector) >= $3 AND metadata @> $4::jsonb AND metadata @> $5::jsonb ORDER BY'
+      );
+      expect(sent().values).toEqual([
+        '[0.5,-1]',
+        '10',
+        '0',
+        '{"a\' OR 1=1 --":"x\'; DROP TABLE notes"}',
+        '{"year":2026}',
+      ]);
     });
 
-    it('converts similarity to number', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({
-        rows: [{ id: '1', content: 'test', metadata: {}, similarity: '0.9' }],
+    it('gives rows as text, metadata and a number, whatever the table holds', async () => {
+      answer = () => [
+        { id: 7, content: 'A cat', metadata: { source: 'web' }, similarity: '0.95' },
+        { id: 8, content: null, metadata: null, similarity: '0.8' },
+      ];
+      expect(((await search()) as VectorSearchResponse).results).toEqual([
+        { id: '7', content: 'A cat', metadata: { source: 'web' }, similarity: 0.95 },
+        { id: '8', content: '', metadata: {}, similarity: 0.8 },
+      ]);
+    });
+
+    it.each(['users; DROP TABLE--', '2024_notes', 'my table', 'users()', '"users"', ''])(
+      'refuses the collection name %j before it connects',
+      async (collection) => {
+        expect(await search({ collection })).toMatchObject({
+          error: expect.stringContaining('Invalid collection name'),
+        });
+        expect(postgres.statements).toEqual([]);
+      }
+    );
+
+    it('hands the error of the database to the model and closes the connection', async () => {
+      answer = () => ({ error: 'relation "documents" does not exist' });
+      expect(await search()).toEqual({
+        error: 'relation "documents" does not exist',
+        query: 'cats',
       });
-
-      const result = await vectorSearch.execute({ query: 'test' }, ctx);
-
-      expect(
-        typeof (result as { results: Array<{ similarity: number }> }).results[0].similarity
-      ).toBe('number');
-    });
-  });
-
-  describe('SQL injection via collection name', () => {
-    beforeEach(() => {
-      process.env.OPENAI_API_KEY = 'sk-test';
-      process.env.DATABASE_URL = 'postgres://localhost/db';
-
-      mockFetch.mockResolvedValue({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            data: [{ embedding: Array(1536).fill(0.1) }],
-          }),
-      });
+      await postgres.allClosed();
     });
 
-    it('rejects collection names with SQL injection', async () => {
-      const result = await vectorSearch.execute(
-        {
-          query: 'test',
-          collection: 'users; DROP TABLE--',
-        },
-        ctx
-      );
+    it('prefers the connection string of the call, and asks for one when there is none', async () => {
+      const connectionString = postgres.url;
+      vi.stubEnv('DATABASE_URL', 'postgres://127.0.0.1:1/other');
+      expect(await search({ connectionString })).toHaveProperty('results', []);
 
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Invalid collection name');
-    });
-
-    it('rejects collection names starting with numbers', async () => {
-      const result = await vectorSearch.execute(
-        {
-          query: 'test',
-          collection: '123_table',
-        },
-        ctx
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Invalid collection name');
-    });
-
-    it('accepts valid collection names with underscores', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute(
-        {
-          query: 'test',
-          collection: 'my_collection',
-        },
-        ctx
-      );
-
-      expect(result).not.toHaveProperty('error');
-      const queryCall = (mockInstance.query as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(queryCall).toContain('FROM my_collection');
-    });
-
-    it('accepts valid collection names with dots', async () => {
-      const { Client } = await import('pg');
-      const mockInstance = new Client();
-      (mockInstance.query as ReturnType<typeof vi.fn>).mockResolvedValue({ rows: [] });
-
-      const result = await vectorSearch.execute(
-        {
-          query: 'test',
-          collection: 'embeddings.data',
-        },
-        ctx
-      );
-
-      expect(result).not.toHaveProperty('error');
-      const queryCall = (mockInstance.query as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(queryCall).toContain('FROM embeddings.data');
-    });
-
-    it('rejects collection names with spaces', async () => {
-      const result = await vectorSearch.execute(
-        {
-          query: 'test',
-          collection: 'my table',
-        },
-        ctx
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Invalid collection name');
-    });
-
-    it('rejects collection names with parentheses', async () => {
-      const result = await vectorSearch.execute(
-        {
-          query: 'test',
-          collection: 'users()',
-        },
-        ctx
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Invalid collection name');
+      vi.stubEnv('DATABASE_URL', undefined);
+      requests = [];
+      expect(await search()).toMatchObject({ error: expect.stringContaining('DATABASE_URL') });
+      expect(requests).toEqual([]);
     });
   });
 });

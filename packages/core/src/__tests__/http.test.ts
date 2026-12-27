@@ -1,209 +1,195 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { getEventListeners } from 'node:events';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createHttpRequestTool } from '../tools/http';
-import type { FetchFunction } from '../utils/public-network';
-/** Sends the tool's requests through the global `fetch`, which these tests stub. */
-const viaGlobalFetch: FetchFunction = (input, init) => fetch(input, init);
-const httpRequest = createHttpRequestTool({ fetch: viaGlobalFetch });
+import { createToolContext } from './helpers/tool-context';
 
-const mockContext = {
-  agentId: 'agent_test',
-  runId: 'run_test',
-  signal: new AbortController().signal,
-};
+type Args = Parameters<ReturnType<typeof createHttpRequestTool>['execute']>[0];
 
-function mockFetchResponse(
-  body: unknown,
-  init?: { status?: number; headers?: Record<string, string> }
-) {
-  const status = init?.status ?? 200;
-  const headers = new Headers(init?.headers ?? { 'content-type': 'application/json' });
-  return vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status, headers }));
-}
+describe('http_request', () => {
+  let server: Server;
+  let origin: string;
+  let received: {
+    method?: string;
+    url?: string;
+    headers: IncomingMessage['headers'];
+    body: string;
+  }[];
+  let respond: (res: ServerResponse) => void;
 
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
-
-describe('httpRequest tool', () => {
-  it('makes GET request', async () => {
-    vi.stubGlobal('fetch', mockFetchResponse({ url: 'https://example.com/get', method: 'GET' }));
-
-    const result = await httpRequest.execute({ url: 'https://example.com/get' }, mockContext);
-    expect(result).toHaveProperty('status', 200);
-    expect(result).toHaveProperty('method', 'GET');
-    expect(result).toHaveProperty('body');
-    expect(result).toHaveProperty('headers');
-  });
-
-  it('makes POST request with body', async () => {
-    vi.stubGlobal('fetch', mockFetchResponse({ json: { test: 'data' }, method: 'POST' }));
-
-    const result = await httpRequest.execute(
-      {
-        url: 'https://example.com/post',
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ test: 'data' }),
-      },
-      mockContext
-    );
-    expect(result).toHaveProperty('status', 200);
-    expect(result).toHaveProperty('method', 'POST');
-    const body = JSON.parse((result as { body: string }).body);
-    expect(body.json).toEqual({ test: 'data' });
-  });
-
-  it('includes custom headers', async () => {
-    const fetchMock = mockFetchResponse({
-      headers: { 'X-Custom-Header': 'test-value' },
+  beforeEach(async () => {
+    received = [];
+    respond = (res) => res.end('ok');
+    server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => {
+        received.push({ method: req.method, url: req.url, headers: req.headers, body });
+        respond(res);
+      });
     });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const result = await httpRequest.execute(
-      {
-        url: 'https://example.com/headers',
-        headers: { 'X-Custom-Header': 'test-value' },
-      },
-      mockContext
-    );
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const sentHeaders = requestInit.headers as Record<string, string>;
-    expect(sentHeaders['X-Custom-Header']).toBe('test-value');
-
-    const body = JSON.parse((result as { body: string }).body);
-    expect(body.headers['X-Custom-Header']).toBe('test-value');
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   });
 
-  it('returns error for invalid URL', async () => {
-    const result = await httpRequest.execute(
-      { url: 'https://this-domain-does-not-exist-12345.com/' },
-      mockContext
-    );
-    expect(result).toHaveProperty('error');
+  afterEach(() => {
+    vi.useRealTimers();
+    server.closeAllConnections();
+    server.close();
   });
 
-  it('handles timeout', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((_url: string, init?: RequestInit) => {
-        return new Promise((_, reject) => {
-          const signal = init?.signal;
-          if (signal) {
-            if (signal.aborted) {
-              reject(new DOMException('The operation was aborted', 'AbortError'));
-              return;
-            }
-            signal.addEventListener('abort', () => {
-              reject(new DOMException('The operation was aborted', 'AbortError'));
-            });
-          }
-        });
-      })
-    );
+  const local = createHttpRequestTool({ allowPrivateNetwork: true });
+  const request = (args: Partial<Args> = {}, signal?: AbortSignal) =>
+    local.execute({ url: origin, ...args }, createToolContext(signal && { signal }));
 
-    const result = await httpRequest.execute(
-      { url: 'https://example.com/delay/10', timeout: 1000 },
-      mockContext
-    );
-    expect(result).toHaveProperty('error');
-    expect((result as { error: string }).error).toContain('timed out');
+  it('sends what it was asked to and returns the whole answer', async () => {
+    respond = (res) => {
+      res.writeHead(404, 'Gone Fishing', { 'content-type': 'text/plain', 'x-test': 'hello' });
+      res.end('nothing here');
+    };
+    const url = `${origin}/items?id=1`;
+    expect(
+      await request({ url, method: 'PATCH', headers: { 'X-Custom': 'a' }, body: 'change' })
+    ).toEqual({
+      status: 404,
+      statusText: 'Gone Fishing',
+      headers: expect.objectContaining({ 'content-type': 'text/plain', 'x-test': 'hello' }),
+      body: 'nothing here',
+      truncated: false,
+      url,
+      method: 'PATCH',
+    });
+    expect(received).toMatchObject([
+      { method: 'PATCH', url: '/items?id=1', headers: { 'x-custom': 'a' }, body: 'change' },
+    ]);
   });
 
-  it('honors the tool context abort signal', async () => {
+  it.each([
+    ['POST', 'data'],
+    ['PUT', 'data'],
+    ['GET', ''],
+    ['DELETE', ''],
+  ] as const)('sends the body of a %s as %j', async (method, body) => {
+    expect(await request({ method, body: 'data' })).toMatchObject({ status: 200, method });
+    expect(received).toMatchObject([{ method, body }]);
+  });
+
+  it.each([
+    ['compacts JSON', 'application/json; charset=utf-8', '{ "a": [1, 2] }\n', '{"a":[1,2]}'],
+    ['keeps broken JSON', 'application/json', '<html>oops</html>', '<html>oops</html>'],
+    ['keeps an empty body', 'application/json', '', ''],
+    ['keeps other text', 'text/plain', '{ "a": 1 }', '{ "a": 1 }'],
+  ])('%s', async (_what, type, sent, body) => {
+    respond = (res) => res.setHeader('content-type', type).end(sent);
+    expect(await request()).toMatchObject({ body });
+  });
+
+  it('cuts the body at 100,000 characters and says so', async () => {
+    respond = (res) => res.end('x'.repeat(100_000));
+    expect(await request()).toMatchObject({ body: 'x'.repeat(100_000), truncated: false });
+    respond = (res) => res.end('x'.repeat(100_001));
+    expect(await request()).toMatchObject({ body: 'x'.repeat(100_000), truncated: true });
+  });
+
+  it('lets no second header in through a value or a name', async () => {
+    for (const [name, value] of [
+      ['X-A', 'a\r\nX-Admin: true'],
+      ['X-A: a\r\nX-Admin', 'true'],
+    ]) {
+      expect(await request({ headers: { [name]: value } })).toEqual({
+        error: expect.stringMatching(/header/i),
+        url: origin,
+        method: 'GET',
+      });
+    }
+    expect(received).toEqual([]);
+  });
+
+  it('reaches no private address by any spelling unless told to', async () => {
+    const guarded = createHttpRequestTool();
+    const { port } = new URL(origin);
+    for (const host of [
+      '127.0.0.1',
+      '127.1',
+      '2130706433',
+      '0x7f.0.0.1',
+      '0177.0.0.1',
+      '0.0.0.0',
+      '[::1]',
+      '[::ffff:127.0.0.1]',
+      'localhost',
+      '169.254.169.254',
+    ]) {
+      const url = `http://${host}:${port}/`;
+      expect(await guarded.execute({ url }, createToolContext())).toEqual({
+        error: expect.stringContaining('Refused to reach'),
+        url,
+        method: 'GET',
+      });
+    }
+    expect(received).toEqual([]);
+  });
+
+  it('follows a redirect without the credentials when it leaves the site', async () => {
+    const other = createServer((req, res) => res.end(JSON.stringify(req.headers)));
+    await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve));
+    const location = `http://127.0.0.1:${(other.address() as AddressInfo).port}/`;
+    respond = (res) => res.writeHead(302, { location }).end();
+    try {
+      const result = await request({
+        headers: { Authorization: 'Bearer secret', Cookie: 'session=1', 'X-Other': 'kept' },
+      });
+      const sent = JSON.parse((result as { body: string }).body) as Record<string, string>;
+      expect(sent).toMatchObject({ 'x-other': 'kept' });
+      expect(sent).not.toHaveProperty('authorization');
+      expect(sent).not.toHaveProperty('cookie');
+    } finally {
+      other.closeAllConnections();
+      other.close();
+    }
+  });
+
+  it('stops with the run while the body is still coming', async () => {
     const controller = new AbortController();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((_url: string, init?: RequestInit) => {
-        const signal = init?.signal;
-        expect(signal?.aborted).toBe(true);
-        const error = new Error('Aborted');
-        error.name = 'AbortError';
-        return Promise.reject(error);
-      })
-    );
-    controller.abort();
-
-    const result = await httpRequest.execute(
-      { url: 'https://example.com' },
-      { ...mockContext, signal: controller.signal }
-    );
-
-    expect(result).toHaveProperty('error');
-    expect((result as { error: string }).error).toContain('aborted');
+    respond = (res) => {
+      res.write('first part');
+      setImmediate(() => controller.abort());
+    };
+    expect(await request({}, controller.signal)).toEqual({
+      error: 'Request aborted',
+      url: origin,
+      method: 'GET',
+    });
   });
 
-  it('returns response headers', async () => {
-    vi.stubGlobal(
-      'fetch',
-      mockFetchResponse(
-        { ok: true },
-        { headers: { 'x-test': 'hello', 'content-type': 'application/json' } }
-      )
-    );
-
-    const result = await httpRequest.execute(
-      { url: 'https://example.com/response-headers' },
-      mockContext
-    );
-    const headers = (result as { headers: Record<string, string> }).headers;
-    expect(headers['x-test']).toBe('hello');
+  it('leaves nothing on the signal of a run that goes on', async () => {
+    const { signal } = new AbortController();
+    expect(await request({}, signal)).toMatchObject({ status: 200 });
+    expect(getEventListeners(signal, 'abort')).toEqual([]);
   });
 
-  it('handles non-2xx status codes', async () => {
-    vi.stubGlobal('fetch', mockFetchResponse({ error: 'Not Found' }, { status: 404 }));
-
-    const result = await httpRequest.execute(
-      { url: 'https://example.com/status/404' },
-      mockContext
-    );
-    expect(result).toHaveProperty('status', 404);
+  it.each([
+    [undefined, 30_000],
+    [1000, 1000],
+  ])('gives up after its timeout (%s)', async (timeout, ms) => {
+    vi.useFakeTimers();
+    const silent = createHttpRequestTool({
+      fetch: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+        }),
+    });
+    const result = silent.execute({ url: 'https://a.test/', timeout }, createToolContext());
+    await vi.advanceTimersByTimeAsync(ms);
+    expect(await result).toMatchObject({ error: `Request timed out after ${ms}ms` });
   });
 
-  it('has sideEffects declared', () => {
-    expect(httpRequest.sideEffects).toContain('network');
-  });
-
-  it('has correct metadata', () => {
-    expect(httpRequest.name).toBe('http_request');
-    const schema = httpRequest.toJSON();
-    expect(schema.parameters.properties).toHaveProperty('url');
-    expect(schema.parameters.properties).toHaveProperty('method');
-  });
-
-  it('handles HEAD requests to JSON endpoints without a body', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi
-        .fn()
-        .mockResolvedValue(
-          new Response(null, { status: 200, headers: { 'content-type': 'application/json' } })
-        )
-    );
-
-    const result = await httpRequest.execute(
-      { url: 'https://example.com/api', method: 'HEAD' },
-      mockContext
-    );
-
-    expect(result).toMatchObject({ status: 200, body: '' });
-    expect(result).not.toHaveProperty('error');
-  });
-
-  it('returns the raw body when a JSON content-type carries invalid JSON', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response('<html>oops</html>', {
-          status: 502,
-          headers: { 'content-type': 'application/json' },
-        })
-      )
-    );
-
-    const result = await httpRequest.execute({ url: 'https://example.com/api' }, mockContext);
-
-    expect(result).toMatchObject({ status: 502, body: '<html>oops</html>' });
+  it('says why a connection failed', async () => {
+    const closed = origin;
+    server.close();
+    expect(await request({ url: closed })).toMatchObject({
+      error: expect.stringContaining('ECONNREFUSED'),
+    });
   });
 });

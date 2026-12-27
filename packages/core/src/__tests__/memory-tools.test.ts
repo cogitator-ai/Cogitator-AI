@@ -1,345 +1,173 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createMemoryTools } from '../tools/memory-tools';
-import type { MemoryToolsConfig } from '../tools/memory-tools';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import type { GraphNode } from '@cogitator-ai/types';
+import { InMemoryAdapter, MemoryItems, SQLiteGraphAdapter } from '@cogitator-ai/memory';
+import { createMemoryTools, type MemoryToolsConfig } from '../tools/memory-tools';
 import { createToolContext } from './helpers/tool-context';
-import { InMemoryAdapter, MemoryItems } from '@cogitator-ai/memory';
-
-/** The memory tools by name; createMemoryTools returns them as a typed tuple. */
-function byName(tools: ReturnType<typeof createMemoryTools>) {
-  const [remember, recall, forget] = tools;
-  return { remember, recall, forget };
-}
-
-function createMocks() {
-  const mockGraph = {
-    addNode: vi.fn().mockResolvedValue({
-      success: true,
-      data: {
-        id: 'n1',
-        name: 'Test fact',
-        agentId: 'a1',
-        type: 'concept',
-        aliases: [],
-        properties: {},
-        confidence: 1,
-        source: 'user',
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        lastAccessedAt: new Date(),
-        accessCount: 0,
-      },
-    }),
-    queryNodes: vi.fn().mockResolvedValue({ success: true, data: [] }),
-    searchNodesSemantic: vi.fn().mockResolvedValue({ success: true, data: [] }),
-    deleteNode: vi.fn().mockResolvedValue({ success: true }),
-  };
-
-  const mockCoreFacts = {
-    set: vi.fn().mockResolvedValue(undefined),
-    get: vi.fn().mockResolvedValue(null),
-    getAll: vi.fn().mockResolvedValue({}),
-  };
-
-  const mockEmbeddingFn = vi.fn().mockResolvedValue([0.1, 0.2, 0.3]);
-
-  return { mockGraph, mockCoreFacts, mockEmbeddingFn };
-}
-
-function createConfig(
-  mocks: ReturnType<typeof createMocks>,
-  overrides?: Partial<MemoryToolsConfig>
-): MemoryToolsConfig {
-  return {
-    graphAdapter: mocks.mockGraph as unknown as MemoryToolsConfig['graphAdapter'],
-    coreFacts: mocks.mockCoreFacts as unknown as MemoryToolsConfig['coreFacts'],
-    embeddingFn: mocks.mockEmbeddingFn,
-    agentId: 'a1',
-    ...overrides,
-  };
-}
-
-const stubContext = createToolContext();
 
 describe('createMemoryTools', () => {
-  let mocks: ReturnType<typeof createMocks>;
+  let graph: SQLiteGraphAdapter;
+  let core: Map<string, string>;
 
-  beforeEach(() => {
-    mocks = createMocks();
+  beforeEach(async () => {
+    graph = new SQLiteGraphAdapter({ path: ':memory:' });
+    await graph.initialize();
+    core = new Map();
   });
 
-  it('returns 3 tools: remember, recall, forget', () => {
-    const tools = createMemoryTools(createConfig(mocks));
-    expect(tools).toHaveLength(3);
-    expect(tools.map((t) => t.name)).toEqual(['remember', 'recall', 'forget']);
+  afterEach(async () => {
+    await graph.close();
   });
 
-  describe('remember', () => {
-    it('saves fact to graph with embedding', async () => {
-      const tools = createMemoryTools(createConfig(mocks));
-      const remember = byName(tools).remember;
+  const coreFacts: MemoryToolsConfig['coreFacts'] = {
+    set: async (key, value) => void core.set(key, value),
+    get: async (key) => core.get(key) ?? null,
+    getAll: async () => Object.fromEntries(core),
+  };
 
-      const result = await remember.execute(
+  /** Texts about pets point one way, all others the other */
+  const embeddingFn = async (text: string) => (/cat|pet/i.test(text) ? [1, 0] : [0, 1]);
+
+  function memoryTools(overrides: Partial<MemoryToolsConfig> = {}) {
+    const [remember, recall, forget] = createMemoryTools({
+      graphAdapter: graph,
+      agentId: 'a1',
+      ...overrides,
+    });
+    return { remember, recall, forget };
+  }
+
+  async function kept(agentId = 'a1'): Promise<GraphNode[]> {
+    const nodes = await graph.queryNodes({ agentId, includeEmbedding: true });
+    return nodes.success ? nodes.data : [];
+  }
+
+  const stubContext = createToolContext();
+
+  describe('over the graph', () => {
+    it('keeps a fact with its category, and finds it by its words', async () => {
+      const { remember, recall } = memoryTools();
+      const saved = await remember.execute(
         { fact: 'My birthday is March 15', category: 'personal' },
         stubContext
       );
+      await remember.execute({ fact: 'Likes pizza' }, stubContext);
 
-      expect(mocks.mockEmbeddingFn).toHaveBeenCalledWith('My birthday is March 15');
-      expect(mocks.mockGraph.addNode).toHaveBeenCalledWith(
-        expect.objectContaining({
-          agentId: 'a1',
-          name: 'My birthday is March 15',
-          type: 'concept',
-          embedding: [0.1, 0.2, 0.3],
-          source: 'user',
-        })
-      );
-      expect(result).toEqual({ saved: true, id: 'n1' });
+      const nodes = await kept();
+      const birthday = nodes.find((node) => node.name === 'My birthday is March 15');
+      expect(saved).toEqual({ saved: true, id: birthday?.id });
+      expect(birthday).toMatchObject({
+        type: 'concept',
+        properties: { category: 'personal' },
+        source: 'user',
+        confidence: 1,
+      });
+      expect(birthday?.embedding).toBeUndefined();
+      expect(nodes.find((node) => node.name === 'Likes pizza')?.properties).toEqual({});
+      expect(await recall.execute({ query: 'BIRTHDAY' }, stubContext)).toEqual({
+        results: [{ fact: 'My birthday is March 15', type: 'text', confidence: 1 }],
+        coreFacts: {},
+      });
     });
 
-    it('saves fact without embedding when embeddingFn not provided', async () => {
-      const tools = createMemoryTools(createConfig(mocks, { embeddingFn: undefined }));
-      const remember = byName(tools).remember;
+    it('finds a fact by its meaning when it can embed', async () => {
+      const { remember, recall } = memoryTools({ embeddingFn });
+      await remember.execute({ fact: 'Has a cat called Tom' }, stubContext);
+      await remember.execute({ fact: 'Likes pizza' }, stubContext);
 
-      const result = await remember.execute({ fact: 'Some fact' }, stubContext);
-
-      expect(mocks.mockGraph.addNode).toHaveBeenCalledWith(
-        expect.objectContaining({
-          name: 'Some fact',
-          embedding: undefined,
-        })
-      );
-      expect(result).toEqual({ saved: true, id: 'n1' });
+      expect(await recall.execute({ query: 'pets' }, stubContext)).toEqual({
+        results: [{ fact: 'Has a cat called Tom', type: 'semantic', confidence: 1 }],
+        coreFacts: {},
+      });
     });
 
-    it('saves core fact when isCoreFact + coreFactKey provided', async () => {
-      const tools = createMemoryTools(createConfig(mocks));
-      const remember = byName(tools).remember;
+    it('neither finds nor deletes the facts of another agent', async () => {
+      await memoryTools({ agentId: 'a2' }).remember.execute({ fact: 'Likes pizza' }, stubContext);
+      const byWords = memoryTools();
+      const byMeaning = memoryTools({ embeddingFn });
 
+      expect((await byWords.recall.execute({ query: 'pizza' }, stubContext)).results).toEqual([]);
+      expect((await byMeaning.recall.execute({ query: 'pizza' }, stubContext)).results).toEqual([]);
+      expect(await byWords.forget.execute({ query: 'pizza' }, stubContext)).toEqual({
+        deleted: 0,
+        items: [],
+      });
+      expect(await kept('a2')).toHaveLength(1);
+    });
+
+    it('deletes the facts that match, and names those it could not delete', async () => {
+      const { remember, forget } = memoryTools();
+      for (const fact of ['Old plan A', 'Old plan B', 'New plan']) {
+        await remember.execute({ fact }, stubContext);
+      }
+      const locked = (await kept()).find((node) => node.name === 'Old plan B');
+      const deleteNode = graph.deleteNode.bind(graph);
+      graph.deleteNode = async (id) =>
+        id === locked?.id ? { success: false, error: 'locked' } : deleteNode(id);
+
+      expect(await forget.execute({ query: 'old plan' }, stubContext)).toEqual({
+        deleted: 1,
+        items: ['Old plan A'],
+        failed: [{ id: locked?.id, name: 'Old plan B', error: 'locked' }],
+      });
+      expect((await kept()).map((node) => node.name).sort()).toEqual(['New plan', 'Old plan B']);
+    });
+
+    it('says so when the fact could not be kept, and keeps no part of it', async () => {
+      const { remember, recall, forget } = memoryTools({
+        coreFacts,
+        graphAdapter: new SQLiteGraphAdapter({ path: '/nonexistent/graph.db' }),
+      });
+
+      expect(
+        await remember.execute(
+          { fact: 'John', isCoreFact: true, coreFactKey: 'user_name' },
+          stubContext
+        )
+      ).toEqual({ saved: false, error: expect.any(String) });
+      expect(core.size).toBe(0);
+      expect(await recall.execute({ query: 'John' }, stubContext)).toEqual({
+        results: [],
+        coreFacts: {},
+      });
+      expect(await forget.execute({ query: 'John' }, stubContext)).toEqual({
+        deleted: 0,
+        items: [],
+      });
+    });
+  });
+
+  describe('core facts', () => {
+    it('are kept by their key and come with every recall', async () => {
+      const { remember, recall } = memoryTools({ coreFacts });
       await remember.execute(
         { fact: 'John', isCoreFact: true, coreFactKey: 'user_name' },
         stubContext
       );
-
-      expect(mocks.mockCoreFacts.set).toHaveBeenCalledWith('user_name', 'John');
-      expect(mocks.mockGraph.addNode).toHaveBeenCalled();
+      expect(
+        await remember.execute({ fact: 'Likes pizza', coreFactKey: 'food' }, stubContext)
+      ).toEqual({ saved: true, id: expect.any(String) });
+      expect(await recall.execute({ query: 'nothing like it' }, stubContext)).toEqual({
+        results: [],
+        coreFacts: { user_name: 'John' },
+      });
     });
 
-    it('rejects core facts without a key before writing memory', async () => {
-      const tools = createMemoryTools(createConfig(mocks));
-      const remember = byName(tools).remember;
-
-      const result = await remember.execute({ fact: 'John', isCoreFact: true }, stubContext);
-
-      expect(result).toEqual({
+    it('need a key before anything is kept', async () => {
+      const { remember } = memoryTools({ coreFacts });
+      expect(await remember.execute({ fact: 'John', isCoreFact: true }, stubContext)).toEqual({
         saved: false,
         error: 'coreFactKey is required when isCoreFact is true',
       });
-      expect(mocks.mockGraph.addNode).not.toHaveBeenCalled();
-      expect(mocks.mockCoreFacts.set).not.toHaveBeenCalled();
+      expect(await kept()).toEqual([]);
+      expect(core.size).toBe(0);
     });
 
-    it('returns failure when graph persistence fails', async () => {
-      mocks.mockGraph.addNode.mockResolvedValueOnce({
-        success: false,
-        error: 'graph unavailable',
+    it('are plain facts where no store keeps them', async () => {
+      const args = { fact: 'John', isCoreFact: true, coreFactKey: 'user_name' };
+      expect(await memoryTools().remember.execute(args, stubContext)).toEqual({
+        saved: true,
+        id: expect.any(String),
       });
-      const tools = createMemoryTools(createConfig(mocks));
-      const remember = byName(tools).remember;
-
-      const result = await remember.execute(
-        { fact: 'John', isCoreFact: true, coreFactKey: 'user_name' },
-        stubContext
-      );
-
-      expect(result).toEqual({ saved: false, error: 'graph unavailable' });
-      expect(mocks.mockCoreFacts.set).not.toHaveBeenCalled();
-    });
-
-    it('does not save core fact when coreFacts store not provided', async () => {
-      const tools = createMemoryTools(createConfig(mocks, { coreFacts: undefined }));
-      const remember = byName(tools).remember;
-
-      const result = await remember.execute(
-        { fact: 'John', isCoreFact: true, coreFactKey: 'user_name' },
-        stubContext
-      );
-
-      expect(result).toEqual({ saved: true, id: 'n1' });
-    });
-
-    it('stores category in properties', async () => {
-      const tools = createMemoryTools(createConfig(mocks));
-      const remember = byName(tools).remember;
-
-      await remember.execute({ fact: 'Likes pizza', category: 'preferences' }, stubContext);
-
-      expect(mocks.mockGraph.addNode).toHaveBeenCalledWith(
-        expect.objectContaining({
-          properties: { category: 'preferences' },
-        })
-      );
-    });
-  });
-
-  describe('recall', () => {
-    it('performs semantic search when embeddingFn available', async () => {
-      mocks.mockGraph.searchNodesSemantic.mockResolvedValueOnce({
-        success: true,
-        data: [
-          {
-            id: 'n1',
-            name: 'Birthday is March 15',
-            description: undefined,
-            score: 0.95,
-          },
-        ],
-      });
-
-      const tools = createMemoryTools(createConfig(mocks));
-      const recall = byName(tools).recall;
-
-      const result = (await recall.execute({ query: 'birthday' }, stubContext)) as {
-        results: Array<{ fact: string; type: string; confidence: number }>;
-        coreFacts: Record<string, string>;
-      };
-
-      expect(mocks.mockEmbeddingFn).toHaveBeenCalledWith('birthday');
-      expect(mocks.mockGraph.searchNodesSemantic).toHaveBeenCalledWith(
-        expect.objectContaining({
-          agentId: 'a1',
-          vector: [0.1, 0.2, 0.3],
-        })
-      );
-      expect(result.results).toHaveLength(1);
-      expect(result.results[0]).toEqual({
-        fact: 'Birthday is March 15',
-        type: 'semantic',
-        confidence: 0.95,
-      });
-    });
-
-    it('falls back to text search when embeddingFn not available', async () => {
-      mocks.mockGraph.queryNodes.mockResolvedValueOnce({
-        success: true,
-        data: [{ id: 'n2', name: 'Old birthday note' }],
-      });
-
-      const tools = createMemoryTools(createConfig(mocks, { embeddingFn: undefined }));
-      const recall = byName(tools).recall;
-
-      const result = (await recall.execute({ query: 'birthday' }, stubContext)) as {
-        results: Array<{ fact: string; type: string; confidence: number }>;
-        coreFacts: Record<string, string>;
-      };
-
-      expect(mocks.mockGraph.queryNodes).toHaveBeenCalledWith(
-        expect.objectContaining({
-          agentId: 'a1',
-          namePattern: 'birthday',
-        })
-      );
-      expect(result.results).toHaveLength(1);
-      expect(result.results[0].type).toBe('text');
-    });
-
-    it('includes core facts in results', async () => {
-      mocks.mockCoreFacts.getAll.mockResolvedValueOnce({
-        user_name: 'John',
-        favorite_color: 'blue',
-      });
-
-      const tools = createMemoryTools(createConfig(mocks));
-      const recall = byName(tools).recall;
-
-      const result = (await recall.execute({ query: 'anything' }, stubContext)) as {
-        results: unknown[];
-        coreFacts: Record<string, string>;
-      };
-
-      expect(result.coreFacts).toEqual({ user_name: 'John', favorite_color: 'blue' });
-    });
-
-    it('returns empty coreFacts when store not provided', async () => {
-      const tools = createMemoryTools(createConfig(mocks, { coreFacts: undefined }));
-      const recall = byName(tools).recall;
-
-      const result = (await recall.execute({ query: 'test' }, stubContext)) as {
-        results: unknown[];
-        coreFacts: Record<string, string>;
-      };
-
-      expect(result.coreFacts).toEqual({});
-    });
-  });
-
-  describe('forget', () => {
-    it('deletes matched nodes from graph', async () => {
-      mocks.mockGraph.queryNodes.mockResolvedValueOnce({
-        success: true,
-        data: [
-          { id: 'n1', name: 'old fact A' },
-          { id: 'n2', name: 'old fact B' },
-        ],
-      });
-
-      const tools = createMemoryTools(createConfig(mocks));
-      const forget = byName(tools).forget;
-
-      const result = (await forget.execute({ query: 'old fact' }, stubContext)) as {
-        deleted: number;
-        items: string[];
-      };
-
-      expect(mocks.mockGraph.queryNodes).toHaveBeenCalledWith(
-        expect.objectContaining({
-          agentId: 'a1',
-          namePattern: 'old fact',
-        })
-      );
-      expect(mocks.mockGraph.deleteNode).toHaveBeenCalledTimes(2);
-      expect(mocks.mockGraph.deleteNode).toHaveBeenCalledWith('n1');
-      expect(mocks.mockGraph.deleteNode).toHaveBeenCalledWith('n2');
-      expect(result).toEqual({
-        deleted: 2,
-        items: ['old fact A', 'old fact B'],
-      });
-    });
-
-    it('reports delete failures without counting them as deleted', async () => {
-      mocks.mockGraph.queryNodes.mockResolvedValueOnce({
-        success: true,
-        data: [
-          { id: 'n1', name: 'old fact A' },
-          { id: 'n2', name: 'old fact B' },
-        ],
-      });
-      mocks.mockGraph.deleteNode
-        .mockResolvedValueOnce({ success: true })
-        .mockResolvedValueOnce({ success: false, error: 'delete failed' });
-
-      const tools = createMemoryTools(createConfig(mocks));
-      const forget = byName(tools).forget;
-
-      const result = await forget.execute({ query: 'old fact' }, stubContext);
-
-      expect(result).toEqual({
-        deleted: 1,
-        items: ['old fact A'],
-        failed: [{ id: 'n2', name: 'old fact B', error: 'delete failed' }],
-      });
-    });
-
-    it('returns zero when no nodes match', async () => {
-      const tools = createMemoryTools(createConfig(mocks));
-      const forget = byName(tools).forget;
-
-      const result = (await forget.execute({ query: 'nonexistent' }, stubContext)) as {
-        deleted: number;
-        items: string[];
-      };
-
-      expect(mocks.mockGraph.deleteNode).not.toHaveBeenCalled();
-      expect(result).toEqual({ deleted: 0, items: [] });
     });
   });
 
@@ -347,25 +175,25 @@ describe('createMemoryTools', () => {
     async function conversation() {
       const adapter = new InMemoryAdapter({ provider: 'memory' });
       await adapter.createThread('a1', {}, 't1');
-      await adapter.addEntry({
+      const added = await adapter.addEntry({
         threadId: 't1',
         message: { role: 'user', content: 'Please remember: my sister is called Rita.' },
         tokenCount: 1,
+        metadata: { userId: 'u1' },
       });
+      if (!added.success) throw new Error(added.error);
       await adapter.addEntry({
         threadId: 't1',
         message: { role: 'assistant', content: 'Your favourite colour must be blue.' },
         tokenCount: 1,
       });
-      return { adapter, items: new MemoryItems({ adapter }) };
+      return { adapter, items: new MemoryItems({ adapter }), said: added.data.id };
     }
     const context = createToolContext({ threadId: 't1', userId: 'u1' });
 
     it("keeps a fact as the user's when its quote is in a user message", async () => {
-      const { adapter, items } = await conversation();
-      const { remember } = byName(
-        createMemoryTools(createConfig(mocks, { items, memory: adapter }))
-      );
+      const { adapter, items, said } = await conversation();
+      const { remember } = memoryTools({ coreFacts, items, memory: adapter });
 
       const result = await remember.execute(
         {
@@ -378,22 +206,35 @@ describe('createMemoryTools', () => {
       );
 
       expect(result).toMatchObject({ saved: true, status: 'active' });
-      expect(mocks.mockGraph.addNode).toHaveBeenCalledWith(
-        expect.objectContaining({ source: 'user', confidence: 1 })
-      );
-      expect(mocks.mockCoreFacts.set).toHaveBeenCalledWith(
-        'sister',
-        "The user's sister is called Rita"
-      );
-      const [kept] = await items.query({ scope: { agentId: 'a1', userId: 'u1' } });
-      expect(kept).toMatchObject({ trust: 'user', verified: true, status: 'active' });
+      expect(result).not.toHaveProperty('note');
+      expect(result).not.toHaveProperty('coreFact');
+      const evidence = [{ entryId: said, quote: 'my sister is called Rita' }];
+      expect(await kept()).toMatchObject([{ source: 'user', confidence: 1, evidence }]);
+      expect(core.get('sister')).toBe("The user's sister is called Rita");
+      const [item] = await items.query({ scope: { agentId: 'a1', userId: 'u1' } });
+      expect(item).toMatchObject({ trust: 'user', verified: true, status: 'active', evidence });
+    });
+
+    it("takes a message that names no user for the user's", async () => {
+      const { adapter, items } = await conversation();
+      for (const metadata of [undefined, {}]) {
+        const content = metadata ? 'I live in Porto.' : 'I work at night.';
+        await adapter.addEntry({
+          threadId: 't1',
+          message: { role: 'user', content },
+          tokenCount: 1,
+          metadata,
+        });
+        const { remember } = memoryTools({ items, memory: adapter });
+        expect(await remember.execute({ fact: content, quote: content }, context)).toMatchObject({
+          status: 'active',
+        });
+      }
     });
 
     it('keeps a fact only as a suggestion when the user never said it', async () => {
       const { adapter, items } = await conversation();
-      const { remember } = byName(
-        createMemoryTools(createConfig(mocks, { items, memory: adapter }))
-      );
+      const { remember } = memoryTools({ coreFacts, items, memory: adapter });
 
       const result = await remember.execute(
         {
@@ -405,17 +246,92 @@ describe('createMemoryTools', () => {
         context
       );
 
-      expect(result).toMatchObject({ saved: true, status: 'suggested', coreFact: false });
-      expect(mocks.mockGraph.addNode).toHaveBeenCalledWith(
-        expect.objectContaining({ source: 'inferred' })
-      );
-      expect(mocks.mockCoreFacts.set).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        saved: true,
+        status: 'suggested',
+        coreFact: false,
+        note: expect.stringContaining('not found'),
+      });
+      expect(await kept()).toMatchObject([{ source: 'inferred', confidence: 0.6 }]);
+      expect(core.size).toBe(0);
       expect(await items.query({ scope: { agentId: 'a1', userId: 'u1' } })).toEqual([]);
+    });
+
+    it.each([
+      ['another user of the thread said it', { threadId: 't1', userId: 'u2' }],
+      ['it was said in another thread', { threadId: 't2', userId: 'u1' }],
+      ['the run has no thread', { userId: 'u1' }],
+    ])('keeps a fact only as a suggestion when %s', async (_why, run) => {
+      const { adapter, items } = await conversation();
+      const { remember } = memoryTools({ items, memory: adapter });
+      expect(
+        await remember.execute(
+          { fact: 'Sister: Rita', quote: 'my sister is called Rita' },
+          createToolContext(run)
+        )
+      ).toMatchObject({ saved: true, status: 'suggested' });
+      expect(await kept()).toMatchObject([{ source: 'inferred' }]);
+    });
+
+    it("keeps the fact of a run without a user to the run's thread", async () => {
+      const { adapter, items } = await conversation();
+      const tools = memoryTools({ items, memory: adapter });
+      const inThread = (threadId: string) => createToolContext({ threadId });
+      const remembered = await tools.remember.execute(
+        { fact: 'Sister: Rita', category: 'family', quote: 'my sister is called Rita' },
+        inThread('t1')
+      );
+      expect(remembered).toMatchObject({ status: 'active' });
+      const [item] = await items.query({ scope: { agentId: 'a1', threadId: 't1' } });
+      expect(item).toMatchObject({
+        scope: { agentId: 'a1', threadId: 't1' },
+        metadata: { category: 'family' },
+      });
+
+      const memories = async (threadId: string) =>
+        (await tools.recall.execute({ query: 'rita' }, inThread(threadId))).results.filter(
+          (result) => result.type === 'memory'
+        );
+      expect(await memories('t1')).toHaveLength(1);
+      expect(await memories('t2')).toEqual([]);
+      expect(await tools.forget.execute({ query: 'rita' }, inThread('t2'))).not.toHaveProperty(
+        'forgotten'
+      );
+      expect(await memories('t1')).toHaveLength(1);
+      expect(await tools.forget.execute({ query: 'rita' }, inThread('t1'))).toMatchObject({
+        forgotten: ['Sister: Rita'],
+      });
+    });
+
+    it('recalls items by their words from a store it reads no conversation of', async () => {
+      const { items } = await conversation();
+      const tools = memoryTools({ items });
+      const now = new Date();
+      await items.write([
+        {
+          kind: 'fact',
+          content: 'Sister: Rita',
+          trust: 'system',
+          confidence: 0.9,
+          evidence: [],
+          saidAt: now,
+          sessionAt: now,
+          scope: { agentId: 'a1', userId: 'u1' },
+        },
+      ]);
+      const memories = async (userId: string) =>
+        (
+          await tools.recall.execute({ query: 'rita' }, createToolContext({ userId }))
+        ).results.filter((result) => result.type === 'memory');
+      expect(await memories('u1')).toEqual([
+        { fact: 'Sister: Rita', type: 'memory', confidence: 0.9 },
+      ]);
+      expect(await memories('u2')).toEqual([]);
     });
 
     it('recalls memory items and lets forgotten ones go', async () => {
       const { adapter, items } = await conversation();
-      const tools = byName(createMemoryTools(createConfig(mocks, { items, memory: adapter })));
+      const tools = memoryTools({ items, memory: adapter });
       await tools.remember.execute(
         { fact: 'Sister: Rita', quote: 'my sister is called Rita' },
         context
@@ -434,7 +350,7 @@ describe('createMemoryTools', () => {
     });
   });
 
-  describe('forget', () => {
+  describe('forget over memory items', () => {
     it("lets go only the run's own items that hold the words", async () => {
       const adapter = new InMemoryAdapter({ provider: 'memory' });
       const items = new MemoryItems({ adapter });
@@ -454,7 +370,7 @@ describe('createMemoryTools', () => {
         fact('Bo likes apricots', { userId: 'u1' }),
         fact('Bo pays for pricing', { userId: 'u2' }),
       ]);
-      const { forget } = byName(createMemoryTools(createConfig(mocks, { items })));
+      const { forget } = memoryTools({ items });
 
       const result = await forget.execute(
         { query: 'pricing' },
@@ -492,7 +408,7 @@ describe('createMemoryTools', () => {
       await items.write([place('I live on Baker St', 'Baker St', 1)]);
       await items.write([place('I live on Oak Ave', 'Oak Ave', 2)]);
       await items.write([place('私は東京に住んでいる', '東京', 3, 'city')]);
-      const { forget } = byName(createMemoryTools(createConfig(mocks, { items })));
+      const { forget } = memoryTools({ items });
       const context = createToolContext({ userId: 'u1' });
 
       expect(await forget.execute({ query: 'Baker St' }, context)).toMatchObject({

@@ -5,11 +5,16 @@ import type {
   ChatStreamChunk,
   LLMBackend,
   ToolCall,
+  ToolContentResult,
 } from '@cogitator-ai/types';
 import { InMemoryAdapter, MemoryFiles } from '@cogitator-ai/memory';
 import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
-import { memoryFileCommand, memoryFileTool } from '../tools/memory-file-tool';
+import {
+  memoryFileCommand,
+  memoryFileTool,
+  type MemoryFileToolConfig,
+} from '../tools/memory-file-tool';
 import { createToolContext } from './helpers/tool-context';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
@@ -195,9 +200,20 @@ describe('memory tool in a run', () => {
 });
 
 describe('memoryFileTool', () => {
-  it('refuses an edit of a file changed since the run viewed it', async () => {
+  type Run = { userId?: string; threadId?: string };
+
+  async function store(...threads: string[]) {
     const memory = new InMemoryAdapter({ provider: 'memory' });
     await memory.connect();
+    for (const thread of threads) await memory.createThread('notes', {}, thread);
+    return memory;
+  }
+
+  const textOf = (result: ToolContentResult) =>
+    result.content.map((part) => (part.type === 'text' ? part.text : '')).join('');
+
+  it('refuses an edit of a file changed since the run viewed it', async () => {
+    const memory = await store();
     const files = new MemoryFiles({ adapter: memory });
     const memoryTool = memoryFileTool({ memory, agentId: 'notes' });
     const context = createToolContext({ userId: 'ana', runId: 'run-1' });
@@ -234,8 +250,7 @@ describe('memoryFileTool', () => {
   });
 
   it('refuses to delete a file changed since the run viewed it', async () => {
-    const memory = new InMemoryAdapter({ provider: 'memory' });
-    await memory.connect();
+    const memory = await store();
     const files = new MemoryFiles({ adapter: memory });
     const memoryTool = memoryFileTool({ memory, agentId: 'notes' });
     const context = createToolContext({ userId: 'ana', runId: 'run-2' });
@@ -262,6 +277,78 @@ describe('memoryFileTool', () => {
     expect(() => memoryFileCommand({ command: 'rename', old_path: '/memories/a.md' })).toThrow(
       'The rename command needs `new_path`'
     );
+  });
+
+  it.each<[string, MemoryFileToolConfig['scope'], Run, Run[], Run[]]>([
+    [
+      'the user',
+      undefined,
+      { userId: 'ana', threadId: 't1' },
+      [{ userId: 'ana' }, { userId: 'ana', threadId: 't2' }],
+      [{ userId: 'bo', threadId: 't1' }, { threadId: 't1' }],
+    ],
+    [
+      'the thread of a run without a user',
+      undefined,
+      { threadId: 't1' },
+      [{ threadId: 't1' }, { userId: 'ana', threadId: 't1' }],
+      [{ threadId: 't2' }, { userId: 'ana' }],
+    ],
+    [
+      'the thread',
+      'thread',
+      { userId: 'ana', threadId: 't1' },
+      [{ threadId: 't1' }, { userId: 'bo', threadId: 't1' }],
+      [{ userId: 'ana', threadId: 't2' }],
+    ],
+    ['everyone', 'agent', { userId: 'ana', threadId: 't1' }, [{ userId: 'bo' }, {}], []],
+  ])('keeps files for %s', async (_whose, scope, writer, readers, strangers) => {
+    const memory = await store('t1', 't2');
+    const files = memoryFileTool({ memory, agentId: 'notes', scope });
+    const path = '/memories/a.md';
+    await files.execute({ command: 'create', path, file_text: 'note' }, createToolContext(writer));
+
+    const view = async (run: Run) =>
+      files.execute({ command: 'view', path }, createToolContext({ ...run, runId: 'reader' }));
+    for (const reader of readers) expect(textOf(await view(reader))).toContain('note');
+    for (const stranger of strangers) await expect(view(stranger)).rejects.toThrow('not exist');
+    const other = memoryFileTool({ memory, agentId: 'other', scope });
+    await expect(
+      other.execute({ command: 'view', path }, createToolContext(writer))
+    ).rejects.toThrow('not exist');
+  });
+
+  it('refuses a run with neither a user nor a conversation', async () => {
+    const files = memoryFileTool({ memory: await store(), agentId: 'notes' });
+    await expect(
+      files.execute({ command: 'view', path: '/memories' }, createToolContext())
+    ).rejects.toThrow('needs a run with a user or a conversation');
+  });
+
+  it('fails when the thread of the run cannot be read', async () => {
+    const memory = await store('t1');
+    memory.getPath = async () => ({ success: false, error: 'connection lost' });
+    const files = memoryFileTool({ memory, agentId: 'notes' });
+    await expect(
+      files.execute({ command: 'view', path: '/memories' }, createToolContext({ threadId: 't1' }))
+    ).rejects.toThrow('Reading thread t1 failed: connection lost');
+  });
+
+  it('views a part of a file, inserts a line and renames it', async () => {
+    const files = memoryFileTool({ memory: await store(), agentId: 'notes' });
+    const context = createToolContext({ userId: 'ana' });
+    const path = '/memories/list.md';
+    const renamed = '/memories/things.md';
+    await files.execute({ command: 'create', path, file_text: 'one\nthree' }, context);
+    await files.execute({ command: 'insert', path, insert_line: 1, insert_text: 'two' }, context);
+    await files.execute({ command: 'rename', old_path: path, new_path: renamed }, context);
+
+    const part = await files.execute(
+      { command: 'view', path: renamed, view_range: [2, 3] },
+      context
+    );
+    expect(textOf(part).split('\n').slice(1)).toEqual(['     2\ttwo', '     3\tthree']);
+    await expect(files.execute({ command: 'view', path }, context)).rejects.toThrow('not exist');
   });
 
   it('is refused a store that keeps no memory files', () => {

@@ -1,207 +1,117 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fetchImageAsBase64, isDataUrl, parseDataUrl, resolveImage } from '../utils/image-fetch';
+import { getEventListeners } from 'node:events';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { fetchImageAsBase64, parseDataUrl, resolveImage } from '../utils/image-fetch';
 
-describe('image-fetch utils', () => {
-  describe('isDataUrl', () => {
-    it('returns true for data URLs', () => {
-      expect(isDataUrl('data:image/png;base64,abc123')).toBe(true);
-      expect(isDataUrl('data:image/jpeg;base64,xyz')).toBe(true);
-    });
+const LIMIT = 20 * 1024 * 1024;
+const PNG = new Uint8Array([137, 80, 78, 71]);
+const URL_OF_IMAGE = 'https://a.test/image';
 
-    it('returns false for regular URLs', () => {
-      expect(isDataUrl('https://example.com/image.png')).toBe(false);
-      expect(isDataUrl('http://example.com/image.jpg')).toBe(false);
-      expect(isDataUrl('/path/to/image.png')).toBe(false);
-    });
+const serving = (body: BodyInit, headers: Record<string, string> = {}, status = 200) => {
+  const response = new Response(body, { headers, status });
+  vi.stubGlobal('fetch', async () => response);
+  return response;
+};
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('fetchImageAsBase64', () => {
+  it.each([
+    ['image/png', 'image/png'],
+    ['Image/WebP ; charset=binary', 'image/webp'],
+    ['image/jpg', 'image/jpeg'],
+    ['', 'image/jpeg'],
+  ])('reads an image sent as "%s" as %s', async (sent, mediaType) => {
+    serving(PNG, sent ? { 'content-type': sent } : {});
+    expect(await fetchImageAsBase64(URL_OF_IMAGE)).toEqual({ data: 'iVBORw==', mediaType });
   });
 
-  describe('parseDataUrl', () => {
-    it('parses valid data URL', () => {
-      const result = parseDataUrl('data:image/png;base64,iVBORw0KGgo=');
-      expect(result).toEqual({
-        data: 'iVBORw0KGgo=',
-        mediaType: 'image/png',
-      });
-    });
-
-    it('parses jpeg data URL', () => {
-      const result = parseDataUrl('data:image/jpeg;base64,/9j/4AAQ=');
-      expect(result).toEqual({
-        data: '/9j/4AAQ=',
-        mediaType: 'image/jpeg',
-      });
-    });
-
-    it('normalizes unknown media types to jpeg', () => {
-      const result = parseDataUrl('data:image/bmp;base64,abc123');
-      expect(result).toEqual({
-        data: 'abc123',
-        mediaType: 'image/jpeg',
-      });
-    });
-
-    it('returns null for invalid data URL', () => {
-      expect(parseDataUrl('not-a-data-url')).toBe(null);
-      expect(parseDataUrl('data:text/plain;base64,abc')).toEqual({
-        data: 'abc',
-        mediaType: 'image/jpeg',
-      });
-    });
-
-    it('returns null for malformed data URL', () => {
-      expect(parseDataUrl('data:image/png,abc')).toBe(null);
-    });
+  it('takes 20 MB and not a byte more, whatever the server declared', async () => {
+    serving(new Uint8Array(LIMIT), { 'content-length': String(LIMIT) });
+    expect((await fetchImageAsBase64(URL_OF_IMAGE)).data).toHaveLength(Math.ceil(LIMIT / 3) * 4);
+    serving(new Uint8Array(LIMIT + 1));
+    await expect(fetchImageAsBase64(URL_OF_IMAGE)).rejects.toThrow('Image exceeds 20MB limit');
   });
 
-  describe('fetchImageAsBase64', () => {
-    const mockFetch = vi.fn();
-    const originalFetch = global.fetch;
+  it('refuses an image declared too large before it reads the body', async () => {
+    const response = serving('x', { 'content-length': String(LIMIT + 1) });
+    await expect(fetchImageAsBase64(URL_OF_IMAGE)).rejects.toThrow('Image exceeds 20MB limit');
+    expect(response.bodyUsed).toBe(false);
+  });
 
-    beforeEach(() => {
-      global.fetch = mockFetch;
-    });
+  it('fails with the status of the server or the error of the network', async () => {
+    serving('', {}, 404);
+    await expect(fetchImageAsBase64(URL_OF_IMAGE)).rejects.toThrow(
+      'Failed to fetch image: HTTP 404'
+    );
+    vi.stubGlobal('fetch', () => Promise.reject(new TypeError('fetch failed')));
+    await expect(fetchImageAsBase64(URL_OF_IMAGE)).rejects.toThrow('fetch failed');
+  });
 
-    afterEach(() => {
-      global.fetch = originalFetch;
-      mockFetch.mockReset();
-    });
-
-    it('fetches image and converts to base64', async () => {
-      const imageData = new Uint8Array([137, 80, 78, 71]);
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        headers: new Headers({ 'content-type': 'image/png' }),
-        arrayBuffer: () => Promise.resolve(imageData.buffer),
-      });
-
-      const result = await fetchImageAsBase64('https://example.com/image.png');
-
-      expect(result.mediaType).toBe('image/png');
-      expect(result.data).toBe(Buffer.from(imageData).toString('base64'));
-      expect(mockFetch).toHaveBeenCalledWith('https://example.com/image.png', expect.any(Object));
-    });
-
-    it('rejects images whose declared size exceeds the limit before downloading', async () => {
-      const arrayBuffer = vi.fn();
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        headers: new Headers({
-          'content-type': 'image/png',
-          'content-length': String(25 * 1024 * 1024),
-        }),
-        arrayBuffer,
-      });
-
-      await expect(fetchImageAsBase64('https://example.com/huge.png')).rejects.toThrow(
-        'Image exceeds 20MB limit'
+  it('gives up when the time is over', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      (_url: string, { signal }: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason as Error));
+        })
+    );
+    for (const [timeout, ms] of [
+      [50, 50],
+      [undefined, 30_000],
+    ]) {
+      const failed = expect(fetchImageAsBase64(URL_OF_IMAGE, { timeout })).rejects.toThrow(
+        `Image fetch timed out after ${ms}ms`
       );
-      expect(arrayBuffer).not.toHaveBeenCalled();
-    });
+      await vi.advanceTimersByTimeAsync(ms!);
+      await failed;
+    }
+  });
 
-    it('defaults to jpeg when content-type is missing', async () => {
-      const imageData = new Uint8Array([255, 216, 255]);
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        headers: new Headers(),
-        arrayBuffer: () => Promise.resolve(imageData.buffer),
-      });
+  it('stops with the run, and leaves nothing on its signal', async () => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    serving(PNG);
+    await fetchImageAsBase64(URL_OF_IMAGE, { signal });
+    expect(getEventListeners(signal, 'abort')).toEqual([]);
 
-      const result = await fetchImageAsBase64('https://example.com/image');
-      expect(result.mediaType).toBe('image/jpeg');
-    });
-
-    it('throws on HTTP error', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 404,
-      });
-
-      await expect(fetchImageAsBase64('https://example.com/notfound.png')).rejects.toThrow(
-        'Failed to fetch image: HTTP 404'
-      );
-    });
-
-    it('respects timeout option', async () => {
-      mockFetch.mockImplementation((_url, options) => {
-        expect(options.signal).toBeDefined();
-        return Promise.resolve({
-          ok: true,
-          headers: new Headers({ 'content-type': 'image/jpeg' }),
-          arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
-        });
-      });
-
-      await fetchImageAsBase64('https://example.com/image.jpg', { timeout: 5000 });
-    });
-
-    it('honors an abort signal', async () => {
-      const controller = new AbortController();
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
       controller.abort();
-      mockFetch.mockImplementation((_url, options) => {
-        expect(options.signal.aborted).toBe(true);
-        const error = new Error('Aborted');
-        error.name = 'AbortError';
-        return Promise.reject(error);
-      });
-
-      await expect(
-        fetchImageAsBase64('https://example.com/image.jpg', { signal: controller.signal })
-      ).rejects.toThrow('Image fetch aborted');
+      init.signal?.throwIfAborted();
+      return new Response(PNG);
     });
+    await expect(fetchImageAsBase64(URL_OF_IMAGE, { signal })).rejects.toThrow(
+      'Image fetch aborted'
+    );
+  });
+});
+
+describe('resolveImage', () => {
+  it('reads base64 and data URLs without a request', async () => {
+    vi.stubGlobal('fetch', () => Promise.reject(new Error('nothing to fetch')));
+    expect(await resolveImage({ data: 'iVBORw==', mimeType: 'image/png' })).toEqual({
+      data: 'iVBORw==',
+      mediaType: 'image/png',
+    });
+    expect(await resolveImage('data:image/gif;base64,R0lGODlh')).toEqual({
+      data: 'R0lGODlh',
+      mediaType: 'image/gif',
+    });
+    await expect(resolveImage('data:image/png,abc')).rejects.toThrow('Invalid data URL format');
   });
 
-  describe('resolveImage', () => {
-    const mockFetch = vi.fn();
-    const originalFetch = global.fetch;
+  it('fetches a URL', async () => {
+    serving(PNG, { 'content-type': 'image/png' });
+    expect(await resolveImage(URL_OF_IMAGE)).toEqual({ data: 'iVBORw==', mediaType: 'image/png' });
+  });
+});
 
-    beforeEach(() => {
-      global.fetch = mockFetch;
-    });
-
-    afterEach(() => {
-      global.fetch = originalFetch;
-      mockFetch.mockReset();
-    });
-
-    it('handles base64 object input', async () => {
-      const result = await resolveImage({
-        data: 'iVBORw0KGgo=',
-        mimeType: 'image/png',
-      });
-
-      expect(result).toEqual({
-        data: 'iVBORw0KGgo=',
-        mediaType: 'image/png',
-      });
-      expect(mockFetch).not.toHaveBeenCalled();
-    });
-
-    it('handles data URL string', async () => {
-      const result = await resolveImage('data:image/gif;base64,R0lGODlh');
-
-      expect(result).toEqual({
-        data: 'R0lGODlh',
-        mediaType: 'image/gif',
-      });
-      expect(mockFetch).not.toHaveBeenCalled();
-    });
-
-    it('fetches HTTP URL', async () => {
-      const imageData = new Uint8Array([137, 80, 78, 71]);
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        headers: new Headers({ 'content-type': 'image/png' }),
-        arrayBuffer: () => Promise.resolve(imageData.buffer),
-      });
-
-      const result = await resolveImage('https://example.com/image.png');
-
-      expect(result.mediaType).toBe('image/png');
-      expect(mockFetch).toHaveBeenCalled();
-    });
-
-    it('throws on invalid data URL', async () => {
-      await expect(resolveImage('data:invalid')).rejects.toThrow('Invalid data URL format');
-    });
+describe('parseDataUrl', () => {
+  it('is null for what is no data URL in base64', () => {
+    expect(parseDataUrl('see data:image/png;base64,abc')).toBeNull();
+    expect(parseDataUrl('data:image/png;base64,abc\nand more')).toBeNull();
   });
 });

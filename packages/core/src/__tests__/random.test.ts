@@ -1,117 +1,66 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { randomNumber, randomString } from '../tools/random';
+import { createToolContext } from './helpers/tool-context';
 
-const mockContext = {
-  agentId: 'agent_test',
-  runId: 'run_test',
-  signal: new AbortController().signal,
-};
+const LARGEST = 1 - Number.EPSILON;
 
-describe('randomNumber tool', () => {
-  it('generates a number between 0 and 1 by default', async () => {
-    const result = await randomNumber.execute({}, mockContext);
-    expect(result).toHaveProperty('result');
-    const value = (result as { result: number }).result;
-    expect(value).toBeGreaterThanOrEqual(0);
-    expect(value).toBeLessThan(1);
+describe('random_number', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  it('respects min and max bounds', async () => {
-    for (let i = 0; i < 20; i++) {
-      const result = await randomNumber.execute({ min: 10, max: 20 }, mockContext);
-      const value = (result as { result: number }).result;
-      expect(value).toBeGreaterThanOrEqual(10);
-      expect(value).toBeLessThan(20);
+  const numbers = async (args: Parameters<typeof randomNumber.execute>[0]) => {
+    const results: unknown[] = [];
+    for (const random of [0, 0.5, LARGEST]) {
+      vi.spyOn(Math, 'random').mockReturnValue(random);
+      const answer = await randomNumber.execute(args, createToolContext());
+      results.push((answer as { result: number }).result);
     }
+    return results;
+  };
+
+  it('lies between 0 and 1, or between the bounds', async () => {
+    expect(await numbers({})).toEqual([0, 0.5, LARGEST]);
+    expect(await numbers({ min: 10, max: 20 })).toEqual([10, 15, expect.closeTo(20)]);
   });
 
-  it('returns integers when specified', async () => {
-    for (let i = 0; i < 20; i++) {
-      const result = await randomNumber.execute({ min: 1, max: 100, integer: true }, mockContext);
-      const value = (result as { result: number }).result;
-      expect(Number.isInteger(value)).toBe(true);
-      expect(value).toBeGreaterThanOrEqual(1);
-      expect(value).toBeLessThanOrEqual(100);
-    }
+  it('is an integer from the first to the last one within the bounds', async () => {
+    expect(await numbers({ min: 1, max: 3, integer: true })).toEqual([1, 2, 3]);
+    expect(await numbers({ min: 1.2, max: 3.8, integer: true })).toEqual([2, 3, 3]);
+    expect(await numbers({ min: 1.5, max: 2.5, integer: true })).toEqual([2, 2, 2]);
   });
 
-  it('returns integers when bounds are fractional', async () => {
-    for (let i = 0; i < 20; i++) {
-      const result = await randomNumber.execute({ min: 1.2, max: 3.8, integer: true }, mockContext);
-      const value = (result as { result: number }).result;
-      expect(Number.isInteger(value)).toBe(true);
-      expect(value).toBeGreaterThanOrEqual(2);
-      expect(value).toBeLessThanOrEqual(3);
-    }
-  });
-
-  it('returns an error when fractional bounds contain no integers', async () => {
-    const result = await randomNumber.execute({ min: 1.2, max: 1.8, integer: true }, mockContext);
-    expect(result).toEqual({ error: 'range contains no integers', min: 1.2, max: 1.8 });
-  });
-
-  it('includes max value for integers (inclusive range)', async () => {
-    const results = new Set<number>();
-    for (let i = 0; i < 1000; i++) {
-      const result = await randomNumber.execute({ min: 1, max: 3, integer: true }, mockContext);
-      results.add((result as { result: number }).result);
-    }
-    expect(results.has(3)).toBe(true);
-    expect(results.has(1)).toBe(true);
-  });
-
-  it('returns error when min >= max', async () => {
-    const result = await randomNumber.execute({ min: 10, max: 5 }, mockContext);
-    expect(result).toHaveProperty('error');
-    expect((result as { error: string }).error).toContain('min must be less than max');
-  });
-
-  it('has correct metadata', () => {
-    expect(randomNumber.name).toBe('random_number');
+  it.each([
+    [{ min: 10, max: 5 }, 'min must be less than max'],
+    [{ min: 5, max: 5 }, 'min must be less than max'],
+    [{ min: 1.2, max: 1.8, integer: true }, 'range contains no integers'],
+  ])('is an error for %j', async (args, error) => {
+    expect(await randomNumber.execute(args, createToolContext())).toEqual({
+      error,
+      min: args.min,
+      max: args.max,
+    });
   });
 });
 
-describe('randomString tool', () => {
-  it('generates alphanumeric string by default', async () => {
-    const result = await randomString.execute({ length: 20 }, mockContext);
-    expect(result).toHaveProperty('result');
-    const str = (result as { result: string }).result;
-    expect(str).toHaveLength(20);
-    expect(str).toMatch(/^[A-Za-z0-9]+$/);
-  });
+describe('random_string', () => {
+  const DIGITS = '0123456789';
+  const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 
-  it('generates alpha-only string', async () => {
-    const result = await randomString.execute({ length: 20, charset: 'alpha' }, mockContext);
-    const str = (result as { result: string }).result;
-    expect(str).toMatch(/^[A-Za-z]+$/);
-  });
-
-  it('generates numeric string', async () => {
-    const result = await randomString.execute({ length: 20, charset: 'numeric' }, mockContext);
-    const str = (result as { result: string }).result;
-    expect(str).toMatch(/^[0-9]+$/);
-  });
-
-  it('generates hex string', async () => {
-    const result = await randomString.execute({ length: 32, charset: 'hex' }, mockContext);
-    const str = (result as { result: string }).result;
-    expect(str).toMatch(/^[0-9a-f]+$/);
-  });
-
-  it('generates unique strings', async () => {
-    const strings: string[] = [];
-    for (let i = 0; i < 50; i++) {
-      const result = await randomString.execute({ length: 32 }, mockContext);
-      strings.push((result as { result: string }).result);
+  it.each([
+    [undefined, DIGITS + LETTERS],
+    ['alpha', LETTERS],
+    ['numeric', DIGITS],
+    ['hex', `${DIGITS}abcdef`],
+  ] as const)('uses every character of the charset %s and no other', async (charset, alphabet) => {
+    const used = new Set<string>();
+    for (let call = 0; call < 5; call++) {
+      const answer = await randomString.execute({ length: 1000, charset }, createToolContext());
+      expect(answer).toMatchObject({ length: 1000, charset: charset ?? 'alphanumeric' });
+      const { result } = answer as { result: string };
+      expect(result).toHaveLength(1000);
+      for (const char of result) used.add(char);
     }
-    const unique = new Set(strings);
-    expect(unique.size).toBe(50);
-  });
-
-  it('has correct metadata', () => {
-    expect(randomString.name).toBe('random_string');
-    const schema = randomString.toJSON();
-    expect(schema.parameters.properties).toHaveProperty('length');
-    expect(schema.parameters.properties).toHaveProperty('charset');
+    expect([...used].sort().join('')).toBe(alphabet);
   });
 });

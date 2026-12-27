@@ -1,646 +1,338 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createWebScrapeTool } from '../tools/web-scrape';
-import type { FetchFunction } from '../utils/public-network';
-/** Sends the tool's requests through the global `fetch`, which these tests stub. */
-const viaGlobalFetch: FetchFunction = (input, init) => fetch(input, init);
-const webScrape = createWebScrapeTool({ fetch: viaGlobalFetch });
+import { getEventListeners } from 'node:events';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { createWebScrapeTool, type ScrapeResult } from '../tools/web-scrape';
+import { createToolContext } from './helpers/tool-context';
 
-const mockFetch = vi.fn();
+type Args = Parameters<ReturnType<typeof createWebScrapeTool>['execute']>[0];
 
-describe('web_scrape tool', () => {
-  beforeEach(() => {
-    vi.stubGlobal('fetch', mockFetch);
-    mockFetch.mockReset();
-  });
+const URL_OF_PAGE = 'https://example.com/docs/page';
 
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
+const page = (html: string, contentType = 'text/html; charset=utf-8') =>
+  new Response(html, { headers: { 'content-type': contentType } });
 
-  const ctx = { agentId: 'test', runId: 'run1', signal: new AbortController().signal };
+const answer = (response: Response, args: Partial<Args> = {}) =>
+  createWebScrapeTool({ fetch: async () => response }).execute(
+    { url: URL_OF_PAGE, ...args },
+    createToolContext()
+  );
 
-  const createHtmlResponse = (html: string, contentType = 'text/html') => ({
-    ok: true,
-    status: 200,
-    statusText: 'OK',
-    headers: new Map([['content-type', contentType]]),
-    text: async () => html,
-  });
+async function scrape(html: string, args: Partial<Args> = {}): Promise<ScrapeResult> {
+  const result = await answer(page(html), args);
+  if ('error' in result) throw new Error(result.error);
+  return result;
+}
 
-  describe('basic scraping', () => {
-    it('scrapes page and extracts text', async () => {
-      const html = `
-        <html>
-          <head><title>Test Page</title></head>
-          <body>
-            <h1>Hello World</h1>
-            <p>This is a test paragraph.</p>
-          </body>
-        </html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
+/** The content with each run of whitespace as one space */
+const wordsOf = async (html: string, args: Partial<Args> = {}) =>
+  (await scrape(html, args)).content.replace(/\s+/g, ' ');
 
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
+afterEach(() => {
+  vi.useRealTimers();
+});
 
-      expect(result).toMatchObject({
-        url: 'https://example.com',
-        title: 'Test Page',
-        format: 'text',
-      });
-      expect((result as { content: string }).content).toContain('Hello World');
-      expect((result as { content: string }).content).toContain('This is a test paragraph');
+describe('web_scrape', () => {
+  it('returns the text of a page with its title', async () => {
+    const html = `<!doctype html><html><head><title>Test
+      &amp; page</title></head><body><h1>Hello</h1><p>A <b>test</b>.</p></body></html>`;
+    const result = await scrape(html);
+    expect(result).toEqual({
+      url: URL_OF_PAGE,
+      title: 'Test & page',
+      content: expect.any(String),
+      format: 'text',
+      length: result.content.length,
+      truncated: false,
     });
+    expect(result.content).toMatch(/Hello\s+A\s+test\s+\.$/);
+  });
 
-    it('extracts title from h1 if no title tag', async () => {
-      const html = '<html><body><h1>Main Heading</h1></body></html>';
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
+  it('keeps words apart by one space', async () => {
+    expect((await scrape('<p>a \n\t b<nav>x</nav>c</p>')).content).toBe('a b c');
+  });
 
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-      expect((result as { title: string }).title).toBe('Main Heading');
+  it('takes the first heading for the title of a page without one', async () => {
+    expect((await scrape('<h1>Main <i>Heading</i></h1><h1>Second</h1>')).title).toBe(
+      'Main Heading'
+    );
+    expect((await scrape('<p>No title</p>')).title).toBe('');
+  });
+
+  it('asks as a bot for HTML', async () => {
+    const requests: [unknown, RequestInit | undefined][] = [];
+    const tool = createWebScrapeTool({
+      fetch: async (url, init) => {
+        requests.push([url, init]);
+        return page('x');
+      },
     });
-
-    it('sends proper user agent', async () => {
-      mockFetch.mockResolvedValueOnce(createHtmlResponse('<html><body>Test</body></html>'));
-
-      await webScrape.execute({ url: 'https://example.com' }, ctx);
-
-      expect(mockFetch).toHaveBeenCalledWith(
-        'https://example.com',
+    await tool.execute({ url: URL_OF_PAGE }, createToolContext());
+    expect(requests).toEqual([
+      [
+        URL_OF_PAGE,
         expect.objectContaining({
-          headers: expect.objectContaining({
+          headers: {
             'User-Agent': expect.stringContaining('CogitatorBot'),
-          }),
-        })
-      );
+            Accept: expect.stringContaining('text/html'),
+          },
+          redirect: 'follow',
+        }),
+      ],
+    ]);
+  });
+
+  it.each([
+    ['headings', '<h1>One</h1><h3>Three</h3>x', '# One\n\n### Three\n\nx'],
+    ['emphasis', '<strong>a</strong> <b>b</b> <em>c</em> <i>d</i>', '**a** **b** *c* *d*'],
+    ['code', 'run <code>npm test</code>', 'run `npm test`'],
+    ['lists', '<ul><li>one</li><li>two</li></ul>', '- one\n- two'],
+    ['blocks', '<p>a</p><div>b</div>c<br>d', 'a\n\nb\nc\nd'],
+    ['long gaps', '<p>a</p>\n\n\n<p>b</p>', 'a\n\nb'],
+    ['a link over two lines', '<a href="/docs">Read\n  the docs</a>', '[Read the docs](/docs)'],
+    ['a link without text', 'a <a href="/"><img src="l.png"></a>b', 'a b'],
+    ['an anchor without a target', '<a name="top">Top</a>', 'Top'],
+    ['a link in a link', '<a href="/a">a<a href="/b">b</a>', '[a](/a)[b](/b)'],
+    ['a link that never ends', '<a href="/a">a', '[a](/a)'],
+  ])('writes %s as markdown', async (_what, html, markdown) => {
+    expect((await scrape(html, { format: 'markdown' })).content).toBe(markdown);
+  });
+
+  it('returns the HTML as it is when asked to', async () => {
+    const html = '<h1>Heading</h1><script>x</script>';
+    expect(await scrape(html, { format: 'html' })).toMatchObject({ content: html, format: 'html' });
+  });
+
+  it('cuts the content at maxLength, 50,000 characters by default', async () => {
+    const html = 'A'.repeat(50_001);
+    expect(await scrape(html)).toMatchObject({ length: 50_000, truncated: true });
+    expect(await scrape(html, { maxLength: 50_001 })).toMatchObject({
+      length: 50_001,
+      truncated: false,
+    });
+    expect((await scrape(html, { maxLength: 500 })).content).toBe('A'.repeat(500));
+  });
+
+  describe('what a reader does not see', () => {
+    it.each([
+      ['script', '<script>alert(1)</script>'],
+      ['style', '<STYLE>p { color: red }</STYLE>'],
+      ['navigation', '<nav>Home</nav><footer>Imprint</footer><nav>Up</nav><aside>More</aside>'],
+      ['a template', '<template>t</template><noscript>n</noscript>'],
+      ['a comment', '<!-- hidden <p>x</p> -->'],
+      ['markup inside a script', '<script>if (a<b) { x = "</p>" }</script>'],
+      ['a script closed oddly', '<script>alert(1)</script ><style >x{}</style foo="bar">'],
+      ['elements inside', '<nav><ul><li>x</li></ul></nav>'],
+    ])('leaves %s out', async (_what, hidden) => {
+      const html = `<p>Start</p>${hidden}<p>End</p>`;
+      expect(await wordsOf(html)).toBe('Start End');
+      expect(await wordsOf(html, { format: 'markdown' })).toBe('Start End');
+    });
+
+    it('is the header too in text, not in markdown', async () => {
+      const html = '<header>Site</header> <p>Page</p>';
+      expect(await wordsOf(html)).toBe('Page');
+      expect(await wordsOf(html, { format: 'markdown' })).toBe('Site Page');
+    });
+
+    it('is a script that never ends, as in a browser', async () => {
+      expect(await wordsOf('<p>Visible</p><script>var a = 1; <p>b</p>')).toBe('Visible');
     });
   });
 
-  describe('output formats', () => {
-    const html = `
-      <html>
-        <head><title>Format Test</title></head>
-        <body>
-          <h1>Heading</h1>
-          <p><strong>Bold</strong> and <em>italic</em> text.</p>
-          <a href="https://link.com">A link</a>
-        </body>
-      </html>
-    `;
-
-    it('returns plain text by default', async () => {
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com', format: 'text' }, ctx);
-      const content = (result as { content: string }).content;
-
-      expect(content).toContain('Heading');
-      expect(content).toContain('Bold');
-      expect(content).not.toContain('<h1>');
-      expect(content).not.toContain('**');
-    });
-
-    it('returns markdown when requested', async () => {
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', format: 'markdown' },
-        ctx
-      );
-      const content = (result as { content: string }).content;
-
-      expect(content).toContain('# Heading');
-      expect(content).toContain('**Bold**');
-      expect(content).toContain('*italic*');
-      expect(content).toContain('[A link](https://link.com)');
-    });
-
-    it('keeps multi-line link text on one line and drops links without text', async () => {
-      const page = `<p><a href="/docs">Read
-        the docs</a> or <a href="/home"><img src="/logo.png"></a> go home</p>`;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(page));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', format: 'markdown' },
-        ctx
-      );
-
-      expect((result as { content: string }).content).toBe('[Read the docs](/docs) or  go home');
-    });
-
-    it('returns raw HTML when requested', async () => {
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com', format: 'html' }, ctx);
-      const content = (result as { content: string }).content;
-
-      expect(content).toContain('<h1>Heading</h1>');
-      expect(content).toContain('<strong>Bold</strong>');
+  describe('markup read the way a browser reads it', () => {
+    it.each([
+      ['entities', '&amp; &lt; &gt; &quot; &#39;&nbsp;x', '& < > " \' x'],
+      ['an escaped entity, once', 'Write &amp;lt;b&amp;gt;', 'Write &lt;b&gt;'],
+      ['a bare <', 'if a < b and c > d', 'if a < b and c > d'],
+      ['a > in quotes', '<p title="x > y">Titled</p><p title = \'>\'>b</p>', 'Titled b'],
+      ['a tag broken by a tag', '<scr<script>x</script>ipt>alert(1)</script>', 'x ipt>alert(1)'],
+      ['a comment that never ends', 'a<!-- b>c', 'a c'],
+      ['a tag cut off at the end', 'a<p class="x', 'a<p class="x'],
+    ])('%s', async (_what, html, text) => {
+      expect(await wordsOf(html)).toBe(text);
     });
   });
 
-  describe('CSS selector extraction', () => {
-    const html = `
-      <html>
-        <body>
-          <nav>Navigation</nav>
-          <article>
-            <h2>Article Title</h2>
-            <p>Article content here.</p>
-          </article>
-          <aside>Sidebar</aside>
-        </body>
-      </html>
-    `;
-
-    it('extracts content by tag selector', async () => {
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', selector: 'article' },
-        ctx
-      );
-      const content = (result as { content: string }).content;
-
-      expect(content).toContain('Article Title');
-      expect(content).toContain('Article content');
-      expect(content).not.toContain('Navigation');
-      expect(content).not.toContain('Sidebar');
-    });
-
-    it('extracts content by class selector', async () => {
-      const htmlWithClass = `
-        <html><body>
-          <div class="main-content">Target content</div>
-          <div class="sidebar">Other content</div>
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(htmlWithClass));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', selector: '.main-content' },
-        ctx
-      );
-      const content = (result as { content: string }).content;
-
-      expect(content).toContain('Target content');
-    });
-
-    it('extracts content by id selector', async () => {
-      const htmlWithId = `
-        <html><body>
-          <div id="target">Target content</div>
-          <div>Other content</div>
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(htmlWithId));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', selector: '#target' },
-        ctx
-      );
-      const content = (result as { content: string }).content;
-
-      expect(content).toContain('Target content');
-    });
-
-    it('returns error when selector not found', async () => {
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', selector: '.nonexistent' },
-        ctx
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Selector ".nonexistent" not found');
-    });
+  /**
+   * Over a megabyte of each takes a linear parser a fraction of a second and a quadratic one from
+   * five seconds to many minutes. CPU time and not the clock, so other workers do not count.
+   */
+  it.each([
+    ['unclosed tags', '<a'],
+    ['unterminated quotes', '<a title="x '],
+    ['unterminated comments', '<!-- x>'],
+    ['headings and links that never end', '<h1><a href="x">'],
+    ['scripts that never end', '<script>'],
+    ['many small elements to leave out', '<nav></nav>'],
+    ['broken tags around scripts', '<scr<script>x</script>ipt>'],
+  ])('reads a page of %s in linear time', async (_what, piece) => {
+    const html = piece.repeat(1_200_000 / piece.length);
+    const started = process.cpuUsage();
+    const extras = { includeLinks: true, includeImages: true };
+    await scrape(html, extras);
+    await scrape(html, { ...extras, format: 'markdown' });
+    const { user, system } = process.cpuUsage(started);
+    expect((user + system) / 1000).toBeLessThan(3000);
   });
 
-  describe('content truncation', () => {
-    it('truncates content to maxLength', async () => {
-      const longContent = 'A'.repeat(1000);
-      const html = `<html><body>${longContent}</body></html>`;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com', maxLength: 500 }, ctx);
-
-      expect((result as { content: string }).content.length).toBe(500);
-      expect((result as { truncated: boolean }).truncated).toBe(true);
-    });
-
-    it('does not truncate short content', async () => {
-      const html = '<html><body>Short content</body></html>';
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com', maxLength: 50000 }, ctx);
-
-      expect((result as { truncated: boolean }).truncated).toBe(false);
-    });
-  });
-
-  describe('link extraction', () => {
-    it('extracts links when includeLinks is true', async () => {
-      const html = `
-        <html><body>
-          <a href="https://example.com/page1">Page 1</a>
-          <a href="/relative">Relative Link</a>
-          <a href="#anchor">Anchor</a>
-          <a href="javascript:void(0)">JS Link</a>
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', includeLinks: true },
-        ctx
-      );
-
-      const links = (result as { links: Array<{ text: string; href: string }> }).links;
-      expect(links).toBeDefined();
-      expect(links).toContainEqual({ text: 'Page 1', href: 'https://example.com/page1' });
-      expect(links).toContainEqual({ text: 'Relative Link', href: 'https://example.com/relative' });
-      expect(links.some((l) => l.href.includes('#anchor'))).toBe(false);
-      expect(links.some((l) => l.href.includes('javascript'))).toBe(false);
-    });
-
-    it('drops script-capable links regardless of case', async () => {
-      const html = `
-        <html><body>
-          <a href="JavaScript:alert(1)">Mixed case</a>
-          <a href="data:text/html,<b>x</b>">Data</a>
-          <a href=" vbscript:msgbox(1)">VB</a>
-          <a href="mailto:team@example.com">Mail</a>
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', includeLinks: true },
-        ctx
-      );
-
-      const links = (result as { links: Array<{ text: string; href: string }> }).links;
-      expect(links).toEqual([{ text: 'Mail', href: 'mailto:team@example.com' }]);
-    });
-
-    it('deduplicates links', async () => {
-      const html = `
-        <html><body>
-          <a href="https://example.com/page">Link 1</a>
-          <a href="https://example.com/page">Link 2</a>
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', includeLinks: true },
-        ctx
-      );
-
-      const links = (result as { links: Array<{ text: string; href: string }> }).links;
-      const pageLinks = links.filter((l) => l.href === 'https://example.com/page');
-      expect(pageLinks).toHaveLength(1);
-    });
-  });
-
-  describe('image extraction', () => {
-    it('extracts images when includeImages is true', async () => {
-      const html = `
-        <html><body>
-          <img src="https://example.com/image1.jpg" alt="Image 1">
-          <img src="/relative/image2.png" alt="Image 2">
-          <img src="data:image/gif;base64,..." alt="Data URL">
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', includeImages: true },
-        ctx
-      );
-
-      const images = (result as { images: Array<{ src: string; alt: string }> }).images;
-      expect(images).toBeDefined();
-      expect(images).toContainEqual({ src: 'https://example.com/image1.jpg', alt: 'Image 1' });
-      expect(images).toContainEqual({
-        src: 'https://example.com/relative/image2.png',
-        alt: 'Image 2',
-      });
-      expect(images.some((i) => i.src.startsWith('data:'))).toBe(false);
-    });
-  });
-
-  describe('error handling', () => {
-    it('handles HTTP errors', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 404,
-        statusText: 'Not Found',
-        headers: new Map(),
-      });
-
-      const result = await webScrape.execute({ url: 'https://example.com/missing' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('HTTP 404');
-    });
-
-    it('handles non-HTML content', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        headers: new Map([['content-type', 'application/json']]),
-      });
-
-      const result = await webScrape.execute({ url: 'https://example.com/api' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Not an HTML page');
-    });
-
-    it('handles network errors', async () => {
-      mockFetch.mockRejectedValueOnce(new Error('Network error'));
-
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('Network error');
-    });
-
-    it('handles timeout', async () => {
-      const abortError = new Error('Aborted');
-      abortError.name = 'AbortError';
-      mockFetch.mockRejectedValueOnce(abortError);
-
-      const result = await webScrape.execute({ url: 'https://example.com', timeout: 1000 }, ctx);
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('timed out');
-    });
-
-    it('honors the tool context abort signal', async () => {
-      const controller = new AbortController();
-      controller.abort();
-      mockFetch.mockImplementationOnce((_url: string, init?: RequestInit) => {
-        expect(init?.signal?.aborted).toBe(true);
-        const error = new Error('Aborted');
-        error.name = 'AbortError';
-        return Promise.reject(error);
-      });
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com' },
-        { ...ctx, signal: controller.signal }
-      );
-
-      expect(result).toHaveProperty('error');
-      expect((result as { error: string }).error).toContain('aborted');
-    });
-  });
-
-  describe('HTML cleaning', () => {
-    it('removes script and style tags', async () => {
-      const html = `
-        <html>
-          <head>
-            <style>body { color: red; }</style>
-            <script>alert('hi');</script>
-          </head>
-          <body>
-            <script>console.log('evil');</script>
-            <p>Clean content</p>
-          </body>
-        </html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-      const content = (result as { content: string }).content;
-
-      expect(content).not.toContain('alert');
-      expect(content).not.toContain('console.log');
-      expect(content).not.toContain('color: red');
-      expect(content).toContain('Clean content');
-    });
-
-    it('removes nav, footer, aside tags', async () => {
-      const html = `
-        <html><body>
-          <nav>Navigation links</nav>
-          <main>Main content</main>
-          <footer>Footer info</footer>
-          <aside>Sidebar</aside>
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-      const content = (result as { content: string }).content;
-
-      expect(content).toContain('Main content');
-      expect(content).not.toContain('Navigation links');
-      expect(content).not.toContain('Footer info');
-      expect(content).not.toContain('Sidebar');
-    });
-
-    it('decodes HTML entities', async () => {
-      const html = '<html><body>&amp; &lt; &gt; &quot; &#39; &nbsp;</body></html>';
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-      const content = (result as { content: string }).content;
-
-      expect(content).toContain('&');
-      expect(content).toContain('<');
-      expect(content).toContain('>');
-      expect(content).toContain('"');
-      expect(content).toContain("'");
-    });
-
-    it('decodes each entity once, so escaped entities stay literal', async () => {
-      const html = '<html><body><p>Write &amp;lt;b&amp;gt; for bold</p></body></html>';
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const text = await webScrape.execute({ url: 'https://example.com' }, ctx);
-      expect((text as { content: string }).content).toBe('Write &lt;b&gt; for bold');
-
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-      const markdown = await webScrape.execute(
-        { url: 'https://example.com', format: 'markdown' },
-        ctx
-      );
-      expect((markdown as { content: string }).content).toBe('Write &lt;b&gt; for bold');
-    });
-
-    it('removes scripts whose closing tag carries whitespace or attributes', async () => {
-      const html =
-        '<html><body><script>alert(1)</script ><p>Kept</p><style >x{}</style foo="bar"></body></html>';
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-      const content = (result as { content: string }).content;
-
-      expect(content).toBe('Kept');
-    });
-
-    it('reads a tag broken by another tag the way a browser does', async () => {
-      const html =
-        '<html><body><p>Before</p><scr<script>x</script>ipt>alert(1)</script><p>After</p></body></html>';
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-
-      expect((result as { content: string }).content).toBe('Before x ipt>alert(1) After');
-    });
-
-    it('reads script and style content as raw text up to their closing tag', async () => {
-      const html =
-        '<p>Start</p><script>if (a<b) { x = "</p>" }</script><style>a<b{}</style><p>End</p>';
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-
-      expect((result as { content: string }).content).toBe('Start End');
-    });
-
-    it('hides a script that is never closed, as a browser does', async () => {
-      const html = '<p>Visible</p><script>var hidden = 1; <p>still script</p>';
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-
-      expect((result as { content: string }).content).toBe('Visible');
-    });
-
-    it('keeps a bare < in text and a > inside a quoted attribute in its tag', async () => {
-      const html = '<p>if a < b and c > d</p><p title="x > y">Titled</p>';
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute({ url: 'https://example.com' }, ctx);
-
-      expect((result as { content: string }).content).toBe('if a < b and c > d Titled');
-    });
-
-    /**
-     * The CPU time this process spends scraping the HTML in both text and markdown, in ms.
-     * CPU time and not the clock, so other test workers busy at the same time do not count.
-     */
-    async function scrapeOnce(html: string): Promise<number> {
-      const started = process.cpuUsage();
-      for (const format of ['text', 'markdown'] as const) {
-        mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-        await webScrape.execute(
-          { url: 'https://example.com', format, includeLinks: true, includeImages: true },
-          ctx
-        );
-      }
-      const used = process.cpuUsage(started);
-      return (used.user + used.system) / 1000;
-    }
-
-    /**
-     * How much longer sixteen times the input takes. The input grows until a run takes about 20 ms
-     * of CPU, after a warm-up and each size measured twice, so a parser not yet compiled does not
-     * stop it early: a slow machine measures a smaller page and a fast one a bigger. A linear parser
-     * grows about 16 times, a quadratic one towards 256, and the test fails above 64, halfway
-     * between them on a log scale: a CI runner busy with other workers inflates the CPU time of a
-     * run by a factor of two or so, which a factor of eight between the sizes did not leave room
-     * for. Small and large runs alternate, best of three.
-     */
-    async function growth(build: (n: number) => string): Promise<number> {
-      for (let run = 0; run < 5; run++) await scrapeOnce(build(1_000));
-      const settled = async (n: number) =>
-        Math.min(await scrapeOnce(build(n)), await scrapeOnce(build(n)));
-      let n = 2_000;
-      while (n < 80_000 && (await settled(n)) < 20) n *= 2;
-      let small = Infinity;
-      let large = Infinity;
-      for (let run = 0; run < 3; run++) {
-        small = Math.min(small, await scrapeOnce(build(n)));
-        large = Math.min(large, await scrapeOnce(build(16 * n)));
-      }
-      return large / Math.max(small, 5);
-    }
+  describe('selector', () => {
+    const html = `<nav>Menu</nav>
+      <div class="box main-content">First <div>inner</div> end</div>
+      <div class="main-content">Second</div>
+      <div id="target">By id</div>
+      <Article><h2>Title</h2><p>One</p><a href="/a">a</a></Article>
+      <p>Two</p><aside>Side</aside>`;
 
     it.each([
-      ['unclosed tags', (n: number) => '<a'.repeat(n * 5)],
-      ['unclosed scripts', (n: number) => '<script>'.repeat(n * 2)],
-      ['unclosed headings and links', (n: number) => '<h1><a href="x">'.repeat(n)],
-      ['unterminated quotes', (n: number) => '<a title="x '.repeat(n * 2)],
-      ['unterminated comments', (n: number) => '<!--'.repeat(n * 3)],
-      ['nested fragments', (n: number) => '<scr'.repeat(n) + 'x' + 'ipt>x</script>'.repeat(n)],
-    ])(
-      'cleans hostile markup with %s in linear time',
-      async (_name, build) => {
-        expect(await growth(build)).toBeLessThan(64);
-      },
-      60_000
+      ['.main-content', 'First inner end'],
+      ['#target', 'By id'],
+      ['article', 'Title One a'],
+      ['ARTICLE', 'Title One a'],
+      ['p', 'One Two'],
+    ])('%s picks its element', async (selector, content) => {
+      expect(await wordsOf(html, { selector })).toBe(content);
+    });
+
+    it('takes a class for text, not for a pattern', async () => {
+      const odd = '<div class="myXclass">no</div><div class="my.class$x">yes</div>';
+      expect(await wordsOf(odd, { selector: '.my.class$x' })).toBe('yes');
+    });
+
+    it('takes the rest of the page for an element that never ends', async () => {
+      expect(await wordsOf('<p>a</p><main>b<p>c</p>', { selector: 'main' })).toBe('b c');
+      expect(await wordsOf('<p>a</p><p>b', { selector: 'p' })).toBe('a b');
+    });
+
+    it('limits the links to the element', async () => {
+      const { links } = await scrape(`<a href="/out">out</a>${html}`, {
+        selector: 'article',
+        includeLinks: true,
+      });
+      expect(links).toEqual([{ text: 'a', href: 'https://example.com/a' }]);
+    });
+
+    it.each(['.missing', 'span', '#Target', 'div.test+p'])(
+      'says when %s picks nothing',
+      async (selector) => {
+        expect(await answer(page(html), { selector })).toEqual({
+          error: `Selector "${selector}" not found on page`,
+          url: URL_OF_PAGE,
+        });
+      }
     );
   });
 
-  describe('CSS selector with regex metacharacters', () => {
-    it('does not throw regex errors on attribute selectors', async () => {
-      const html = `
-        <html><body>
-          <div class="class" data-x="1">Target</div>
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', selector: '.class[data-x]' },
-        ctx
-      );
-
-      expect((result as { error?: string }).error).not.toContain('Invalid regular expression');
-    });
-
-    it('does not throw regex errors on adjacent sibling selectors', async () => {
-      const html = `
-        <html><body>
-          <div class="test">Content</div>
-          <p>Next</p>
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', selector: 'div.test+p' },
-        ctx
-      );
-
-      expect((result as { error?: string }).error).not.toContain('Invalid regular expression');
-    });
-
-    it('matches class with special regex chars via escapeRegex', async () => {
-      const html = `
-        <html><body>
-          <div class="my-class$test">Escaped class</div>
-        </body></html>
-      `;
-      mockFetch.mockResolvedValueOnce(createHtmlResponse(html));
-
-      const result = await webScrape.execute(
-        { url: 'https://example.com', selector: '.my-class$test' },
-        ctx
-      );
-
-      const content = (result as { content?: string }).content;
-      expect(content).toContain('Escaped class');
-    });
+  it('lists links once each, resolved, without those that run code or go nowhere', async () => {
+    const { links } = await scrape(
+      `<a href="https://a.test/1">One</a> <a href="https://a.test/1">Again</a>
+       <a href="/two">Two <b>words</b></a> <a href='three'>Three</a> <a href=four>Four</a>
+       <a href="#part">Part</a> <a href="/icon"><img src="i.png"></a> <a>None</a>
+       <a href="JavaScript:alert(1)">JS</a> <a href=" vbscript:x">VB</a>
+       <a href="data:text/html,<b>x</b>">Data</a> <a href="https://[bad">Bad</a>
+       <a href="mailto:team@example.com">Mail</a>`,
+      { includeLinks: true }
+    );
+    expect(links).toEqual([
+      { text: 'One', href: 'https://a.test/1' },
+      { text: 'Two words', href: 'https://example.com/two' },
+      { text: 'Three', href: 'https://example.com/docs/three' },
+      { text: 'Four', href: 'https://example.com/docs/four' },
+      { text: 'Mail', href: 'mailto:team@example.com' },
+    ]);
   });
 
-  describe('tool metadata', () => {
-    it('has correct name and description', () => {
-      expect(webScrape.name).toBe('web_scrape');
-      expect(webScrape.description).toContain('Fetch and extract content');
+  it('lists images once each, resolved, without inline ones', async () => {
+    const { images } = await scrape(
+      `<img src="https://a.test/1.jpg" alt="One &amp; only"><img src="/2.png">
+       <img src="/2.png" alt="again"><img alt="no source"><img src="DATA:image/gif;base64,x">`,
+      { includeImages: true }
+    );
+    expect(images).toEqual([
+      { src: 'https://a.test/1.jpg', alt: expect.stringContaining('One') },
+      { src: 'https://example.com/2.png', alt: '' },
+    ]);
+  });
+
+  it('lists no more than 50 links and 20 images', async () => {
+    const html = Array.from({ length: 60 }, (_, n) => `<a href="/${n}">${n}</a><img src="/${n}">`);
+    const { links, images } = await scrape(html.join(''), {
+      includeLinks: true,
+      includeImages: true,
+    });
+    expect(links).toHaveLength(50);
+    expect(images).toHaveLength(20);
+  });
+
+  it('leaves nothing on the signal of a run that goes on', async () => {
+    const { signal } = new AbortController();
+    const tool = createWebScrapeTool({ fetch: async () => page('x') });
+    const result = await tool.execute({ url: URL_OF_PAGE }, createToolContext({ signal }));
+    expect(result).toMatchObject({ content: 'x' });
+    expect(getEventListeners(signal, 'abort')).toEqual([]);
+  });
+
+  describe('failures', () => {
+    it('are the status, or the type of what is no page', async () => {
+      expect(await answer(new Response('', { status: 404, statusText: 'Not Found' }))).toEqual({
+        error: 'HTTP 404: Not Found',
+        url: URL_OF_PAGE,
+      });
+      expect(await answer(page('{}', 'application/json'))).toMatchObject({
+        error: 'Not an HTML page: application/json',
+      });
+      expect(await answer(page('<p>x</p>', 'application/xhtml+xml'))).toMatchObject({
+        content: 'x',
+      });
     });
 
-    it('generates valid JSON schema', () => {
-      const schema = webScrape.toJSON();
-      expect(schema.name).toBe('web_scrape');
-      expect(schema.parameters.properties).toHaveProperty('url');
-      expect(schema.parameters.properties).toHaveProperty('selector');
-      expect(schema.parameters.properties).toHaveProperty('format');
+    it('are the refusal of a private address', async () => {
+      for (const url of ['http://127.0.0.1:1/', 'http://169.254.169.254/latest/meta-data']) {
+        expect(await createWebScrapeTool().execute({ url }, createToolContext())).toEqual({
+          error: expect.stringContaining('Refused to reach'),
+          url,
+        });
+      }
+    });
+
+    it('are the error of the network, or the end of the run', async () => {
+      const broken = createWebScrapeTool({ fetch: () => Promise.reject(new Error('no route')) });
+      expect(await broken.execute({ url: URL_OF_PAGE }, createToolContext())).toMatchObject({
+        error: 'no route',
+      });
+
+      const controller = new AbortController();
+      const stopping = createWebScrapeTool({
+        fetch: async (_url, init) => {
+          controller.abort();
+          init?.signal?.throwIfAborted();
+          return page('x');
+        },
+      });
+      expect(
+        await stopping.execute(
+          { url: URL_OF_PAGE },
+          createToolContext({ signal: controller.signal })
+        )
+      ).toMatchObject({ error: 'Request aborted' });
+    });
+
+    it.each([
+      [undefined, 30_000],
+      [1000, 1000],
+    ])('are a timeout (%s) that also covers the body', async (timeout, ms) => {
+      vi.useFakeTimers();
+      const stalled = createWebScrapeTool({
+        fetch: async (_url, init) => {
+          const body = new ReadableStream({
+            start(controller) {
+              init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason));
+            },
+          });
+          return new Response(body, { headers: { 'content-type': 'text/html' } });
+        },
+      });
+      const result = stalled.execute({ url: URL_OF_PAGE, timeout }, createToolContext());
+      await vi.advanceTimersByTimeAsync(ms);
+      expect(await result).toMatchObject({ error: `Request timed out after ${ms}ms` });
     });
   });
 });

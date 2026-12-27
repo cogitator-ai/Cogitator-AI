@@ -19,22 +19,22 @@ const AUDIO = Buffer.alloc(48_000, 7).toString('base64');
 const call: ToolCall = { id: 'call_1', name: 'screenshot', arguments: {} };
 
 describe('tool results with media', () => {
-  it('sends the images of a content result to the model as image parts', () => {
+  it('sends the images models take as image parts and describes the others', () => {
+    const image = (mediaType: string) => ({ type: 'image' as const, data: PNG, mediaType });
     const message = createToolMessage(call, {
       callId: 'call_1',
       name: 'screenshot',
-      result: {
-        type: 'tool-content',
-        content: [
-          { type: 'text', text: 'Screenshot of https://example.com' },
-          { type: 'image', data: PNG, mediaType: 'image/png' },
-        ],
-      },
+      result: toolContent(
+        { type: 'text', text: 'Screenshot of https://example.com' },
+        image('image/png'),
+        image('image/tiff')
+      ),
     });
 
     expect(message.content).toEqual([
       { type: 'text', text: 'Screenshot of https://example.com' },
       { type: 'image_base64', image_base64: { data: PNG, media_type: 'image/png' } },
+      { type: 'text', text: expect.stringMatching(/^\[image\/tiff image, \d+ B\]$/) },
     ]);
   });
 

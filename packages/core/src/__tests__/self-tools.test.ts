@@ -1,264 +1,203 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, existsSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createSelfTools, loadCustomTools } from '../tools/self-tools';
 import { createToolContext } from './helpers/tool-context';
 
-const testDir = join(tmpdir(), `cogitator-self-tools-test-${Date.now()}`);
+let testDir: string;
 
 beforeEach(() => {
-  mkdirSync(testDir, { recursive: true });
+  testDir = mkdtempSync(join(tmpdir(), 'cogitator-self-tools-'));
 });
 
 afterEach(() => {
   rmSync(testDir, { recursive: true, force: true });
 });
 
+const moduleOf = (name: string, execute: string, description = `Tool ${name}`) =>
+  `export default { name: '${name}', description: '${description}', parameters: { type: 'object', properties: {} }, execute: ${execute} };`;
+
 describe('createSelfTools', () => {
-  it('returns 4 tools', () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    expect(tools).toHaveLength(4);
+  let changes: number;
 
-    const names = tools.map((t) => t.name);
-    expect(names).toContain('create_tool');
-    expect(names).toContain('test_tool');
-    expect(names).toContain('list_custom_tools');
-    expect(names).toContain('delete_tool');
+  beforeEach(() => {
+    changes = 0;
   });
 
-  it('create_tool writes and validates a valid tool', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const createTool = tools.find((t) => t.name === 'create_tool')!;
+  function selfTools(toolsDir = testDir) {
+    const tools = createSelfTools({ toolsDir, onToolsChanged: () => changes++ });
+    return (name: string, args: Record<string, unknown>) => {
+      const found = tools.find((t) => t.name === name);
+      if (!found) throw new Error(`no tool ${name}`);
+      return found.execute(args, createToolContext()) as Promise<Record<string, unknown>>;
+    };
+  }
 
-    const code = `export default {
-  name: 'greet',
-  description: 'Greets a person',
-  parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
-  execute: async ({ name }) => ({ message: 'Hello ' + name })
-};`;
-
-    const result = (await createTool.execute(
-      { name: 'greet', code },
-      createToolContext()
-    )) as Record<string, unknown>;
-    expect(result.success).toBe(true);
-    expect(existsSync(join(testDir, 'greet.mjs'))).toBe(true);
+  it('create_tool asks before it runs code of the model', () => {
+    const [createTool] = createSelfTools({ toolsDir: testDir });
+    expect(createTool).toMatchObject({
+      name: 'create_tool',
+      requiresApproval: true,
+      sideEffects: ['process', 'filesystem', 'network'],
+    });
   });
 
-  it('create_tool rejects tool without execute', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const createTool = tools.find((t) => t.name === 'create_tool')!;
+  it('creates, lists, runs and deletes a tool', async () => {
+    const toolsDir = join(testDir, 'made', 'later');
+    const call = selfTools(toolsDir);
+    expect(await call('list_custom_tools', {})).toEqual({ tools: [] });
 
-    const code = `export default { name: 'bad', description: 'no execute' };`;
-    const result = (await createTool.execute({ name: 'bad', code }, createToolContext())) as Record<
-      string,
-      unknown
-    >;
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('execute');
-    expect(existsSync(join(testDir, 'bad.mjs'))).toBe(false);
+    const code = moduleOf('adder', 'async ({ a, b }) => ({ sum: a + b })');
+    expect(await call('create_tool', { name: 'adder', code })).toMatchObject({
+      success: true,
+      path: join(toolsDir, 'adder.mjs'),
+    });
+    expect(readFileSync(join(toolsDir, 'adder.mjs'), 'utf8')).toBe(code);
+    expect(changes).toBe(1);
+    expect(await call('list_custom_tools', {})).toEqual({
+      tools: [{ name: 'adder', description: 'Tool adder', file: 'adder.mjs' }],
+      directory: toolsDir,
+    });
+    expect(await call('test_tool', { name: 'adder', params: { a: 3, b: 7 } })).toEqual({
+      success: true,
+      result: { sum: 10 },
+      durationMs: expect.any(Number),
+    });
+    expect(await call('delete_tool', { name: 'adder' })).toMatchObject({ success: true });
+    expect(readdirSync(toolsDir)).toEqual([]);
+    expect(changes).toBe(2);
   });
 
-  it('create_tool rejects a tool name LLM providers refuse, and suggests one', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const createTool = tools.find((t) => t.name === 'create_tool')!;
-
-    const code = `export default {
-  name: 'fetch.weather',
-  description: 'Weather',
-  parameters: { type: 'object', properties: {} },
-  execute: async () => ({ ok: true })
-};`;
-    const result = (await createTool.execute(
-      { name: 'fetch-weather', code },
-      createToolContext()
-    )) as Record<string, unknown>;
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('"fetch.weather" is not accepted by LLM providers');
-    expect(result.error).toContain('"fetch_weather"');
-    expect(existsSync(join(testDir, 'fetch-weather.mjs'))).toBe(false);
+  it('works for an app that does not ask about changes', async () => {
+    const [create, , , remove] = createSelfTools({ toolsDir: testDir });
+    const code = moduleOf('quiet', 'async () => 1');
+    expect(await create.execute({ name: 'quiet', code }, createToolContext())).toMatchObject({
+      success: true,
+    });
+    expect(await remove.execute({ name: 'quiet' }, createToolContext())).toMatchObject({
+      success: true,
+    });
   });
 
-  it('create_tool rejects syntactically invalid code', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const createTool = tools.find((t) => t.name === 'create_tool')!;
-
-    const result = (await createTool.execute(
-      {
-        name: 'broken',
-        code: 'export default {{{',
-      },
-      createToolContext()
-    )) as Record<string, unknown>;
-    expect(result.success).toBe(false);
-    expect(existsSync(join(testDir, 'broken.mjs'))).toBe(false);
+  it.each([
+    ['no default export', 'export const name = 1;', 'default export'],
+    ['no name', "export default { description: 'x', execute: () => 1 };", '"name"'],
+    ['no description', "export default { name: 'x', execute: () => 1 };", '"description"'],
+    ['no execute', "export default { name: 'x', description: 'x' };", '"execute"'],
+    ['broken syntax', 'export default {{{', /syntax/i],
+    ['code that throws', "throw new Error('no such luck');", 'no such luck'],
+    [
+      'a name LLM providers refuse',
+      moduleOf('fetch.weather', 'async () => 1'),
+      /"fetch\.weather" is not accepted by LLM providers.*"fetch_weather"/,
+    ],
+  ])('create_tool refuses a file with %s and leaves nothing behind', async (_what, code, error) => {
+    const call = selfTools();
+    expect(await call('create_tool', { name: 'bad', code })).toEqual({
+      success: false,
+      error:
+        typeof error === 'string' ? expect.stringContaining(error) : expect.stringMatching(error),
+    });
+    expect(readdirSync(testDir)).toEqual([]);
+    expect(changes).toBe(0);
   });
 
   it('create_tool keeps the previous version when an update fails validation', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const createTool = tools.find((t) => t.name === 'create_tool')!;
-    const good = `export default {
-  name: 'stable',
-  description: 'Stable tool',
-  parameters: { type: 'object', properties: {} },
-  execute: async () => ({ ok: true })
-};`;
-
-    await createTool.execute({ name: 'stable', code: good }, createToolContext());
-    const failed = (await createTool.execute(
-      {
-        name: 'stable',
-        code: 'export default {{{',
-      },
-      createToolContext()
-    )) as Record<string, unknown>;
-
-    expect(failed.success).toBe(false);
+    const call = selfTools();
+    const good = moduleOf('stable', 'async () => ({ ok: true })');
+    await call('create_tool', { name: 'stable', code: good });
+    expect(await call('create_tool', { name: 'stable', code: 'export default {{{' })).toMatchObject(
+      { success: false }
+    );
     expect(readFileSync(join(testDir, 'stable.mjs'), 'utf8')).toBe(good);
     expect(readdirSync(testDir)).toEqual(['stable.mjs']);
   });
 
-  it('create_tool rejects names that escape the tools directory or hide files', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const createTool = tools.find((t) => t.name === 'create_tool')!;
-    const code = 'export default { name: "x", description: "x", execute: async () => 1 };';
+  it.each(['../escape', 'nested/tool', '.hidden'])(
+    'reaches no file by the name %j',
+    async (name) => {
+      const toolsDir = join(testDir, 'tools');
+      mkdirSync(join(toolsDir, 'nested'), { recursive: true });
+      const code = moduleOf('x', 'async () => 1');
+      const outside = ['../escape', 'nested/tool', '.hidden'].map((file) =>
+        join(toolsDir, `${file}.mjs`)
+      );
+      for (const file of outside) writeFileSync(file, code);
+      const call = selfTools(toolsDir);
 
-    for (const name of ['../escape', 'nested/tool', '.hidden']) {
-      const result = (await createTool.execute({ name, code }, createToolContext())) as Record<
-        string,
-        unknown
-      >;
-      expect(result).toEqual({ success: false, error: 'Invalid tool name' });
+      const refused = { success: false, error: 'Invalid tool name' };
+      expect(await call('create_tool', { name, code: `${code} ` })).toEqual(refused);
+      expect(await call('test_tool', { name, params: {} })).toEqual(refused);
+      expect(await call('delete_tool', { name })).toEqual(refused);
+      for (const file of outside) expect(readFileSync(file, 'utf8')).toBe(code);
+      expect(await call('list_custom_tools', {})).toMatchObject({ tools: [] });
     }
-    expect(readdirSync(testDir)).toEqual([]);
+  );
+
+  it('says when there is no such tool, or how it failed', async () => {
+    const call = selfTools();
+    expect(await call('test_tool', { name: 'nope', params: {} })).toEqual({
+      success: false,
+      error: expect.stringContaining('Tool "nope" not found'),
+    });
+    expect(await call('delete_tool', { name: 'nope' })).toEqual({
+      success: false,
+      error: 'Tool "nope" not found',
+    });
+    expect(changes).toBe(0);
+
+    const code = moduleOf('fails', "async () => { throw new Error('out of paper'); }");
+    await call('create_tool', { name: 'fails', code });
+    expect(await call('test_tool', { name: 'fails', params: {} })).toEqual({
+      success: false,
+      error: expect.stringMatching(/out of paper[^]*fails\.mjs/),
+    });
   });
 
-  it('test_tool runs a tool and returns result', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const createTool = tools.find((t) => t.name === 'create_tool')!;
-    const testTool = tools.find((t) => t.name === 'test_tool')!;
-
-    const code = `export default {
-  name: 'adder',
-  description: 'Adds two numbers',
-  parameters: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } },
-  execute: async ({ a, b }) => ({ sum: a + b })
-};`;
-    await createTool.execute({ name: 'adder', code }, createToolContext());
-
-    const result = (await testTool.execute(
-      {
-        name: 'adder',
-        params: { a: 3, b: 7 },
-      },
-      createToolContext()
-    )) as Record<string, unknown>;
-    expect(result.success).toBe(true);
-    expect(result.result).toEqual({ sum: 10 });
-    expect(typeof result.durationMs).toBe('number');
-  });
-
-  it('test_tool returns error for non-existent tool', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const testTool = tools.find((t) => t.name === 'test_tool')!;
-
-    const result = (await testTool.execute(
-      {
-        name: 'nope',
-        params: {},
-      },
-      createToolContext()
-    )) as Record<string, unknown>;
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('not found');
-  });
-
-  it('list_custom_tools returns saved tools', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const createTool = tools.find((t) => t.name === 'create_tool')!;
-    const listTools = tools.find((t) => t.name === 'list_custom_tools')!;
-
-    const code = `export default {
-  name: 'echo',
-  description: 'Echoes input',
-  parameters: { type: 'object', properties: {} },
-  execute: async (p) => p
-};`;
-    await createTool.execute({ name: 'echo', code }, createToolContext());
-
-    const result = (await listTools.execute({}, createToolContext())) as {
-      tools: Array<{ name: string }>;
-    };
-    expect(result.tools).toHaveLength(1);
-    expect(result.tools[0].name).toBe('echo');
-  });
-
-  it('delete_tool removes a tool', async () => {
-    const tools = createSelfTools({ toolsDir: testDir });
-    const createTool = tools.find((t) => t.name === 'create_tool')!;
-    const deleteTool = tools.find((t) => t.name === 'delete_tool')!;
-
-    const code = `export default {
-  name: 'tmp',
-  description: 'Temporary',
-  parameters: { type: 'object', properties: {} },
-  execute: async () => ({})
-};`;
-    await createTool.execute({ name: 'tmp', code }, createToolContext());
-    expect(existsSync(join(testDir, 'tmp.mjs'))).toBe(true);
-
-    const result = (await deleteTool.execute({ name: 'tmp' }, createToolContext())) as Record<
-      string,
-      unknown
-    >;
-    expect(result.success).toBe(true);
-    expect(existsSync(join(testDir, 'tmp.mjs'))).toBe(false);
+  it('list_custom_tools names files that do not load, and no other files', async () => {
+    writeFileSync(join(testDir, 'broken.mjs'), 'export default {{{');
+    writeFileSync(join(testDir, 'nameless.mjs'), 'export default {};');
+    writeFileSync(join(testDir, 'notes.txt'), 'x');
+    expect(await selfTools()('list_custom_tools', {})).toMatchObject({
+      tools: [
+        { name: 'broken', description: '(failed to load)', file: 'broken.mjs' },
+        { name: 'nameless', description: 'No description', file: 'nameless.mjs' },
+      ],
+    });
   });
 });
 
 describe('loadCustomTools', () => {
-  it('returns empty array for non-existent dir', async () => {
-    const tools = await loadCustomTools('/tmp/definitely-not-here-' + Date.now());
-    expect(tools).toEqual([]);
+  it('loads what is a tool and skips the rest with a warning', async () => {
+    const warnings: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation((...parts) => {
+      warnings.push(parts.join(' '));
+    });
+    const files = {
+      'loaded.mjs': moduleOf('loaded', 'async () => ({ ok: true })'),
+      'dotted.mjs': moduleOf('fetch.weather', 'async () => 1'),
+      'limitless.mjs': moduleOf('limitless', 'async () => 1, maxResultLength: -1'),
+      'shapeless.mjs': 'export default { nope: true };',
+      'broken.mjs': 'export default {{{',
+      '.loaded.staging-1.mjs': moduleOf('staged', 'async () => 1'),
+      'readme.md': 'x',
+    };
+    for (const [file, code] of Object.entries(files)) writeFileSync(join(testDir, file), code);
+
+    const loaded = await loadCustomTools(testDir);
+    warn.mockRestore();
+
+    expect(loaded.map((t) => t.name)).toEqual(['loaded']);
+    expect(warnings.map((line) => /(\w+)\.mjs/.exec(line)?.[1]).sort()).toEqual([
+      'broken',
+      'dotted',
+      'limitless',
+      'shapeless',
+    ]);
   });
 
-  it('loads valid tools from directory', async () => {
-    const code = `export default {
-  name: 'loaded',
-  description: 'Loaded from disk',
-  parameters: { type: 'object', properties: {} },
-  execute: async () => ({ ok: true })
-};`;
-    writeFileSync(join(testDir, 'loaded.mjs'), code);
-
-    const tools = await loadCustomTools(testDir);
-    expect(tools).toHaveLength(1);
-    expect(tools[0].name).toBe('loaded');
-  });
-
-  it('skips a saved tool whose name LLM providers refuse', async () => {
-    writeFileSync(
-      join(testDir, 'dotted.mjs'),
-      "export default { name: 'fetch.weather', description: 'x', parameters: { type: 'object', properties: {} }, execute: async () => 1 };"
-    );
-
-    expect(await loadCustomTools(testDir)).toEqual([]);
-  });
-
-  it('skips a saved tool with a maxResultLength that is not a positive integer', async () => {
-    writeFileSync(
-      join(testDir, 'limitless.mjs'),
-      "export default { name: 'limitless', description: 'x', maxResultLength: -1, parameters: { type: 'object', properties: {} }, execute: async () => 1 };"
-    );
-
-    expect(await loadCustomTools(testDir)).toEqual([]);
-  });
-
-  it('skips invalid tool files', async () => {
-    writeFileSync(join(testDir, 'bad.mjs'), 'export default { nope: true };');
-
-    const tools = await loadCustomTools(testDir);
-    expect(tools).toHaveLength(0);
+  it('is empty where there is no directory', async () => {
+    expect(await loadCustomTools(join(testDir, 'missing'))).toEqual([]);
   });
 });

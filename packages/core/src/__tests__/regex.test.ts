@@ -1,151 +1,103 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { regexMatch, regexReplace } from '../tools/regex';
+import { createToolContext } from './helpers/tool-context';
 
-const mockContext = {
-  agentId: 'agent_test',
-  runId: 'run_test',
-  signal: new AbortController().signal,
-};
+const LIMIT = 1_000_000;
 
-describe('regexMatch tool', () => {
-  it('finds all matches with global flag', async () => {
-    const result = await regexMatch.execute(
-      { text: 'cat bat rat', pattern: '[cbr]at' },
-      mockContext
-    );
-    expect(result).toHaveProperty('count', 3);
-    const matches = (result as { matches: { match: string }[] }).matches;
-    expect(matches.map((m) => m.match)).toEqual(['cat', 'bat', 'rat']);
+const match = (text: string, pattern: string, flags?: string) =>
+  regexMatch.execute({ text, pattern, flags }, createToolContext());
+const replace = (text: string, pattern: string, replacement: string, flags?: string) =>
+  regexReplace.execute({ text, pattern, replacement, flags }, createToolContext());
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('regex_match', () => {
+  it('finds every match with its place and named groups', async () => {
+    const pattern = '(?<name>\\w+): (?<age>\\d+)';
+    expect(await match('John: 25, Jane: 30', pattern)).toEqual({
+      matches: [
+        { match: 'John: 25', index: 0, groups: { name: 'John', age: '25' } },
+        { match: 'Jane: 30', index: 10, groups: { name: 'Jane', age: '30' } },
+      ],
+      count: 2,
+      pattern,
+      flags: 'g',
+    });
   });
 
-  it('returns match positions', async () => {
-    const result = await regexMatch.execute({ text: 'hello world', pattern: 'o' }, mockContext);
-    const matches = (result as { matches: { match: string; index: number }[] }).matches;
-    expect(matches[0]).toEqual({ match: 'o', index: 4, groups: undefined });
-    expect(matches[1]).toEqual({ match: 'o', index: 7, groups: undefined });
+  it('takes the flags of the call, and stops at the first match without g', async () => {
+    expect(await match('cat Bat', '[bc]at', 'gi')).toMatchObject({ count: 2, flags: 'gi' });
+    expect(await match('cat bat', '[bc]at', '')).toEqual({
+      matches: [{ match: 'cat', index: 0 }],
+      count: 1,
+      pattern: '[bc]at',
+      flags: '',
+    });
+    expect(await match('dog', '[bc]at', '')).toMatchObject({ matches: [], count: 0 });
+    expect(await match('dog', '[bc]at')).toMatchObject({ matches: [], count: 0 });
   });
 
-  it('supports case-insensitive matching', async () => {
-    const result = await regexMatch.execute(
-      { text: 'Hello HELLO hello', pattern: 'hello', flags: 'gi' },
-      mockContext
-    );
-    expect(result).toHaveProperty('count', 3);
-  });
-
-  it('returns named groups', async () => {
-    const result = await regexMatch.execute(
-      { text: 'John: 25, Jane: 30', pattern: '(?<name>\\w+): (?<age>\\d+)', flags: 'g' },
-      mockContext
-    );
-    const matches = (result as { matches: { groups?: Record<string, string> }[] }).matches;
-    expect(matches[0].groups).toEqual({ name: 'John', age: '25' });
-    expect(matches[1].groups).toEqual({ name: 'Jane', age: '30' });
-  });
-
-  it('returns empty array for no matches', async () => {
-    const result = await regexMatch.execute({ text: 'hello', pattern: 'xyz' }, mockContext);
-    expect(result).toHaveProperty('count', 0);
-    expect((result as { matches: unknown[] }).matches).toEqual([]);
-  });
-
-  it('handles invalid regex', async () => {
-    const result = await regexMatch.execute({ text: 'hello', pattern: '[invalid' }, mockContext);
-    expect(result).toHaveProperty('error');
-  });
-
-  it('works without global flag', async () => {
-    const result = await regexMatch.execute(
-      { text: 'cat bat rat', pattern: '[cbr]at', flags: '' },
-      mockContext
-    );
-    expect(result).toHaveProperty('count', 1);
-  });
-
-  it('advances after zero-length global matches', async () => {
-    const result = await regexMatch.execute({ text: 'abc', pattern: '', flags: 'g' }, mockContext);
-    expect(result).toHaveProperty('count', 4);
-  });
-
-  it('has correct metadata', () => {
-    expect(regexMatch.name).toBe('regex_match');
+  it('goes on after an empty match', async () => {
+    const result = await match('abc', 'x*');
+    expect((result as { matches: { index: number }[] }).matches.map((m) => m.index)).toEqual([
+      0, 1, 2, 3,
+    ]);
   });
 });
 
-describe('regexMatch - security', () => {
-  it('rejects text exceeding max length', async () => {
-    const hugeText = 'a'.repeat(1_000_001);
-    const result = await regexMatch.execute({ text: hugeText, pattern: 'a' }, mockContext);
-    expect(result).toHaveProperty('error');
-    expect((result as { error: string }).error).toContain('too large');
+describe('regex_replace', () => {
+  it('replaces every match and counts them', async () => {
+    expect(await replace('a-b c-d', '(\\w)-(\\w)', '$2-$1')).toEqual({
+      result: 'b-a d-c',
+      replacements: 2,
+      pattern: '(\\w)-(\\w)',
+      flags: 'g',
+    });
+    expect(await replace('hello', 'xyz', 'abc')).toMatchObject({
+      result: 'hello',
+      replacements: 0,
+    });
   });
 
-  it('accepts text at max length boundary', async () => {
-    const maxText = 'a'.repeat(1_000_000);
-    const result = await regexMatch.execute(
-      { text: maxText, pattern: 'a', flags: '' },
-      mockContext
-    );
-    expect(result).not.toHaveProperty('error');
+  it('replaces the first match alone without g', async () => {
+    expect(await replace('cat bat', '[bc]at', 'dog', '')).toMatchObject({
+      result: 'dog bat',
+      replacements: 1,
+    });
   });
-});
 
-describe('regexReplace - security', () => {
-  it('rejects text exceeding max length', async () => {
-    const hugeText = 'a'.repeat(1_000_001);
-    const result = await regexReplace.execute(
-      { text: hugeText, pattern: 'a', replacement: 'b' },
-      mockContext
-    );
-    expect(result).toHaveProperty('error');
-    expect((result as { error: string }).error).toContain('too large');
+  it('starts at the beginning of the text with the sticky flag', async () => {
+    expect(await replace('aab', 'a', 'x', 'y')).toMatchObject({ result: 'xab', replacements: 1 });
   });
 });
 
-describe('regexReplace tool', () => {
-  it('replaces all matches by default', async () => {
-    const result = await regexReplace.execute(
-      { text: 'cat bat rat', pattern: '[cbr]at', replacement: 'dog' },
-      mockContext
-    );
-    expect((result as { result: string }).result).toBe('dog dog dog');
-    expect(result).toHaveProperty('replacements', 3);
+describe.each([
+  ['regex_match', match],
+  ['regex_replace', (text: string, pattern: string) => replace(text, pattern, '')],
+])('the limits of %s', (_name, run) => {
+  it('refuse a pattern that is none', async () => {
+    expect(await run('hello', '[invalid')).toEqual({
+      error: expect.stringContaining('Invalid regular expression'),
+      pattern: '[invalid',
+    });
   });
 
-  it('uses capture groups in replacement', async () => {
-    const result = await regexReplace.execute(
-      { text: 'hello world', pattern: '(\\w+) (\\w+)', replacement: '$2 $1' },
-      mockContext
-    );
-    expect((result as { result: string }).result).toBe('world hello');
+  it('refuse a text of more than a million characters', async () => {
+    expect(await run('a'.repeat(LIMIT), '^a')).not.toHaveProperty('error');
+    expect(await run('a'.repeat(LIMIT + 1), '^a')).toEqual({
+      error: `Text too large (${LIMIT + 1} chars). Maximum: ${LIMIT}`,
+    });
   });
 
-  it('replaces only first match without global flag', async () => {
-    const result = await regexReplace.execute(
-      { text: 'cat bat rat', pattern: '[cbr]at', replacement: 'dog', flags: '' },
-      mockContext
-    );
-    expect((result as { result: string }).result).toBe('dog bat rat');
-  });
-
-  it('handles no matches', async () => {
-    const result = await regexReplace.execute(
-      { text: 'hello', pattern: 'xyz', replacement: 'abc' },
-      mockContext
-    );
-    expect((result as { result: string }).result).toBe('hello');
-    expect(result).toHaveProperty('replacements', 0);
-  });
-
-  it('handles invalid regex', async () => {
-    const result = await regexReplace.execute(
-      { text: 'hello', pattern: '[invalid', replacement: 'x' },
-      mockContext
-    );
-    expect(result).toHaveProperty('error');
-  });
-
-  it('has correct metadata', () => {
-    expect(regexReplace.name).toBe('regex_replace');
+  it('stop matching after five seconds', async () => {
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => (now += 2000));
+    expect(await run('aa', 'a')).toMatchObject({ pattern: 'a' });
+    expect(await run('aaaa', 'a')).toEqual({
+      error: 'Regex execution timed out after 5000ms',
+      pattern: 'a',
+    });
   });
 });

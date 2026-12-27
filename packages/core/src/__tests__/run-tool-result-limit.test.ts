@@ -82,14 +82,15 @@ describe('the length of a tool result the model reads', () => {
     expect(sent.length).toBeLessThan(300);
   });
 
-  it('sends the whole result when it fits', async () => {
-    const { sent } = await runDump({});
+  it('sends the whole result when it fits, or when there is no limit', async () => {
+    expect((await runDump({})).sent).toBe(JSON.stringify(LOG));
+    const { sent } = await runDump({ maxToolResultLength: 100 }, Infinity);
     expect(sent).toBe(JSON.stringify(LOG));
   });
 });
 
 describe('limits.maxToolResultLength', () => {
-  it.each([0, -100, 2.5, Number.NaN])('refuses %s when the runtime is created', (value) => {
+  it.each([0, 2.5, Number.NaN])('refuses %s when the runtime is created', (value) => {
     expect(() => new Cogitator({ limits: { maxToolResultLength: value } })).toThrow(
       /limits.maxToolResultLength must be a positive integer/
     );

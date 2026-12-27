@@ -55,6 +55,28 @@ describe('todo list validation', () => {
     );
   });
 
+  it('reads the last list of a history that was taken, not one whose call failed', () => {
+    const calling = (...toolCalls: ToolCall[]): Message & { toolCalls: ToolCall[] } => ({
+      role: 'assistant',
+      content: '',
+      toolCalls,
+    });
+    const history = (answer: string): Message[] => [
+      calling(call('t1', 'write_todos', { todos: plan })),
+      { role: 'tool', toolCallId: 't1', content: renderTodos(plan) },
+      calling(
+        call('t2', 'write_todos', { todos: progressed }),
+        call('t3', 'other_tool', { todos: [] })
+      ),
+      { role: 'tool', toolCallId: 't2', content: answer },
+      { role: 'tool', toolCallId: 't3', content: 'ok' },
+    ];
+    expect(todosIn(history('{"error":"Denied by the user"}'))).toEqual(plan);
+    for (const answer of [renderTodos(progressed), '{ cut off', '{"items":3}']) {
+      expect(todosIn(history(answer))).toEqual(progressed);
+    }
+  });
+
   it('renders the list for the model', () => {
     expect(renderTodos(progressed)).toBe(
       'Todo list (1 of 3 completed):\n[x] read: Read the spec\n[>] build: Build the parser\n[ ] test: Test it'

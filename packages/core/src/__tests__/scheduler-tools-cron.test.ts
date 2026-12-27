@@ -68,13 +68,10 @@ describe('schedule_task with cron', () => {
   });
 
   it('uses the default time zone of the tools', async () => {
-    const { store, schedule } = tools(undefined, { timezone: 'UTC' });
-    const result = (await schedule.execute({ description: 'x', cron: '0 9 * * *' }, context)) as {
-      id: string;
-      firesAt: string;
-    };
-    expect(new Date(result.firesAt).getUTCHours()).toBe(9);
-    expect((await store.get(result.id))?.metadata?.source).toBe('agent');
+    const { store, schedule } = tools(undefined, { timezone: 'Asia/Tokyo' });
+    const result = await schedule.execute({ description: 'x', cron: '0 9 * * *' }, context);
+    expect(new Date(result.firesAt).getUTCHours()).toBe(0);
+    expect((await store.get(result.id))?.timezone).toBe('Asia/Tokyo');
   });
 
   it('limits the tasks waiting when asked to', async () => {

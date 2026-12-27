@@ -1,79 +1,91 @@
-import type { RobotsChecker } from '@cogitator-ai/types';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { createWebScrapeTool } from '../tools/web-scrape';
-import type { FetchFunction } from '../utils/public-network';
-/** Sends the tool's requests through the global `fetch`, which these tests stub. */
-const viaGlobalFetch: FetchFunction = (input, init) => fetch(input, init);
-
-const fetchMock = vi.fn();
-const html = (body: string) =>
-  new Response(`<html><head><title>T</title></head><body>${body}</body></html>`, {
-    status: 200,
-    headers: { 'content-type': 'text/html' },
-  });
-const context = { agentId: 'a', runId: 'r', signal: new AbortController().signal };
-const noPrivate: RobotsChecker = {
-  allows: (url) => Promise.resolve(!new URL(url).pathname.startsWith('/private')),
-};
+import { createToolContext } from './helpers/tool-context';
 
 describe('web_scrape with a robots checker', () => {
-  beforeEach(() => {
-    vi.stubGlobal('fetch', fetchMock);
-    fetchMock.mockReset();
-  });
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
+  let asked: string[];
+  let fetched: [string, RequestInit | undefined][];
+  let pages: Record<string, Response>;
 
+  const robots = {
+    allows: async (url: string) => {
+      asked.push(url);
+      return !new URL(url).pathname.startsWith('/private');
+    },
+  };
   const scrape = createWebScrapeTool({
     userAgent: 'NewsBot/1.0',
-    robots: noPrivate,
-    fetch: viaGlobalFetch,
+    robots,
+    fetch: async (input, init) => {
+      const url = String(input);
+      fetched.push([url, init]);
+      return pages[url] ?? new Response('', { status: 404 });
+    },
   });
+  const run = (url: string) => scrape.execute({ url }, createToolContext());
 
-  it('fetches an allowed page with its own User-Agent', async () => {
-    fetchMock.mockResolvedValueOnce(html('<p>Open news</p>'));
+  const html = (body: string) => new Response(body, { headers: { 'content-type': 'text/html' } });
+  const moved = (location: string, status = 302) =>
+    new Response(null, { status, headers: { location } });
 
-    const result = await scrape.execute({ url: 'https://site.test/news' }, context);
-
-    expect(result).toMatchObject({ content: expect.stringContaining('Open news') });
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(init.headers).toMatchObject({ 'User-Agent': 'NewsBot/1.0' });
-    expect(init.redirect).toBe('manual');
+  beforeEach(() => {
+    asked = [];
+    fetched = [];
+    pages = {};
   });
 
   it('refuses a disallowed page without fetching it', async () => {
-    const result = await scrape.execute({ url: 'https://site.test/private/a' }, context);
-
-    expect(result).toEqual({
+    expect(await run('https://site.test/private/a')).toEqual({
       error: 'robots.txt does not allow fetching https://site.test/private/a',
       url: 'https://site.test/private/a',
     });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetched).toEqual([]);
   });
 
-  it('checks every redirect hop', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(null, { status: 302, headers: { location: '/private/b' } })
-    );
+  it('follows redirects itself, as its own bot, and asks about every page', async () => {
+    pages = {
+      'https://site.test/1': moved('/2', 301),
+      'https://site.test/2': moved('https://other.test/3'),
+      'https://other.test/3': html('<p>Moved news</p>'),
+    };
+    expect(await run('https://site.test/1')).toMatchObject({ content: 'Moved news' });
+    expect(asked).toEqual(Object.keys(pages));
+    expect(fetched.map(([url]) => url)).toEqual(Object.keys(pages));
+    for (const [, init] of fetched) {
+      expect(init).toMatchObject({
+        redirect: 'manual',
+        headers: { 'User-Agent': 'NewsBot/1.0' },
+      });
+    }
+  });
 
-    const result = await scrape.execute({ url: 'https://site.test/moved' }, context);
-
-    expect(result).toMatchObject({
+  it('stops at a redirect to a disallowed page', async () => {
+    pages = { 'https://site.test/moved': moved('/private/b') };
+    expect(await run('https://site.test/moved')).toEqual({
       error: 'robots.txt does not allow fetching https://site.test/private/b',
+      url: 'https://site.test/moved',
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetched).toHaveLength(1);
   });
 
-  it('follows allowed redirects to the page', async () => {
-    fetchMock
-      .mockResolvedValueOnce(
-        new Response(null, { status: 301, headers: { location: 'https://site.test/news/2' } })
-      )
-      .mockResolvedValueOnce(html('<p>Moved news</p>'));
+  it('gives up after five redirects', async () => {
+    for (let hop = 0; hop < 6; hop++) {
+      pages[`https://site.test/${hop}`] = moved(`/${hop + 1}`);
+    }
+    pages['https://site.test/6'] = html('<p>The end</p>');
+    expect(await run('https://site.test/1')).toMatchObject({ content: 'The end' });
+    expect(await run('https://site.test/0')).toEqual({
+      error: 'Too many redirects (max 5)',
+      url: 'https://site.test/0',
+    });
+  });
 
-    const result = await scrape.execute({ url: 'https://site.test/news/1' }, context);
-
-    expect(result).toMatchObject({ content: expect.stringContaining('Moved news') });
+  it('reads no robots.txt of a private host', async () => {
+    const guarded = createWebScrapeTool({ robots });
+    expect(await guarded.execute({ url: 'http://127.0.0.1:1/' }, createToolContext())).toEqual({
+      error: expect.stringContaining('Refused to reach'),
+      url: 'http://127.0.0.1:1/',
+    });
+    expect(asked).toEqual([]);
   });
 });
