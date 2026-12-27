@@ -1,289 +1,165 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { RAGPipeline } from '../rag-pipeline';
+import { describe, it, expect, beforeEach } from 'vitest';
+import { InMemoryEmbeddingAdapter } from '@cogitator-ai/memory';
 import type {
-  DocumentLoader,
-  Chunker,
-  AsyncChunker,
-  EmbeddingService,
   EmbeddingAdapter,
-  Retriever,
-  Reranker,
+  EmbeddingService,
   RAGDocument,
-  DocumentChunk,
+  Reranker,
   RetrievalResult,
-  RAGPipelineConfig,
 } from '@cogitator-ai/types';
+import { RAGPipelineBuilder } from '../rag-builder';
+import type { RAGPipelineConfigInput } from '../schema';
 
-const makeDoc = (id: string, content: string): RAGDocument => ({
+const doc = (id: string, content: string): RAGDocument => ({
   id,
   content,
   source: `/data/${id}.txt`,
   sourceType: 'text',
 });
 
-const makeChunk = (id: string, docId: string, content: string, order: number): DocumentChunk => ({
-  id,
-  documentId: docId,
-  content,
-  startOffset: 0,
-  endOffset: content.length,
-  order,
+const contents = (results: RetrievalResult[]) => results.map((result) => result.content);
+
+let store: InMemoryEmbeddingAdapter;
+let documents: RAGDocument[];
+let embedBatch: EmbeddingService['embedBatch'];
+
+const vectorOf = (text: string) => [text.includes('cat') ? 1 : 0.1, text.includes('dog') ? 1 : 0.1];
+
+beforeEach(() => {
+  store = new InMemoryEmbeddingAdapter();
+  documents = [doc('pets', 'cat one'), doc('dogs', 'dog two')];
+  embedBatch = async (texts) => {
+    if (texts.length === 0) throw new Error('input must not be empty');
+    return texts.map(vectorOf);
+  };
 });
 
-const makeResult = (chunkId: string, docId: string, score: number): RetrievalResult => ({
-  chunkId,
-  documentId: docId,
-  content: `Content of ${chunkId}`,
-  score,
-});
+function build(
+  config: Partial<RAGPipelineConfigInput> = {},
+  options: { reranker?: Reranker; adapter?: EmbeddingAdapter } = {}
+) {
+  const builder = new RAGPipelineBuilder()
+    .withLoader({ supportedTypes: ['text'], load: async () => documents })
+    .withEmbeddingService({
+      dimensions: 2,
+      model: 'pets',
+      embed: async (text) => vectorOf(text),
+      embedBatch: (texts) => embedBatch(texts),
+    })
+    .withEmbeddingAdapter(options.adapter ?? store)
+    .withConfig({ chunking: { strategy: 'fixed', chunkSize: 100 }, ...config });
+  if (options.reranker) builder.withReranker(options.reranker);
+  return builder.build();
+}
 
-const baseConfig: RAGPipelineConfig = {
-  chunking: { strategy: 'fixed', chunkSize: 200, chunkOverlap: 0 },
-  retrieval: { strategy: 'similarity', topK: 10, threshold: 0 },
-};
+/** The in-memory store with some methods replaced, or taken away with `undefined` */
+function storeWith(changes: Partial<Record<keyof EmbeddingAdapter, unknown>>): EmbeddingAdapter {
+  return new Proxy(store, {
+    get(target, property) {
+      if (property in changes) return changes[property as keyof EmbeddingAdapter];
+      const value: unknown = Reflect.get(target, property);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
 
-describe('RAGPipeline', () => {
-  let loader: DocumentLoader;
-  let chunker: Chunker;
-  let embeddingService: EmbeddingService;
-  let embeddingAdapter: EmbeddingAdapter;
-  let retriever: Retriever;
-  let reranker: Reranker;
+describe('RAGPipeline ingest', () => {
+  it('counts the documents, chunks and queries it handled', async () => {
+    documents = [doc('pets', 'cat '.repeat(50)), doc('empty', ' '), doc('dogs', 'dog two')];
+    const pipeline = build();
 
-  beforeEach(() => {
-    loader = {
-      supportedTypes: ['text'],
-      load: vi
-        .fn()
-        .mockResolvedValue([makeDoc('doc-1', 'Hello world'), makeDoc('doc-2', 'Second document')]),
-    };
+    expect(await pipeline.ingest('/data')).toEqual({ documents: 3, chunks: 3, unchanged: 0 });
+    await pipeline.query('cat');
+    await pipeline.query('dog');
 
-    chunker = {
-      chunk: vi.fn((text: string, docId: string) => [
-        makeChunk(`${docId}-c1`, docId, text.slice(0, 5), 0),
-        makeChunk(`${docId}-c2`, docId, text.slice(5), 1),
-      ]),
-    };
-
-    embeddingService = {
-      embed: vi.fn().mockResolvedValue([1, 0, 0]),
-      embedBatch: vi.fn().mockResolvedValue([
-        [1, 0, 0],
-        [0, 1, 0],
-      ]),
-      dimensions: 3,
-      model: 'test-model',
-    };
-
-    embeddingAdapter = {
-      addEmbedding: vi.fn().mockResolvedValue({ success: true, data: {} }),
-      search: vi.fn().mockResolvedValue({ success: true, data: [] }),
-      deleteEmbedding: vi.fn(),
-      deleteBySource: vi.fn(),
-    } as unknown as EmbeddingAdapter;
-
-    retriever = {
-      retrieve: vi
-        .fn()
-        .mockResolvedValue([
-          makeResult('chunk-1', 'doc-1', 0.95),
-          makeResult('chunk-2', 'doc-1', 0.8),
-        ]),
-    };
-
-    reranker = {
-      rerank: vi
-        .fn()
-        .mockResolvedValue([
-          makeResult('chunk-2', 'doc-1', 0.99),
-          makeResult('chunk-1', 'doc-1', 0.7),
-        ]),
-    };
+    expect(pipeline.getStats()).toEqual({
+      documentsIngested: 3,
+      chunksStored: 3,
+      queriesProcessed: 2,
+    });
   });
 
-  function createPipeline(opts?: {
-    withReranker?: boolean;
-    asyncChunker?: boolean;
-    config?: RAGPipelineConfig;
-  }) {
-    const config = opts?.config ?? baseConfig;
-    let chunkDep: Chunker | AsyncChunker = chunker;
-    if (opts?.asyncChunker) {
-      chunkDep = {
-        chunk: vi.fn(async (text: string, docId: string) => [
-          makeChunk(`${docId}-c1`, docId, text.slice(0, 5), 0),
-          makeChunk(`${docId}-c2`, docId, text.slice(5), 1),
-        ]),
-      };
+  it.each([
+    ['fails', () => Promise.reject(new Error('rate limited')), 'rate limited'],
+    ['returns too few vectors', () => Promise.resolve([]), 'Embedding count mismatch'],
+  ])(
+    'keeps the stored version of a source when embedding it again %s',
+    async (_case, fail, message) => {
+      const pipeline = build();
+      await pipeline.ingest('/data');
+
+      documents = [doc('pets', 'cat three'), doc('dogs', 'dog two')];
+      embedBatch = fail;
+      await expect(pipeline.ingest('/data')).rejects.toThrow(message);
+
+      expect(contents(await pipeline.query('cat'))).toEqual(['cat one', 'dog two']);
     }
+  );
 
-    return new RAGPipeline(config, {
-      loader,
-      chunker: chunkDep,
-      embeddingService,
-      embeddingAdapter,
-      retriever,
-      reranker: opts?.withReranker ? reranker : undefined,
-    });
-  }
-
-  describe('ingest', () => {
-    it('loads, chunks, embeds, and stores documents', async () => {
-      const pipeline = createPipeline();
-      const result = await pipeline.ingest('/data/source');
-
-      expect(loader.load).toHaveBeenCalledWith('/data/source');
-      expect(chunker.chunk).toHaveBeenCalledTimes(2);
-      expect(embeddingService.embedBatch).toHaveBeenCalledTimes(2);
-      expect(embeddingAdapter.addEmbedding).toHaveBeenCalledTimes(4);
-
-      expect(result.documents).toBe(2);
-      expect(result.chunks).toBe(4);
+  it('fails when the store cannot tell what it holds, before embedding anything', async () => {
+    const texts: string[] = [];
+    embedBatch = async (batch) => {
+      texts.push(...batch);
+      return batch.map(vectorOf);
+    };
+    const adapter = storeWith({
+      getBySources: async () => ({ success: false, error: 'store down' }),
     });
 
-    it('works with async chunker', async () => {
-      const pipeline = createPipeline({ asyncChunker: true });
-      const result = await pipeline.ingest('/data/source');
+    await expect(build({}, { adapter }).ingest('/data')).rejects.toThrow('store down');
+    expect(texts).toEqual([]);
+  });
+});
 
-      expect(result.documents).toBe(2);
-      expect(result.chunks).toBe(4);
+describe('RAGPipeline removeSource', () => {
+  it('fails when the store refuses or cannot delete, instead of leaving the text silently', async () => {
+    await build().ingest('/data');
+    const refusing = storeWith({
+      deleteByFilter: async () => ({ success: false, error: 'read only' }),
     });
+    const unable = storeWith({ deleteByFilter: undefined });
 
-    it('stores embeddings with correct metadata', async () => {
-      const pipeline = createPipeline();
-      await pipeline.ingest('/data/source');
+    await expect(build({}, { adapter: refusing }).removeSource('/data/pets.txt')).rejects.toThrow(
+      'read only'
+    );
+    await expect(build({}, { adapter: unable }).removeSource('/data/pets.txt')).rejects.toThrow(
+      'needs an embedding store with deleteByFilter'
+    );
+  });
+});
 
-      const firstCall = vi.mocked(embeddingAdapter.addEmbedding).mock.calls[0][0];
-      expect(firstCall.sourceId).toBe('doc-1-c1');
-      expect(firstCall.sourceType).toBe('document');
-      expect(firstCall.metadata).toMatchObject({
-        documentId: 'doc-1',
-        source: '/data/doc-1.txt',
-        order: 0,
-      });
-    });
+describe('RAGPipeline query', () => {
+  const reversing: Reranker = {
+    rerank: async (query, results, topN) =>
+      [...results]
+        .reverse()
+        .map((result) => ({ ...result, content: `${query}: ${result.content}` }))
+        .slice(0, topN),
+  };
+
+  it('reranks the results only when enabled, up to topN', async () => {
+    const plain = build({}, { reranker: reversing });
+    const reranked = build({ reranking: { enabled: true, topN: 1 } }, { reranker: reversing });
+    await plain.ingest('/data');
+
+    expect(contents(await plain.query('cat'))).toEqual(['cat one', 'dog two']);
+    expect(contents(await reranked.query('cat'))).toEqual(['cat: dog two']);
+    expect(contents(await build({ reranking: { enabled: true } }).query('cat'))).toEqual([
+      'cat one',
+      'dog two',
+    ]);
   });
 
-  describe('query', () => {
-    it('retrieves results from retriever', async () => {
-      const pipeline = createPipeline();
-      const results = await pipeline.query('search query');
+  it('narrows the search by a metadata filter within its namespace', async () => {
+    const docs = build({ namespace: 'docs' });
+    const wiki = build({ namespace: 'wiki' });
+    await docs.ingest('/data');
+    documents = [doc('pets', 'cat of the wiki')];
+    await wiki.ingest('/data');
 
-      expect(retriever.retrieve).toHaveBeenCalledWith('search query', expect.any(Object));
-      expect(results).toHaveLength(2);
-      expect(results[0].score).toBe(0.95);
-    });
+    const filter = { metadata: { documentId: 'pets', namespace: 'docs' } };
 
-    it('passes options to retriever', async () => {
-      const pipeline = createPipeline();
-      await pipeline.query('search query', { topK: 5 });
-
-      expect(retriever.retrieve).toHaveBeenCalledWith(
-        'search query',
-        expect.objectContaining({ topK: 5 })
-      );
-    });
-
-    it('applies reranker when configured', async () => {
-      const pipeline = createPipeline({
-        withReranker: true,
-        config: {
-          ...baseConfig,
-          reranking: { enabled: true, topN: 2 },
-        },
-      });
-      const results = await pipeline.query('search query');
-
-      expect(reranker.rerank).toHaveBeenCalledWith('search query', expect.any(Array), 2);
-      expect(results[0].chunkId).toBe('chunk-2');
-    });
-
-    it('skips reranker when reranking is disabled', async () => {
-      const pipeline = createPipeline({ withReranker: true });
-      await pipeline.query('search query');
-
-      expect(reranker.rerank).not.toHaveBeenCalled();
-    });
-
-    it('skips reranker when no reranker provided', async () => {
-      const pipeline = createPipeline({
-        config: { ...baseConfig, reranking: { enabled: true } },
-      });
-      const results = await pipeline.query('search query');
-
-      expect(results).toHaveLength(2);
-    });
-  });
-
-  describe('getStats', () => {
-    it('tracks documents and chunks ingested', async () => {
-      const pipeline = createPipeline();
-
-      const before = pipeline.getStats();
-      expect(before.documentsIngested).toBe(0);
-      expect(before.chunksStored).toBe(0);
-      expect(before.queriesProcessed).toBe(0);
-
-      await pipeline.ingest('/data/source');
-
-      const after = pipeline.getStats();
-      expect(after.documentsIngested).toBe(2);
-      expect(after.chunksStored).toBe(4);
-    });
-
-    it('tracks queries processed', async () => {
-      const pipeline = createPipeline();
-      await pipeline.query('q1');
-      await pipeline.query('q2');
-
-      expect(pipeline.getStats().queriesProcessed).toBe(2);
-    });
-
-    it('accumulates across multiple ingests', async () => {
-      const pipeline = createPipeline();
-      await pipeline.ingest('/data/a');
-      await pipeline.ingest('/data/b');
-
-      expect(pipeline.getStats().documentsIngested).toBe(4);
-      expect(pipeline.getStats().chunksStored).toBe(8);
-    });
-  });
-
-  describe('edge cases', () => {
-    it('skips documents that produce zero chunks', async () => {
-      vi.mocked(chunker.chunk).mockReturnValue([]);
-      const pipeline = createPipeline();
-      const result = await pipeline.ingest('/data/source');
-
-      expect(result.documents).toBe(2);
-      expect(result.chunks).toBe(0);
-      expect(embeddingService.embedBatch).not.toHaveBeenCalled();
-    });
-
-    it('throws on vectors/chunks length mismatch', async () => {
-      vi.mocked(embeddingService.embedBatch).mockResolvedValue([[1, 0, 0]]);
-      const pipeline = createPipeline();
-
-      await expect(pipeline.ingest('/data/source')).rejects.toThrow('Embedding count mismatch');
-    });
-  });
-
-  describe('error propagation', () => {
-    it('propagates loader errors', async () => {
-      vi.mocked(loader.load).mockRejectedValue(new Error('file not found'));
-      const pipeline = createPipeline();
-
-      await expect(pipeline.ingest('/bad/path')).rejects.toThrow('file not found');
-    });
-
-    it('propagates embedding adapter errors', async () => {
-      vi.mocked(embeddingAdapter.addEmbedding).mockResolvedValue({
-        success: false,
-        error: 'storage full',
-      });
-      const pipeline = createPipeline();
-
-      await expect(pipeline.ingest('/data/source')).rejects.toThrow('storage full');
-    });
+    expect(contents(await docs.query('cat', { filter }))).toEqual(['cat one']);
+    expect(contents(await wiki.query('cat', { filter }))).toEqual(['cat of the wiki']);
   });
 });

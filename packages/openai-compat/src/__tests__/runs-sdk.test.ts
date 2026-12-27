@@ -393,34 +393,72 @@ describe('OpenAI SDK compatibility', () => {
     });
   });
 
-  it('leaves the oldest messages out of the prompt to honour max_prompt_tokens', async () => {
-    const thread = await client.beta.threads.create({
-      messages: [
-        { role: 'user', content: 'old '.repeat(100) },
-        { role: 'assistant', content: 'reply' },
-        { role: 'user', content: 'Who?' },
-      ],
-    });
+  it.each([
+    [118, `User: ${'old '.repeat(100)}\n\nAssistant: reply\n\nUser: Who?`],
+    [117, 'Assistant: reply\n\nUser: Who?'],
+    [16, 'Assistant: reply\n\nUser: Who?'],
+    [15, undefined],
+    [4, undefined],
+  ])(
+    'leaves out only the oldest messages max_prompt_tokens %i has no room for',
+    async (max, kept) => {
+      const thread = await client.beta.threads.create({
+        messages: [
+          { role: 'user', content: 'old '.repeat(100) },
+          { role: 'assistant', content: 'reply' },
+          { role: 'user', content: 'Who?' },
+        ],
+      });
 
+      const run = await client.beta.threads.runs.createAndPoll(
+        thread.id,
+        { assistant_id: assistantId, max_prompt_tokens: max },
+        POLL
+      );
+
+      expect(run.status).toBe('completed');
+      expect(calls[0].options.input).toBe(kept ? `Conversation so far:\n\n${kept}` : 'Who?');
+      expect(calls[0].options.loadHistory).toBe(false);
+    }
+  );
+
+  it('adds the additional_messages of a run to the thread before it answers', async () => {
+    const thread = await client.beta.threads.create();
     const run = await client.beta.threads.runs.createAndPoll(
       thread.id,
-      { assistant_id: assistantId, max_prompt_tokens: 60 },
+      { assistant_id: assistantId, additional_messages: [{ role: 'user', content: 'And now?' }] },
       POLL
     );
-
     expect(run.status).toBe('completed');
-    expect(calls[0].options.input).toBe('Conversation so far:\n\nAssistant: reply\n\nUser: Who?');
-    expect(calls[0].options.loadHistory).toBe(false);
+    expect(calls[0].options.input).toBe('And now?');
+    const { data } = await client.beta.threads.messages.list(thread.id, { order: 'asc' });
+    expect(data.map((message) => message.role)).toEqual(['user', 'assistant']);
+  });
+
+  it('fails a run on a thread without a user message, naming the reason', async () => {
+    const thread = await client.beta.threads.create({
+      messages: [{ role: 'assistant', content: 'Hello' }],
+    });
+    const run = await client.beta.threads.runs.createAndPoll(
+      thread.id,
+      { assistant_id: assistantId },
+      POLL
+    );
+    expect(run).toMatchObject({
+      status: 'failed',
+      last_error: { code: 'server_error', message: 'No user message found' },
+    });
+    expect(calls).toHaveLength(0);
   });
 
   it('ends the run incomplete when the last message alone exceeds max_prompt_tokens', async () => {
     const thread = await client.beta.threads.create({
-      messages: [{ role: 'user', content: 'x'.repeat(400) }],
+      messages: [{ role: 'user', content: 'Who?' }],
     });
 
     const run = await client.beta.threads.runs.createAndPoll(
       thread.id,
-      { assistant_id: assistantId, max_prompt_tokens: 50 },
+      { assistant_id: assistantId, max_prompt_tokens: 3 },
       POLL
     );
 
@@ -751,7 +789,20 @@ describe('OpenAIServer exposure', () => {
     }
   });
 
-  it.each(['0.0.0.0', '::', '192.168.1.20'])(
+  it('serves once until it is stopped, then lets go of the port', async () => {
+    const server = new OpenAIServer(cogitator, { port: 0 });
+    expect(server.isRunning()).toBe(false);
+    await server.start();
+    await expect(server.start()).rejects.toThrow('already started');
+    expect(server.isRunning()).toBe(true);
+    expect((await fetch(`${server.getUrl()}/health`)).status).toBe(200);
+
+    await server.stop();
+    expect(server.isRunning()).toBe(false);
+    await expect(fetch(`${server.getUrl()}/health`)).rejects.toThrow();
+  });
+
+  it.each(['0.0.0.0', '::', '192.168.1.20', '10.127.0.0.1', '127.0.0.1.example.com'])(
     'refuses to serve %s without API keys',
     async (host) => {
       const server = new OpenAIServer(cogitator, { port: 0, host });
@@ -763,6 +814,7 @@ describe('OpenAIServer exposure', () => {
     for (const config of [{ apiKeys: ['sk-test'] }, { allowUnauthenticatedPublicAccess: true }]) {
       const server = new OpenAIServer(cogitator, { port: 0, host: '0.0.0.0', ...config });
       await expect(server.start()).resolves.toBeUndefined();
+      expect(server.getUrl()).toMatch(/^http:\/\/localhost:\d+$/);
       await server.stop();
     }
   });

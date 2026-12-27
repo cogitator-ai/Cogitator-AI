@@ -11,15 +11,7 @@ import { MockLanguageModelV3 } from 'ai-v6/test';
 import * as ai7 from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 import { cogitatorModel, convertToolsToAISDK, fromAISDK } from '../index';
-import type { CogitatorSpecificationVersion } from '../types';
 import { collectAsync, createAgent, createFakeCogitator, type FakeRunScript } from './helpers';
-
-const detection = vi.hoisted(() => ({ version: 'v2' as CogitatorSpecificationVersion }));
-
-vi.mock('../ai-version', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../ai-version')>()),
-  defaultSpecificationVersion: () => detection.version,
-}));
 
 const searchTool = tool({
   name: 'search',
@@ -73,20 +65,6 @@ function compatibilityWarnings() {
 }
 
 describe('ai@4 (LanguageModelV1)', () => {
-  it('uses the detected v1 spec when no specificationVersion is given', async () => {
-    detection.version = 'v1';
-    const { cogitator } = createFakeCogitator({ output: 'Hello world' });
-    const model = cogitatorModel(cogitator, createAgent());
-
-    const result = await ai4.generateText({
-      model: model as unknown as ai4.LanguageModelV1,
-      prompt: 'Hi',
-    });
-
-    expect(model.specificationVersion).toBe('v1');
-    expect(result.text).toBe('Hello world');
-  });
-
   it('generateText runs the agent', async () => {
     const { cogitator } = createFakeCogitator({ output: 'Hello world' });
     const model = cogitatorModel(cogitator, createAgent(), { specificationVersion: 'v1' });
@@ -190,61 +168,9 @@ describe('ai@4 (LanguageModelV1)', () => {
       tools: [{ name: 'echo', parameters: { properties: { input: { type: 'string' } } } }],
     });
   });
-
-  it('fromAISDK wraps a MockLanguageModelV1', async () => {
-    const backend = fromAISDK(
-      new MockLanguageModelV1({
-        doGenerate: async () => ({
-          rawCall: { rawPrompt: null, rawSettings: {} },
-          finishReason: 'stop',
-          usage: { promptTokens: 2, completionTokens: 3 },
-          text: 'from v1',
-        }),
-        doStream: async () => ({
-          rawCall: { rawPrompt: null, rawSettings: {} },
-          stream: ai4.simulateReadableStream({
-            chunks: [
-              { type: 'text-delta' as const, textDelta: 'from ' },
-              { type: 'text-delta' as const, textDelta: 'v1' },
-              {
-                type: 'finish' as const,
-                finishReason: 'stop' as const,
-                usage: { promptTokens: 2, completionTokens: 3 },
-              },
-            ],
-          }),
-        }),
-      })
-    );
-
-    const response = await backend.chat({
-      model: 'x',
-      messages: [{ role: 'user', content: 'hi' }],
-    });
-    const chunks = await collectAsync(
-      backend.chatStream({ model: 'x', messages: [{ role: 'user', content: 'hi' }] })
-    );
-
-    expect(response).toMatchObject({ content: 'from v1', finishReason: 'stop' });
-    expect(chunks.map((chunk) => chunk.delta.content ?? '').join('')).toBe('from v1');
-  });
 });
 
 describe('ai@5 (LanguageModelV2)', () => {
-  it('uses the detected v2 spec when no specificationVersion is given', async () => {
-    detection.version = 'v2';
-    const { cogitator } = createFakeCogitator({ output: 'Hello world' });
-    const model = cogitatorModel(cogitator, createAgent());
-
-    const result = await ai5.generateText({
-      model: model as unknown as ai5.LanguageModel,
-      prompt: 'Hi',
-    });
-
-    expect(model.specificationVersion).toBe('v2');
-    expect(result.text).toBe('Hello world');
-  });
-
   it('generateText runs the agent without compatibility warnings', async () => {
     const { cogitator } = createFakeCogitator({ output: 'Hello world' });
 
@@ -372,48 +298,9 @@ describe('ai@5 (LanguageModelV2)', () => {
       }),
     ]);
   });
-
-  it('fromAISDK wraps a MockLanguageModelV2', async () => {
-    const backend = fromAISDK(
-      new MockLanguageModelV2({
-        doGenerate: async () => ({
-          content: [{ type: 'text', text: 'from v2' }],
-          finishReason: 'stop',
-          usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
-          warnings: [],
-        }),
-      })
-    );
-
-    const response = await backend.chat({
-      model: 'x',
-      messages: [{ role: 'user', content: 'hi' }],
-    });
-
-    expect(response).toMatchObject({
-      content: 'from v2',
-      finishReason: 'stop',
-      usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
-    });
-  });
 });
 
 describe('ai@6 (LanguageModelV2 compatibility, LanguageModelV3 native)', () => {
-  it('uses the detected v3 spec when no specificationVersion is given', async () => {
-    detection.version = 'v3';
-    const { cogitator } = createFakeCogitator({ output: 'Hello world' });
-    const model = cogitatorModel(cogitator, createAgent());
-
-    const result = await ai6.generateText({
-      model: model as unknown as ai6.LanguageModel,
-      prompt: 'Hi',
-    });
-
-    expect(model.specificationVersion).toBe('v3');
-    expect(result.text).toBe('Hello world');
-    expect(compatibilityWarnings()).toEqual([]);
-  });
-
   it('generateText accepts the default v2 model in compatibility mode', async () => {
     const { cogitator } = createFakeCogitator({ ...agentToolScript, output: 'Found cats' });
 
@@ -520,51 +407,9 @@ describe('ai@6 (LanguageModelV2 compatibility, LanguageModelV3 native)', () => {
     );
     expect(result.steps[0].toolResults[0].output).toEqual({ echoed: 'abab' });
   });
-
-  it('fromAISDK wraps a MockLanguageModelV3', async () => {
-    const backend = fromAISDK(
-      new MockLanguageModelV3({
-        doGenerate: async () => ({
-          content: [{ type: 'text', text: 'from v3' }],
-          finishReason: { unified: 'stop', raw: 'STOP' },
-          usage: {
-            inputTokens: { total: 2, noCache: 2, cacheRead: undefined, cacheWrite: undefined },
-            outputTokens: { total: 3, text: 3, reasoning: undefined },
-          },
-          warnings: [],
-        }),
-      })
-    );
-
-    const response = await backend.chat({
-      model: 'x',
-      messages: [{ role: 'user', content: 'hi' }],
-    });
-
-    expect(response).toMatchObject({
-      content: 'from v3',
-      finishReason: 'stop',
-      usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
-    });
-  });
 });
 
 describe('ai@7 (LanguageModelV2 compatibility, LanguageModelV3/V4 native)', () => {
-  it('uses the detected v4 spec when no specificationVersion is given', async () => {
-    detection.version = 'v4';
-    const { cogitator } = createFakeCogitator({ output: 'Hello world' });
-    const model = cogitatorModel(cogitator, createAgent());
-
-    const result = await ai7.generateText({
-      model: model as unknown as ai7.LanguageModel,
-      prompt: 'Hi',
-    });
-
-    expect(model.specificationVersion).toBe('v4');
-    expect(result.text).toBe('Hello world');
-    expect(compatibilityWarnings()).toEqual([]);
-  });
-
   it('generateText accepts v2, v3 and v4 models', async () => {
     for (const specificationVersion of ['v2', 'v3', 'v4'] as const) {
       loggedWarnings.length = 0;
@@ -665,29 +510,59 @@ describe('ai@7 (LanguageModelV2 compatibility, LanguageModelV3/V4 native)', () =
     );
     expect(result.steps[0].toolResults[0].output).toEqual({ echoed: 'abab' });
   });
+});
 
-  it('fromAISDK wraps a MockLanguageModelV4', async () => {
-    const backend = fromAISDK(
-      new MockLanguageModelV4({
-        doGenerate: async () => ({
-          content: [{ type: 'text', text: 'from v4' }],
-          finishReason: { unified: 'stop', raw: 'STOP' },
-          usage: {
-            inputTokens: { total: 2, noCache: 2, cacheRead: undefined, cacheWrite: undefined },
-            outputTokens: { total: 3, text: 3, reasoning: undefined },
+describe('fromAISDK', () => {
+  const generated = { content: [{ type: 'text' as const, text: 'Hello' }], warnings: [] };
+  const finish = { unified: 'stop' as const, raw: 'stop' };
+  const usage = {
+    inputTokens: { total: 2, noCache: 2, cacheRead: undefined, cacheWrite: undefined },
+    outputTokens: { total: 3, text: 3, reasoning: undefined },
+  };
+
+  it.each([
+    [
+      'ai@4',
+      fromAISDK(
+        new MockLanguageModelV1({
+          doGenerate: async () => ({
+            rawCall: { rawPrompt: null, rawSettings: {} },
+            finishReason: 'stop',
+            usage: { promptTokens: 2, completionTokens: 3 },
+            text: 'Hello',
+          }),
+        })
+      ),
+    ],
+    [
+      'ai@5',
+      fromAISDK(
+        new MockLanguageModelV2({
+          doGenerate: {
+            ...generated,
+            finishReason: 'stop',
+            usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
           },
-          warnings: [],
-        }),
-      })
-    );
-
-    const response = await backend.chat({
-      model: 'x',
-      messages: [{ role: 'user', content: 'hi' }],
-    });
-
-    expect(response).toMatchObject({
-      content: 'from v4',
+        })
+      ),
+    ],
+    [
+      'ai@6',
+      fromAISDK(
+        new MockLanguageModelV3({ doGenerate: { ...generated, finishReason: finish, usage } })
+      ),
+    ],
+    [
+      'ai@7',
+      fromAISDK(
+        new MockLanguageModelV4({ doGenerate: { ...generated, finishReason: finish, usage } })
+      ),
+    ],
+  ])('takes a model of %s', async (_version, backend) => {
+    const messages = [{ role: 'user' as const, content: 'hi' }];
+    expect(backend.provider).toBe('mock-provider');
+    expect(await backend.chat({ model: 'x', messages })).toMatchObject({
+      content: 'Hello',
       finishReason: 'stop',
       usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
     });

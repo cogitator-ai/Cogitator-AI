@@ -2,46 +2,40 @@ import { describe, it, expect } from 'vitest';
 import { createChunker } from '../chunkers/create-chunker';
 
 describe('createChunker', () => {
-  it('creates FixedSizeChunker for fixed strategy', () => {
-    const chunker = createChunker({ strategy: 'fixed', chunkSize: 100, chunkOverlap: 10 });
-    const chunks = chunker.chunk('hello world', 'doc-1');
-    expect(chunks).toHaveLength(1);
+  const contents = async (strategy: 'fixed' | 'recursive', separators?: string[]) =>
+    (
+      await createChunker({ strategy, chunkSize: 5, chunkOverlap: 0, separators }).chunk(
+        'a b-cdefg',
+        'doc-1'
+      )
+    ).map((chunk) => chunk.content);
+
+  it('makes the chunker of the strategy, with its separators', async () => {
+    expect(await contents('fixed')).toEqual(['a b-c', 'defg']);
+    expect(await contents('recursive')).toEqual(['a', 'b-cde', 'fg']);
+    expect(await contents('recursive', ['-'])).toEqual(['a b-', 'cdefg']);
   });
 
-  it('creates RecursiveChunker for recursive strategy', () => {
-    const chunker = createChunker({ strategy: 'recursive', chunkSize: 100, chunkOverlap: 0 });
-    const chunks = chunker.chunk('hello world', 'doc-1');
-    expect(chunks).toHaveLength(1);
-  });
+  it('limits the chunks of the semantic strategy to chunkSize', async () => {
+    const service = {
+      embed: async () => [1],
+      embedBatch: async (texts: string[]) => texts.map(() => [1]),
+      dimensions: 1,
+      model: 'test',
+    };
+    const chunker = createChunker(
+      { strategy: 'semantic', chunkSize: 12, chunkOverlap: 0 },
+      service
+    );
 
-  it('passes separators to RecursiveChunker', () => {
-    const chunker = createChunker({
-      strategy: 'recursive',
-      chunkSize: 5,
-      chunkOverlap: 0,
-      separators: ['---'],
-    });
-    const chunks = chunker.chunk('abc---def', 'doc-1');
-    expect(chunks).toHaveLength(2);
+    const chunks = await chunker.chunk('One is here. Two is here.', 'doc-1');
+
+    expect(chunks.map((chunk) => chunk.content)).toEqual(['One is here.', 'Two is here.']);
   });
 
   it('throws for semantic without embeddingService', () => {
     expect(() => createChunker({ strategy: 'semantic', chunkSize: 100, chunkOverlap: 0 })).toThrow(
       'embeddingService'
     );
-  });
-
-  it('creates SemanticChunker when embeddingService provided', () => {
-    const mockEmb = {
-      embed: async () => [0],
-      embedBatch: async () => [[0]],
-      dimensions: 1,
-      model: 'test',
-    };
-    const chunker = createChunker(
-      { strategy: 'semantic', chunkSize: 100, chunkOverlap: 0 },
-      mockEmb
-    );
-    expect(chunker).toBeDefined();
   });
 });

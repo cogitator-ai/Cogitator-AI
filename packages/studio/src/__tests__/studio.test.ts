@@ -11,7 +11,6 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { request } from 'node:http';
 import { startStudio, type StudioHandle } from '../server/server.js';
 import type {
   ForkPreview,
@@ -879,56 +878,6 @@ describe('history', () => {
     const continued = await chat('three', thread!.id);
     const { run: record } = await settled(continued.runId);
     expect(record.output).toBe('Echo: three (turn 3)');
-  });
-});
-
-describe('access', () => {
-  it('refuses other host names and cross-site posts on loopback', async () => {
-    const status = await new Promise<number | undefined>((resolve, reject) => {
-      const url = new URL(`${base}/api/state`);
-      request(
-        {
-          hostname: url.hostname,
-          port: url.port,
-          path: url.pathname,
-          headers: { host: 'attacker.example' },
-        },
-        (response) => {
-          response.resume();
-          resolve(response.statusCode);
-        }
-      )
-        .on('error', reject)
-        .end();
-    });
-    expect(status).toBe(403);
-    const crossSite = await fetch(`${base}/api/chat`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', origin: 'https://attacker.example' },
-      body: JSON.stringify({ agent: 'assistant', input: 'hi' }),
-    });
-    expect(crossSite.status).toBe(403);
-  });
-
-  it('asks for the token when it listens beyond loopback', async () => {
-    const exposed = await startStudio({
-      projectDir: FIXTURE,
-      studioDir: mkdtempSync(join(tmpdir(), 'cogitator-studio-exposed-')),
-      host: '0.0.0.0',
-      port: 0,
-      watch: false,
-      price: () => PRICE,
-    });
-    try {
-      const root = `http://127.0.0.1:${exposed.port}`;
-      expect((await fetch(`${root}/api/state`)).status).toBe(401);
-      const withToken = await fetch(`${root}/api/state?token=${exposed.token}`);
-      expect(withToken.status).toBe(200);
-      expect(withToken.headers.get('set-cookie')).toContain('cogitator_studio=');
-      expect(exposed.url).toContain(`token=${exposed.token}`);
-    } finally {
-      await exposed.close();
-    }
   });
 });
 

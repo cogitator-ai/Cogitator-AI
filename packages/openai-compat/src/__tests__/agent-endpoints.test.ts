@@ -324,6 +324,15 @@ describe('OpenAI endpoints over registered agents, through the official SDK', ()
       });
     });
 
+    it('streams a refusal as a refusal, not as content', async () => {
+      script = async () => ({ output: 'I cannot help with that.', blocked: 'refusal' });
+      const completion = await client.chat.completions
+        .stream({ model: 'support', messages: [{ role: 'user', content: 'Something' }] })
+        .finalChatCompletion();
+      expect(completion.choices[0].message.refusal).toBe('I cannot help with that.');
+      expect(completion.choices[0].message.content).toBeFalsy();
+    });
+
     it('passes images of the last user message to the run', async () => {
       await client.chat.completions.create({
         model: 'support',
@@ -619,6 +628,31 @@ describe('OpenAI endpoints over registered agents, through the official SDK', ()
       const response = await client.responses.create({ model: 'support', input: 'Long story' });
       expect(response.status).toBe('incomplete');
       expect(response.incomplete_details).toEqual({ reason: 'max_output_tokens' });
+    });
+
+    it('gives a refusal as its own content, streamed or not', async () => {
+      script = async () => ({ output: 'I cannot help with that.', blocked: 'refusal' });
+      const refusal = [
+        {
+          content: [{ type: 'refusal', refusal: 'I cannot help with that.' }],
+          status: 'completed',
+        },
+      ];
+      const response = await client.responses.create({ model: 'support', input: 'Something' });
+      expect(response.output).toMatchObject(refusal);
+
+      const stream = client.responses.stream({ model: 'support', input: 'Something' });
+      const types: string[] = [];
+      for await (const event of stream) types.push(event.type);
+      expect((await stream.finalResponse()).output).toMatchObject(refusal);
+      expect(types.slice(2, -1)).toEqual([
+        'response.output_item.added',
+        'response.content_part.added',
+        'response.refusal.delta',
+        'response.refusal.done',
+        'response.content_part.done',
+        'response.output_item.done',
+      ]);
     });
 
     it('streams response.failed when the run fails', async () => {

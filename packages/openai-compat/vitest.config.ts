@@ -5,5 +5,6 @@ export default defineConfig({
     environment: 'node',
     include: ['src/**/*.test.ts'],
     testTimeout: 30000,
+    server: { deps: { external: [/\/packages\/[^/]+\/dist\//] } },
   },
 });

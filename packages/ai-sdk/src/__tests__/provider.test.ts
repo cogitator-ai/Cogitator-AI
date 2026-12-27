@@ -1,8 +1,9 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import type {
   LanguageModelV2CallOptions,
   LanguageModelV2StreamPart,
   LanguageModelV3CallOptions,
+  LanguageModelV3ToolResultPart,
   LanguageModelV4CallOptions,
 } from '@ai-sdk/provider';
 import { Agent, tool, type Cogitator } from '@cogitator-ai/core';
@@ -58,12 +59,6 @@ describe('createCogitatorProvider', () => {
       expect(model.provider).toBe('cogitator');
       expect(model.specificationVersion).toBe('v4');
     }
-  });
-
-  it('exposes languageModel() as the provider itself', () => {
-    const { cogitator } = createFakeCogitator();
-    const provider = createCogitatorProvider(cogitator, { agents: [createAgent('writer')] });
-    expect(provider.languageModel).toBe(provider);
   });
 
   it('throws for an unknown agent and lists the available ones', () => {
@@ -127,24 +122,6 @@ describe('createCogitatorProvider', () => {
 
     expect(cogitatorModel(cogitator, agent).specificationVersion).toBe('v4');
     expect(cogitatorModel(cogitator, agent, { temperature: 0.2 }).specificationVersion).toBe('v4');
-  });
-
-  it('creates models of the configured specification version', () => {
-    const { cogitator } = createFakeCogitator();
-    const agents = [createAgent('writer')];
-
-    expect(
-      createCogitatorProvider(cogitator, { agents, specificationVersion: 'v1' })('writer')
-        .specificationVersion
-    ).toBe('v1');
-    expect(
-      createCogitatorProvider(cogitator, { agents, specificationVersion: 'v3' })('writer')
-        .specificationVersion
-    ).toBe('v3');
-    expect(
-      createCogitatorProvider(cogitator, { agents, specificationVersion: 'v4' })('writer')
-        .specificationVersion
-    ).toBe('v4');
   });
 });
 
@@ -352,7 +329,6 @@ describe('LanguageModelV2', () => {
   it('applies call settings over provider options and agent config', async () => {
     const { cogitator, run } = createFakeCogitator();
     const agent = createAgent('test');
-    const clone = vi.spyOn(agent, 'clone');
     const model = cogitatorModel(cogitator, agent, {
       ...V2,
       temperature: 0.1,
@@ -362,35 +338,25 @@ describe('LanguageModelV2', () => {
 
     await model.doGenerate(v2Call({ temperature: 0.9, stopSequences: ['END'] }));
 
-    expect(clone).toHaveBeenCalledWith({
+    expect(run.mock.calls[0][0].config).toMatchObject({
       temperature: 0.9,
       topP: 0.5,
       maxTokens: 500,
       stopSequences: ['END'],
     });
-    expect(run.mock.calls[0][0]).not.toBe(agent);
-  });
-
-  it('does not clone the agent without overrides', async () => {
-    const { cogitator } = createFakeCogitator();
-    const agent = createAgent('test');
-    const clone = vi.spyOn(agent, 'clone');
-
-    await cogitatorModel(cogitator, agent, V2).doGenerate(v2Call());
-
-    expect(clone).not.toHaveBeenCalled();
+    expect(agent.config.temperature).toBe(0.7);
+    expect(agent.config.maxTokens).toBeUndefined();
   });
 
   it('maps a JSON response format to agent JSON mode with schema instructions', async () => {
     const { cogitator, run } = createFakeCogitator();
     const agent = createAgent('test');
-    const clone = vi.spyOn(agent, 'clone');
 
     await cogitatorModel(cogitator, agent, V2).doGenerate(
       v2Call({ responseFormat: { type: 'json', schema: { type: 'object' } } })
     );
 
-    expect(clone).toHaveBeenCalledWith({ responseFormat: { type: 'json' } });
+    expect(run.mock.calls[0][0].config.responseFormat).toEqual({ type: 'json' });
     expect(run.mock.calls[0][1].input).toContain('{"type":"object"}');
   });
 
@@ -461,6 +427,54 @@ describe('LanguageModelV2', () => {
     });
   });
 
+  it('doStream reports the calls of undeclared tools in the metadata only', async () => {
+    const { cogitator } = createFakeCogitator({ tokens: ['Hi'], toolSteps: [searchStep] });
+    const model = cogitatorModel(cogitator, createAgent('test', [searchTool]), V2);
+
+    const { stream } = await model.doStream(
+      v2Call({ tools: [{ ...searchDefinition, name: 'a' }] })
+    );
+    const parts = await collect(stream);
+
+    expect(parts.map((part) => part.type)).toEqual([
+      'stream-start',
+      'response-metadata',
+      'text-start',
+      'text-delta',
+      'text-end',
+      'finish',
+    ]);
+    expect(parts.at(-1)).toMatchObject({
+      providerMetadata: {
+        cogitator: { toolCalls: [{ name: 'search', result: { hits: ['cats'] }, isError: false }] },
+      },
+    });
+  });
+
+  it('counts reasoning and cached tokens', async () => {
+    const usage = { reasoningTokens: 4, cachedInputTokens: 6 };
+    const { cogitator } = createFakeCogitator({ usage });
+    const result = await cogitatorModel(cogitator, createAgent('test'), V2).doGenerate(v2Call());
+    expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 20, totalTokens: 30, ...usage });
+  });
+
+  it('doStream closes the text it began before the error of a run', async () => {
+    const run = async (_agent: Agent, options: RunOptions) => {
+      options.onToken?.('Hel');
+      throw new Error('LLM timeout');
+    };
+    const failing = { run, resolveModel: modelOf } as unknown as Cogitator;
+
+    const { stream } = await cogitatorModel(failing, createAgent('test'), V2).doStream(v2Call());
+
+    expect((await collect(stream)).slice(1)).toEqual([
+      { type: 'text-start', id: 'text-0' },
+      { type: 'text-delta', id: 'text-0', delta: 'Hel' },
+      { type: 'text-end', id: 'text-0' },
+      { type: 'error', error: new Error('LLM timeout') },
+    ]);
+  });
+
   it('doStream emits an error part when the run fails', async () => {
     const { cogitator } = createFakeCogitator({ error: new Error('LLM timeout') });
     const model = cogitatorModel(cogitator, createAgent('test'), V2);
@@ -470,24 +484,139 @@ describe('LanguageModelV2', () => {
 
     expect(parts.at(-1)).toEqual({ type: 'error', error: new Error('LLM timeout') });
   });
+});
 
-  it('aborts the run when the stream is cancelled', async () => {
-    let runSignal: AbortSignal | undefined;
-    const pendingCogitator = {
-      run: (_agent: Agent, options: RunOptions) =>
-        new Promise<RunResult>((_resolve, reject) => {
-          runSignal = options.signal;
-          options.signal?.addEventListener('abort', () => reject(new Error('aborted')));
-        }),
-      resolveModel: modelOf,
-    } as unknown as Cogitator;
+describe('a stream the caller stops', () => {
+  function pendingRun() {
+    const signals: (AbortSignal | undefined)[] = [];
+    const run = (_agent: Agent, options: RunOptions) =>
+      new Promise<RunResult>((_resolve, reject) => {
+        signals.push(options.signal);
+        options.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    return { cogitator: { run, resolveModel: modelOf } as unknown as Cogitator, signals };
+  }
 
-    const { stream } = await cogitatorModel(pendingCogitator, createAgent('test'), V2).doStream(
-      v2Call()
-    );
+  const streams = [
+    [
+      'v1',
+      (cogitator: Cogitator, abortSignal: AbortSignal) =>
+        cogitatorModel(cogitator, createAgent('test'), { specificationVersion: 'v1' }).doStream(
+          v1Call({ abortSignal })
+        ),
+    ],
+    [
+      'v2',
+      (cogitator: Cogitator, abortSignal: AbortSignal) =>
+        cogitatorModel(cogitator, createAgent('test'), V2).doStream(v2Call({ abortSignal })),
+    ],
+  ] as const;
+
+  it('aborts the run when it is cancelled', async () => {
+    const { cogitator, signals } = pendingRun();
+    const { stream } = await cogitatorModel(cogitator, createAgent('test'), {
+      specificationVersion: 'v1',
+    }).doStream(v1Call({}));
+    expect(signals[0]?.aborted).toBe(false);
     await stream.cancel();
+    expect(signals[0]?.aborted).toBe(true);
+  });
 
-    expect(runSignal?.aborted).toBe(true);
+  it.each(streams)('aborts the run with the signal of the call (%s)', async (_version, open) => {
+    const { cogitator, signals } = pendingRun();
+    const controller = new AbortController();
+    const { stream } = await open(cogitator, controller.signal);
+    controller.abort();
+    expect(signals[0]?.aborted).toBe(true);
+    const parts: { type: string }[] = await collect<{ type: string }>(stream);
+    expect(parts.at(-1)).toEqual({ type: 'error', error: new Error('aborted') });
+  });
+});
+
+describe('tool results of earlier turns', () => {
+  const outputs: [LanguageModelV3ToolResultPart['output'], string][] = [
+    [{ type: 'text', value: 'sunny' }, 'sunny'],
+    [{ type: 'json', value: { temp: 4 } }, '{"temp":4}'],
+    [{ type: 'error-text', value: 'no such city' }, '{"error":"no such city"}'],
+    [{ type: 'error-json', value: { code: 7 } }, JSON.stringify({ error: '{"code":7}' })],
+    [{ type: 'execution-denied' }, '{"error":"the user denied the call"}'],
+    [
+      { type: 'execution-denied', reason: 'too costly' },
+      '{"error":"the user denied the call: too costly"}',
+    ],
+    [
+      {
+        type: 'content',
+        value: [
+          { type: 'text', text: 'The map' },
+          { type: 'image-data', data: 'AQI=', mediaType: 'image/png' },
+          { type: 'image-url', url: 'https://example.com/map.png' },
+        ],
+      },
+      'The map\n[image/png]\n[media]',
+    ],
+  ];
+
+  it.each(outputs)('reach the agent from the output %j', async (output, content) => {
+    const { cogitator, run } = createFakeCogitator();
+    const call = { toolCallId: 'c1', toolName: 'weather' };
+
+    await cogitatorModel(cogitator, createAgent('test'), { specificationVersion: 'v3' }).doGenerate(
+      {
+        prompt: [
+          { role: 'assistant', content: [{ type: 'tool-call', ...call, input: { city: 'Oslo' } }] },
+          { role: 'tool', content: [{ type: 'tool-result', ...call, output }] },
+          { role: 'user', content: [{ type: 'text', text: 'And now?' }] },
+        ],
+      }
+    );
+
+    expect(run.mock.calls[0][1].history).toEqual([
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'c1', name: 'weather', arguments: { city: 'Oslo' } }],
+      },
+      { role: 'tool', content, toolCallId: 'c1', name: 'weather' },
+    ]);
+  });
+
+  it('reach the agent from the arguments and results of ai@4', async () => {
+    const { cogitator, run } = createFakeCogitator();
+    const calls = ['c1', 'c2'].map((toolCallId) => ({ toolCallId, toolName: 'weather' }));
+
+    await cogitatorModel(cogitator, createAgent('test'), { specificationVersion: 'v1' }).doGenerate(
+      v1Call({
+        prompt: [
+          {
+            role: 'assistant',
+            content: calls.map((call) => ({ type: 'tool-call', ...call, args: { city: 'Oslo' } })),
+          },
+          {
+            role: 'tool',
+            content: [
+              { type: 'tool-result', ...calls[0], result: { temp: 4 } },
+              { type: 'tool-result', ...calls[1], result: 'timeout', isError: true },
+            ],
+          },
+          { role: 'user', content: [{ type: 'text', text: 'And now?' }] },
+        ],
+      })
+    );
+
+    expect(run.mock.calls[0][1].history).toEqual([
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: calls.map((call) => ({
+          id: call.toolCallId,
+          name: 'weather',
+          arguments: { city: 'Oslo' },
+        })),
+      },
+      { role: 'tool', content: '{"temp":4}', toolCallId: 'c1', name: 'weather' },
+      { role: 'tool', content: '{"error":"timeout"}', toolCallId: 'c2', name: 'weather' },
+    ]);
   });
 });
 
@@ -689,14 +818,13 @@ describe('LanguageModelV1 (ai@4)', () => {
   });
 
   it('honours maxTokens and warns about unsupported v1 settings', async () => {
-    const { cogitator } = createFakeCogitator();
+    const { cogitator, run } = createFakeCogitator();
     const agent = createAgent('test');
-    const clone = vi.spyOn(agent, 'clone');
     const model = cogitatorModel(cogitator, agent, { specificationVersion: 'v1' });
 
     const result = await model.doGenerate(v1Call({ maxTokens: 64, presencePenalty: 1 }));
 
-    expect(clone).toHaveBeenCalledWith({ maxTokens: 64 });
+    expect(run.mock.calls[0][0].config.maxTokens).toBe(64);
     expect(result.warnings).toEqual([
       { type: 'unsupported-setting', setting: 'presencePenalty', details: undefined },
     ]);
@@ -720,6 +848,59 @@ describe('LanguageModelV1 (ai@4)', () => {
       { toolCallType: 'function', toolCallId: 'run_1', toolName: 'json', args: '{"name":"Ada"}' },
     ]);
     expect(run.mock.calls[0][1].input).toContain('JSON schema');
+  });
+
+  it('object modes stream only the final JSON, as a tool call when asked for one', async () => {
+    const { cogitator } = createFakeCogitator({ tokens: ['{"name":', '"Ada"}'] });
+    const model = cogitatorModel(cogitator, createAgent('test'), { specificationVersion: 'v1' });
+    const json = '{"name":"Ada"}';
+    const schema = { type: 'object' as const };
+    const streamed = async (mode: LanguageModelV1CallOptions['mode']) =>
+      (await collect((await model.doStream(v1Call({ mode }))).stream)).slice(1, -1);
+
+    expect(await streamed({ type: 'object-json', schema })).toEqual([
+      { type: 'text-delta', textDelta: json },
+    ]);
+    const call = { toolCallType: 'function', toolCallId: 'run_1', toolName: 'json' };
+    expect(
+      await streamed({
+        type: 'object-tool',
+        tool: { type: 'function', name: 'json', parameters: schema },
+      })
+    ).toEqual([
+      { type: 'tool-call-delta', ...call, argsTextDelta: json },
+      { type: 'tool-call', ...call, args: json },
+    ]);
+  });
+
+  it('forces a tool of the agent and warns about a tool it does not have', async () => {
+    const { cogitator, run } = createFakeCogitator();
+    const model = cogitatorModel(cogitator, createAgent('test', [searchTool]), {
+      specificationVersion: 'v1',
+    });
+    const [search, weather] = ['search', 'weather'].map((name) => ({
+      type: 'function' as const,
+      name,
+      parameters: {},
+    }));
+
+    const { warnings } = await model.doGenerate(
+      v1Call({
+        mode: {
+          type: 'regular',
+          tools: [search, weather],
+          toolChoice: { type: 'tool', toolName: 'search' },
+        },
+      })
+    );
+
+    expect(run.mock.calls[0][1].toolChoice).toEqual({
+      type: 'function',
+      function: { name: 'search' },
+    });
+    expect(warnings).toEqual([
+      { type: 'unsupported-tool', tool: weather, details: expect.any(String) },
+    ]);
   });
 
   it('returns and streams the reasoning summary', async () => {

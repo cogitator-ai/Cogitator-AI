@@ -43,6 +43,9 @@ interface BatchResult {
 function fakeClient(options: {
   answer(prompt: string): string;
   failDirect?: (prompt: string) => boolean;
+  directError?: Error;
+  /** What each `retrieve` finds in turn, `ended` once they run out */
+  statuses?: (string | Error)[];
   batchResults?: (requests: { custom_id: string; prompt: string }[]) => BatchResult[];
 }) {
   const calls = { direct: [] as string[], batches: [] as string[][], retrieved: [] as string[] };
@@ -52,6 +55,7 @@ function fakeClient(options: {
       async create(params: { messages: { content: string }[] }) {
         const prompt = params.messages[0].content;
         calls.direct.push(prompt);
+        if (options.directError) throw options.directError;
         if (options.failDirect?.(prompt)) throw new Error('connection reset');
         return message(options.answer(prompt));
       },
@@ -77,9 +81,12 @@ function fakeClient(options: {
         },
         async retrieve(id: string) {
           calls.retrieved.push(id);
-          return { id, processing_status: 'ended' };
+          const status = options.statuses?.shift() ?? 'ended';
+          if (status instanceof Error) throw status;
+          return { id, processing_status: status };
         },
         async results(id: string) {
+          if (options.statuses?.length) throw new Error('the batch has no results yet');
           const results = batches.get(id) ?? [];
           return (async function* () {
             yield* results;
@@ -167,6 +174,41 @@ describe('judge', () => {
     });
     expect([...store.replies.keys()].sort()).toEqual(['a', 'c']);
     expect(lines.some((line) => line.includes('1 judge requests failed'))).toBe(true);
+    expect(budget.spentUsd).toBeCloseTo(2 * callCost(1000, 10));
+  });
+
+  it('stops at a refused key instead of failing every request', async () => {
+    const { store, budget, log } = setup();
+    const refused = new Anthropic.AuthenticationError(401, undefined, 'no such key', new Headers());
+    const { client, calls } = fakeClient({ answer: () => 'yes', directError: refused });
+    await expect(
+      judge([request('a'), request('b')], {
+        client,
+        batch: false,
+        budget,
+        store,
+        concurrency: 1,
+        log,
+      })
+    ).rejects.toBe(refused);
+    expect(calls.direct).toEqual(['a']);
+  });
+
+  it('keeps a batch it sent when the run stops waiting, for the next run to collect', async () => {
+    const { dir, store, budget, log } = setup();
+    const { client, calls } = fakeClient({
+      answer: () => 'yes',
+      statuses: ['in_progress', new Error('killed'), 'in_progress'],
+    });
+    const options = { client, batch: true, budget, concurrency: 1, log, pollMs: 0 };
+    await expect(judge([request('a')], { ...options, store })).rejects.toThrow('killed');
+
+    const next = new JudgeStore(join(dir, 'replies.jsonl'), join(dir, 'batches.json'));
+    await judge([request('a')], { ...options, store: next });
+    expect(calls.batches).toEqual([['a']]);
+    expect(calls.direct).toEqual([]);
+    expect(next.replies.get('a')?.text).toBe('yes');
+    expect(budget.spentUsd).toBeCloseTo(callCost(1000, 10, true));
   });
 
   it('collects a batch an earlier run left open and never asks twice', async () => {

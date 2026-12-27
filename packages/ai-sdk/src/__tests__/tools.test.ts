@@ -1,9 +1,13 @@
-import { describe, it, expect, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it, expect, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
-import { tool, toolOutput } from '@cogitator-ai/core';
+import { tool, toolContent, toolOutput } from '@cogitator-ai/core';
 import type { ToolContext } from '@cogitator-ai/types';
 import { jsonSchema as jsonSchemaV7, tool as aiToolV7 } from 'ai';
 import { jsonSchema as jsonSchemaV4 } from 'ai-v4';
+import { resetSpecificationVersionCache } from '../ai-version';
 import { fromAISDKTool, toAISDKTool, convertToolsFromAISDK, convertToolsToAISDK } from '../tools';
 
 const ctx: ToolContext = {
@@ -156,8 +160,69 @@ describe('fromAISDKTool', () => {
     );
   });
 
-  it('throws for schemas that cannot be converted to JSON Schema', () => {
-    expect(() => fromAISDKTool({ inputSchema: 42 }, 'bad')).toThrow('unsupported input schema');
+  it.each<[string, unknown, string]>([
+    ['is no schema', 42, 'unsupported input schema'],
+    [
+      'has no JSON Schema',
+      { '~standard': { vendor: 'arktype', validate: () => ({ value: {} }) } },
+      'uses a arktype schema without JSON Schema support',
+    ],
+    [
+      'gives its JSON Schema later',
+      jsonSchemaV7(Promise.resolve({ type: 'object' as const })),
+      'has an asynchronous JSON schema',
+    ],
+  ])('refuses an input schema that %s', (_what, inputSchema, message) => {
+    expect(() => fromAISDKTool({ inputSchema }, 'bad')).toThrow(message);
+  });
+
+  describe('with the schema of another library', () => {
+    const jsonSchema = { type: 'object', properties: { city: { type: 'string' } } };
+
+    function weatherTool(result: (value: unknown) => unknown) {
+      const execute = vi.fn(async () => 'sunny');
+      const inputSchema = {
+        '~standard': {
+          version: 1,
+          vendor: 'other',
+          validate: result,
+          jsonSchema: { input: () => jsonSchema },
+        },
+      };
+      return { execute, converted: fromAISDKTool({ inputSchema, execute }, 'weather') };
+    }
+
+    it('shows the model its JSON Schema and runs on the value it parsed', async () => {
+      const { converted, execute } = weatherTool(() => ({ value: { city: 'OSLO' } }));
+      expect(converted.toJSON().parameters).toMatchObject(jsonSchema);
+      await converted.execute({ city: 'oslo' }, ctx);
+      expect(execute.mock.calls[0]).toEqual([{ city: 'OSLO' }, expect.anything()]);
+    });
+
+    it.each([
+      ['at once', <T>(result: T) => result],
+      ['later', <T>(result: T) => Promise.resolve(result)],
+    ])('does not run on what it refuses %s, and says where', async (_when, answer) => {
+      const { converted, execute } = weatherTool(() =>
+        answer({
+          issues: [
+            { message: 'too short', path: ['stops', { key: 0 }, 'city'] },
+            { message: 'no date' },
+          ],
+        })
+      );
+      await expect(converted.execute({}, ctx)).rejects.toThrow(
+        'Invalid arguments for tool "weather": stops.0.city: too short; no date'
+      );
+      expect(execute).not.toHaveBeenCalled();
+    });
+  });
+
+  it('takes a plain JSON Schema and a schema made on demand', () => {
+    const schema = { type: 'object' as const, properties: { id: { type: 'number' as const } } };
+    for (const inputSchema of [schema, () => jsonSchemaV7(schema)]) {
+      expect(fromAISDKTool({ inputSchema }, 'lookup').toJSON().parameters).toMatchObject(schema);
+    }
   });
 
   it('throws when executed without an execute function', async () => {
@@ -196,8 +261,60 @@ describe('toAISDKTool', () => {
     });
     const invalid = inputSchema.validate({ input: 1 });
     expect(invalid).toMatchObject({ success: false });
+    const message = expect.stringMatching(/^input: /) as string;
+    expect(inputSchema['~standard'].validate({ input: 1 })).toEqual({ issues: [{ message }] });
     expect(inputSchema['~standard'].validate({ input: 'x' })).toEqual({
       value: { input: 'x', count: 1 },
+    });
+  });
+
+  it('refuses input it can only check later instead of letting it through', () => {
+    const parameters = z.object({ input: z.string().refine(async () => false) });
+    const aiTool = toAISDKTool(
+      tool({ name: 'late', description: 'Checks later', parameters, execute: vi.fn() })
+    );
+    expect(aiTool.parameters.validate({ input: 'x' })).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('asynchronous schema') },
+    });
+  });
+
+  describe('a result with an image', () => {
+    const image = { type: 'image' as const, data: 'AQI=', mediaType: 'image/png' as const };
+    const output = toolContent({ type: 'text', text: 'Home page' }, image);
+    const hooks = toAISDKTool(makeCogitatorTool()) as unknown as {
+      toModelOutput: (arg: unknown) => { value: unknown[] };
+      experimental_toToolResultContent: (output: unknown) => unknown;
+    };
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      resetSpecificationVersionCache();
+    });
+
+    it('reaches the model of ai@4 as an image', () => {
+      expect(hooks.experimental_toToolResultContent(output)).toEqual([
+        { type: 'text', text: 'Home page' },
+        { type: 'image', data: 'AQI=', mimeType: 'image/png' },
+      ]);
+    });
+
+    it.each([
+      ['5.0.271', { type: 'media', data: 'AQI=', mediaType: 'image/png' }],
+      ['7.0.127', { type: 'file', data: { type: 'data', data: 'AQI=' }, mediaType: 'image/png' }],
+    ])('reaches the model of an app on ai@%s in its form', (version, part) => {
+      const app = mkdtempSync(join(tmpdir(), 'cogitator-ai-sdk-'));
+      onTestFinished(() => rmSync(app, { recursive: true, force: true }));
+      mkdirSync(join(app, 'node_modules', 'ai'), { recursive: true });
+      const manifest = JSON.stringify({ name: 'ai', version });
+      writeFileSync(join(app, 'node_modules', 'ai', 'package.json'), manifest);
+      vi.spyOn(process, 'cwd').mockReturnValue(app);
+      resetSpecificationVersionCache();
+
+      expect(hooks.toModelOutput(output).value).toEqual([
+        { type: 'text', text: 'Home page' },
+        part,
+      ]);
     });
   });
 

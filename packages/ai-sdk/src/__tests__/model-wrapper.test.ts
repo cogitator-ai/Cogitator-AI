@@ -10,8 +10,9 @@ import type {
   LanguageModelV4CallOptions,
   LanguageModelV4StreamPart,
 } from '@ai-sdk/provider';
-import type { ChatRequest, ChatStreamChunk, Message } from '@cogitator-ai/types';
-import { fromAISDK, AISDKBackend } from '../model-wrapper';
+import { LLMError } from '@cogitator-ai/core';
+import type { ChatRequest, ChatStreamChunk, Message, ToolCall } from '@cogitator-ai/types';
+import { AISDKBackend } from '../model-wrapper';
 import type {
   LanguageModelV1,
   LanguageModelV1CallOptions,
@@ -190,6 +191,16 @@ const conversation: Message[] = [
   { role: 'tool', content: 'plain text', toolCallId: 'tc2', name: 'search' },
 ];
 
+const plainMessages: Message[] = [
+  { role: 'user', content: 'Hi' },
+  { role: 'assistant', content: '' },
+  { role: 'assistant', content: 'Hello' },
+  {
+    role: 'user',
+    content: [{ type: 'image_url', image_url: { url: 'data:image/gif;base64,AQI=' } }],
+  },
+];
+
 const searchSchema = {
   name: 'search',
   description: 'Search',
@@ -197,11 +208,6 @@ const searchSchema = {
 };
 
 describe('AISDKBackend', () => {
-  it('derives the provider from the model', () => {
-    expect(new AISDKBackend(v2Model().model).provider).toBe('mock.v2');
-    expect(fromAISDK(v1Model().model)).toBeInstanceOf(AISDKBackend);
-  });
-
   describe('LanguageModelV1 (ai@4)', () => {
     it('maps the request to v1 call options', async () => {
       const { model, doGenerate } = v1Model();
@@ -330,30 +336,190 @@ describe('AISDKBackend', () => {
       ]);
     });
 
-    it('leaves reasoning out of a v1 result without any', async () => {
-      const response = await new AISDKBackend(v1Model().model).chat(req());
-      expect(response).not.toHaveProperty('reasoning');
+    describe('replays reasoning before the call it led to', () => {
+      const calls = ['tc1', 'tc2'].map((toolCallId) => ({
+        toolCallType: 'function' as const,
+        toolCallId,
+        toolName: 'calc',
+        args: '{}',
+      }));
+      const usage = { promptTokens: 1, completionTokens: 1 };
+      const rawCall = { rawPrompt: '', rawSettings: {} };
+
+      async function sentBack(toolCalls: ToolCall[] | undefined) {
+        const { model, doGenerate } = v1Model();
+        await new AISDKBackend(model).chat(
+          req({ messages: [{ role: 'assistant', content: 'On it', toolCalls } as Message] })
+        );
+        return doGenerate.mock.calls[0][0].prompt;
+      }
+
+      const callParts = calls.map(({ toolCallId }) => ({
+        type: 'tool-call',
+        toolCallId,
+        toolName: 'calc',
+        args: {},
+      }));
+      const signed = [
+        {
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: 'add them', signature: 'sig' },
+            { type: 'redacted-reasoning', data: 'opaque' },
+            { type: 'text', text: 'On it' },
+            ...callParts,
+          ],
+        },
+      ];
+
+      it('of a generated result, with signatures and redacted parts', async () => {
+        const { model } = v1Model({
+          doGenerate: async () => ({
+            reasoning: [
+              { type: 'text', text: 'add them', signature: 'sig' },
+              { type: 'redacted', data: 'opaque' },
+            ],
+            toolCalls: calls,
+            finishReason: 'tool-calls',
+            usage,
+            rawCall,
+          }),
+        });
+
+        const { toolCalls } = await new AISDKBackend(model).chat(req());
+        expect(await sentBack(toolCalls)).toEqual(signed);
+      });
+
+      it('of a stream, with signatures and redacted parts', async () => {
+        const { model } = v1Model({
+          doStream: async () => ({
+            stream: streamOf<LanguageModelV1StreamPart>([
+              { type: 'reasoning', textDelta: 'add ' },
+              { type: 'reasoning', textDelta: 'them' },
+              { type: 'reasoning-signature', signature: 'sig' },
+              { type: 'redacted-reasoning', data: 'opaque' },
+              ...calls.map((call) => ({ type: 'tool-call' as const, ...call })),
+              { type: 'finish', finishReason: 'stop', usage },
+            ]),
+            rawCall,
+          }),
+        });
+
+        const chunks = await collectAsync(new AISDKBackend(model).chatStream(req()));
+        const toolCalls = chunks.flatMap((chunk) => (chunk.delta.toolCalls ?? []) as ToolCall[]);
+        expect(await sentBack(toolCalls)).toEqual(signed);
+        expect(chunks.at(-1)?.finishReason).toBe('tool_calls');
+      });
+
+      it('given as a plain string', async () => {
+        const { model } = v1Model({
+          doGenerate: async () => ({
+            reasoning: 'add them',
+            toolCalls: calls,
+            finishReason: 'tool-calls',
+            usage,
+            rawCall,
+          }),
+        });
+
+        const response = await new AISDKBackend(model).chat(req());
+        expect(response.reasoning).toBe('add them');
+        expect(await sentBack(response.toolCalls)).toEqual([
+          {
+            role: 'assistant',
+            content: [
+              { type: 'reasoning', text: 'add them' },
+              { type: 'text', text: 'On it' },
+              ...callParts,
+            ],
+          },
+        ]);
+      });
     });
 
-    it('rejects tool arguments that are not a JSON object', async () => {
+    it('tells the model which tool results are errors', async () => {
+      const { model, doGenerate } = v1Model();
+      const results = ['{"error":"no such city"}', '{"error":"late","code":7}', '{"error":7}'];
+
+      await new AISDKBackend(model).chat(
+        req({
+          messages: results.map((content, index) => ({
+            role: 'tool',
+            content,
+            toolCallId: `tc${index}`,
+            name: 'weather',
+          })),
+        })
+      );
+
+      const result = { type: 'tool-result', toolName: 'weather' };
+      expect(doGenerate.mock.calls[0][0].prompt).toEqual([
+        {
+          role: 'tool',
+          content: [
+            { ...result, toolCallId: 'tc0', result: 'no such city', isError: true },
+            { ...result, toolCallId: 'tc1', result: { error: 'late', code: 7 } },
+            { ...result, toolCallId: 'tc2', result: { error: 7 } },
+          ],
+        },
+      ]);
+    });
+
+    it('sends plain messages, inline images and no tools as they are', async () => {
+      const { model, doGenerate } = v1Model();
+
+      await new AISDKBackend(model).chat(
+        req({ messages: plainMessages, tools: [], toolChoice: 'auto' })
+      );
+
+      const { prompt, mode } = doGenerate.mock.calls[0][0];
+      expect(prompt).toEqual([
+        { role: 'user', content: [{ type: 'text', text: 'Hi' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Hello' }] },
+        {
+          role: 'user',
+          content: [{ type: 'image', image: new Uint8Array([1, 2]), mimeType: 'image/gif' }],
+        },
+      ]);
+      expect(mode).toEqual({ type: 'regular' });
+    });
+
+    it.each([
+      ['[1]', '[mock.v1] Arguments of tool call "calc" must be a JSON object: [1]'],
+      ['{"x":', '[mock.v1] Failed to parse arguments of tool call "calc": {"x":'],
+    ])('rejects the tool arguments %s', async (args, message) => {
       const { model } = v1Model({
         doGenerate: async () => ({
-          toolCalls: [
-            { toolCallType: 'function', toolCallId: 'tc1', toolName: 'calc', args: '[1]' },
-          ],
+          toolCalls: [{ toolCallType: 'function', toolCallId: 'tc1', toolName: 'calc', args }],
           finishReason: 'tool-calls',
           usage: { promptTokens: 1, completionTokens: 1 },
           rawCall: { rawPrompt: '', rawSettings: {} },
         }),
       });
 
-      await expect(new AISDKBackend(model).chat(req())).rejects.toThrow('must be a JSON object');
+      const failure = new AISDKBackend(model).chat(req());
+      await expect(failure).rejects.toBeInstanceOf(LLMError);
+      await expect(failure).rejects.toMatchObject({ message, code: 'LLM_INVALID_RESPONSE' });
+    });
+
+    it('throws a stream error given as text', async () => {
+      const { model } = v1Model({
+        doStream: async () => ({
+          stream: streamOf<LanguageModelV1StreamPart>([{ type: 'error', error: 'overloaded' }]),
+          rawCall: { rawPrompt: '', rawSettings: {} },
+        }),
+      });
+
+      await expect(collectAsync(new AISDKBackend(model).chatStream(req()))).rejects.toThrow(
+        new Error('overloaded')
+      );
     });
   });
 
   describe('LanguageModelV2 (ai@5)', () => {
     it('maps the request to v2 call options', async () => {
       const { model, doGenerate } = v2Model();
+      const signal = new AbortController().signal;
 
       await new AISDKBackend(model).chat(
         req({
@@ -361,6 +527,10 @@ describe('AISDKBackend', () => {
           tools: [searchSchema],
           toolChoice: { type: 'function', function: { name: 'search' } },
           maxTokens: 50,
+          temperature: 0.5,
+          topP: 0.9,
+          stop: ['END'],
+          signal,
           responseFormat: {
             type: 'json_schema',
             jsonSchema: { name: 'out', schema: { type: 'object' } },
@@ -371,6 +541,10 @@ describe('AISDKBackend', () => {
       const options = doGenerate.mock.calls[0][0];
       expect(options).toMatchObject({
         maxOutputTokens: 50,
+        temperature: 0.5,
+        topP: 0.9,
+        stopSequences: ['END'],
+        abortSignal: signal,
         tools: [{ type: 'function', name: 'search', inputSchema: searchSchema.parameters }],
         toolChoice: { type: 'tool', toolName: 'search' },
         responseFormat: { type: 'json', name: 'out', schema: { type: 'object' } },
@@ -414,6 +588,82 @@ describe('AISDKBackend', () => {
           ],
         },
       ]);
+    });
+
+    it('sends plain messages, inline images and no tools as they are', async () => {
+      const { model, doGenerate } = v2Model();
+
+      await new AISDKBackend(model).chat(
+        req({ messages: plainMessages, tools: [], toolChoice: 'auto' })
+      );
+
+      const options = doGenerate.mock.calls[0][0];
+      expect(options.prompt).toEqual([
+        { role: 'user', content: [{ type: 'text', text: 'Hi' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Hello' }] },
+        { role: 'user', content: [{ type: 'file', data: 'AQI=', mediaType: 'image/gif' }] },
+      ]);
+      expect(options.tools).toBeUndefined();
+      expect(options.toolChoice).toBeUndefined();
+    });
+
+    it('names an image a v2 tool result cannot carry', async () => {
+      const { model, doGenerate } = v2Model();
+
+      await new AISDKBackend(model).chat(
+        req({
+          messages: [
+            {
+              role: 'tool',
+              toolCallId: 'tc1',
+              name: 'shot',
+              content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }],
+            },
+          ],
+        })
+      );
+
+      expect(doGenerate.mock.calls[0][0].prompt[0].content).toMatchObject([
+        {
+          output: {
+            type: 'content',
+            value: [{ type: 'text', text: '[image: https://example.com/a.png]' }],
+          },
+        },
+      ]);
+    });
+
+    it.each([
+      ['length', 'length'],
+      ['content-filter', 'content_filter'],
+      ['error', 'error'],
+      ['tool-calls', 'tool_calls'],
+      ['other', 'stop'],
+    ] as const)('reports the finish reason %s as %s', async (finishReason, expected) => {
+      const { model } = v2Model();
+      const usage = { inputTokens: 3, outputTokens: 4, totalTokens: undefined };
+      const backend = new AISDKBackend({
+        ...model,
+        doGenerate: async () => ({ content: [], finishReason, usage, warnings: [] }),
+        doStream: async () => ({
+          stream: streamOf<LanguageModelV2StreamPart>([{ type: 'finish', finishReason, usage }]),
+        }),
+      });
+
+      const response = await backend.chat(req());
+      const [chunk] = await collectAsync(backend.chatStream(req()));
+
+      expect(response).toMatchObject({ finishReason: expected, usage: { totalTokens: 7 } });
+      expect(response.toolCalls).toBeUndefined();
+      expect(chunk).toMatchObject({ finishReason: expected, usage: { totalTokens: 7 } });
+    });
+
+    it('takes null arguments of a call as none', async () => {
+      const { model } = v2Model([
+        { type: 'tool-call', toolCallId: 'tc1', toolName: 'now', input: 'null' },
+      ]);
+      const { toolCalls } = await new AISDKBackend(model).chat(req());
+      expect(toolCalls).toEqual([{ id: 'tc1', name: 'now', arguments: {} }]);
     });
 
     it('parses content, skipping provider-executed tool calls', async () => {

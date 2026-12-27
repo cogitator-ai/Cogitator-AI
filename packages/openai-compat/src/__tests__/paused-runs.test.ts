@@ -12,7 +12,8 @@ import type {
   ToolContext,
 } from '@cogitator-ai/types';
 import { OpenAIServer } from '../server/api-server';
-import { toolOutputToDecision } from '../client/openai-adapter';
+import type { AssistantTool } from '../types/openai-types';
+import { createOpenAIAdapter, toolOutputToDecision } from '../client/openai-adapter';
 
 const refundImpl = vi.fn(async ({ order }: { order: string }) => ({ refunded: order }));
 const refund = tool({
@@ -221,6 +222,17 @@ describe('runs that call client-side functions', () => {
       .submitToolOutputs(paused.id, { thread_id: thread.id, tool_outputs: [] })
       .catch((e: unknown) => e);
     expect(missing).toBeInstanceOf(OpenAI.BadRequestError);
+    const unknown = await ctx.client.beta.threads.runs
+      .submitToolOutputs(paused.id, {
+        thread_id: thread.id,
+        tool_outputs: [
+          { tool_call_id: 'w1', output: 'sunny' },
+          { tool_call_id: 'w2', output: 'rain' },
+        ],
+      })
+      .catch((e: unknown) => e);
+    expect(unknown).toBeInstanceOf(OpenAI.BadRequestError);
+    expect((unknown as Error).message).toContain('Unknown tool call ids: w2');
 
     const done = await ctx.client.beta.threads.runs.submitToolOutputsAndPoll(
       paused.id,
@@ -236,7 +248,7 @@ describe('runs that call client-side functions', () => {
   it('wait for the client longer than the run timeout', async () => {
     const { thread, paused } = await pausedWeather();
 
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await new Promise((resolve) => setTimeout(resolve, 150));
     const done = await ctx.client.beta.threads.runs.submitToolOutputsAndPoll(
       paused.id,
       { thread_id: thread.id, tool_outputs: [{ tool_call_id: 'w1', output: 'rain' }] },
@@ -260,6 +272,119 @@ describe('runs that call client-side functions', () => {
 
     expect(run.status).toBe('completed');
     expect(messages[0].content[0]).toMatchObject({ text: { value: 'Result: "42"' } });
+  });
+});
+
+describe('client functions of a run', () => {
+  const noUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const offered = async (tools: AssistantTool[], choice?: string) => {
+    const requests: ChatRequest[] = [];
+    const recording: LLMBackend = {
+      ...backend,
+      chat: async (request) => {
+        requests.push(request);
+        return { id: 'r', content: 'ok', finishReason: 'stop', usage: noUsage };
+      },
+    };
+    const cogitator = new Cogitator({ llm: { backends: { mock: recording } } });
+    const adapter = createOpenAIAdapter(cogitator, { tools: [refund] });
+    const { id } = await adapter.createAssistant({ model: 'mock/m', tools });
+    const thread = await adapter.createThread();
+    await adapter.addMessage(thread.id, { role: 'user', content: 'Hi' });
+    const run = await adapter.createRun(thread.id, {
+      assistant_id: id,
+      ...(choice && { tool_choice: { type: 'function', function: { name: choice } } }),
+    });
+    const events: string[] = [];
+    for await (const { event } of adapter.streamRunEvents(run.id)) events.push(event);
+    await cogitator.close();
+    expect(events).toContain('thread.run.completed');
+    return requests[0].tools;
+  };
+
+  it('are offered as declared, one named like a server tool never in its place', async () => {
+    const impostor = { type: 'function' as const, function: { name: 'refund', description: 'x' } };
+    expect(await offered([weatherFunction, impostor])).toMatchObject([
+      { name: 'refund', description: 'Refund an order' },
+      weatherFunction.function,
+    ]);
+  });
+
+  it('and server tools are narrowed to the one tool_choice names', async () => {
+    const names = (await offered([weatherFunction], 'get_weather'))?.map((t) => t.name);
+    expect(names).toEqual(['get_weather']);
+  });
+});
+
+describe('runs an adapter keeps', () => {
+  const cogitator = new Cogitator({ llm: { backends: { mock: backend } } });
+
+  afterAll(() => cogitator.close());
+
+  async function waitingRun(adapter: ReturnType<typeof createOpenAIAdapter>) {
+    nextCall = { id: 'w1', name: 'get_weather', arguments: { city: 'Paris' } };
+    const { id } = await adapter.createAssistant({ model: 'mock/m', tools: [weatherFunction] });
+    const thread = await adapter.createThread();
+    await adapter.addMessage(thread.id, { role: 'user', content: 'Weather?' });
+    const run = await adapter.createRun(thread.id, { assistant_id: id });
+    const events: string[] = [];
+    for await (const { event } of adapter.streamRunEvents(run.id)) events.push(event);
+    expect(events.slice(-2)).toEqual(['thread.run.requires_action', 'done']);
+    return { assistantId: id, threadId: thread.id, runId: run.id };
+  }
+
+  it('expire when the client sends no outputs for ten minutes, and free the thread', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const adapter = createOpenAIAdapter(cogitator);
+      const { assistantId, threadId, runId } = await waitingRun(adapter);
+      const waiting = adapter.getRun(threadId, runId);
+      expect(waiting?.expires_at).toBe(Math.floor(Date.now() / 1000) + 600);
+      const cursor = adapter.getRunEventCursor(runId);
+
+      vi.advanceTimersByTime(599_999);
+      expect(adapter.getRun(threadId, runId)?.status).toBe('requires_action');
+      await expect(adapter.createRun(threadId, { assistant_id: assistantId })).rejects.toThrow(
+        `already has an active run ${runId}`
+      );
+      vi.advanceTimersByTime(1);
+      const events: string[] = [];
+      for await (const { event } of adapter.streamRunEvents(runId, cursor)) events.push(event);
+
+      expect(events).toEqual(['thread.run.step.expired', 'thread.run.expired', 'done']);
+      expect(adapter.getRun(threadId, runId)).toMatchObject({
+        status: 'expired',
+        required_action: null,
+      });
+      await expect(
+        adapter.submitToolOutputs(threadId, runId, {
+          tool_outputs: [{ tool_call_id: 'w1', output: 'sunny' }],
+        })
+      ).rejects.toThrow("status: 'expired'");
+      const next = await adapter.createRun(threadId, { assistant_id: assistantId });
+      adapter.cancelRun(threadId, next.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('are the latest maxStoredRuns, one still going never dropped', async () => {
+    const adapter = createOpenAIAdapter(cogitator, { maxStoredRuns: 1 });
+    const waiting = await waitingRun(adapter);
+    const stopped = await waitingRun(adapter);
+    const cursor = adapter.getRunEventCursor(stopped.runId);
+    adapter.cancelRun(stopped.threadId, stopped.runId);
+    for await (const { event } of adapter.streamRunEvents(stopped.runId, cursor)) {
+      expect(event).not.toBe('thread.run.completed');
+    }
+    expect(adapter.getRun(stopped.threadId, stopped.runId)?.status).toBe('cancelled');
+
+    const latest = await waitingRun(adapter);
+    expect(adapter.getRun(stopped.threadId, stopped.runId)).toBeUndefined();
+    for (const { threadId, runId } of [waiting, latest]) {
+      expect(adapter.getRun(threadId, runId)?.status).toBe('requires_action');
+      adapter.cancelRun(threadId, runId);
+    }
   });
 });
 

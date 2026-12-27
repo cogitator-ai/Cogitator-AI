@@ -1,7 +1,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { gzipSync } from 'node:zlib';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
+import { describe, it, expect, vi, beforeAll, afterAll, onTestFinished } from 'vitest';
 import { WebLoader, isBlockedAddress, createGuardedLookup } from '../loaders/web-loader';
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void;
@@ -35,9 +35,6 @@ beforeAll(async () => {
   routes.set('/redirect', (_req, res) => {
     res.writeHead(302, { location: '/page' }).end();
   });
-  routes.set('/loop', (_req, res) => {
-    res.writeHead(301, { location: '/loop' }).end();
-  });
   routes.set('/plain', (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('  raw <b>text</b> body  ');
@@ -50,9 +47,50 @@ beforeAll(async () => {
     res.writeHead(200, { 'content-type': 'image/png' });
     res.end(Buffer.from([0x89, 0x50]));
   });
-  routes.set('/gzip', (_req, res) => {
-    res.writeHead(200, { 'content-type': 'text/html', 'content-encoding': 'gzip' });
-    res.end(gzipSync('<html><body><p>Compressed body</p></body></html>'));
+  for (const [encoding, compress] of [
+    ['gzip', gzipSync],
+    ['deflate', deflateSync],
+    ['br', brotliCompressSync],
+  ] as const) {
+    routes.set(`/${encoding}`, (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html', 'content-encoding': encoding });
+      res.end(compress('<html><body><p>Compressed body</p></body></html>'));
+    });
+  }
+  routes.set('/not-gzip', (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip' });
+    res.end('plain after all');
+  });
+  routes.set('/hop/0', (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' }).end('arrived');
+  });
+  for (let left = 1; left <= 6; left++) {
+    routes.set(`/hop/${left}`, (_req, res) => {
+      res.writeHead(302, { location: `/hop/${left - 1}` }).end();
+    });
+  }
+  routes.set('/to-file', (_req, res) => {
+    res.writeHead(302, { location: 'file:///etc/passwd' }).end();
+  });
+  routes.set('/to-metadata', (_req, res) => {
+    res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data' }).end();
+  });
+  routes.set('/nowhere', (_req, res) => {
+    res.writeHead(302).end();
+  });
+  routes.set('/drop', (req) => {
+    req.socket.destroy();
+  });
+  routes.set('/cut', (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '100' });
+    res.write('only the start', () => res.destroy());
+  });
+  routes.set('/stall', (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.write('only the start');
+  });
+  routes.set('/odd-charset', (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain; charset=klingon' }).end('caf\u00e9');
   });
   routes.set('/latin1', (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/plain; charset=iso-8859-1' });
@@ -68,9 +106,7 @@ beforeAll(async () => {
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('x'.repeat(10_000));
   });
-  routes.set('/slow', (_req, res) => {
-    setTimeout(() => res.writeHead(200, { 'content-type': 'text/plain' }).end('late'), 500);
-  });
+  routes.set('/silent', () => {});
 });
 
 afterAll(async () => {
@@ -117,8 +153,17 @@ describe('WebLoader (local server, allowPrivateNetwork)', () => {
     expect(doc!.metadata?.url).toBe(`${base}/page`);
   });
 
-  it('stops after too many redirects', async () => {
-    await expect(loader().load(`${base}/loop`)).rejects.toThrow('too many redirects');
+  it('follows five redirects and stops at the sixth', async () => {
+    const [doc] = await loader().load(`${base}/hop/5`);
+    expect(doc!.content).toBe('arrived');
+    await expect(loader().load(`${base}/hop/6`)).rejects.toThrow('too many redirects');
+  });
+
+  it.each([
+    ['/to-file', 'unsupported protocol "file:"'],
+    ['/nowhere', 'redirect 302 without Location header'],
+  ])('refuses the redirect of %s', async (path, message) => {
+    await expect(loader().load(`${base}${path}`)).rejects.toThrow(message);
   });
 
   it('throws with the status code on HTTP errors', async () => {
@@ -138,14 +183,39 @@ describe('WebLoader (local server, allowPrivateNetwork)', () => {
     await expect(loader().load(`${base}/image`)).rejects.toThrow('unsupported content type');
   });
 
-  it('decompresses gzip responses', async () => {
-    const [doc] = await loader().load(`${base}/gzip`);
+  it.each(['gzip', 'deflate', 'br'])('decompresses %s responses', async (encoding) => {
+    const [doc] = await loader().load(`${base}/${encoding}`);
     expect(doc!.content).toBe('Compressed body');
+  });
+
+  it.each(['/cut', '/not-gzip'])('fails on a body it cannot read whole: %s', async (path) => {
+    await expect(loader().load(`${base}${path}`)).rejects.toThrow('failed to read response');
+  });
+
+  it('names the page when the connection breaks before an answer', async () => {
+    await expect(loader().load(`${base}/drop`)).rejects.toThrow(
+      `WebLoader: request to ${base}/drop failed`
+    );
+  });
+
+  it.each([
+    [undefined, 'Text', 'text/html'],
+    ['application/xhtml+xml', 'Text', 'application/xhtml+xml'],
+    ['application/xml', 'Text', 'application/xml'],
+    ['Application/Problem+JSON ; v=1', '<p>Text</p>', 'application/problem+json'],
+  ])('reads content type %s', async (type, content, contentType) => {
+    routes.set('/typed', (_req, res) => {
+      res.writeHead(200, type ? { 'content-type': type } : {}).end('<p>Text</p>');
+    });
+    const [doc] = await loader().load(`${base}/typed`);
+    expect(doc).toMatchObject({ content, metadata: { contentType } });
   });
 
   it('decodes the declared charset', async () => {
     const [doc] = await loader().load(`${base}/latin1`);
     expect(doc!.content).toBe('café');
+    const [odd] = await loader().load(`${base}/odd-charset`);
+    expect(odd!.content).toBe('café');
   });
 
   it('loads the first bytes of a page over the limit when told to truncate', async () => {
@@ -175,12 +245,17 @@ describe('WebLoader (local server, allowPrivateNetwork)', () => {
     await expect(
       new WebLoader({ allowPrivateNetwork: true, maxResponseBytes: 1000 }).load(`${base}/big`)
     ).rejects.toThrow('exceeds 1000 bytes limit');
+    const [whole] = await new WebLoader({
+      allowPrivateNetwork: true,
+      maxResponseBytes: 10_000,
+    }).load(`${base}/big`);
+    expect(whole!.content).toHaveLength(10_000);
   });
 
-  it('times out slow responses', async () => {
-    await expect(
-      new WebLoader({ allowPrivateNetwork: true, timeoutMs: 100 }).load(`${base}/slow`)
-    ).rejects.toThrow('timed out after 100ms');
+  it('times out a server that stays silent, before or in the middle of its answer', async () => {
+    const hurried = new WebLoader({ allowPrivateNetwork: true, timeoutMs: 100 });
+    await expect(hurried.load(`${base}/silent`)).rejects.toThrow('timed out after 100ms');
+    await expect(hurried.load(`${base}/stall`)).rejects.toThrow('failed to read response');
   });
 });
 
@@ -204,6 +279,43 @@ describe('WebLoader SSRF protection (default)', () => {
 
   it('blocks the local test server unless allowPrivateNetwork is set', async () => {
     await expect(new WebLoader().load(`${base}/page`)).rejects.toThrow(/blocked/);
+  });
+
+  /** Has the local server answer for every host, and returns the requests that were made */
+  function publicHost() {
+    const requests: { url: string; options: http.RequestOptions }[] = [];
+    const get = http.get.bind(http) as (
+      url: URL,
+      options: http.RequestOptions
+    ) => http.ClientRequest;
+    const spy = vi.spyOn(http, 'get').mockImplementation(((
+      url: URL,
+      options: http.RequestOptions
+    ) => {
+      requests.push({ url: url.href, options });
+      return get(new URL(url.pathname, base), options);
+    }) as typeof http.get);
+    onTestFinished(() => spy.mockRestore());
+    return requests;
+  }
+
+  it('blocks a public page that redirects to a private address, without asking it', async () => {
+    const requests = publicHost();
+    await expect(new WebLoader().load('http://wiki.example/to-metadata')).rejects.toThrow(
+      'access to private IP "169.254.169.254" is blocked'
+    );
+    expect(requests.map(({ url }) => url)).toEqual(['http://wiki.example/to-metadata']);
+  });
+
+  it('checks the address a public hostname resolves to unless private hosts are allowed', async () => {
+    const requests = publicHost();
+    await new WebLoader().load('http://wiki.example/plain');
+    await new WebLoader({ allowPrivateNetwork: true }).load('http://wiki.example/plain');
+
+    const [guarded, open] = requests.map(({ options }) => options.lookup);
+    const error = await new Promise((resolve) => guarded!('localhost', {}, resolve));
+    expect(String(error)).toContain('"localhost" resolves to private IP');
+    expect(open).toBeUndefined();
   });
 
   it('rejects non-http protocols', async () => {
@@ -298,6 +410,9 @@ describe('createGuardedLookup', () => {
       { family: 6 }
     );
     expect(v6.address).toBe('2606:2800:220:1::1');
+
+    const none = await run([{ address: '93.184.216.34', family: 4 }], { family: 6 });
+    expect(none.err).toMatchObject({ code: 'ENOTFOUND' });
   });
 
   it('propagates resolver errors', async () => {

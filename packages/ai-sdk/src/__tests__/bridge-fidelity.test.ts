@@ -201,6 +201,19 @@ describe('toolChoice', () => {
     expect(result.warnings).toEqual([]);
   });
 
+  it('warns that the tools of the Cogitator itself stay callable for toolChoice none', async () => {
+    const { model } = modelWith('Just text.');
+    cogitator.tools.register(lookup);
+    const result = await model.doGenerate({ prompt, toolChoice: { type: 'none' } });
+    expect(result.warnings).toEqual([
+      {
+        type: 'unsupported',
+        feature: 'toolChoice',
+        details: expect.stringContaining('stay callable'),
+      },
+    ]);
+  });
+
   it.each([
     [{ type: 'required' } as const, 'required'],
     [

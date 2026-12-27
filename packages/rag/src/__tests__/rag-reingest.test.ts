@@ -130,6 +130,20 @@ describe('RAG re-ingest and scoping', () => {
     expect(contents).toEqual(['Rome is warm in summer.']);
   });
 
+  it('removes a source from the keyword index of a hybrid retriever too', async () => {
+    const store = new InMemoryEmbeddingAdapter();
+    const rag = pipeline(store, { strategy: 'hybrid' });
+    const other = join(dir, 'other.txt');
+    writeFileSync(other, 'Paris has many cafes.');
+    await rag.ingest(file);
+    await rag.ingest(other);
+
+    await rag.removeSource(file);
+
+    const contents = (await rag.query('cats dogs tea paris')).map((r) => r.content);
+    expect(contents).toEqual(['Paris has many cafes.']);
+  });
+
   it('never returns private memory stored in the same embedding store', async () => {
     const store = new InMemoryEmbeddingAdapter();
     await store.addEmbedding({
@@ -523,6 +537,30 @@ describe('RAG ingest of unchanged and changed sources', () => {
     expect(new Set(stored).size).toBe(stored.length);
     expect(stored.join(' ')).toContain('Cats nap.');
     expect(await first.ingest('book')).toMatchObject({ unchanged: 1 });
+  });
+
+  it('lets the ingest that started later win when the earlier one finishes last', async () => {
+    loader.parts = ['Cats sleep.'];
+    const slow = partsPipeline(store, loader, embedding);
+    const quick = partsPipeline(store, loader, embedding);
+    await slow.ingest('book');
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const add = store.addEmbedding.bind(store);
+    vi.spyOn(store, 'addEmbedding').mockImplementation(async (chunk) => {
+      if (chunk.content === 'Cats nap.') await held;
+      return add(chunk);
+    });
+
+    loader.parts = ['Cats nap.'];
+    const earlier = slow.ingest('book');
+    await vi.waitFor(() => expect(store.addEmbedding).toHaveBeenCalled());
+    loader.parts = ['Cats run.'];
+    await quick.ingest('book');
+    release();
+    await earlier;
+
+    expect(await contents(store)).toEqual(['Cats run.']);
   });
 
   it('ingests a source once at a time within one pipeline', async () => {
