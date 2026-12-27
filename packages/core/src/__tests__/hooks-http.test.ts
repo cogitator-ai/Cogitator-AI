@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { MockLLMBackend, type MockChatResponse } from '@cogitator-ai/test-utils';
@@ -18,6 +21,8 @@ let server: Server;
 let url: string;
 const received: Received[] = [];
 let answer: { status: number; body: string; location?: string } = { status: 200, body: '' };
+/** Whether the server reads a request and never answers it */
+let silent = false;
 
 beforeAll(async () => {
   server = createServer((request, response) => {
@@ -29,6 +34,7 @@ beforeAll(async () => {
         headers: request.headers,
         body: text ? (JSON.parse(text) as Record<string, unknown>) : {},
       });
+      if (silent) return;
       response.writeHead(answer.status, {
         'content-type': 'application/json',
         ...(answer.location && { location: answer.location }),
@@ -56,6 +62,7 @@ beforeEach(() => {
   received.length = 0;
   noted.mockClear();
   answer = { status: 200, body: '' };
+  silent = false;
 });
 
 const noteTurn: MockChatResponse = {
@@ -110,25 +117,54 @@ describe('HTTP hooks', () => {
     expect(received[0]?.headers['content-type']).toBe('application/json');
   });
 
-  it('puts only allowed environment variables into headers', async () => {
-    vi.stubEnv('HOOK_TOKEN', 'abc');
-    vi.stubEnv('HOOK_SECRET', 'zzz');
-    await runWith({
-      hooks: {
-        PreToolUse: [
-          {
-            hooks: [
-              http('/headers', {
-                headers: { authorization: 'Bearer $HOOK_TOKEN:${HOOK_SECRET}:' },
-                allowedEnvVars: ['HOOK_TOKEN'],
-              }),
-            ],
-          },
-        ],
-      },
-    });
-    vi.unstubAllEnvs();
-    expect(received[0]?.headers.authorization).toBe('Bearer abc::');
+  it.each<[string, Record<'managed' | 'user' | 'code', string[] | undefined>, string]>([
+    ['the hook names', { managed: undefined, user: undefined, code: undefined }, 'one:two:'],
+    [
+      'the settings allow too',
+      { managed: undefined, user: undefined, code: ['HOOK_ONE'] },
+      'one::',
+    ],
+    [
+      'the user or the code allows',
+      { managed: undefined, user: ['HOOK_TWO'], code: ['HOOK_ONE'] },
+      'one:two:',
+    ],
+    [
+      'the managed settings allow as well',
+      { managed: ['HOOK_TWO', 'HOOK_THREE'], user: ['HOOK_TWO'], code: ['HOOK_ONE', 'HOOK_THREE'] },
+      ':two:',
+    ],
+  ])('puts into a header only variables %s', async (_name, lists, expected) => {
+    const home = mkdtempSync(join(tmpdir(), 'cog-hooks-http-'));
+    const settings = (httpHookAllowedEnvVars: string[] | undefined) =>
+      JSON.stringify({ httpHookAllowedEnvVars });
+    writeFileSync(join(home, 'settings.json'), settings(lists.user));
+    writeFileSync(join(home, 'managed-settings.json'), settings(lists.managed));
+    vi.stubEnv('HOOK_ONE', 'one');
+    vi.stubEnv('HOOK_TWO', 'two');
+    vi.stubEnv('HOOK_THREE', 'three');
+    try {
+      await runWith({
+        settings: { root: home, userDirs: [home], managedDirs: [home] },
+        ...(lists.code && { httpHookAllowedEnvVars: lists.code }),
+        hooks: {
+          PreToolUse: [
+            {
+              hooks: [
+                http('/headers', {
+                  headers: { 'x-values': '$HOOK_ONE:${HOOK_TWO}:$HOOK_THREE' },
+                  allowedEnvVars: ['HOOK_ONE', 'HOOK_TWO'],
+                }),
+              ],
+            },
+          ],
+        },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+    expect(received[0]?.headers['x-values']).toBe(expected);
   });
 
   it('skips a URL outside allowedHttpHookUrls', async () => {
@@ -153,6 +189,48 @@ describe('HTTP hooks', () => {
     });
     expect(noted).not.toHaveBeenCalled();
     expect(toolText(strict.messages)).toContain('Permission denied');
+  });
+
+  it.each([
+    ['words', 'all good', {}],
+    ['a list', '[]', {}],
+    ['a decision nobody knows', '{"decision":"maybe"}', {}],
+    [
+      'a decision cut at the limit',
+      `{"decision":"block","reason":"${'x'.repeat(200)}"}`,
+      { maxOutputBytes: 100 },
+    ],
+  ])('takes %s in the body as a failure', async (_name, body, extra) => {
+    answer = { status: 200, body };
+    const { runs } = await runWith({
+      ...extra,
+      hooks: { PreToolUse: [{ hooks: [http('/odd', { onFailure: 'block' })] }] },
+    });
+    expect(runs[0]?.outcome).toBe('error');
+    expect(noted).not.toHaveBeenCalled();
+  });
+
+  it('decides nothing on an empty body', async () => {
+    answer = { status: 204, body: '' };
+    const { runs } = await runWith({
+      hooks: { PreToolUse: [{ hooks: [http('/empty', { onFailure: 'block' })] }] },
+    });
+    expect(runs[0]?.outcome).toBe('success');
+    expect(noted).toHaveBeenCalledOnce();
+  });
+
+  it('refuses the call when nobody answers in time or at all, with onFailure block', async () => {
+    silent = true;
+    const late = await runWith({
+      hooks: { PreToolUse: [{ hooks: [http('/late', { timeout: 0.1, onFailure: 'block' })] }] },
+    });
+    const nobody = await runWith({
+      hooks: {
+        PreToolUse: [{ hooks: [{ type: 'http', url: 'http://127.0.0.1:1/', onFailure: 'block' }] }],
+      },
+    });
+    expect([late, nobody].map(({ runs }) => runs[0]?.outcome)).toEqual(['timeout', 'error']);
+    expect(noted).not.toHaveBeenCalled();
   });
 
   it('does not follow a redirect', async () => {

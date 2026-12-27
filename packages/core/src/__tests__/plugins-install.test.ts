@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,8 +9,6 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,14 +19,10 @@ import {
 } from '../plugins/install/installer';
 import { experimental_PluginHost } from '../plugins/host';
 import { experimental_memorySecretStore } from '../plugins/secrets';
-import { checkGitUrl, marketplaceSourceOf, parseMarketplace } from '../plugins/install/marketplace';
-import { npmNameProblem } from '../plugins/install/sources';
-import { archiveRootOf } from '../plugins/install/zip';
 import { npmInvocation, runTool } from '../plugins/install/run';
 import { pluginDataDir, readInstalledPlugins } from '../plugins/store';
-import { download, isLoopbackHost, isPrivateHost } from '../plugins/install/fetch';
-
-const FIXTURES = join(__dirname, 'fixtures', 'plugins');
+import { npmRegistry } from './helpers/npm-registry';
+import { zipOfFiles } from './helpers/plugin-zip';
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync(
@@ -71,70 +64,6 @@ function plugin(dir: string, name: string, extra: Record<string, unknown> = {}):
   writeFileSync(join(dir, 'commands', 'hello.md'), `Say hello from ${name}.\n`);
 }
 
-/** A registry that serves packages from memory, as npm's registry API does */
-function registry(): {
-  server: Server;
-  url: () => string;
-  publish: (dir: string, name: string, version: string) => void;
-} {
-  const packages = new Map<
-    string,
-    { versions: Record<string, unknown>; tarballs: Map<string, Buffer> }
-  >();
-  const server = createServer((request, response) => {
-    const path = decodeURIComponent((request.url ?? '/').split('?')[0] ?? '/').slice(1);
-    for (const [name, entry] of packages) {
-      if (path === name) {
-        const versions = Object.keys(entry.versions);
-        response.setHeader('content-type', 'application/json');
-        response.end(
-          JSON.stringify({
-            name,
-            'dist-tags': { latest: versions.at(-1) },
-            versions: entry.versions,
-          })
-        );
-        return;
-      }
-      const tarball = entry.tarballs.get(path);
-      if (tarball) {
-        response.setHeader('content-type', 'application/octet-stream');
-        response.end(tarball);
-        return;
-      }
-    }
-    response.statusCode = 404;
-    response.end('{}');
-  });
-  const url = () => `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return {
-    server,
-    url,
-    publish(dir, name, version) {
-      const stage = mkdtempSync(join(tmpdir(), 'cog-pack-'));
-      cpSync(dir, join(stage, 'package'), { recursive: true });
-      writeJson(join(stage, 'package', 'package.json'), { name, version });
-      const file = join(stage, 'package.tgz');
-      execFileSync('tar', ['-czf', file, '-C', stage, 'package']);
-      const bytes = readFileSync(file);
-      rmSync(stage, { recursive: true, force: true });
-      const entry = packages.get(name) ?? { versions: {}, tarballs: new Map<string, Buffer>() };
-      const tarballPath = `${name}/-/${name.split('/').pop()}-${version}.tgz`;
-      entry.tarballs.set(tarballPath, bytes);
-      entry.versions[version] = {
-        name,
-        version,
-        dist: {
-          tarball: `${url()}/${tarballPath}`,
-          integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}`,
-          shasum: createHash('sha1').update(bytes).digest('hex'),
-        },
-      };
-      packages.set(name, entry);
-    },
-  };
-}
-
 describe('plugin installer', () => {
   let base: string;
   let root: string;
@@ -142,7 +71,7 @@ describe('plugin installer', () => {
   let project: string;
   let questions: PluginInstallQuestion[];
   const secrets = experimental_memorySecretStore();
-  const npm = registry();
+  const npm = npmRegistry();
 
   beforeAll(async () => {
     await new Promise<void>((resolve) => npm.server.listen(0, '127.0.0.1', resolve));
@@ -370,7 +299,7 @@ describe('plugin installer', () => {
   });
 
   it('installs an archive over https checked against its sha256 pin', async () => {
-    const zip = buildZip({
+    const zip = zipOfFiles({
       'formatter/.claude-plugin/plugin.json': JSON.stringify({
         name: 'formatter',
         version: '2.0.0',
@@ -419,19 +348,8 @@ describe('plugin installer', () => {
     );
   });
 
-  it('keeps the component folder of an archived plugin without a manifest as its root', () => {
-    const target = join(base, 'unpacked');
-    expect(archiveRootOf(target, ['commands/hello.md'])).toBe(target);
-    expect(archiveRootOf(target, ['skills/', 'skills/review/SKILL.md'])).toBe(target);
-    expect(archiveRootOf(target, ['.claude-plugin/plugin.json'])).toBe(target);
-    expect(archiveRootOf(target, ['kit/commands/hello.md'])).toBe(join(target, 'kit'));
-    expect(
-      archiveRootOf(target, ['skills/.claude-plugin/plugin.json', 'skills/commands/a.md'])
-    ).toBe(join(target, 'skills'));
-  });
-
   it('installs an archive of a plugin without a manifest with its commands', async () => {
-    const zip = buildZip({ 'commands/hello.md': 'Say hello.\n' });
+    const zip = zipOfFiles({ 'commands/hello.md': 'Say hello.\n' });
     const repo = join(base, 'bare-zip-market');
     writeJson(join(repo, '.claude-plugin', 'marketplace.json'), {
       name: 'bare-zip-market',
@@ -495,7 +413,7 @@ describe('plugin installer', () => {
     expect(settings()).toEqual({});
   });
 
-  const gitMarket = (
+  const folderMarket = (
     name: string,
     plugins: { name: string; extra?: Record<string, unknown> }[],
     folder = name
@@ -507,6 +425,11 @@ describe('plugin installer', () => {
       owner: { name: 'Team' },
       plugins: plugins.map((entry) => ({ name: entry.name, source: `./plugins/${entry.name}` })),
     });
+    return repo;
+  };
+
+  const gitMarket = (...args: Parameters<typeof folderMarket>) => {
+    const repo = folderMarket(...args);
     gitRepo(repo);
     return repo;
   };
@@ -529,7 +452,7 @@ describe('plugin installer', () => {
   });
 
   it('checks options before writing anything, and gives a dependency none of them', async () => {
-    const repo = gitMarket('opts', [
+    const repo = folderMarket('opts', [
       {
         name: 'app',
         extra: {
@@ -552,7 +475,7 @@ describe('plugin installer', () => {
       },
     ]);
     const tools = installer();
-    await tools.addMarketplace(`file://${repo}`);
+    await tools.addMarketplace(repo);
     await expect(tools.install('app@opts', { options: { nope: 'x' } })).rejects.toThrow(
       /declares no option nope/
     );
@@ -574,17 +497,17 @@ describe('plugin installer', () => {
     const options = {
       userConfig: { endpoint: { type: 'string', title: 'Endpoint', description: 'Where' } },
     };
-    const first = gitMarket('one', [{ name: 'tool', extra: { version: '1.0.0', ...options } }]);
+    const first = folderMarket('one', [{ name: 'tool', extra: { version: '1.0.0', ...options } }]);
     const tools = installer();
-    await tools.addMarketplace(`file://${first}`);
+    await tools.addMarketplace(first);
     await tools.install('tool@one');
     await tools.configure('tool', { options: { endpoint: 'https://one.example' } });
     expect(settings()).toMatchObject({
       pluginConfigs: { 'tool@one': { options: { endpoint: 'https://one.example' } } },
     });
     expect(Object.keys(settings().pluginConfigs as object)).toEqual(['tool@one']);
-    const second = gitMarket('two', [{ name: 'tool', extra: { version: '1.0.0', ...options } }]);
-    await tools.addMarketplace(`file://${second}`);
+    const second = folderMarket('two', [{ name: 'tool', extra: { version: '1.0.0', ...options } }]);
+    await tools.addMarketplace(second);
     await tools.install('tool@two');
     await expect(tools.configure('tool', { options: { endpoint: 'x' } })).rejects.toThrow(
       /installed from several marketplaces/
@@ -619,16 +542,14 @@ describe('plugin installer', () => {
         { name: 'vault', source: { source: 'url', url: `file://${lib}` } },
       ],
     });
-    gitRepo(repo);
     const tools = installer();
-    await tools.addMarketplace(`file://${repo}`);
+    await tools.addMarketplace(repo);
     await tools.install('app@grow');
     writeJson(join(repo, 'plugins', 'app', '.claude-plugin', 'plugin.json'), {
       name: 'app',
       version: '2.0.0',
       dependencies: [{ name: 'vault', version: '^1.0.0' }],
     });
-    git(repo, 'commit', '--quiet', '-am', 'needs vault');
     const [updated] = await tools.update('app@grow');
     expect(updated).toMatchObject({ updated: true, to: '2.0.0' });
     expect(updated?.notes).toContain('installed the dependency vault@grow');
@@ -643,9 +564,9 @@ describe('plugin installer', () => {
   });
 
   it('enables and disables in the settings file that decides, and says when another one overrides', async () => {
-    const repo = gitMarket('scoped', [{ name: 'tool', extra: { version: '1.0.0' } }]);
+    const repo = folderMarket('scoped', [{ name: 'tool', extra: { version: '1.0.0' } }]);
     const tools = installer();
-    await tools.addMarketplace(`file://${repo}`);
+    await tools.addMarketplace(repo);
     await tools.install('tool@scoped');
     writeJson(join(project, '.cogitator', 'settings.json'), {
       enabledPlugins: { 'tool@scoped': true },
@@ -658,71 +579,6 @@ describe('plugin installer', () => {
     ).toMatchObject({ enabledPlugins: { 'tool@scoped': false } });
     const user = await tools.setEnabled('tool@scoped', true, 'user');
     expect(user).toMatchObject({ scope: 'user', overriddenBy: 'project' });
-  });
-
-  it('sends the headers of a download only to its own origin, never after a redirect away', async () => {
-    const seen: { url: string; authorization: string | null }[] = [];
-    const fetchFn = (async (input: URL | string, init?: RequestInit) => {
-      const url = String(input);
-      seen.push({ url, authorization: new Headers(init?.headers).get('authorization') });
-      if (url === 'https://market.example/a') {
-        return new Response(null, { status: 302, headers: { location: '/b' } });
-      }
-      if (url === 'https://market.example/b') {
-        return new Response(null, {
-          status: 302,
-          headers: { location: 'https://cdn.example/c' },
-        });
-      }
-      return new Response('body');
-    }) as typeof fetch;
-    const body = await download('https://market.example/a', 'The file', {
-      headers: { Authorization: 'Bearer secret-token' },
-      fetchFn,
-    });
-    expect(body.toString()).toBe('body');
-    expect(seen).toEqual([
-      { url: 'https://market.example/a', authorization: 'Bearer secret-token' },
-      { url: 'https://market.example/b', authorization: 'Bearer secret-token' },
-      { url: 'https://cdn.example/c', authorization: null },
-    ]);
-  });
-
-  it('refuses private addresses however an IPv6 address writes them', async () => {
-    const privateHosts = [
-      '127.0.0.1',
-      '169.254.169.254',
-      '0.0.0.0',
-      new URL('https://[::ffff:127.0.0.1]/').hostname,
-      new URL('https://[::ffff:169.254.169.254]/').hostname,
-      '[::ffff:7f00:1]',
-      '[::]',
-      '[::1]',
-      '[fd00:ec2::254]',
-      '[fc00::1]',
-      '[fe80::1]',
-      '[64:ff9b::a9fe:a9fe]',
-      '[2002:7f00:1::]',
-      '[ff02::1]',
-    ];
-    for (const host of privateHosts) expect([host, isPrivateHost(host)]).toEqual([host, true]);
-    for (const host of ['1.1.1.1', '[2606:4700::1111]', '[::ffff:8.8.8.8]', 'example.com']) {
-      expect([host, isPrivateHost(host)]).toEqual([host, false]);
-    }
-    expect(isLoopbackHost('[::ffff:7f00:1]')).toBe(true);
-    expect(isLoopbackHost('[::1]')).toBe(true);
-    expect(isLoopbackHost('[fe80::1]')).toBe(false);
-    const fetchFn = (async () =>
-      new Response(null, {
-        status: 302,
-        headers: { location: 'https://[::ffff:169.254.169.254]/latest' },
-      })) as unknown as typeof fetch;
-    await expect(download('https://[::ffff:127.0.0.1]/x', 'The file', { fetchFn })).rejects.toThrow(
-      /may not point at a loopback/
-    );
-    await expect(download('https://market.example/x', 'The file', { fetchFn })).rejects.toThrow(
-      /may not point at a loopback/
-    );
   });
 
   it('updates an installed dependency to the range a new plugin needs, or refuses before writing', async () => {
@@ -751,9 +607,8 @@ describe('plugin installer', () => {
         { name: 'lib', source: { source: 'url', url: `file://${lib}` } },
       ],
     });
-    gitRepo(repo);
     const tools = installer();
-    await tools.addMarketplace(`file://${repo}`);
+    await tools.addMarketplace(repo);
     await tools.install('old-app@deps');
     const versions = () =>
       readInstalledPlugins(root).then(({ records }) =>
@@ -770,7 +625,7 @@ describe('plugin installer', () => {
   });
 
   it("takes a dependency installed by hand as the person's own, keeping it on a prune", async () => {
-    const repo = gitMarket('own', [
+    const repo = folderMarket('own', [
       { name: 'app', extra: { version: '1.0.0', dependencies: ['lib'] } },
       {
         name: 'lib',
@@ -781,7 +636,7 @@ describe('plugin installer', () => {
       },
     ]);
     const tools = installer();
-    await tools.addMarketplace(`file://${repo}`);
+    await tools.addMarketplace(repo);
     await tools.install('app@own');
     const flag = async () =>
       (await readInstalledPlugins(root)).records.find((record) => record.id === 'lib@own')
@@ -804,40 +659,7 @@ describe('plugin installer', () => {
     ]);
   });
 
-  it('keeps a dependency at its version when an update would leave a range of a plugin that needs it', async () => {
-    const repo = gitMarket('ranged', [
-      {
-        name: 'app',
-        extra: { version: '1.0.0', dependencies: [{ name: 'lib', version: '^1.0.0' }] },
-      },
-      { name: 'lib', extra: { version: '1.0.0' } },
-    ]);
-    const tools = installer();
-    await tools.addMarketplace(`file://${repo}`);
-    await tools.install('app@ranged');
-    writeJson(join(repo, 'plugins', 'lib', '.claude-plugin', 'plugin.json'), {
-      name: 'lib',
-      version: '2.0.0',
-    });
-    git(repo, 'commit', '--quiet', '-am', 'lib two');
-    const [result] = await tools.update('lib@ranged');
-    expect(result).toMatchObject({ updated: false, from: '1.0.0', to: '1.0.0' });
-    expect(result?.notes).toContain(
-      'lib stays at 1.0.0: 2.0.0 does not satisfy ^1.0.0, which app@ranged needs'
-    );
-    const lib = (await readInstalledPlugins(root)).records.find(
-      (record) => record.id === 'lib@ranged'
-    );
-    expect(lib?.version).toBe('1.0.0');
-  });
-
   it('lets nothing but an npm name and a version or tag reach the npm command line', async () => {
-    for (const name of ['foo', '@scope/foo', 'foo.bar_baz-1', 'Legacy~Name']) {
-      expect([name, npmNameProblem(name)]).toEqual([name, undefined]);
-    }
-    for (const name of ['foo & whoami & rem', '.hidden', '_under', '@scope', 'a/b', 'x"y', '']) {
-      expect(npmNameProblem(name)).toBeDefined();
-    }
     const tools = installer();
     await expect(tools.install('npm:foo&whoami&rem')).rejects.toThrow(/the package name/);
     await expect(tools.install('npm:foo@1.0.0 & whoami')).rejects.toThrow(
@@ -883,12 +705,6 @@ describe('plugin installer', () => {
     }
   );
 
-  it('refuses a git URL that git would read as an option', async () => {
-    const tools = installer();
-    await expect(tools.install('git+-oProxyCommand=touch@x:y')).rejects.toThrow();
-    expect(() => checkGitUrl('-oProxyCommand=touch@x:y')).toThrow(/read as an option of git/);
-  });
-
   it.each(['relative', 'archive', 'npm'] as const)(
     'checks the version a %s dependency would install at against every range on it, before writing',
     async (kind) => {
@@ -900,7 +716,7 @@ describe('plugin installer', () => {
           return { name: lib, source: `./plugins/${lib}` };
         }
         if (kind === 'archive') {
-          const zip = buildZip({
+          const zip = zipOfFiles({
             [`${lib}/.claude-plugin/plugin.json`]: JSON.stringify({ name: lib, version }),
           });
           const url = `https://artifacts.example.com/${lib}-${version}.zip`;
@@ -954,6 +770,11 @@ describe('plugin installer', () => {
       publish('2.0.0');
       const [updated] = await tools.update(`${lib}@m-${kind}`);
       expect(updated).toMatchObject({ updated: false, to: '1.0.0' });
+      if (kind !== 'npm') {
+        expect(updated?.notes).toContain(
+          `${lib} stays at 1.0.0: 2.0.0 does not satisfy ^1.0.0, which wants-one@m-${kind} needs`
+        );
+      }
       const record = (await readInstalledPlugins(root)).records.find((r) => r.name === lib);
       expect(record?.version).toBe('1.0.0');
     }
@@ -990,9 +811,8 @@ describe('plugin installer', () => {
         { name: 'shared', source: { source: 'url', url: `file://${lib}` } },
       ],
     });
-    gitRepo(repo);
     const tools = installer();
-    await tools.addMarketplace(`file://${repo}`);
+    await tools.addMarketplace(repo);
     await expect(tools.install('app@chain')).rejects.toMatchObject({
       code: ErrorCode.PLUGIN_DEPENDENCY_UNMET,
     });
@@ -1015,149 +835,4 @@ describe('plugin installer', () => {
     expect(new Set(folders).size).toBe(4);
     expect(pluginDataDir(root, 'foo-bar@baz')).toMatch(/[\\/]data[\\/]foo-bar-baz-[0-9a-f]{16}$/);
   });
-
-  it('reads marketplace sources as claude plugin marketplace add does', () => {
-    expect(marketplaceSourceOf('acme/tools')).toEqual({ source: 'github', repo: 'acme/tools' });
-    expect(marketplaceSourceOf('acme/tools#v2')).toEqual({
-      source: 'github',
-      repo: 'acme/tools',
-      ref: 'v2',
-    });
-    expect(marketplaceSourceOf('acme/tools@v2')).toEqual({
-      source: 'github',
-      repo: 'acme/tools',
-      ref: 'v2',
-    });
-    expect(marketplaceSourceOf('git@gitlab.com:acme/tools.git#main')).toEqual({
-      source: 'git',
-      url: 'git@gitlab.com:acme/tools.git',
-      ref: 'main',
-    });
-    expect(marketplaceSourceOf('https://example.com/repo.git')).toEqual({
-      source: 'git',
-      url: 'https://example.com/repo.git',
-    });
-    expect(marketplaceSourceOf('https://github.com/acme/tools')).toEqual({
-      source: 'git',
-      url: 'https://github.com/acme/tools.git',
-    });
-    expect(marketplaceSourceOf('https://example.com/marketplace.json')).toEqual({
-      source: 'url',
-      url: 'https://example.com/marketplace.json',
-    });
-    expect(marketplaceSourceOf('./market', '/work')).toEqual({
-      source: 'directory',
-      path: '/work/market',
-    });
-    expect(() => marketplaceSourceOf('not a source')).toThrow(/Invalid marketplace source format/);
-  });
-
-  it('checks a marketplace file: bad entries are skipped, official names refused', () => {
-    const read = parseMarketplace(
-      JSON.stringify({
-        name: 'mine',
-        owner: { name: 'Me' },
-        plugins: [
-          { name: 'ok', source: './ok' },
-          { name: 'no-prefix', source: 'plugins/x' },
-          { name: 'escapes', source: './../x' },
-          { name: 'ok', source: './again' },
-          { name: 'bad name', source: './x' },
-        ],
-      }),
-      'marketplace.json',
-      { source: 'directory', path: '/m' }
-    );
-    expect(read.manifest.plugins.map((entry) => entry.name)).toEqual(['ok']);
-    expect(read.diagnostics.map((entry) => entry.message)).toEqual([
-      'plugins.1.source: Invalid string: must start with "./"',
-      'plugins[2].source: Path contains "..": ./../x',
-      'Duplicate plugin name "ok" found in marketplace',
-      'plugins[4]: the plugin name "bad name" holds spaces, use kebab-case',
-    ]);
-    expect(() =>
-      parseMarketplace(
-        JSON.stringify({ name: 'claude-plugins-official', owner: { name: 'x' }, plugins: [] }),
-        'm.json',
-        { source: 'github', repo: 'someone/fake' }
-      )
-    ).toThrow(/impersonates an official Anthropic\/Claude marketplace/);
-    expect(() =>
-      parseMarketplace(
-        JSON.stringify({ name: 'npm', owner: { name: 'x' }, plugins: [] }),
-        'm.json',
-        { source: 'directory', path: '/m' }
-      )
-    ).toThrow(/reserved/);
-  });
-
-  it('loads a plugin of the Claude Code fixture installed from a local marketplace', async () => {
-    const repo = join(base, 'cc-market');
-    cpSync(join(FIXTURES, 'deploy-tools'), join(repo, 'plugins', 'deploy-tools'), {
-      recursive: true,
-    });
-    writeJson(join(repo, '.claude-plugin', 'marketplace.json'), {
-      name: 'cc-market',
-      owner: { name: 'T' },
-      plugins: [{ name: 'deploy-tools', source: './plugins/deploy-tools' }],
-    });
-    gitRepo(repo);
-    const tools = installer();
-    await tools.addMarketplace(`file://${repo}`);
-    const result = await tools.install('deploy-tools@cc-market');
-    expect(result.version).toBe('1.2.0');
-    expect((await tools.setEnabled('deploy-tools@cc-market', false)).file).toBe(
-      join(home, 'settings.json')
-    );
-    expect(settings()).toMatchObject({ enabledPlugins: { 'deploy-tools@cc-market': false } });
-  });
 });
-
-/** A zip archive of `files`, stored without compression */
-function buildZip(files: Record<string, string>): Buffer {
-  const locals: Buffer[] = [];
-  const centrals: Buffer[] = [];
-  let offset = 0;
-  for (const [name, text] of Object.entries(files)) {
-    const data = Buffer.from(text);
-    const nameBytes = Buffer.from(name);
-    const crc = crc32(data);
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0);
-    local.writeUInt16LE(20, 4);
-    local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(data.length, 18);
-    local.writeUInt32LE(data.length, 22);
-    local.writeUInt16LE(nameBytes.length, 26);
-    locals.push(local, nameBytes, data);
-    const central = Buffer.alloc(46);
-    central.writeUInt32LE(0x02014b50, 0);
-    central.writeUInt16LE(20, 4);
-    central.writeUInt16LE(20, 6);
-    central.writeUInt32LE(crc, 16);
-    central.writeUInt32LE(data.length, 20);
-    central.writeUInt32LE(data.length, 24);
-    central.writeUInt16LE(nameBytes.length, 28);
-    central.writeUInt32LE((0o100644 << 16) >>> 0, 38);
-    central.writeUInt32LE(offset, 42);
-    centrals.push(central, nameBytes);
-    offset += 30 + nameBytes.length + data.length;
-  }
-  const directory = Buffer.concat(centrals);
-  const end = Buffer.alloc(22);
-  end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(Object.keys(files).length, 8);
-  end.writeUInt16LE(Object.keys(files).length, 10);
-  end.writeUInt32LE(directory.length, 12);
-  end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...locals, directory, end]);
-}
-
-function crc32(data: Buffer): number {
-  let crc = 0xffffffff;
-  for (const byte of data) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}

@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,8 +18,13 @@ import type {
   ToolCall,
 } from '@cogitator-ai/types';
 import { compileMatcher } from '../hooks/middleware';
-import { loadHookSettings, readHookSettings, trustsProject } from '../hooks/settings';
-import { readStdout } from '../hooks/output';
+import {
+  HookSettingsCache,
+  loadHookSettings,
+  readHookSettings,
+  trustsProject,
+} from '../hooks/settings';
+import { capHookText, HOOK_TEXT_LIMIT, jsonInAnswer, readStdout } from '../hooks/output';
 import { MiddlewarePipeline, middlewareStop } from '../middleware/pipeline';
 import { compactionMiddleware } from '../middleware/builtins';
 import type { ContextManager } from '../context/index';
@@ -74,6 +87,27 @@ describe('readHookSettings', () => {
       expect.stringContaining('sets asyncRewake'),
       expect.stringContaining('sets once'),
     ]);
+  });
+
+  it.each([
+    [undefined, []],
+    [['a list'], [expect.stringContaining('hooks is not an object of events')]],
+    [{ Stop: [{ matcher: 'x' }] }, [expect.stringContaining('hooks.Stop[0] is not a matcher')]],
+    [
+      { Stop: [{ hooks: [{ ...command('x'), timeout: 0 }] }] },
+      [expect.stringContaining('hooks.Stop[0].hooks[0] is not a valid hook handler')],
+    ],
+    [
+      { Stop: [{ hooks: [{ type: 'http', url: 'not a url' }, 'words'] }] },
+      [
+        expect.stringContaining('hooks.Stop[0].hooks[0] is not a valid hook handler'),
+        expect.stringContaining('hooks.Stop[0].hooks[1] is not a valid hook handler'),
+      ],
+    ],
+  ])('takes no hook from %j', (value, expected) => {
+    const warnings: string[] = [];
+    expect(readHookSettings(value, 'user', 'u.json', warnings)).toEqual([]);
+    expect(warnings).toEqual(expected);
   });
 });
 
@@ -184,6 +218,154 @@ describe('loadHookSettings', () => {
     );
     expect(none.allowedHttpHookUrls).toBeUndefined();
   });
+
+  const stop = (text: string) => ({ hooks: { Stop: [{ hooks: [command(text)] }] } });
+  const names = (loaded: { hooks: readonly { handler: unknown }[] }) =>
+    loaded.hooks.map((hook) => (hook.handler as { command: string }).command);
+  const trusting = () => ({ ...places(), root: project(), trusted: true });
+
+  it('orders the hooks by layer: code, managed, local, project, user', async () => {
+    write(join(base, 'user', 'settings.json'), stop('user'));
+    write(join(project(), '.claude', 'settings.json'), stop('project'));
+    write(join(project(), '.claude', 'settings.local.json'), stop('local'));
+    write(join(base, 'managed', 'managed-settings.json'), stop('managed'));
+    expect(names(await loadHookSettings(project(), trusting(), stop('code')))).toEqual([
+      'code',
+      'managed',
+      'local',
+      'project',
+      'user',
+    ]);
+    const some = { ...trusting(), layers: ['user' as const, 'project' as const] };
+    expect(names(await loadHookSettings(project(), some, undefined))).toEqual(['project', 'user']);
+  });
+
+  it('takes disableAllHooks of the highest layer that sets it, which leaves managed hooks and those in code on', async () => {
+    write(join(base, 'managed', 'managed-settings.json'), stop('managed'));
+    write(join(base, 'user', 'settings.json'), { ...stop('user'), disableAllHooks: true });
+    const off = await loadHookSettings(project(), trusting(), stop('code'));
+    expect(names(off)).toEqual(['code', 'managed']);
+    write(join(project(), '.claude', 'settings.json'), { disableAllHooks: false });
+    const on = await loadHookSettings(project(), trusting(), stop('code'));
+    expect(names(on)).toEqual(['code', 'managed', 'user']);
+  });
+
+  it('gives an untrusted project no say: no switch, no wider list, no managed-only', async () => {
+    write(join(base, 'user', 'settings.json'), {
+      ...stop('user'),
+      allowManagedHooksOnly: true,
+      allowedHttpHookUrls: ['https://a.example/*'],
+    });
+    write(join(project(), '.claude', 'settings.json'), {
+      ...stop('project'),
+      disableAllHooks: true,
+      allowedHttpHookUrls: ['*'],
+      httpHookAllowedEnvVars: ['HOME'],
+    });
+    const loaded = await loadHookSettings(project(), places(), undefined);
+    expect(names(loaded)).toEqual(['user']);
+    expect(loaded.allowedHttpHookUrls).toEqual([['https://a.example/*']]);
+    expect(loaded.httpHookAllowedEnvVars).toBeUndefined();
+  });
+
+  it('says nothing of trust for an untrusted project that has no hooks', async () => {
+    write(join(project(), '.claude', 'settings.json'), { model: 'x' });
+    expect((await loadHookSettings(project(), places(), undefined)).warnings).toEqual([]);
+  });
+
+  it('warns about a file it cannot use and reads the others', async () => {
+    write(join(base, 'user', 'settings.json'), stop('user'));
+    write(join(project(), '.claude', 'settings.json'), ['a list']);
+    writeFileSync(join(project(), '.claude', 'settings.local.json'), '{ "hooks": ');
+    write(join(base, 'managed', 'managed-settings.json'), {
+      allowedHttpHookUrls: 'https://a.example/*',
+      httpHookAllowedEnvVars: ['TOKEN', 5],
+    });
+    const loaded = await loadHookSettings(project(), trusting(), undefined);
+    expect(names(loaded)).toEqual(['user']);
+    expect(loaded.allowedHttpHookUrls).toBeUndefined();
+    expect(loaded.httpHookAllowedEnvVars).toEqual([['TOKEN']]);
+    expect(loaded.warnings).toEqual([
+      expect.stringContaining('allowedHttpHookUrls is not a list'),
+      expect.stringContaining('an entry of httpHookAllowedEnvVars is not a string'),
+      expect.stringContaining('not valid JSON'),
+      expect.stringContaining('does not hold a JSON object'),
+    ]);
+  });
+
+  it('runs a handler once whatever the order of its fields, and once per matcher', async () => {
+    const loaded = await loadHookSettings(project(), undefined, {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'a',
+            hooks: [{ type: 'command', command: 'x', args: ['1', '2'], timeout: 5 }],
+          },
+          {
+            matcher: 'a',
+            hooks: [{ timeout: 5, args: ['1', '2'], command: 'x', type: 'command' }],
+          },
+          {
+            matcher: 'a',
+            hooks: [{ type: 'command', command: 'x', args: ['2', '1'], timeout: 5 }],
+          },
+          {
+            matcher: 'b',
+            hooks: [{ type: 'command', command: 'x', args: ['1', '2'], timeout: 5 }],
+          },
+        ],
+      },
+    });
+    expect(loaded.hooks.map((hook) => [hook.matcher, hook.handler])).toEqual([
+      ['a', expect.objectContaining({ args: ['1', '2'] })],
+      ['a', expect.objectContaining({ args: ['2', '1'] })],
+      ['b', expect.objectContaining({ args: ['1', '2'] })],
+    ]);
+  });
+
+  it('trusts a root named through a link, and one that is not there by its path', () => {
+    mkdirSync(project());
+    symlinkSync(project(), join(base, 'link'));
+    expect(trustsProject({ trustedRoots: [join(base, 'link')] }, project())).toBe(true);
+    expect(trustsProject({ trustedRoots: [join(base, 'gone')] }, join(base, 'gone'))).toBe(true);
+    expect(trustsProject({ trustedRoots: [project()] }, join(project(), 'inner'))).toBe(false);
+    expect(trustsProject({ trusted: false, root: project() }, project())).toBe(false);
+  });
+
+  const scoped = (layer: 'project' | 'managed') => ({
+    ...stop('of the subagent'),
+    layer,
+    source: 'agent.md',
+  });
+
+  it('runs the hooks of a definition instead of the others, when the managed files let its layer', async () => {
+    write(join(base, 'user', 'settings.json'), stop('user'));
+    const alone = await loadHookSettings(project(), places(), stop('code'), scoped('project'));
+    expect(alone.hooks).toMatchObject([
+      { handler: command('of the subagent'), layer: 'project', source: 'agent.md' },
+    ]);
+    write(join(base, 'managed', 'managed-settings.json'), { allowManagedHooksOnly: true });
+    const refused = await loadHookSettings(project(), places(), undefined, scoped('project'));
+    expect(refused.hooks).toEqual([]);
+    expect(refused.warnings).toEqual([expect.stringContaining('the managed settings turn off')]);
+    const managed = await loadHookSettings(project(), places(), undefined, scoped('managed'));
+    expect(names(managed)).toEqual(['of the subagent']);
+  });
+
+  it('reads the files again only once one changed or a managed one was added', async () => {
+    const file = join(base, 'user', 'settings.json');
+    const warnings: string[] = [];
+    write(file, { ...stop('one'), allowedHttpHookUrls: 5 });
+    const cache = new HookSettingsCache(places(), undefined, (text) => warnings.push(text));
+    const first = await cache.load(project());
+    expect(await cache.load(project())).toBe(first);
+    write(file, { ...stop('two'), allowedHttpHookUrls: 5 });
+    utimesSync(file, new Date(), new Date(Date.now() + 5000));
+    expect(names(await cache.load(project()))).toEqual(['two']);
+    write(join(base, 'managed', 'managed-settings.d', '10.json'), stop('managed'));
+    expect(names(await cache.load(project()))).toEqual(['managed', 'two']);
+    expect(warnings).toHaveLength(1);
+  });
 });
 
 describe('readStdout', () => {
@@ -205,6 +387,22 @@ describe('readStdout', () => {
     const read = readStdout(stdout);
     expect(read.kind).toBe('invalid');
     expect(read.kind === 'invalid' && read.error).toContain(error);
+  });
+});
+
+describe('jsonInAnswer and capHookText', () => {
+  it('reads nothing from an answer without JSON', () => {
+    expect(jsonInAnswer('no braces')).toBeUndefined();
+    expect(jsonInAnswer('} backwards {')).toBeUndefined();
+    expect(jsonInAnswer('``` {"ok": true}')).toEqual({ ok: true });
+  });
+
+  it('cuts a text past the limit and says how much', () => {
+    const full = 'x'.repeat(HOOK_TEXT_LIMIT);
+    expect(capHookText(full)).toBe(full);
+    expect(capHookText(`${full}yy`)).toBe(
+      `${full}\n[... 2 more characters of the hook's output were cut]`
+    );
   });
 });
 

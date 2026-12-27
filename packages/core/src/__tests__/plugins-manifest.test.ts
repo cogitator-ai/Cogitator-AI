@@ -117,6 +117,81 @@ describe('plugin manifests', () => {
     expect(layout.commandFiles.map((file) => file.name)).toEqual(['real']);
   });
 
+  const spec = { type: 'string', title: 'T', description: 'D' };
+
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    [
+      'choices for a number',
+      { userConfig: { a: { ...spec, type: 'number', options: ['1'] } } },
+      /userConfig/,
+    ],
+    [
+      'choices for a list',
+      { userConfig: { a: { ...spec, multiple: true, options: ['x'] } } },
+      /userConfig/,
+    ],
+    [
+      'choices for a secret',
+      { userConfig: { a: { ...spec, sensitive: true, options: ['x'] } } },
+      /userConfig/,
+    ],
+    [
+      'a default that is no choice',
+      { userConfig: { a: { ...spec, options: ['x'], default: 'y' } } },
+      /default must be one of options/,
+    ],
+    [
+      'a range that is none',
+      { engines: { cogitator: 'newest' } },
+      /"newest" is not a semver range/,
+    ],
+    ['another name in the two files', { name: 'other' }, /the names must agree/],
+  ])('fails a plugin whose Cogitator manifest has %s', async (_name, fields, message) => {
+    write('.claude-plugin/plugin.json', JSON.stringify({ name: 'kit' }));
+    write('.cogitator-plugin/plugin.json', JSON.stringify(fields));
+    expect((await readPluginLayout(dir)).fatal.join()).toMatch(message);
+  });
+
+  it.each(['{ "name": ', '["kit"]'])('fails a plugin whose manifest is %s', async (text) => {
+    write('.claude-plugin/plugin.json', text);
+    expect((await readPluginLayout(dir)).fatal).toHaveLength(1);
+  });
+
+  it('leaves out the MCP servers and panels it cannot use, and says which', async () => {
+    write('a.html', 'a');
+    write(
+      '.cogitator-plugin/plugin.json',
+      JSON.stringify({
+        name: 'kit',
+        ui: {
+          panels: [
+            { id: 'one', title: 'One', entry: './a.html' },
+            { id: 'one', title: 'Again', entry: './a.html' },
+            { id: 'two', title: 'Two', entry: './gone.html' },
+          ],
+        },
+      })
+    );
+    write(
+      '.mcp.json',
+      JSON.stringify({
+        mcpServers: { text: 'x', empty: {}, relative: { url: '/mcp' }, good: { command: 'x' } },
+      })
+    );
+    const layout = await readPluginLayout(dir);
+    expect(Object.keys(layout.mcpServers)).toEqual(['good']);
+    expect(layout.panels.map((panel) => panel.spec.title)).toEqual(['One']);
+    expect(layout.diagnostics.map((entry) => entry.message)).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/"text": not an object/),
+        expect.stringMatching(/"empty": it needs a command or a url/),
+        expect.stringMatching(/"relative": url is not an absolute URL/),
+        expect.stringMatching(/two panels with the id "one"/),
+        expect.stringMatching(/not found: \.\/gone\.html/),
+      ])
+    );
+  });
+
   it('lets the manifest replace the default command and agent folders, warning about the folder left out', async () => {
     write(
       '.claude-plugin/plugin.json',
@@ -322,29 +397,70 @@ describe('plugin manifests', () => {
     );
   });
 
-  it('refuses plugin names Claude Code refuses', () => {
+  it.each([
+    ['', /./],
+    ['two words', /spaces/],
+    ['a@b', /"@"/],
+    ['a:b', /":"/],
+    ['a/b', /path separator/],
+    ['a\\b', /path separator/],
+    ['..', /./],
+    ['a\u202eb', /bidirectional/],
+    ['a\u0007b', /./],
+  ])('refuses the plugin name %j', (name, problem) => {
+    expect(pluginNameProblem(name)).toMatch(problem);
+  });
+
+  it('takes a plain plugin name', () => {
     expect(pluginNameProblem('deploy-tools')).toBeUndefined();
-    expect(pluginNameProblem('two words')).toMatch(/spaces/);
-    expect(pluginNameProblem('a@b')).toMatch(/"@"/);
-    expect(pluginNameProblem('a:b')).toMatch(/":"/);
-    expect(pluginNameProblem('a/b')).toMatch(/path separator/);
-    expect(pluginNameProblem('a‮b')).toMatch(/bidirectional/);
   });
 });
 
 describe('plugin semver', () => {
-  it('reads npm ranges', () => {
-    expect(satisfies('2.1.5', '~2.1.0')).toBe(true);
-    expect(satisfies('2.2.0', '~2.1.0')).toBe(false);
-    expect(satisfies('2.9.0', '^2.0')).toBe(true);
-    expect(satisfies('0.3.0', '^0.2.3')).toBe(false);
-    expect(satisfies('1.5.0', '1.2 - 1.6')).toBe(true);
-    expect(satisfies('1.2.3', '>= 1.2 < 2')).toBe(true);
-    expect(satisfies('2.0.0', '1.x || 2.x')).toBe(true);
-    expect(satisfies('2.0.0-beta.1', '^2.0.0')).toBe(false);
-    expect(satisfies('2.0.0-beta.1', '^2.0.0-0')).toBe(true);
-    expect(maxSatisfying(['2.1.0', '2.1.4', '2.2.0'], '~2.1.0')).toBe('2.1.4');
-    expect(isValidRange('not a range')).toBe(false);
+  it.each([
+    ['~2.1.0', '2.1.5', '2.2.0'],
+    ['~2', '2.9.0', '3.0.0'],
+    ['~>1.2', '1.2.9', '1.3.0'],
+    ['^2.0', '2.9.0', '3.0.0'],
+    ['^0.2.3', '0.2.9', '0.3.0'],
+    ['^0.0.3', '0.0.3', '0.0.4'],
+    ['^0', '0.9.0', '1.0.0'],
+    ['1.2', '1.2.7', '1.3.0'],
+    ['1.x', '1.9.9', '2.0.0'],
+    ['=1.2.3', '1.2.3', '1.2.4'],
+    ['v1.2.3', '1.2.3', '1.2.2'],
+    ['>1.2', '1.3.0', '1.2.9'],
+    ['>1', '2.0.0', '1.9.9'],
+    ['>1.2.3', '1.2.4', '1.2.3'],
+    ['>=1.2.3', '1.2.3', '1.2.2'],
+    ['<1.2', '1.1.9', '1.2.0'],
+    ['<1.2.3', '1.2.2', '1.2.3'],
+    ['<=1.2', '1.2.9', '1.3.0'],
+    ['<=1', '1.9.9', '2.0.0'],
+    ['<=1.2.3', '1.2.3', '1.2.4'],
+    ['>= 1.2 < 2', '1.2.3', '2.0.0'],
+    ['1.2 - 1.6', '1.6.9', '1.7.0'],
+    ['1.2.3 - 2', '2.9.0', '1.2.2'],
+    ['1.2.3 - 1.4.0', '1.4.0', '1.4.1'],
+    ['1.x || >=3', '3.1.0', '2.0.0'],
+    ['', '5.0.0', '5.0.0-beta'],
+    ['^2.0.0-0', '2.0.0-beta.1', '2.1.0-beta.1'],
+    ['^2.0.0', '2.0.0', '2.0.0-beta.1'],
+    ['>1.0.0-alpha.2', '1.0.0-alpha.10', '1.0.0-alpha.1'],
+    ['>1.0.0-alpha.1', '1.0.0-alpha.beta', '1.0.0-alpha'],
+    ['>=1.0.0-rc', '1.0.0', '1.0.0-beta'],
+  ])('%s takes %s and not %s', (range, inside, outside) => {
+    expect([satisfies(inside, range), satisfies(outside, range)]).toEqual([true, false]);
+  });
+
+  it.each(['not a range', '1.2.3.4', '^', '1 - y', '1.2 || latest'])('%j is no range', (range) => {
+    expect(isValidRange(range)).toBe(false);
+    expect(satisfies('1.2.3', range)).toBe(false);
+  });
+
+  it('picks the highest version of a range, in any order, skipping what is no version', () => {
+    expect(maxSatisfying(['2.1.9', '2.1.10', 'latest', '2.2.0', '2.1.0'], '~2.1.0')).toBe('2.1.10');
+    expect(maxSatisfying(['1.0.0'], '^2.0.0')).toBeUndefined();
   });
 });
 

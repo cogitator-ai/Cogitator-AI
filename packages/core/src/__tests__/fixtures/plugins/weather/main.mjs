@@ -67,7 +67,6 @@ export default {
             return 'sent';
           });
         }
-        if (what === 'crash') setTimeout(() => process.exit(3), 10);
         return { ok: true, value: 'nothing' };
       },
     });

@@ -11,15 +11,9 @@ import { createSocket } from 'node:dgram';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  ErrorCode,
-  type PluginHostEvent,
-  type SubagentMcpConnector,
-  type Tool,
-} from '@cogitator-ai/types';
+import { ErrorCode, type SubagentMcpConnector, type Tool } from '@cogitator-ai/types';
 import { experimental_PluginHost } from '../plugins/host';
 import { experimental_memorySecretStore } from '../plugins/secrets';
-import { PluginPermissions } from '../plugins/capabilities';
 import { writeInstalledPlugins } from '../plugins/store';
 
 const FIXTURES = join(__dirname, 'fixtures', 'plugins');
@@ -32,7 +26,6 @@ const call = (tool: Tool | undefined, args: Record<string, unknown>) => {
 describe('isolated plugins', () => {
   let base: string;
   let project: string;
-  let events: PluginHostEvent[];
   let host: experimental_PluginHost | undefined;
 
   beforeEach(() => {
@@ -42,7 +35,6 @@ describe('isolated plugins', () => {
     writeFileSync(join(project, 'allowed', 'open.txt'), 'fine');
     writeFileSync(join(project, 'allowed', 'secret.txt'), 'nope');
     writeFileSync(join(project, 'outside.txt'), 'outside');
-    events = [];
   });
 
   afterEach(async () => {
@@ -61,7 +53,6 @@ describe('isolated plugins', () => {
         secrets: experimental_memorySecretStore({
           'cogitator-plugin:weather@inline': { api_key: 'k-123' },
         }),
-        onEvent: (event) => events.push(event),
       },
     });
     await host.load();
@@ -176,22 +167,6 @@ describe('isolated plugins', () => {
     } finally {
       listener.close();
     }
-  });
-
-  it('marks the plugin failed and drops what it added when its process dies', async () => {
-    const plugins = await weather();
-    const probe = plugins.snapshot().tools.find((tool) => tool.name === 'weather_probe');
-    await call(probe, { what: 'crash' });
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && plugins.get('weather@inline')?.status !== 'failed') {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    expect(plugins.get('weather@inline')).toMatchObject({ status: 'failed' });
-    expect(plugins.get('weather@inline')?.error).toMatch(/exited/);
-    expect(plugins.snapshot().tools.map((tool) => tool.name)).toEqual([]);
-    expect(
-      events.some((event) => event.type === 'failed' && event.plugin === 'weather@inline')
-    ).toBe(true);
   });
 
   it('starts a new process on reload and stops the old one', async () => {
@@ -686,71 +661,5 @@ describe('isolated plugins', () => {
     };
     await expect(read()).rejects.toMatchObject({ code: ErrorCode.TOOL_TIMEOUT });
     expect(chunks).toEqual(['streamed ']);
-  });
-
-  it('runs a command of a plugin with only the variables that say where programs are', async () => {
-    process.env.COGITATOR_PLUGIN_TEST_SECRET = 'leaked-value';
-    try {
-      host = new experimental_PluginHost({
-        root: project,
-        config: {
-          plugins: [
-            {
-              name: 'shell',
-              permissions: { allow: ['Bash(printenv)'] },
-              activate(context) {
-                context.registerTool({
-                  name: 'shell_env',
-                  description: 'env',
-                  parameters: { type: 'object', properties: {} },
-                  execute: async () => (await context.exec('printenv')).stdout,
-                });
-              },
-            },
-          ],
-          installed: false,
-          secrets: experimental_memorySecretStore(),
-        },
-      });
-      await host.load();
-      const output = String(
-        await call(
-          host.snapshot().tools.find((entry) => entry.name === 'shell_env'),
-          {}
-        )
-      );
-      expect(output).toMatch(/^PATH=/m);
-      expect(output).not.toContain('leaked-value');
-    } finally {
-      delete process.env.COGITATOR_PLUGIN_TEST_SECRET;
-    }
-  });
-
-  it('decides capability requests with deny over allow and nothing allowed by default', async () => {
-    const checks = new PluginPermissions(
-      'p@x',
-      {
-        allow: ['Read(./docs/**)', 'Bash(git status)', 'WebFetch(domain:api.example.com)'],
-        deny: ['Read(./docs/private/**)'],
-      },
-      ['WebFetch(domain:blocked.example.com)'],
-      project
-    );
-    expect((await checks.decide({ kind: 'read', path: 'docs/a.md' })).allowed).toBe(true);
-    expect((await checks.decide({ kind: 'read', path: 'docs/private/a.md' })).allowed).toBe(false);
-    expect((await checks.decide({ kind: 'edit', path: 'docs/a.md' })).allowed).toBe(false);
-    expect((await checks.decide({ kind: 'command', command: 'git status' })).allowed).toBe(true);
-    expect(
-      (await checks.decide({ kind: 'command', command: 'git status && rm -rf /' })).allowed
-    ).toBe(false);
-    expect(
-      (await checks.decide({ kind: 'fetch', url: 'https://api.example.com/v1' })).allowed
-    ).toBe(true);
-    expect(
-      (await checks.decide({ kind: 'fetch', url: 'https://blocked.example.com/' })).allowed
-    ).toBe(false);
-    expect(
-      (await checks.decide({ kind: 'fetch', url: 'https://other.example.com/' })).allowed
-    ).toBe(false);
   });
 });

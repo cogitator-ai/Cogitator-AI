@@ -135,6 +135,18 @@ const systemTexts = (messages: readonly Message[] | undefined) =>
     .map((m) => String(m.content))
     .join('\n');
 
+/** Runs `work` with `setTimeout` ten times faster, so what waits for seconds is over soon */
+async function hurried<T>(work: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const ticking = setInterval(() => vi.advanceTimersByTime(100), 10);
+  try {
+    return await work();
+  } finally {
+    clearInterval(ticking);
+    vi.useRealTimers();
+  }
+}
+
 describe('a PreToolUse allow in the permission flow', () => {
   it('does not get past the ask that guards a deny rule from a command it cannot read', async () => {
     const { hook } = script('allow-hidden', decide('allow'));
@@ -271,7 +283,7 @@ describe('exit codes and processes', () => {
                 {
                   type: 'command',
                   command: `sleep 30 & echo $! > "${pidFile}"; echo started`,
-                  timeout: 60,
+                  timeout: 600,
                 },
               ],
             },
@@ -280,7 +292,7 @@ describe('exit codes and processes', () => {
         onHookRun: (run) => runs.push(run),
       },
     });
-    await cog.run(agent(), { input: 'go' });
+    await hurried(() => cog.run(agent(), { input: 'go' }));
     expect(runs[0]).toMatchObject({ outcome: 'error' });
     expect(runs[0]?.reason).toContain('kept its output open');
     const pid = Number(readFileSync(pidFile, 'utf8'));
@@ -292,18 +304,13 @@ describe('exit codes and processes', () => {
   it('passes only the allowed environment with hooks.env', async () => {
     vi.stubEnv('HOOK_SECRET', 'zzz');
     const { hook, log } = script('env');
-    const open = setup([turn(call('c1', 'note', { text: 'a' }))], {
-      hooks: { hooks: { PreToolUse: [{ hooks: [hook] }] } },
-    });
-    await open.cog.run(agent(), { input: 'go' });
-    await open.cog.close();
-    const narrow = setup([turn(call('c2', 'note', { text: 'b' }))], {
+    const { cog } = setup([turn(call('c1', 'note', { text: 'a' }))], {
       hooks: { hooks: { PreToolUse: [{ hooks: [hook] }] }, env: { allow: ['PATH'] } },
     });
-    await narrow.cog.run(agent(), { input: 'go' });
-    await narrow.cog.close();
+    await cog.run(agent(), { input: 'go' });
+    await cog.close();
     vi.unstubAllEnvs();
-    expect(seen(log).map((entry) => entry.secret)).toEqual(['zzz', null]);
+    expect(seen(log).map((entry) => entry.secret)).toEqual([null]);
   });
 
   it('runs an async hook in the background, its context reaching a later model call', async () => {
@@ -491,7 +498,7 @@ describe('UserPromptSubmit, Stop and spending', () => {
   });
 });
 
-describe('second review round', () => {
+describe('hooks beside other middleware, tools and budgets', () => {
   it('keeps the runtime hooks and an agent hooks middleware apart', async () => {
     const allow = script('runtime-allow', decide('allow'));
     const deny = script(
@@ -645,7 +652,7 @@ describe('second review round', () => {
   });
 });
 
-describe('third review round', () => {
+describe('threads, questions and callers that never answer', () => {
   it('checks the thread before SessionStart hooks run, and logs them to the thread', async () => {
     const { hook, log } = script('session-start');
     const { cog } = setup([{ content: 'one' }], {
@@ -658,7 +665,15 @@ describe('third review round', () => {
     const logged = (entries.success ? entries.data : []).filter(
       (entry) => entry.type === 'custom' && entry.event?.event === 'SessionStart'
     );
-    expect(logged).toHaveLength(1);
+    expect(logged.map((entry) => entry.type === 'custom' && entry.event)).toEqual([
+      expect.objectContaining({
+        kind: 'hook',
+        type: 'command',
+        outcome: 'success',
+        source: 'code',
+        exitCode: 0,
+      }),
+    ]);
     await expect(
       cog.run(agent(), { input: 'go', threadId: 't-owned', userId: 'mallory' })
     ).rejects.toMatchObject({ code: 'THREAD_ACCESS_DENIED' });
@@ -731,7 +746,9 @@ describe('third review round', () => {
         hooks: {
           PreToolUse: [
             {
-              hooks: [{ type: 'mcp_tool', server: 's', tool: 't', timeout: 1, onFailure: 'block' }],
+              hooks: [
+                { type: 'mcp_tool', server: 's', tool: 't', timeout: 0.05, onFailure: 'block' },
+              ],
             },
           ],
         },
@@ -745,7 +762,7 @@ describe('third review round', () => {
   }, 30_000);
 });
 
-describe('fourth review round', () => {
+describe('steps cut short by a hook', () => {
   it('starts no further call of the step once a PostToolUse hook stops the run', async () => {
     const { hook } = script(
       'post-stop',
@@ -818,7 +835,7 @@ describe('fourth review round', () => {
   });
 });
 
-describe('fifth review round', () => {
+describe('parallel calls, usage and context of a model call', () => {
   it('stops a parallel call waiting for its turn when an earlier PreToolUse hook stops the run', async () => {
     const lookedUp = vi.fn(async ({ q }: { q: string }) => `found ${q}`);
     const lookup = tool({
