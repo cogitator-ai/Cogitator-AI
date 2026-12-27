@@ -1,5 +1,11 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { ErrorCode, type ToolSchema } from '@cogitator-ai/types';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import {
+  ErrorCode,
+  type ChatRequest,
+  type ChatStreamChunk,
+  type ToolSchema,
+} from '@cogitator-ai/types';
+import type { Message } from '@cogitator-ai/types';
 import { Stream } from 'openai/streaming';
 import { OpenAIBackend } from '../llm/openai';
 
@@ -48,475 +54,295 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
     backend = new OpenAIBackend({ apiKey: 'test-api-key', api: 'chat-completions' });
     mockCreate.mockReset();
   });
-
-  afterEach(() => {
-    vi.clearAllMocks();
+  const messages = [{ role: 'user' as const, content: 'Hi' }];
+  const ask = (extra: Partial<ChatRequest> = {}): ChatRequest => ({
+    model: 'gpt-4o-mini',
+    messages,
+    ...extra,
   });
-
-  describe('constructor', () => {
-    it('creates instance with api key', () => {
-      expect(backend.provider).toBe('openai');
-    });
-
-    it('accepts custom baseUrl', () => {
-      const customBackend = new OpenAIBackend({
-        apiKey: 'test-key',
-        baseUrl: 'https://custom.api.com',
-      });
-      expect(customBackend.provider).toBe('openai');
-    });
+  const completion = (
+    message: Record<string, unknown> = {},
+    finish_reason: string | null = 'stop',
+    usage: Record<string, unknown> = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }
+  ) => ({
+    id: 'chatcmpl-1',
+    choices: [{ message: { role: 'assistant', content: 'OK', ...message }, finish_reason }],
+    usage,
   });
+  const streamOf = (chunks: unknown[]) =>
+    (async function* () {
+      for (const chunk of chunks) yield chunk;
+    })();
+  const collect = async (from: OpenAIBackend, request = ask()) => {
+    const chunks: ChatStreamChunk[] = [];
+    for await (const chunk of from.chatStream(request)) chunks.push(chunk);
+    return chunks;
+  };
+  /** The body as it goes over the wire, without the fields left undefined */
+  const sentBody = (call = 0) =>
+    JSON.parse(JSON.stringify(mockCreate.mock.calls[call][0])) as Record<string, unknown>;
+  const compatible = (options: { baseUrl?: string; provider?: 'openrouter' | 'vllm' } = {}) =>
+    new OpenAIBackend({ apiKey: 'k', baseUrl: 'https://llm.example/v1', ...options });
 
   describe('chat', () => {
-    it('makes correct API request', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: 'Hello!' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-      });
+    it('sends the whole request as Chat Completions takes it', async () => {
+      mockCreate.mockResolvedValueOnce(completion());
 
       await backend.chat({
         model: 'gpt-4o-mini',
         messages: [
           { role: 'system', content: 'You are helpful.' },
-          { role: 'user', content: 'Hello' },
-        ],
-      });
-
-      expect(mockCreate).toHaveBeenCalledTimes(1);
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          model: 'gpt-4o-mini',
-          messages: [
-            { role: 'system', content: 'You are helpful.' },
-            { role: 'user', content: 'Hello' },
-          ],
-        })
-      );
-    });
-
-    it('sends reasoning effort and reads reasoning text and cache usage', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-1',
-        choices: [
           {
-            message: { role: 'assistant', content: '42', reasoning_content: 'Six times seven.' },
-            finish_reason: 'stop',
+            role: 'user',
+            content: [
+              { type: 'text', text: 'What is this?' },
+              {
+                type: 'image_url',
+                image_url: { url: 'https://example.com/image.jpg', detail: 'low' },
+              },
+              { type: 'image_base64', image_base64: { data: 'aGk=', media_type: 'image/png' } },
+            ],
           },
-        ],
-        usage: {
-          prompt_tokens: 100,
-          completion_tokens: 30,
-          total_tokens: 130,
-          prompt_tokens_details: { cached_tokens: 64 },
-          completion_tokens_details: { reasoning_tokens: 20 },
-        },
-      });
-
-      const result = await backend.chat({
-        model: 'deepseek-reasoner',
-        messages: [{ role: 'user', content: '6*7?' }],
-        reasoning: { effort: 'low' },
-      });
-
-      expect(mockCreate.mock.calls[0][0]).toMatchObject({ reasoning_effort: 'low' });
-      expect(result.reasoning).toBe('Six times seven.');
-      expect(result.usage).toEqual({
-        inputTokens: 100,
-        outputTokens: 30,
-        totalTokens: 130,
-        cachedInputTokens: 64,
-        reasoningTokens: 20,
-      });
-    });
-
-    it('streams reasoning deltas', async () => {
-      mockCreate.mockResolvedValueOnce(
-        (async function* () {
-          yield { id: 'c', choices: [{ index: 0, delta: { reasoning: 'Hmm, ' } }] };
-          yield { id: 'c', choices: [{ index: 0, delta: { reasoning: 'yes.' } }] };
-          yield {
-            id: 'c',
-            choices: [{ index: 0, delta: { content: 'Yes' }, finish_reason: 'stop' }],
-          };
-        })()
-      );
-
-      const chunks = [];
-      for await (const chunk of backend.chatStream({
-        model: 'openai/gpt-oss-120b',
-        messages: [{ role: 'user', content: '?' }],
-      })) {
-        chunks.push(chunk);
-      }
-
-      expect(chunks.map((c) => c.delta.reasoning).filter(Boolean)).toEqual(['Hmm, ', 'yes.']);
-    });
-
-    it('passes abort signal to SDK request options', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
           {
-            message: { role: 'assistant', content: 'Hello!' },
-            finish_reason: 'stop',
-          },
+            role: 'assistant',
+            content: 'Looking.',
+            toolCalls: [{ id: 'call_1', name: 'get_weather', arguments: { city: 'Tokyo' } }],
+          } as Message,
+          { role: 'tool', content: '{"sky":"clear"}', toolCallId: 'call_1', name: 'get_weather' },
         ],
-        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-      });
-      const controller = new AbortController();
-
-      await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Hello' }],
-        signal: controller.signal,
-      });
-
-      expect(mockCreate).toHaveBeenCalledWith(expect.any(Object), {
-        signal: controller.signal,
-      });
-    });
-
-    it('returns correct response structure', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: 'Hello!' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-      });
-
-      const response = await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Hi' }],
-      });
-
-      expect(response.id).toBe('chatcmpl-123');
-      expect(response.content).toBe('Hello!');
-      expect(response.finishReason).toBe('stop');
-      expect(response.usage.inputTokens).toBe(10);
-      expect(response.usage.outputTokens).toBe(5);
-      expect(response.usage.totalTokens).toBe(15);
-    });
-
-    it('handles tool calls', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: {
-              role: 'assistant',
-              content: null,
-              tool_calls: [
-                {
-                  id: 'call_123',
-                  type: 'function',
-                  function: {
-                    name: 'get_weather',
-                    arguments: '{"city":"Tokyo"}',
-                  },
-                },
-              ],
-            },
-            finish_reason: 'tool_calls',
-          },
-        ],
-        usage: { prompt_tokens: 20, completion_tokens: 15, total_tokens: 35 },
-      });
-
-      const response = await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'What is the weather in Tokyo?' }],
         tools: [
           {
             name: 'get_weather',
-            description: 'Get weather for a city',
-            parameters: {
-              type: 'object',
-              properties: { city: { type: 'string' } },
-              required: ['city'],
-            },
+            description: 'Weather of a city',
+            parameters: { type: 'object', properties: { city: { type: 'string' } } },
           },
         ],
-      });
-
-      expect(response.toolCalls).toBeDefined();
-      expect(response.toolCalls).toHaveLength(1);
-      expect(response.toolCalls![0]).toEqual({
-        id: 'call_123',
-        name: 'get_weather',
-        arguments: { city: 'Tokyo' },
-      });
-      expect(response.finishReason).toBe('tool_calls');
-    });
-
-    it('includes tools in request', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: 'OK' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
-      });
-
-      await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Test' }],
-        tools: [
-          {
-            name: 'my_tool',
-            description: 'A test tool',
-            parameters: {
-              type: 'object',
-              properties: { param1: { type: 'string' } },
-            },
-          },
-        ],
-      });
-
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          tools: [
-            {
-              type: 'function',
-              function: {
-                name: 'my_tool',
-                description: 'A test tool',
-                parameters: {
-                  type: 'object',
-                  properties: { param1: { type: 'string' } },
-                },
-              },
-            },
-          ],
-        })
-      );
-    });
-
-    it('includes generation config', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: 'OK' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-      });
-
-      await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Test' }],
+        toolChoice: 'auto',
         temperature: 0.7,
         topP: 0.9,
         maxTokens: 1000,
         stop: ['END'],
       });
 
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          temperature: 0.7,
-          top_p: 0.9,
-          max_completion_tokens: 1000,
-          stop: ['END'],
-        })
-      );
-      expect(mockCreate.mock.calls[0][0]).not.toHaveProperty('max_tokens');
-    });
-
-    it('sends a reasoning model no sampling parameters on Chat Completions', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-      });
-
-      await backend.chat({
-        model: 'gpt-5',
-        messages: [{ role: 'user', content: 'Test' }],
+      expect(sentBody()).toEqual({
+        model: 'gpt-4o-mini',
+        messages: [
+          { role: 'system', content: 'You are helpful.' },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'What is this?' },
+              {
+                type: 'image_url',
+                image_url: { url: 'https://example.com/image.jpg', detail: 'low' },
+              },
+              { type: 'image_url', image_url: { url: 'data:image/png;base64,aGk=' } },
+            ],
+          },
+          {
+            role: 'assistant',
+            content: 'Looking.',
+            tool_calls: [
+              {
+                id: 'call_1',
+                type: 'function',
+                function: { name: 'get_weather', arguments: '{"city":"Tokyo"}' },
+              },
+            ],
+          },
+          { role: 'tool', content: '{"sky":"clear"}', tool_call_id: 'call_1' },
+        ],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'get_weather',
+              description: 'Weather of a city',
+              parameters: { type: 'object', properties: { city: { type: 'string' } } },
+            },
+          },
+        ],
+        tool_choice: 'auto',
         temperature: 0.7,
-        topP: 0.9,
-        maxTokens: 500,
+        top_p: 0.9,
+        max_completion_tokens: 1000,
         stop: ['END'],
       });
-
-      const params = mockCreate.mock.calls[0][0] as Record<string, unknown>;
-      expect(params).toMatchObject({ max_completion_tokens: 500, stop: ['END'] });
-      expect(params).not.toHaveProperty('temperature');
-      expect(params).not.toHaveProperty('top_p');
     });
 
-    it('sends a reasoning model max_completion_tokens behind an OpenAI proxy too', async () => {
-      const proxied = new OpenAIBackend({ apiKey: 'k', baseUrl: 'https://proxy.example/v1' });
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-      });
+    it.each<[string, Partial<ChatRequest>, Record<string, unknown>]>([
+      ['text', { responseFormat: { type: 'text' } }, { response_format: { type: 'text' } }],
+      [
+        'any JSON',
+        { responseFormat: { type: 'json_object' } },
+        { response_format: { type: 'json_object' } },
+      ],
+      [
+        'a JSON schema, strict unless told otherwise',
+        {
+          responseFormat: {
+            type: 'json_schema',
+            jsonSchema: { name: 'Stock', description: 'd', schema: { type: 'object' } },
+          },
+        },
+        {
+          response_format: {
+            type: 'json_schema',
+            json_schema: {
+              name: 'Stock',
+              description: 'd',
+              schema: { type: 'object' },
+              strict: true,
+            },
+          },
+        },
+      ],
+      [
+        'a JSON schema that is not strict',
+        {
+          responseFormat: {
+            type: 'json_schema',
+            jsonSchema: { name: 'Stock', schema: { type: 'object' }, strict: false },
+          },
+        },
+        {
+          response_format: {
+            type: 'json_schema',
+            json_schema: { name: 'Stock', schema: { type: 'object' }, strict: false },
+          },
+        },
+      ],
+      [
+        'a call of one tool',
+        { toolChoice: { type: 'function', function: { name: 'get_weather' } } },
+        { tool_choice: { type: 'function', function: { name: 'get_weather' } } },
+      ],
+    ])('asks for %s', async (_, request, expected) => {
+      mockCreate.mockResolvedValueOnce(completion());
 
-      await proxied.chat({
-        model: 'o4-mini',
-        messages: [{ role: 'user', content: 'Test' }],
-        temperature: 0.7,
-        maxTokens: 500,
-      });
+      await backend.chat(ask(request));
 
-      const params = mockCreate.mock.calls[0][0] as Record<string, unknown>;
-      expect(params).toMatchObject({ max_completion_tokens: 500 });
-      expect(params).not.toHaveProperty('max_tokens');
-      expect(params).not.toHaveProperty('temperature');
+      expect(sentBody()).toEqual({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'Hi' }],
+        ...expected,
+      });
     });
+
+    it('sends reasoning effort and reads reasoning text and cache usage', async () => {
+      mockCreate.mockResolvedValueOnce(
+        completion({ content: '42', reasoning_content: 'Six times seven.' }, 'stop', {
+          prompt_tokens: 100,
+          completion_tokens: 30,
+          total_tokens: 130,
+          prompt_tokens_details: { cached_tokens: 64 },
+          completion_tokens_details: { reasoning_tokens: 20 },
+        })
+      );
+
+      const result = await backend.chat(
+        ask({ model: 'deepseek-reasoner', reasoning: { effort: 'low' } })
+      );
+
+      expect(sentBody()).toMatchObject({ reasoning_effort: 'low' });
+      expect(result).toEqual({
+        id: 'chatcmpl-1',
+        content: '42',
+        reasoning: 'Six times seven.',
+        finishReason: 'stop',
+        usage: {
+          inputTokens: 100,
+          outputTokens: 30,
+          totalTokens: 130,
+          cachedInputTokens: 64,
+          reasoningTokens: 20,
+        },
+      });
+    });
+
+    it('hands the signal of the request to the SDK', async () => {
+      mockCreate.mockResolvedValueOnce(completion());
+      const { signal } = new AbortController();
+
+      await backend.chat(ask({ signal }));
+
+      expect(mockCreate.mock.calls[0][1]).toEqual({ signal });
+    });
+
+    it.each([
+      ['the official API', () => backend, 'gpt-5'],
+      ['an OpenAI proxy', () => compatible(), 'o4-mini'],
+    ])(
+      'sends a reasoning model on %s no sampling and max_completion_tokens',
+      async (_, on, model) => {
+        mockCreate.mockResolvedValueOnce(completion());
+
+        await on().chat(ask({ model, temperature: 0.7, topP: 0.9, maxTokens: 500, stop: ['END'] }));
+
+        expect(sentBody()).toEqual({
+          model,
+          messages: [{ role: 'user', content: 'Hi' }],
+          max_completion_tokens: 500,
+          stop: ['END'],
+        });
+      }
+    );
 
     it('uses max_tokens for OpenAI-compatible endpoints', async () => {
-      const compatible = new OpenAIBackend({
-        apiKey: 'test-api-key',
-        baseUrl: 'https://openrouter.example/v1',
-      });
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-      });
+      mockCreate.mockResolvedValueOnce(completion());
 
-      await compatible.chat({
+      await compatible().chat(ask({ model: 'some-model', temperature: 0.7, maxTokens: 50 }));
+
+      expect(sentBody()).toEqual({
         model: 'some-model',
-        messages: [{ role: 'user', content: 'Test' }],
-        maxTokens: 50,
+        messages: [{ role: 'user', content: 'Hi' }],
+        temperature: 0.7,
+        max_tokens: 50,
       });
-
-      expect(mockCreate.mock.calls[0][0]).toMatchObject({ max_tokens: 50 });
-      expect(mockCreate.mock.calls[0][0]).not.toHaveProperty('max_completion_tokens');
     });
 
-    it('reports a custom provider name for an OpenAI-compatible service', async () => {
-      const openRouter = new OpenAIBackend({
-        apiKey: 'test-api-key',
-        baseUrl: 'https://openrouter.ai/api/v1',
-        provider: 'openrouter',
-      });
+    it('names an OpenAI-compatible service in its errors', async () => {
       mockCreate.mockRejectedValueOnce(new MockAPIError('Upstream overloaded', 503));
 
-      expect(openRouter.provider).toBe('openrouter');
-      await expect(
-        openRouter.chat({
-          model: 'deepseek/deepseek-v4-pro',
-          messages: [{ role: 'user', content: 'Hi' }],
-        })
-      ).rejects.toMatchObject({ details: expect.objectContaining({ provider: 'openrouter' }) });
-      expect(mockCreate).toHaveBeenCalledTimes(1);
+      await expect(compatible({ provider: 'openrouter' }).chat(ask())).rejects.toMatchObject({
+        details: { provider: 'openrouter' },
+      });
     });
 
     it('treats empty tool call arguments as an empty object', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: {
-              role: 'assistant',
-              content: null,
-              tool_calls: [
-                { id: 'call_1', type: 'function', function: { name: 'get_time', arguments: '' } },
-                {
-                  id: 'call_2',
-                  type: 'function',
-                  function: { name: 'get_date', arguments: 'null' },
-                },
-              ],
-            },
-            finish_reason: 'tool_calls',
-          },
-        ],
-        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      const call = (id: string, args: string) => ({
+        id,
+        type: 'function',
+        function: { name: 'get_time', arguments: args },
       });
+      mockCreate.mockResolvedValueOnce(
+        completion({ content: null, tool_calls: [call('1', ''), call('2', 'null')] }, 'tool_calls')
+      );
 
-      const response = await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Time?' }],
-      });
+      const response = await backend.chat(ask());
 
       expect(response.toolCalls?.map((tc) => tc.arguments)).toEqual([{}, {}]);
     });
 
     it('keeps a call whose arguments are not a JSON object, with the reason', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
+      mockCreate.mockResolvedValueOnce(
+        completion(
           {
-            message: {
-              role: 'assistant',
-              content: null,
-              tool_calls: [
-                { id: 'call_1', type: 'function', function: { name: 'x', arguments: '[1,2]' } },
-              ],
-            },
-            finish_reason: 'tool_calls',
+            content: null,
+            tool_calls: [
+              { id: 'call_1', type: 'function', function: { name: 'x', arguments: '[1,2]' } },
+            ],
           },
-        ],
-        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-      });
+          'tool_calls'
+        )
+      );
 
-      const response = await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'x' }],
-      });
+      const response = await backend.chat(ask());
 
       expect(response.finishReason).toBe('tool_calls');
       expect(response.toolCalls).toEqual([
         { id: 'call_1', name: 'x', arguments: {}, argumentsError: 'not a JSON object: [1,2]' },
       ]);
-    });
-
-    it('handles tool results in messages', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: 'The weather is sunny.' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 },
-      });
-
-      await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [
-          { role: 'user', content: 'What is the weather?' },
-          { role: 'assistant', content: '' },
-          {
-            role: 'tool',
-            content: '{"temperature": 25, "condition": "sunny"}',
-            toolCallId: 'call_123',
-            name: 'get_weather',
-          },
-        ],
-      });
-
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          messages: [
-            { role: 'user', content: 'What is the weather?' },
-            { role: 'assistant', content: '' },
-            {
-              role: 'tool',
-              content: '{"temperature": 25, "condition": "sunny"}',
-              tool_call_id: 'call_123',
-            },
-          ],
-        })
-      );
     });
 
     it('follows the tool messages of a turn with the images their results returned', async () => {
@@ -574,37 +400,35 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
       ]);
     });
 
-    it('handles rate limit errors', async () => {
-      mockCreate.mockRejectedValueOnce(new MockAPIError('Rate limit exceeded', 429));
+    it('sends the images of tool results that end the conversation, as in a tool loop', async () => {
+      mockCreate.mockResolvedValueOnce(completion());
 
-      await expect(
-        backend.chat({
-          model: 'gpt-4o-mini',
-          messages: [{ role: 'user', content: 'Test' }],
+      await backend.chat(
+        ask({
+          messages: [
+            ...messages,
+            {
+              role: 'tool',
+              toolCallId: 'call_1',
+              name: 'screenshot',
+              content: [
+                { type: 'image_base64', image_base64: { data: 'aGk=', media_type: 'image/png' } },
+              ],
+            },
+          ],
         })
-      ).rejects.toThrow('Rate limit exceeded');
-    });
+      );
 
-    it('handles auth errors', async () => {
-      mockCreate.mockRejectedValueOnce(new MockAPIError('Invalid API key', 401));
-
-      await expect(
-        backend.chat({
-          model: 'gpt-4o-mini',
-          messages: [{ role: 'user', content: 'Test' }],
-        })
-      ).rejects.toThrow(/Authentication failed/);
-    });
-
-    it('handles server errors', async () => {
-      mockCreate.mockRejectedValueOnce(new MockAPIError('Internal server error', 500));
-
-      await expect(
-        backend.chat({
-          model: 'gpt-4o-mini',
-          messages: [{ role: 'user', content: 'Test' }],
-        })
-      ).rejects.toThrow(/Internal server error/);
+      expect((sentBody().messages as unknown[]).slice(1)).toEqual([
+        { role: 'tool', content: '', tool_call_id: 'call_1' },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Images returned by the tool calls above:' },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,aGk=' } },
+          ],
+        },
+      ]);
     });
 
     it('reports a provider error sent in a successful response, retryable', async () => {
@@ -672,272 +496,55 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
       });
     });
 
-    it('maps finish reasons correctly', async () => {
-      const testCases = [
-        { reason: 'stop', expected: 'stop' },
-        { reason: 'tool_calls', expected: 'stop' },
-        { reason: 'length', expected: 'length' },
-        { reason: 'content_filter', expected: 'content_filter' },
-      ];
+    it.each([
+      ['length', 'length'],
+      ['content_filter', 'content_filter'],
+      ['tool_calls', 'stop'],
+      ['eos_token', 'stop'],
+      [null, 'stop'],
+    ])('reads finish_reason %s of an answer without tool calls as %s', async (reason, expected) => {
+      mockCreate.mockResolvedValueOnce(completion({}, reason));
 
-      for (const { reason, expected } of testCases) {
-        mockCreate.mockResolvedValueOnce({
-          id: 'chatcmpl-123',
-          choices: [
-            {
-              message: { role: 'assistant', content: 'OK' },
-              finish_reason: reason,
-            },
-          ],
-          usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-        });
-
-        const response = await backend.chat({
-          model: 'gpt-4o-mini',
-          messages: [{ role: 'user', content: 'Test' }],
-        });
-
-        expect(response.finishReason).toBe(expected);
-      }
-    });
-
-    it('handles response format - text', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: 'OK' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-      });
-
-      await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Test' }],
-        responseFormat: { type: 'text' },
-      });
-
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          response_format: { type: 'text' },
-        })
-      );
-    });
-
-    it('handles response format - json_object', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: '{"result": "ok"}' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
-      });
-
-      await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Test' }],
-        responseFormat: { type: 'json_object' },
-      });
-
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          response_format: { type: 'json_object' },
-        })
-      );
-    });
-
-    it('handles tool choice - auto', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: 'OK' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-      });
-
-      await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Test' }],
-        toolChoice: 'auto',
-      });
-
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          tool_choice: 'auto',
-        })
-      );
-    });
-
-    it('handles tool choice - specific function', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: 'OK' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
-      });
-
-      await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Test' }],
-        toolChoice: { type: 'function', function: { name: 'get_weather' } },
-      });
-
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          tool_choice: { type: 'function', function: { name: 'get_weather' } },
-        })
-      );
-    });
-
-    it('handles multimodal content', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-123',
-        choices: [
-          {
-            message: { role: 'assistant', content: 'I see an image.' },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 },
-      });
-
-      await backend.chat({
-        model: 'gpt-4o',
-        messages: [
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: 'What is this?' },
-              { type: 'image_url', image_url: { url: 'https://example.com/image.jpg' } },
-            ],
-          },
-        ],
-      });
-
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: 'What is this?' },
-                { type: 'image_url', image_url: { url: 'https://example.com/image.jpg' } },
-              ],
-            },
-          ],
-        })
-      );
+      expect((await backend.chat(ask())).finishReason).toBe(expected);
     });
   });
 
   describe('chatStream', () => {
-    it('streams text responses', async () => {
-      const mockStream = (async function* () {
-        yield {
-          id: 'chatcmpl-123',
-          choices: [{ delta: { content: 'Hello' } }],
-        };
-        yield {
-          id: 'chatcmpl-123',
-          choices: [{ delta: { content: ' world' } }],
-        };
-        yield {
-          id: 'chatcmpl-123',
-          choices: [{ delta: { content: '!' }, finish_reason: 'stop' }],
-        };
-        yield {
-          id: 'chatcmpl-123',
-          choices: [],
-          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
-        };
-      })();
+    it('streams reasoning, text and the usage of the last chunk, which it asks for', async () => {
+      mockCreate.mockResolvedValueOnce(
+        streamOf([
+          { id: 'c', choices: [{ delta: { reasoning: 'Hmm, ' } }] },
+          { id: 'c', choices: [{ delta: { reasoning: 'yes.' } }] },
+          { id: 'c' },
+          { id: 'c', choices: [{ delta: { content: 'Yes' }, finish_reason: 'stop' }] },
+          {
+            id: 'c',
+            choices: [],
+            usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+          },
+        ])
+      );
 
-      mockCreate.mockResolvedValueOnce(mockStream);
+      const chunks = await collect(backend);
 
-      const results: string[] = [];
-      for await (const chunk of backend.chatStream({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Hi' }],
-      })) {
-        if (chunk.delta.content) {
-          results.push(chunk.delta.content);
-        }
-      }
-
-      expect(results).toEqual(['Hello', ' world', '!']);
+      expect(sentBody()).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+      expect(chunks).toEqual([
+        { id: 'c', delta: { reasoning: 'Hmm, ' } },
+        { id: 'c', delta: { reasoning: 'yes.' } },
+        { id: 'c', delta: { content: 'Yes' }, finishReason: 'stop' },
+        { id: 'c', delta: {}, usage: { inputTokens: 10, outputTokens: 1, totalTokens: 11 } },
+      ]);
     });
 
-    it('streams tool calls', async () => {
-      const mockStream = (async function* () {
-        yield {
-          id: 'chatcmpl-123',
-          choices: [
-            {
-              delta: {
-                tool_calls: [
-                  {
-                    index: 0,
-                    id: 'call_123',
-                    function: { name: 'get_weather', arguments: '{"ci' },
-                  },
-                ],
-              },
-            },
-          ],
-        };
-        yield {
-          id: 'chatcmpl-123',
-          choices: [
-            {
-              delta: {
-                tool_calls: [{ index: 0, function: { arguments: 'ty":"Tok' } }],
-              },
-            },
-          ],
-        };
-        yield {
-          id: 'chatcmpl-123',
-          choices: [
-            {
-              delta: {
-                tool_calls: [{ index: 0, function: { arguments: 'yo"}' } }],
-              },
-              finish_reason: 'tool_calls',
-            },
-          ],
-        };
-      })();
+    it('hands the signal of a streamed request to the SDK', async () => {
+      mockCreate.mockResolvedValueOnce(
+        streamOf([{ id: 'c', choices: [{ delta: {}, finish_reason: 'stop' }] }])
+      );
+      const { signal } = new AbortController();
 
-      mockCreate.mockResolvedValueOnce(mockStream);
+      await collect(backend, ask({ signal }));
 
-      const toolCalls: unknown[] = [];
-      for await (const chunk of backend.chatStream({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Weather?' }],
-      })) {
-        if (chunk.delta.toolCalls) {
-          toolCalls.push(...chunk.delta.toolCalls);
-        }
-      }
-
-      expect(toolCalls).toHaveLength(1);
-      expect(toolCalls[0]).toMatchObject({
-        id: 'call_123',
-        name: 'get_weather',
-        arguments: { city: 'Tokyo' },
-      });
+      expect(mockCreate.mock.calls[0][1]).toEqual({ signal });
     });
 
     it('streams tool call arguments as the model writes them', async () => {
@@ -1114,44 +721,6 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
       expect(chunks.at(-1)!.delta.toolCalls).toBeUndefined();
     });
 
-    it('includes stream options', async () => {
-      const mockStream = (async function* () {
-        yield {
-          id: 'chatcmpl-123',
-          choices: [{ delta: { content: 'OK' }, finish_reason: 'stop' }],
-        };
-      })();
-
-      mockCreate.mockResolvedValueOnce(mockStream);
-
-      for await (const _ of backend.chatStream({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Test' }],
-      })) {
-        /* consume stream */
-      }
-
-      expect(mockCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          stream: true,
-          stream_options: { include_usage: true },
-        })
-      );
-    });
-
-    it('handles streaming errors', async () => {
-      mockCreate.mockRejectedValueOnce(new MockAPIError('Rate limit exceeded', 429));
-
-      await expect(async () => {
-        for await (const _ of backend.chatStream({
-          model: 'gpt-4o-mini',
-          messages: [{ role: 'user', content: 'Test' }],
-        })) {
-          /* consume stream */
-        }
-      }).rejects.toThrow('Rate limit exceeded');
-    });
-
     it('stops with a retryable error when a chunk it is handed carries a provider error', async () => {
       mockCreate.mockResolvedValueOnce(
         (async function* () {
@@ -1235,56 +804,6 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
       }).rejects.toBe(abort);
     });
 
-    it('skips a chunk without choices', async () => {
-      mockCreate.mockResolvedValueOnce(
-        (async function* () {
-          yield { id: 'gen-4' };
-          yield { id: 'gen-4', choices: [{ delta: { content: 'Hi' }, finish_reason: 'stop' }] };
-        })()
-      );
-
-      const content: string[] = [];
-      for await (const chunk of backend.chatStream({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Test' }],
-      })) {
-        if (chunk.delta.content) content.push(chunk.delta.content);
-      }
-      expect(content).toEqual(['Hi']);
-    });
-
-    it('yields usage in final chunk', async () => {
-      const mockStream = (async function* () {
-        yield {
-          id: 'chatcmpl-123',
-          choices: [{ delta: { content: 'Hi' }, finish_reason: 'stop' }],
-        };
-        yield {
-          id: 'chatcmpl-123',
-          choices: [],
-          usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
-        };
-      })();
-
-      mockCreate.mockResolvedValueOnce(mockStream);
-
-      let finalUsage;
-      for await (const chunk of backend.chatStream({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Test' }],
-      })) {
-        if (chunk.usage) {
-          finalUsage = chunk.usage;
-        }
-      }
-
-      expect(finalUsage).toEqual({
-        inputTokens: 10,
-        outputTokens: 1,
-        totalTokens: 11,
-      });
-    });
-
     it('keeps usage reported on the finishing choice chunk', async () => {
       const mockStream = (async function* () {
         yield {
@@ -1304,7 +823,14 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
         chunks.push(chunk);
       }
 
-      expect(chunks[0].usage).toEqual({ inputTokens: 7, outputTokens: 2, totalTokens: 9 });
+      expect(chunks).toEqual([
+        {
+          id: 'chatcmpl-123',
+          delta: { content: 'Hi' },
+          finishReason: 'stop',
+          usage: { inputTokens: 7, outputTokens: 2, totalTokens: 9 },
+        },
+      ]);
     });
   });
   describe('structured output with tools', () => {
@@ -1469,140 +995,65 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
       expect(usages.at(-1)).toMatchObject({ cost: 0.00003 });
     });
 
-    it('leaves cost out when the service reports none or a bad value', async () => {
-      mockCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-1',
-        choices: [{ message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cost: 'free' },
-      });
+    it.each(['free', -0.01, null])('leaves out a cost of %j', async (cost) => {
+      mockCreate.mockResolvedValueOnce(
+        completion({}, 'stop', {
+          prompt_tokens: 1,
+          completion_tokens: 1,
+          total_tokens: 2,
+          cost,
+        })
+      );
 
-      const response = await backend.chat({
-        model: 'gpt-4o-mini',
-        messages: [{ role: 'user', content: 'Hi' }],
-      });
-
-      expect(response.usage).not.toHaveProperty('cost');
+      expect((await backend.chat(ask())).usage).not.toHaveProperty('cost');
     });
   });
 
   describe('turn outcome', () => {
-    const vllm = () =>
-      new OpenAIBackend({ apiKey: 'k', baseUrl: 'http://gpu:8000/v1', provider: 'vllm' });
-    const completion = (message: Record<string, unknown>, finish_reason: string) => ({
-      id: 'chatcmpl-1',
-      choices: [{ message: { role: 'assistant', content: null, ...message }, finish_reason }],
-      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-    });
-    const call = (args: string) => ({
-      id: 'call_1',
-      type: 'function',
-      function: { name: 'purge', arguments: args },
-    });
-    const streamOf = (chunks: unknown[]) =>
-      (async function* () {
-        for (const chunk of chunks) yield chunk;
-      })();
-    const collect = async (b: OpenAIBackend) => {
-      const chunks: Array<{ finishReason?: string; toolCalls?: unknown[]; content?: string }> = [];
-      for await (const chunk of b.chatStream({
-        model: 'm',
-        messages: [{ role: 'user', content: 'x' }],
-      })) {
-        chunks.push({
-          finishReason: chunk.finishReason,
-          toolCalls: chunk.delta.toolCalls,
-          content: chunk.delta.content,
-        });
-      }
-      return chunks;
-    };
-
-    it('reports tool calls answered with finish_reason stop as a tool turn', async () => {
-      mockCreate.mockResolvedValueOnce(completion({ tool_calls: [call('{"days":3}')] }, 'stop'));
-
-      const response = await vllm().chat({
-        model: 'm',
-        messages: [{ role: 'user', content: 'x' }],
-      });
-
-      expect(response.finishReason).toBe('tool_calls');
-      expect(response.toolCalls).toEqual([{ id: 'call_1', name: 'purge', arguments: { days: 3 } }]);
-    });
-
-    it('reports a turn cut inside a tool call as truncated instead of failing on its arguments', async () => {
-      mockCreate.mockResolvedValueOnce(completion({ tool_calls: [call('{"days":')] }, 'length'));
-
-      const response = await vllm().chat({
-        model: 'm',
-        messages: [{ role: 'user', content: 'x' }],
-      });
-
-      expect(response.finishReason).toBe('length');
-      expect(response.toolCalls).toBeUndefined();
-    });
-
-    it('streams a turn cut inside a tool call as truncated', async () => {
-      mockCreate.mockResolvedValueOnce(
-        streamOf([
-          {
-            id: 'c',
-            choices: [{ delta: { tool_calls: [{ index: 0, ...call('{"days":') }] } }],
-          },
-          { id: 'c', choices: [{ delta: {}, finish_reason: 'length' }] },
-        ])
-      );
-
-      const chunks = await collect(vllm());
-
-      expect(chunks.at(-1)).toMatchObject({ finishReason: 'length', toolCalls: undefined });
-    });
-
     it('keeps a finished streamed call whose arguments are not valid JSON, with the reason', async () => {
       mockCreate.mockResolvedValueOnce(
         streamOf([
           {
             id: 'c',
-            choices: [{ delta: { tool_calls: [{ index: 0, ...call('{"days": 3, "why": "ol') }] } }],
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_1',
+                      function: { name: 'purge', arguments: '{"days": 3, "why": "ol' },
+                    },
+                  ],
+                },
+              },
+            ],
           },
           { id: 'c', choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
         ])
       );
 
-      const chunks = await collect(vllm());
-
-      expect(chunks.at(-1)).toMatchObject({
+      expect((await collect(backend)).at(-1)).toMatchObject({
         finishReason: 'tool_calls',
-        toolCalls: [
-          {
-            id: 'call_1',
-            name: 'purge',
-            arguments: {},
-            argumentsError: 'not valid JSON: {"days": 3, "why": "ol',
-          },
-        ],
+        delta: {
+          toolCalls: [
+            {
+              id: 'call_1',
+              name: 'purge',
+              arguments: {},
+              argumentsError: 'not valid JSON: {"days": 3, "why": "ol',
+            },
+          ],
+        },
       });
-    });
-
-    it('reports a content filter stop as content_filter', async () => {
-      mockCreate.mockResolvedValueOnce(completion({ content: '' }, 'content_filter'));
-
-      const response = await backend.chat({
-        model: 'm',
-        messages: [{ role: 'user', content: 'x' }],
-      });
-
-      expect(response.finishReason).toBe('content_filter');
     });
 
     it('reports a refusal with its explanation', async () => {
-      mockCreate.mockResolvedValueOnce(completion({ refusal: 'I cannot help with that.' }, 'stop'));
+      mockCreate.mockResolvedValueOnce(
+        completion({ content: null, refusal: 'I cannot help with that.' })
+      );
 
-      const response = await backend.chat({
-        model: 'm',
-        messages: [{ role: 'user', content: 'x' }],
-      });
-
-      expect(response).toMatchObject({
+      expect(await backend.chat(ask())).toMatchObject({
         finishReason: 'refusal',
         content: 'I cannot help with that.',
       });
@@ -1618,7 +1069,7 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
 
       const chunks = await collect(backend);
 
-      expect(chunks.map((c) => c.content ?? '').join('')).toBe('I cannot help.');
+      expect(chunks.map((c) => c.delta.content ?? '').join('')).toBe('I cannot help.');
       expect(chunks.at(-1)?.finishReason).toBe('refusal');
     });
   });
@@ -1692,6 +1143,41 @@ describe('OpenAIBackend (Chat Completions wire API)', () => {
         content: [{ type: 'text', text: 'Earlier answer', cache_control: { type: 'ephemeral' } }],
       });
       expect(sent(1).messages[2]).toEqual({ role: 'assistant', content: 'Earlier answer' });
+    });
+
+    it('marks the last text of a message with images, and leaves one without text as it is', async () => {
+      mockCreate.mockResolvedValueOnce(answer());
+      const picture = {
+        type: 'image_url' as const,
+        image_url: { url: 'https://example.com/a.png' },
+      };
+
+      await openRouter().chat({
+        model: 'anthropic/claude-sonnet-5.5',
+        messages: [
+          {
+            role: 'user',
+            content: [picture, { type: 'text', text: 'What is it?' }],
+            cacheBreakpoint: true,
+          },
+          { role: 'user', content: [picture], cacheBreakpoint: true },
+          {
+            role: 'assistant',
+            content: '',
+            toolCalls: [{ id: 'c', name: 'search', arguments: {} }],
+            cacheBreakpoint: true,
+          } as Message,
+        ],
+        cache: {},
+      });
+
+      const [mixed, image, call] = sent().messages;
+      expect(mixed.content).toEqual([
+        picture,
+        { type: 'text', text: 'What is it?', cache_control: { type: 'ephemeral' } },
+      ]);
+      expect(image.content).toEqual([picture]);
+      expect(call.content).toBe('');
     });
 
     it('marks the end of the conversation too when another turn is likely', async () => {

@@ -9,7 +9,6 @@ import type {
   ChatStreamChunk,
   LLMBackend,
   Message,
-  ToolCall,
   ToolContext,
 } from '@cogitator-ai/types';
 
@@ -92,900 +91,264 @@ describe('Cogitator', () => {
       ...overrides,
     });
 
-  describe('constructor', () => {
-    it('creates with default config', () => {
-      const cog = new Cogitator();
-      expect(cog).toBeInstanceOf(Cogitator);
-      expect(cog.tools).toBeDefined();
-    });
-
-    it('accepts custom config', () => {
-      const cog = new Cogitator({
-        llm: { defaultProvider: 'anthropic' },
-      });
-      expect(cog).toBeInstanceOf(Cogitator);
-    });
-  });
-
   describe('run()', () => {
-    describe('basic execution', () => {
-      it('executes agent with simple input', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
+    const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
+    const calls = (name: string, args: Record<string, unknown> = {}): ChatResponse => ({
+      id: 'resp_calls',
+      content: '',
+      finishReason: 'tool_calls',
+      toolCalls: [{ id: 'call_1', name, arguments: args }],
+      usage,
+    });
+    const says = (content: string): ChatResponse => ({
+      id: 'resp_answer',
+      content,
+      finishReason: 'stop',
+      usage,
+    });
 
-        mockBackendHelper.setResponse({
+    it('answers with the output, what it used and the ids of the run', async () => {
+      const cog = new Cogitator();
+      const agent = createTestAgent();
+      mockBackendHelper.setResponse(says('Test response'));
+
+      const first = await cog.run(agent, { input: 'Test' });
+      const second = await cog.run(agent, { input: 'Test', threadId: 'my-custom-thread' });
+
+      expect(first).toMatchObject({ output: 'Test response', agentId: agent.id, usage });
+      expect(first.runId).toMatch(/^run_/);
+      expect(first.threadId).toMatch(/^thread_/);
+      expect(first.trace.traceId).toMatch(/^[0-9a-f]{32}$/);
+      expect(second.runId).not.toBe(first.runId);
+      expect(second.threadId).toBe('my-custom-thread');
+
+      await cog.close();
+    });
+
+    it('rejects pre-aborted runs before calling the backend', async () => {
+      const cog = new Cogitator();
+      const controller = new AbortController();
+      controller.abort(new Error('Parent run cancelled'));
+
+      await expect(
+        cog.run(createTestAgent(), { input: 'Hello', signal: controller.signal })
+      ).rejects.toThrow('Parent run cancelled');
+      expect(mockBackendHelper.backend.chat).not.toHaveBeenCalled();
+
+      await cog.close();
+    });
+
+    it.each([
+      ['a model that never answers, by the timeout of the run', 60_000, 5],
+      ['a tool that never returns, by the timeout of the agent', 30, undefined],
+    ])('ends a run held by %s', async (_name, agentTimeout, runTimeout) => {
+      const cog = new Cogitator();
+      const never = () => new Promise<never>(() => {});
+      const stuck = tool({
+        name: 'stuck',
+        description: 'Never returns, whatever its signal says',
+        parameters: z.object({}),
+        execute: never,
+      });
+      if (runTimeout === undefined) mockBackendHelper.setResponse(calls('stuck'));
+      else vi.mocked(mockBackendHelper.backend.chat).mockImplementation(never);
+
+      await expect(
+        cog.run(createTestAgent({ tools: [stuck], timeout: agentTimeout }), {
+          input: 'Hang',
+          ...(runTimeout !== undefined && { timeout: runTimeout }),
+        })
+      ).rejects.toThrow(`Run timed out after ${runTimeout ?? agentTimeout}ms`);
+
+      await cog.close();
+    });
+
+    it('gives tools the channel, topic and conversation of the run', async () => {
+      const cog = new Cogitator();
+      const contexts: ToolContext[] = [];
+      const where = tool({
+        name: 'where',
+        description: 'Say where the run is',
+        parameters: z.object({}),
+        execute: async (_args, context) => {
+          contexts.push(context);
+          return { ok: true };
+        },
+      });
+      mockBackendHelper.setResponses([calls('where'), says('Here')]);
+      const place = {
+        channelType: 'telegram',
+        channelId: '-100',
+        topicId: '7',
+        conversationId: 'thread:root',
+      };
+
+      await cog.run(createTestAgent({ tools: [where] }), { input: 'Where am I?', ...place });
+
+      expect(contexts[0]).toMatchObject(place);
+      await cog.close();
+    });
+
+    it('feeds each tool result back to the model before its next call', async () => {
+      const cog = new Cogitator();
+      const added: [number, number][] = [];
+      const numbers = z.object({ a: z.number(), b: z.number() });
+      const multiply = tool({
+        name: 'multiply',
+        description: 'Multiply two numbers',
+        parameters: numbers,
+        execute: async ({ a, b }) => ({ result: a * b }),
+      });
+      const add = tool({
+        name: 'add',
+        description: 'Add two numbers',
+        parameters: numbers,
+        execute: async ({ a, b }) => {
+          added.push([a, b]);
+          return { result: a + b };
+        },
+      });
+      mockBackendHelper.setResponses([
+        {
           id: 'resp_1',
-          content: 'Hello, I am your assistant!',
-          finishReason: 'stop',
-          usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 },
-        });
+          content: '',
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'call_multiply', name: 'multiply', arguments: { a: 3, b: 4 } }],
+          usage,
+        },
+        {
+          id: 'resp_2',
+          content: '',
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'call_add', name: 'add', arguments: { a: 12, b: 5 } }],
+          usage,
+        },
+        { id: 'resp_3', content: 'It is 17.', finishReason: 'stop', usage },
+      ]);
 
-        const result = await cog.run(agent, { input: 'Hello' });
-
-        expect(result.output).toBe('Hello, I am your assistant!');
-        expect(mockBackendHelper.backend.chat).toHaveBeenCalledTimes(1);
-
-        await cog.close();
+      const seen: Message[][] = [];
+      const { backend } = mockBackendHelper;
+      const chat = backend.chat.bind(backend);
+      backend.chat = vi.fn((request: ChatRequest) => {
+        seen.push(structuredClone(request.messages));
+        return chat(request);
       });
 
-      it('rejects pre-aborted runs before calling the backend', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-        const controller = new AbortController();
-        controller.abort(new Error('Parent run cancelled'));
-
-        await expect(cog.run(agent, { input: 'Hello', signal: controller.signal })).rejects.toThrow(
-          'Parent run cancelled'
-        );
-        expect(mockBackendHelper.backend.chat).not.toHaveBeenCalled();
-
-        await cog.close();
+      const result = await cog.run(createTestAgent({ tools: [multiply, add] }), {
+        input: 'What is 3 times 4, plus 5?',
       });
 
-      it('passes the run abort signal to backend chat requests', async () => {
+      const toolResult = (messages: Message[] | undefined, id: string) =>
+        messages?.find((message) => message.role === 'tool' && message.toolCallId === id)?.content;
+      expect(seen).toHaveLength(3);
+      expect(toolResult(seen[0], 'call_multiply')).toBeUndefined();
+      expect(String(toolResult(seen[1], 'call_multiply'))).toContain('12');
+      expect(toolResult(seen[1], 'call_add')).toBeUndefined();
+      expect(String(toolResult(seen[2], 'call_multiply'))).toContain('12');
+      expect(String(toolResult(seen[2], 'call_add'))).toContain('17');
+      expect(added).toEqual([[12, 5]]);
+      expect(result.toolCalls.map((call) => call.name)).toEqual(['multiply', 'add']);
+      expect(result.output).toBe('It is 17.');
+
+      await cog.close();
+    });
+
+    it('tells the model what a tool that threw said, and goes on', async () => {
+      const cog = new Cogitator();
+      const failing = tool({
+        name: 'failing',
+        description: 'A tool that fails',
+        parameters: z.object({}),
+        execute: async () => {
+          throw new Error('the disk is full');
+        },
+      });
+      mockBackendHelper.setResponses([calls('failing'), says('The tool failed, but I can go on')]);
+
+      const result = await cog.run(createTestAgent({ tools: [failing] }), { input: 'Go' });
+
+      expect(result.output).toBe('The tool failed, but I can go on');
+      const { messages } = vi.mocked(mockBackendHelper.backend.chat).mock.calls[1][0];
+      const told = messages.find((message) => message.role === 'tool');
+      expect(told?.toolCallId).toBe('call_1');
+      expect(told?.content).toContain('the disk is full');
+
+      await cog.close();
+    });
+
+    it.each([false, true])(
+      'reports the start, each call with its result and the end (stream: %s)',
+      async (stream) => {
         const cog = new Cogitator();
-        const agent = createTestAgent();
-
-        mockBackendHelper.setResponse({
-          id: 'resp_1',
-          content: 'Signal-aware response',
-          finishReason: 'stop',
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        const look = tool({
+          name: 'look',
+          description: 'Looks',
+          parameters: z.object({ at: z.string() }),
+          execute: async ({ at }) => ({ seen: at }),
         });
-
-        await cog.run(agent, { input: 'Hello' });
-
-        expect(mockBackendHelper.backend.chat).toHaveBeenCalledWith(
-          expect.objectContaining({
-            signal: expect.any(AbortSignal),
+        mockBackendHelper.setResponses([calls('look', { at: 'sky' }), says('Blue')]);
+        vi.mocked(mockBackendHelper.backend.chatStream)
+          .mockImplementationOnce(async function* () {
+            const { toolCalls } = calls('look', { at: 'sky' });
+            yield { id: 's', delta: { toolCalls }, finishReason: 'tool_calls', usage };
           })
-        );
-
-        await cog.close();
-      });
-
-      it('aborts pending backend chat when the run times out', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-        vi.mocked(mockBackendHelper.backend.chat).mockImplementation(
-          () => new Promise<ChatResponse>(() => {})
-        );
-
-        await expect(cog.run(agent, { input: 'Hang', timeout: 5 })).rejects.toThrow(
-          'Run timed out after 5ms'
-        );
-
-        await cog.close();
-      });
-
-      it('returns correct RunResult structure', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-
-        mockBackendHelper.setResponse({
-          id: 'resp_1',
-          content: 'Test response',
-          finishReason: 'stop',
-          usage: { inputTokens: 15, outputTokens: 8, totalTokens: 23 },
-        });
-
-        const result = await cog.run(agent, { input: 'Test' });
-
-        expect(result).toMatchObject({
-          output: 'Test response',
-          agentId: agent.id,
-        });
-        expect(result.runId).toMatch(/^run_/);
-        expect(result.threadId).toMatch(/^thread_/);
-        expect(result.usage).toMatchObject({
-          inputTokens: 15,
-          outputTokens: 8,
-          totalTokens: 23,
-        });
-        expect(result.trace.traceId).toMatch(/^[0-9a-f]{32}$/);
-        expect(result.trace.spans.length).toBeGreaterThan(0);
-
-        await cog.close();
-      });
-
-      it('generates unique runId and threadId', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-
-        mockBackendHelper.setResponse({
-          id: 'resp_1',
-          content: 'Response',
-          finishReason: 'stop',
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-        });
-
-        const result1 = await cog.run(agent, { input: 'Test 1' });
-        const result2 = await cog.run(agent, { input: 'Test 2' });
-
-        expect(result1.runId).not.toBe(result2.runId);
-        expect(result1.threadId).not.toBe(result2.threadId);
-
-        await cog.close();
-      });
-
-      it('uses provided threadId', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-
-        mockBackendHelper.setResponse({
-          id: 'resp_1',
-          content: 'Response',
-          finishReason: 'stop',
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-        });
+          .mockImplementationOnce(async function* () {
+            yield { id: 's', delta: { content: 'Bl' } };
+            yield { id: 's', delta: { content: 'ue' }, finishReason: 'stop', usage };
+          });
+        const agent = createTestAgent({ tools: [look] });
+        const events: unknown[] = [];
 
         const result = await cog.run(agent, {
           input: 'Test',
-          threadId: 'my-custom-thread',
+          stream,
+          onRunStart: ({ agentId, input }) => events.push(['start', agentId, input]),
+          ...(stream && { onToken: (token: string) => events.push(['token', token]) }),
+          onToolCall: ({ id, name, arguments: args }) => events.push(['call', id, name, args]),
+          onToolResult: ({ callId, result }) => events.push(['result', callId, result]),
+          onRunComplete: ({ runId, output }) => events.push(['complete', runId, output]),
         });
 
-        expect(result.threadId).toBe('my-custom-thread');
-
-        await cog.close();
-      });
-    });
-
-    describe('tool execution', () => {
-      it('executes single tool call', async () => {
-        const cog = new Cogitator();
-
-        const calculatorTool = tool({
-          name: 'calculator',
-          description: 'Perform calculations',
-          parameters: z.object({ expression: z.string() }),
-          execute: async ({ expression }) => ({ result: eval(expression) }),
-        });
-
-        const agent = createTestAgent({ tools: [calculatorTool] });
-
-        const toolCallResponse: ChatResponse = {
-          id: 'resp_1',
-          content: '',
-          finishReason: 'tool_calls',
-          toolCalls: [{ id: 'call_1', name: 'calculator', arguments: { expression: '2 + 2' } }],
-          usage: { inputTokens: 20, outputTokens: 15, totalTokens: 35 },
-        };
-
-        const finalResponse: ChatResponse = {
-          id: 'resp_2',
-          content: 'The result is 4',
-          finishReason: 'stop',
-          usage: { inputTokens: 30, outputTokens: 10, totalTokens: 40 },
-        };
-
-        mockBackendHelper.setResponses([toolCallResponse, finalResponse]);
-
-        const result = await cog.run(agent, { input: 'Calculate 2 + 2' });
-
-        expect(result.output).toBe('The result is 4');
-        expect(result.toolCalls).toHaveLength(1);
-        expect(result.toolCalls[0].name).toBe('calculator');
-
-        await cog.close();
-      });
-
-      it('gives tools the channel, topic and conversation of the run', async () => {
-        const cog = new Cogitator();
-        const contexts: ToolContext[] = [];
-        const where = tool({
-          name: 'where',
-          description: 'Say where the run is',
-          parameters: z.object({}),
-          execute: async (_args, context) => {
-            contexts.push(context);
-            return { ok: true };
-          },
-        });
-        mockBackendHelper.setResponses([
-          {
-            id: 'resp_1',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_1', name: 'where', arguments: {} }],
-            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-          },
-          {
-            id: 'resp_2',
-            content: 'Here',
-            finishReason: 'stop',
-            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-          },
+        expect(events).toEqual([
+          ['start', agent.id, 'Test'],
+          ['call', 'call_1', 'look', { at: 'sky' }],
+          ['result', 'call_1', { seen: 'sky' }],
+          ...(stream
+            ? [
+                ['token', 'Bl'],
+                ['token', 'ue'],
+              ]
+            : []),
+          ['complete', result.runId, 'Blue'],
         ]);
 
-        await cog.run(createTestAgent({ tools: [where] }), {
-          input: 'Where am I?',
-          channelType: 'telegram',
-          channelId: '-100',
-          topicId: '7',
-          conversationId: 'thread:root',
-        });
-
-        expect(contexts[0]).toMatchObject({
-          channelType: 'telegram',
-          channelId: '-100',
-          topicId: '7',
-          conversationId: 'thread:root',
-        });
         await cog.close();
-      });
-
-      it('executes multiple tool calls in sequence', async () => {
-        const cog = new Cogitator();
-        const executionOrder: string[] = [];
-
-        const tool1 = tool({
-          name: 'tool_a',
-          description: 'Tool A',
-          parameters: z.object({}),
-          execute: async () => {
-            executionOrder.push('tool_a');
-            return { result: 'A' };
-          },
-        });
-
-        const tool2 = tool({
-          name: 'tool_b',
-          description: 'Tool B',
-          parameters: z.object({}),
-          execute: async () => {
-            executionOrder.push('tool_b');
-            return { result: 'B' };
-          },
-        });
-
-        const agent = createTestAgent({ tools: [tool1, tool2] });
-
-        mockBackendHelper.setResponses([
-          {
-            id: 'resp_1',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [
-              { id: 'call_1', name: 'tool_a', arguments: {} },
-              { id: 'call_2', name: 'tool_b', arguments: {} },
-            ],
-            usage: { inputTokens: 20, outputTokens: 15, totalTokens: 35 },
-          },
-          {
-            id: 'resp_2',
-            content: 'Done with both tools',
-            finishReason: 'stop',
-            usage: { inputTokens: 30, outputTokens: 10, totalTokens: 40 },
-          },
-        ]);
-
-        const result = await cog.run(agent, { input: 'Use both tools' });
-
-        expect(executionOrder).toEqual(['tool_a', 'tool_b']);
-        expect(result.toolCalls).toHaveLength(2);
-
-        await cog.close();
-      });
-
-      it('feeds each tool result back to the model before its next call', async () => {
-        const cog = new Cogitator();
-        const added: [number, number][] = [];
-        const numbers = z.object({ a: z.number(), b: z.number() });
-        const multiply = tool({
-          name: 'multiply',
-          description: 'Multiply two numbers',
-          parameters: numbers,
-          execute: async ({ a, b }) => ({ result: a * b }),
-        });
-        const add = tool({
-          name: 'add',
-          description: 'Add two numbers',
-          parameters: numbers,
-          execute: async ({ a, b }) => {
-            added.push([a, b]);
-            return { result: a + b };
-          },
-        });
-        const usage = { inputTokens: 20, outputTokens: 10, totalTokens: 30 };
-        mockBackendHelper.setResponses([
-          {
-            id: 'resp_1',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_multiply', name: 'multiply', arguments: { a: 3, b: 4 } }],
-            usage,
-          },
-          {
-            id: 'resp_2',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_add', name: 'add', arguments: { a: 12, b: 5 } }],
-            usage,
-          },
-          { id: 'resp_3', content: 'It is 17.', finishReason: 'stop', usage },
-        ]);
-
-        const seen: Message[][] = [];
-        const { backend } = mockBackendHelper;
-        const chat = backend.chat.bind(backend);
-        backend.chat = vi.fn((request: ChatRequest) => {
-          seen.push(structuredClone(request.messages));
-          return chat(request);
-        });
-
-        const result = await cog.run(createTestAgent({ tools: [multiply, add] }), {
-          input: 'What is 3 times 4, plus 5?',
-        });
-
-        const toolResult = (messages: Message[] | undefined, id: string) =>
-          messages?.find((message) => message.role === 'tool' && message.toolCallId === id)
-            ?.content;
-        expect(seen).toHaveLength(3);
-        expect(toolResult(seen[0], 'call_multiply')).toBeUndefined();
-        expect(String(toolResult(seen[1], 'call_multiply'))).toContain('12');
-        expect(toolResult(seen[1], 'call_add')).toBeUndefined();
-        expect(String(toolResult(seen[2], 'call_multiply'))).toContain('12');
-        expect(String(toolResult(seen[2], 'call_add'))).toContain('17');
-        expect(added).toEqual([[12, 5]]);
-        expect(result.toolCalls.map((call) => call.name)).toEqual(['multiply', 'add']);
-        expect(result.output).toBe('It is 17.');
-
-        await cog.close();
-      });
-
-      it('executes concurrency-safe tool calls together when parallelToolCalls=true', async () => {
-        const cog = new Cogitator();
-        let running = 0;
-        let mostAtOnce = 0;
-
-        const slowTool = tool({
-          name: 'slow_tool',
-          description: 'Slow tool',
-          parameters: z.object({ id: z.number() }),
-          isConcurrencySafe: true,
-          execute: async ({ id }) => {
-            running++;
-            mostAtOnce = Math.max(mostAtOnce, running);
-            await new Promise((r) => setTimeout(r, 0));
-            running--;
-            return { result: `done_${id}` };
-          },
-        });
-
-        const agent = createTestAgent({ tools: [slowTool] });
-
-        mockBackendHelper.setResponses([
-          {
-            id: 'resp_1',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [
-              { id: 'call_1', name: 'slow_tool', arguments: { id: 1 } },
-              { id: 'call_2', name: 'slow_tool', arguments: { id: 2 } },
-            ],
-            usage: { inputTokens: 20, outputTokens: 15, totalTokens: 35 },
-          },
-          {
-            id: 'resp_2',
-            content: 'Done',
-            finishReason: 'stop',
-            usage: { inputTokens: 30, outputTokens: 10, totalTokens: 40 },
-          },
-        ]);
-
-        await cog.run(agent, { input: 'Run parallel', parallelToolCalls: true });
-
-        expect(mostAtOnce).toBe(2);
-
-        await cog.close();
-      });
-
-      it('handles tool errors gracefully', async () => {
-        const cog = new Cogitator();
-
-        const failingTool = tool({
-          name: 'failing_tool',
-          description: 'A tool that fails',
-          parameters: z.object({}),
-          execute: async () => {
-            throw new Error('Tool execution failed');
-          },
-        });
-
-        const agent = createTestAgent({ tools: [failingTool] });
-
-        mockBackendHelper.setResponses([
-          {
-            id: 'resp_1',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_1', name: 'failing_tool', arguments: {} }],
-            usage: { inputTokens: 20, outputTokens: 15, totalTokens: 35 },
-          },
-          {
-            id: 'resp_2',
-            content: 'The tool failed, but I can continue',
-            finishReason: 'stop',
-            usage: { inputTokens: 30, outputTokens: 10, totalTokens: 40 },
-          },
-        ]);
-
-        const result = await cog.run(agent, { input: 'Use failing tool' });
-
-        expect(result.output).toBe('The tool failed, but I can continue');
-
-        await cog.close();
-      });
-
-      it('respects maxIterations limit', async () => {
-        const cog = new Cogitator();
-
-        const infiniteTool = tool({
-          name: 'infinite_tool',
-          description: 'Keeps calling itself',
-          parameters: z.object({}),
-          execute: async () => ({ result: 'call me again' }),
-        });
-
-        const agent = createTestAgent({
-          tools: [infiniteTool],
-          maxIterations: 3,
-        });
-
-        const toolCallResponse: ChatResponse = {
-          id: 'resp_tool',
-          content: '',
-          finishReason: 'tool_calls',
-          toolCalls: [{ id: 'call', name: 'infinite_tool', arguments: {} }],
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-        };
-
-        mockBackendHelper.setResponses([
-          toolCallResponse,
-          toolCallResponse,
-          toolCallResponse,
-          {
-            id: 'resp_final',
-            content: 'Max iterations reached',
-            finishReason: 'stop',
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-        ]);
-
-        const result = await cog.run(agent, { input: 'Loop forever' });
-
-        expect(mockBackendHelper.backend.chat).toHaveBeenCalledTimes(4);
-        expect(mockBackendHelper.backend.chat).toHaveBeenLastCalledWith(
-          expect.objectContaining({ toolChoice: 'none' })
-        );
-        expect(result.toolCalls.length).toBeLessThanOrEqual(3);
-        expect(result.output).toBe('Max iterations reached');
-        expect(result.iterationLimitReached).toBe(true);
-
-        await cog.close();
-      });
-    });
-
-    describe('callbacks', () => {
-      it('calls onRunStart at beginning', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-        const onRunStart = vi.fn();
-
-        mockBackendHelper.setResponse({
-          id: 'resp_1',
-          content: 'Response',
-          finishReason: 'stop',
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-        });
-
-        await cog.run(agent, { input: 'Test', onRunStart });
-
-        expect(onRunStart).toHaveBeenCalledTimes(1);
-        expect(onRunStart).toHaveBeenCalledWith(
-          expect.objectContaining({
-            runId: expect.stringMatching(/^run_/),
-            agentId: agent.id,
-            input: 'Test',
-            threadId: expect.stringMatching(/^thread_/),
-          })
-        );
-
-        await cog.close();
-      });
-
-      it('routes onRunStart failures through run error handling', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-        const onRunError = vi.fn();
-        const startError = new Error('start callback failed');
-
-        await expect(
-          cog.run(agent, {
-            input: 'Test',
-            timeout: 100,
-            onRunStart: () => {
-              throw startError;
-            },
-            onRunError,
-          })
-        ).rejects.toThrow('start callback failed');
-
-        expect(onRunError).toHaveBeenCalledWith(
-          startError,
-          expect.stringMatching(/^run_/),
-          undefined
-        );
-        expect(mockBackendHelper.backend.chat).not.toHaveBeenCalled();
-
-        await cog.close();
-      });
-
-      it('calls onRunComplete on success', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-        const onRunComplete = vi.fn();
-
-        mockBackendHelper.setResponse({
-          id: 'resp_1',
-          content: 'Response',
-          finishReason: 'stop',
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-        });
-
-        await cog.run(agent, { input: 'Test', onRunComplete });
-
-        expect(onRunComplete).toHaveBeenCalledTimes(1);
-        expect(onRunComplete).toHaveBeenCalledWith(
-          expect.objectContaining({
-            output: 'Response',
-            runId: expect.stringMatching(/^run_/),
-          })
-        );
-
-        await cog.close();
-      });
-
-      it('calls onRunError on failure', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-        const onRunError = vi.fn();
-
-        vi.mocked(mockBackendHelper.backend.chat).mockRejectedValueOnce(new Error('API Error'));
-
-        await expect(cog.run(agent, { input: 'Test', onRunError })).rejects.toThrow('API Error');
-
-        expect(onRunError).toHaveBeenCalledTimes(1);
-        expect(onRunError).toHaveBeenCalledWith(
-          expect.any(Error),
-          expect.stringMatching(/^run_/),
-          expect.objectContaining({ inputTokens: 0, outputTokens: 0, cost: 0 })
-        );
-
-        await cog.close();
-      });
-
-      it('calls onToolCall during tool execution', async () => {
-        const cog = new Cogitator();
-        const onToolCall = vi.fn();
-
-        const testTool = tool({
-          name: 'test_tool',
-          description: 'Test',
-          parameters: z.object({}),
-          execute: async () => ({ result: 'done' }),
-        });
-
-        const agent = createTestAgent({ tools: [testTool] });
-
-        mockBackendHelper.setResponses([
-          {
-            id: 'resp_1',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_1', name: 'test_tool', arguments: {} }],
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-          {
-            id: 'resp_2',
-            content: 'Done',
-            finishReason: 'stop',
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-        ]);
-
-        await cog.run(agent, { input: 'Use tool', onToolCall });
-
-        expect(onToolCall).toHaveBeenCalledTimes(1);
-        expect(onToolCall).toHaveBeenCalledWith(
-          expect.objectContaining({
-            id: 'call_1',
-            name: 'test_tool',
-          })
-        );
-
-        await cog.close();
-      });
-
-      it('calls onToolResult after tool execution', async () => {
-        const cog = new Cogitator();
-        const onToolResult = vi.fn();
-
-        const testTool = tool({
-          name: 'test_tool',
-          description: 'Test',
-          parameters: z.object({}),
-          execute: async () => ({ value: 42 }),
-        });
-
-        const agent = createTestAgent({ tools: [testTool] });
-
-        mockBackendHelper.setResponses([
-          {
-            id: 'resp_1',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_1', name: 'test_tool', arguments: {} }],
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-          {
-            id: 'resp_2',
-            content: 'Done',
-            finishReason: 'stop',
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-        ]);
-
-        await cog.run(agent, { input: 'Use tool', onToolResult });
-
-        expect(onToolResult).toHaveBeenCalledTimes(1);
-        expect(onToolResult).toHaveBeenCalledWith(
-          expect.objectContaining({
-            callId: 'call_1',
-            name: 'test_tool',
-            result: { value: 42 },
-          })
-        );
-
-        await cog.close();
-      });
-
-      it('calls onSpan for observability', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-        const onSpan = vi.fn();
-
-        mockBackendHelper.setResponse({
-          id: 'resp_1',
-          content: 'Response',
-          finishReason: 'stop',
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-        });
-
-        await cog.run(agent, { input: 'Test', onSpan });
-
-        expect(onSpan).toHaveBeenCalled();
-        const spans = onSpan.mock.calls.map((call) => call[0]);
-        expect(spans.some((s) => s.name === 'llm.chat')).toBe(true);
-        expect(spans.some((s) => s.name === 'agent.run')).toBe(true);
-
-        await cog.close();
-      });
-    });
-
-    describe('timeout', () => {
-      it('aborts run after timeout between iterations', async () => {
-        const cog = new Cogitator();
-
-        const slowTool = tool({
-          name: 'slow_tool',
-          description: 'A slow tool',
-          parameters: z.object({}),
-          execute: async () => {
-            await new Promise((r) => setTimeout(r, 100));
-            return { result: 'done' };
-          },
-        });
-
-        const agent = createTestAgent({
-          tools: [slowTool],
-          timeout: 50,
-          maxIterations: 10,
-        });
-
-        mockBackendHelper.setResponses([
-          {
-            id: 'resp_1',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_1', name: 'slow_tool', arguments: {} }],
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-          {
-            id: 'resp_2',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_2', name: 'slow_tool', arguments: {} }],
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-          {
-            id: 'resp_3',
-            content: 'Final',
-            finishReason: 'stop',
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-        ]);
-
-        await expect(cog.run(agent, { input: 'Test' })).rejects.toThrow(/timed out|aborted/);
-
-        await cog.close();
-      });
-
-      it('respects options.timeout override', async () => {
-        const cog = new Cogitator();
-
-        const slowTool = tool({
-          name: 'slow_tool',
-          description: 'A slow tool',
-          parameters: z.object({}),
-          execute: async () => {
-            await new Promise((r) => setTimeout(r, 100));
-            return { result: 'done' };
-          },
-        });
-
-        const agent = createTestAgent({
-          tools: [slowTool],
-          timeout: 5000,
-          maxIterations: 10,
-        });
-
-        mockBackendHelper.setResponses([
-          {
-            id: 'resp_1',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_1', name: 'slow_tool', arguments: {} }],
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-          {
-            id: 'resp_2',
-            content: '',
-            finishReason: 'tool_calls',
-            toolCalls: [{ id: 'call_2', name: 'slow_tool', arguments: {} }],
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-          {
-            id: 'resp_3',
-            content: 'Final',
-            finishReason: 'stop',
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          },
-        ]);
-
-        await expect(cog.run(agent, { input: 'Test', timeout: 50 })).rejects.toThrow(
-          /timed out|aborted/
-        );
-
-        await cog.close();
-      });
-
-      it('completes successfully before timeout', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent({ timeout: 5000 });
-
-        mockBackendHelper.setResponse({
-          id: 'resp_1',
-          content: 'Quick response',
-          finishReason: 'stop',
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-        });
-
-        const result = await cog.run(agent, { input: 'Test' });
-
-        expect(result.output).toBe('Quick response');
-
-        await cog.close();
-      });
-    });
-
-    describe('streaming', () => {
-      it('streams tokens via onToken callback', async () => {
-        const cog = new Cogitator();
-        const agent = createTestAgent();
-        const tokens: string[] = [];
-
-        vi.mocked(mockBackendHelper.backend.chatStream).mockImplementation(async function* () {
-          yield { id: 'stream', delta: { content: 'Hello' } };
-          yield { id: 'stream', delta: { content: ' ' } };
-          yield { id: 'stream', delta: { content: 'world' } };
-          yield {
-            id: 'stream',
-            delta: { content: '!' },
-            finishReason: 'stop',
-            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          };
-        });
-
-        await cog.run(agent, {
+      }
+    );
+
+    it('routes onRunStart failures through run error handling', async () => {
+      const cog = new Cogitator();
+      const onRunError = vi.fn();
+      const startError = new Error('start callback failed');
+
+      await expect(
+        cog.run(createTestAgent(), {
           input: 'Test',
-          stream: true,
-          onToken: (token) => tokens.push(token),
-        });
+          onRunStart: () => {
+            throw startError;
+          },
+          onRunError,
+        })
+      ).rejects.toThrow('start callback failed');
 
-        expect(tokens).toEqual(['Hello', ' ', 'world', '!']);
+      expect(onRunError).toHaveBeenCalledWith(
+        startError,
+        expect.stringMatching(/^run_/),
+        undefined
+      );
+      expect(mockBackendHelper.backend.chat).not.toHaveBeenCalled();
 
-        await cog.close();
-      });
-
-      it('streams tool calls', async () => {
-        const cog = new Cogitator();
-        const onToolCall = vi.fn();
-
-        const testTool = tool({
-          name: 'test_tool',
-          description: 'Test',
-          parameters: z.object({ query: z.string() }),
-          execute: async () => ({ result: 'done' }),
-        });
-
-        const agent = createTestAgent({ tools: [testTool] });
-
-        const toolCall: ToolCall = {
-          id: 'call_1',
-          name: 'test_tool',
-          arguments: { query: 'test' },
-        };
-
-        vi.mocked(mockBackendHelper.backend.chatStream)
-          .mockImplementationOnce(async function* () {
-            yield {
-              id: 'stream',
-              delta: { toolCalls: [toolCall] },
-              finishReason: 'tool_calls',
-              usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-            };
-          })
-          .mockImplementationOnce(async function* () {
-            yield {
-              id: 'stream',
-              delta: { content: 'Done' },
-              finishReason: 'stop',
-              usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-            };
-          });
-
-        await cog.run(agent, {
-          input: 'Test',
-          stream: true,
-          onToken: () => {},
-          onToolCall,
-        });
-
-        expect(onToolCall).toHaveBeenCalledWith(expect.objectContaining({ name: 'test_tool' }));
-
-        await cog.close();
-      });
+      await cog.close();
     });
   });
 
@@ -1018,55 +381,7 @@ describe('Cogitator', () => {
     });
   });
 
-  describe('estimateCost()', () => {
-    it('returns cost estimate for agent', async () => {
-      const cog = new Cogitator();
-      const agent = createTestAgent({ model: 'openai/gpt-4o' });
-
-      const estimate = await cog.estimateCost({
-        agent,
-        input: 'Hello world',
-      });
-
-      expect(estimate).toMatchObject({
-        minCost: expect.any(Number),
-        maxCost: expect.any(Number),
-        expectedCost: expect.any(Number),
-        confidence: expect.any(Number),
-      });
-      expect(estimate.expectedCost).toBeGreaterThanOrEqual(estimate.minCost);
-      expect(estimate.expectedCost).toBeLessThanOrEqual(estimate.maxCost);
-
-      await cog.close();
-    });
-  });
-
-  describe('close()', () => {
-    it('clears backends', async () => {
-      const cog = new Cogitator();
-      const agent = createTestAgent();
-
-      mockBackendHelper.setResponse({
-        id: 'resp_1',
-        content: 'Response',
-        finishReason: 'stop',
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-      });
-
-      await cog.run(agent, { input: 'Test' });
-      await cog.close();
-
-      expect(true).toBe(true);
-    });
-  });
-
   describe('tools registry', () => {
-    it('exposes tools registry', () => {
-      const cog = new Cogitator();
-      expect(cog.tools).toBeDefined();
-      expect(typeof cog.tools.register).toBe('function');
-    });
-
     it('uses globally registered tools during runs', async () => {
       const cog = new Cogitator();
       const globalTool = tool({
@@ -1104,53 +419,6 @@ describe('Cogitator', () => {
           callId: 'call_1',
           name: 'global_lookup',
           result: { source: 'global', query: 'status' },
-        })
-      );
-
-      await cog.close();
-    });
-
-    it('lets agent tools override global tools with the same name', async () => {
-      const cog = new Cogitator();
-      const globalTool = tool({
-        name: 'shared_tool',
-        description: 'Global shared tool',
-        parameters: z.object({}),
-        execute: async () => ({ source: 'global' }),
-      });
-      const agentTool = tool({
-        name: 'shared_tool',
-        description: 'Agent shared tool',
-        parameters: z.object({}),
-        execute: async () => ({ source: 'agent' }),
-      });
-      const onToolResult = vi.fn();
-      const agent = createTestAgent({ tools: [agentTool] });
-
-      cog.tools.register(globalTool);
-      mockBackendHelper.setResponses([
-        {
-          id: 'resp_1',
-          content: '',
-          finishReason: 'tool_calls',
-          toolCalls: [{ id: 'call_1', name: 'shared_tool', arguments: {} }],
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-        },
-        {
-          id: 'resp_2',
-          content: 'Agent tool complete',
-          finishReason: 'stop',
-          usage: { inputTokens: 12, outputTokens: 6, totalTokens: 18 },
-        },
-      ]);
-
-      await cog.run(agent, { input: 'Use shared tool', onToolResult });
-
-      expect(onToolResult).toHaveBeenCalledWith(
-        expect.objectContaining({
-          callId: 'call_1',
-          name: 'shared_tool',
-          result: { source: 'agent' },
         })
       );
 

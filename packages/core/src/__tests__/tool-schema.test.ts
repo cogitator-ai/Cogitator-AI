@@ -153,6 +153,45 @@ describe('tool parameter schemas', () => {
     expect(danglingRefs(parameters)).toEqual([]);
   });
 
+  it('keeps definitions that refer to each other, and a definition that only leads to them', () => {
+    const parameters = toToolParameters({
+      type: 'object',
+      properties: { entry: { $ref: '#/$defs/Entry' } },
+      $defs: {
+        Entry: { type: 'object', properties: { file: { $ref: '#/$defs/File' } } },
+        File: { anyOf: [{ type: 'string' }, { $ref: '#/$defs/Folder' }] },
+        Folder: { type: 'object', properties: { files: { items: { $ref: '#/$defs/File' } } } },
+      },
+    });
+
+    expect(danglingRefs(parameters)).toEqual([]);
+    expect(parameters.properties.entry).toEqual({
+      type: 'object',
+      properties: { file: { $ref: '#/$defs/File' } },
+    });
+    expect(Object.keys(parameters.$defs as object).sort()).toEqual(['File', 'Folder']);
+  });
+
+  it('keeps apart two definitions of one name from definitions and $defs', () => {
+    const parameters = toToolParameters({
+      type: 'object',
+      properties: {
+        a: { $ref: '#/definitions/Id' },
+        b: { $ref: '#/$defs/Id' },
+        c: { $ref: '#/$defs/Id_2' },
+      },
+      definitions: { Id: { type: 'string' }, Id_2: { type: 'null' } },
+      $defs: { Id: { type: 'number' }, Id_2: { type: 'boolean' } },
+      required: ['a', 7],
+    });
+
+    expect(parameters).toEqual({
+      type: 'object',
+      properties: { a: { type: 'string' }, b: { type: 'number' }, c: { type: 'boolean' } },
+      required: ['a'],
+    });
+  });
+
   it('sends the schema a tool reports through toJSON, made self-contained', () => {
     const jsonTool: Tool = {
       name: 'mcp_tool',

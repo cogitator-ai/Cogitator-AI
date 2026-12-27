@@ -207,6 +207,18 @@ describe('AnthropicBackend thinking and caching', () => {
     expect(retried[1].content.map((b) => b.type)).toEqual(['tool_use', 'tool_use']);
   });
 
+  it.each([
+    ['another 400', 400, 'max_tokens: must be at least 1, thinking is on'],
+    ['a server error about thinking', 500, 'Invalid `signature` in `thinking` block.'],
+  ])('sends a request that failed with %s only once', async (_name, status, message) => {
+    mockCreate.mockRejectedValue(Object.assign(new Error(message), { status }));
+
+    await expect(
+      backend.chat({ model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'hi' }] })
+    ).rejects.toThrow(message);
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+  });
+
   it('turns budget thinking off when a tool is forced and drops sampling with it', async () => {
     mockCreate.mockResolvedValue({ ...toolTurn(), content: [{ type: 'text', text: 'ok' }] });
     const request: ChatRequest = {
@@ -230,6 +242,60 @@ describe('AnthropicBackend thinking and caching', () => {
     });
     expect(params()).not.toHaveProperty('thinking');
     expect(params()).toMatchObject({ temperature: 0.2, max_tokens: 4096 });
+  });
+
+  it.each([
+    [
+      'sends back the thinking a streamed turn began with',
+      false,
+      ['thinking', 'redacted_thinking'],
+    ],
+    ['leaves out thinking that came after the text, whose place a message does not keep', true, []],
+  ])('%s', async (_name, textFirst, kept) => {
+    const block = (content_block: Record<string, unknown>, ...deltas: object[]) => [
+      { type: 'content_block_start', content_block },
+      ...deltas.map((delta) => ({ type: 'content_block_delta', delta })),
+      { type: 'content_block_stop' },
+    ];
+    const text = block({ type: 'text', text: '' }, { type: 'text_delta', text: 'Checking.' });
+    const thinking = [
+      ...block(
+        { type: 'thinking', thinking: '', signature: '' },
+        { type: 'thinking_delta', thinking: 'Weather first.' },
+        { type: 'signature_delta', signature: 'sig-1' }
+      ),
+      ...block({ type: 'redacted_thinking', data: 'enc-2' }),
+    ];
+    mockStream.mockReturnValue(
+      (async function* () {
+        yield { type: 'message_start', message: { usage } };
+        yield* textFirst ? [...text, ...thinking] : [...thinking, ...text];
+        yield* block({ type: 'tool_use', id: 'call_1', name: 'weather' });
+        yield { type: 'message_delta', usage, delta: { stop_reason: 'tool_use' } };
+        yield { type: 'message_stop' };
+      })()
+    );
+    const question: Message = { role: 'user', content: 'weather?' };
+    let toolCalls: Array<Partial<ToolCall>> | undefined;
+    for await (const chunk of backend.chatStream({
+      model: 'claude-opus-5-5',
+      messages: [question],
+    })) {
+      toolCalls = chunk.delta.toolCalls ?? toolCalls;
+    }
+    mockCreate.mockResolvedValue({ ...toolTurn(), content: [{ type: 'text', text: 'Sunny' }] });
+
+    await backend.chat({
+      model: 'claude-opus-5-5',
+      messages: [
+        question,
+        { role: 'assistant', content: 'Checking.', toolCalls } as Message,
+        { role: 'tool', content: '12C', toolCallId: 'call_1', name: 'weather' },
+      ],
+    });
+
+    const sent = params().messages as Array<{ content: Array<{ type: string }> }>;
+    expect(sent[1].content.map((each) => each.type)).toEqual([...kept, 'text', 'tool_use']);
   });
 
   it('streams reasoning and keeps the signed block for the tool call', async () => {

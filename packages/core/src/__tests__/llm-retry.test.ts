@@ -1,4 +1,5 @@
-import { describe, it, expect, vi } from 'vitest';
+import { getEventListeners } from 'node:events';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import type {
   ChatRequest,
   ChatResponse,
@@ -50,6 +51,10 @@ async function collect(stream: AsyncGenerator<ChatStreamChunk>): Promise<string>
 }
 
 describe('RetryingBackend', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('retries retryable errors until a call succeeds', async () => {
     const { backend, chat } = flakyBackend([unavailable(), unavailable()]);
 
@@ -78,16 +83,20 @@ describe('RetryingBackend', () => {
   });
 
   it('waits as long as the provider asks', async () => {
-    const limited = createLLMError(ctx, 429, '', { retryAfterOverride: 20 });
-    const { backend } = flakyBackend([limited]);
+    vi.useFakeTimers();
+    const limited = createLLMError(ctx, 429, '', { retryAfterOverride: 20_000 });
+    const { backend, chat } = flakyBackend([limited]);
     const events: LLMRetryEvent[] = [];
 
-    const started = Date.now();
-    await new RetryingBackend(backend, { ...fast, onRetry: (e) => events.push(e) }).chat(request);
+    const pending = new RetryingBackend(backend, { onRetry: (e) => events.push(e) }).chat(request);
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(chat).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
 
-    expect(Date.now() - started).toBeGreaterThanOrEqual(15);
+    expect((await pending).content).toBe('done');
+    expect(chat).toHaveBeenCalledTimes(2);
     expect(events).toEqual([
-      { provider: 'openai', model: 'gpt-6-luna', attempt: 1, delay: 20, error: limited },
+      { provider: 'openai', model: 'gpt-6-luna', attempt: 1, delay: 20_000, error: limited },
     ]);
   });
 
@@ -276,6 +285,41 @@ describe('RetryingBackend with requestTimeout', () => {
 
     expect(text).toBe('streamed');
     expect(chatStream).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves no listener on the signal of the run once its calls are done', async () => {
+    const { signal } = new AbortController();
+    const { backend } = hangingBackend(1);
+    const retrying = new RetryingBackend(backend, { ...fast, requestTimeout: 20 });
+
+    await retrying.chat({ ...request, signal });
+    await collect(retrying.chatStream({ ...request, signal }));
+
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+  });
+
+  it.each(['chat', 'stream'])('lets a queued %s take longer than requestTimeout', async (kind) => {
+    vi.useFakeTimers();
+    const later = () => new Promise((resolve) => setTimeout(resolve, 3_600_000));
+    const backend: LLMBackend = {
+      provider: 'openai',
+      chat: async () => later().then(() => ok('worth the wait')),
+      async *chatStream() {
+        await later();
+        yield { id: 's', delta: { content: 'worth the wait' } };
+      },
+    };
+    const retrying = new RetryingBackend(backend, { ...fast, requestTimeout: 1_000 });
+    const queued = { ...request, queued: { window: '8h' as const } };
+
+    const text =
+      kind === 'chat'
+        ? retrying.chat(queued).then((response) => response.content)
+        : collect(retrying.chatStream(queued));
+    await vi.advanceTimersByTimeAsync(3_600_000);
+
+    expect(await text).toBe('worth the wait');
+    vi.useRealTimers();
   });
 
   it('fails a stream that stalls after its first chunk, without a retry', async () => {

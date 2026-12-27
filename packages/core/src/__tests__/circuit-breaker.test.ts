@@ -1,171 +1,160 @@
-import { describe, it, expect, vi } from 'vitest';
-import { CircuitBreaker, CircuitBreakerRegistry } from '../utils/circuit-breaker';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CogitatorError, ErrorCode } from '@cogitator-ai/types';
+import {
+  CircuitBreaker,
+  CircuitBreakerRegistry,
+  type CircuitBreakerOptions,
+} from '../utils/circuit-breaker';
 
-function retryableError(message: string): CogitatorError {
-  return new CogitatorError({
-    message,
-    code: ErrorCode.LLM_RATE_LIMITED,
-    retryable: true,
-  });
+const overloaded = new CogitatorError({
+  message: 'overloaded',
+  code: ErrorCode.LLM_RATE_LIMITED,
+  retryable: true,
+});
+
+const ok = async (): Promise<string> => 'ok';
+
+async function fail(breaker: CircuitBreaker, error: Error = overloaded): Promise<void> {
+  await expect(breaker.execute(() => Promise.reject(error))).rejects.toBe(error);
 }
 
-async function rejectRetryable(message: string): Promise<never> {
-  throw retryableError(message);
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** A breaker that opened after one failure and may be tried again after 100 ms */
+async function openBreaker(options: CircuitBreakerOptions = {}): Promise<CircuitBreaker> {
+  const breaker = new CircuitBreaker({ failureThreshold: 1, resetTimeout: 100, ...options });
+  await fail(breaker);
+  expect(breaker.getState()).toBe('open');
+  return breaker;
 }
 
 describe('CircuitBreaker', () => {
-  it('initial state is closed', () => {
-    const breaker = new CircuitBreaker();
+  it('opens at the threshold of failures in a row and then calls nothing', async () => {
+    const breaker = new CircuitBreaker({ failureThreshold: 2 });
+    await fail(breaker);
+    await breaker.execute(ok);
+    await fail(breaker);
     expect(breaker.getState()).toBe('closed');
-  });
-
-  it('stays closed on success', async () => {
-    const breaker = new CircuitBreaker({ failureThreshold: 3 });
-    await breaker.execute(() => Promise.resolve('ok'));
-    await breaker.execute(() => Promise.resolve('ok'));
-    expect(breaker.getState()).toBe('closed');
-  });
-
-  it('opens after threshold failures', async () => {
-    const breaker = new CircuitBreaker({ failureThreshold: 3 });
-
-    for (let i = 0; i < 3; i++) {
-      await breaker.execute(() => rejectRetryable('fail')).catch(() => {});
-    }
-
+    await fail(breaker);
     expect(breaker.getState()).toBe('open');
+
+    const fn = vi.fn(ok);
+    await expect(breaker.execute(fn)).rejects.toMatchObject({ code: ErrorCode.CIRCUIT_OPEN });
+    expect(fn).not.toHaveBeenCalled();
   });
 
-  it('rejects calls when open', async () => {
+  it('does not count an error that says nothing about the health of the service', async () => {
     const breaker = new CircuitBreaker({ failureThreshold: 1 });
-    await breaker.execute(() => rejectRetryable('fail')).catch(() => {});
-
-    expect(breaker.getState()).toBe('open');
-
-    await expect(breaker.execute(() => Promise.resolve('nope'))).rejects.toThrow(
-      'Circuit breaker is open'
+    await fail(
+      breaker,
+      new CogitatorError({ message: 'bad input', code: ErrorCode.VALIDATION_ERROR })
     );
+    expect(breaker.getState()).toBe('closed');
   });
 
-  it('transitions to half-open after timeout', async () => {
-    vi.useFakeTimers();
-    const onStateChange = vi.fn();
+  it('counts what isFailure says instead', async () => {
     const breaker = new CircuitBreaker({
       failureThreshold: 1,
-      resetTimeout: 100,
-      onStateChange,
+      isFailure: (e) => e.name === 'Mine',
     });
+    await fail(breaker);
+    expect(breaker.getState()).toBe('closed');
+    await fail(breaker, Object.assign(new Error('mine'), { name: 'Mine' }));
+    expect(breaker.getState()).toBe('open');
+  });
 
-    await breaker.execute(() => rejectRetryable('fail')).catch(() => {});
+  it('closes again after enough good calls past the reset time', async () => {
+    const changes: string[] = [];
+    const breaker = await openBreaker({
+      halfOpenRequests: 2,
+      onStateChange: (from, to) => changes.push(`${from} > ${to}`),
+    });
+    vi.advanceTimersByTime(99);
+    await expect(breaker.execute(ok)).rejects.toThrow('Circuit breaker is open');
+
+    vi.advanceTimersByTime(1);
+    expect(await breaker.execute(ok)).toBe('ok');
+    expect(breaker.getState()).toBe('half-open');
+    await breaker.execute(ok);
+    expect(breaker.getState()).toBe('closed');
+    expect(changes).toEqual(['closed > open', 'open > half-open', 'half-open > closed']);
+  });
+
+  it('opens for another full reset time when the trial call fails', async () => {
+    const breaker = await openBreaker();
+    vi.advanceTimersByTime(100);
+    await fail(breaker);
     expect(breaker.getState()).toBe('open');
 
-    vi.advanceTimersByTime(100);
-
-    const fn = vi.fn().mockResolvedValue('recovered');
-    await breaker.execute(fn);
-
-    expect(breaker.getState()).not.toBe('open');
-    expect(fn).toHaveBeenCalled();
-    expect(onStateChange).toHaveBeenCalledWith('open', 'half-open');
-
-    vi.useRealTimers();
+    vi.advanceTimersByTime(99);
+    await expect(breaker.execute(ok)).rejects.toThrow('Circuit breaker is open');
+    vi.advanceTimersByTime(1);
+    expect(await breaker.execute(ok)).toBe('ok');
   });
 
-  it('closes from half-open on success', async () => {
-    vi.useFakeTimers();
+  it('starts the count of failures anew once it closed', async () => {
     const breaker = new CircuitBreaker({
-      failureThreshold: 1,
+      failureThreshold: 2,
       resetTimeout: 100,
-      halfOpenRequests: 2,
+      halfOpenRequests: 1,
     });
-
-    await breaker.execute(() => rejectRetryable('fail')).catch(() => {});
+    await fail(breaker);
+    await fail(breaker);
     vi.advanceTimersByTime(100);
-
-    await breaker.execute(() => Promise.resolve('ok'));
-    expect(breaker.getState()).toBe('half-open');
-
-    await breaker.execute(() => Promise.resolve('ok'));
+    await breaker.execute(ok);
     expect(breaker.getState()).toBe('closed');
 
-    vi.useRealTimers();
+    await fail(breaker);
+    expect(breaker.getState()).toBe('closed');
   });
 
-  it('re-opens from half-open on failure', async () => {
-    vi.useFakeTimers();
-    const breaker = new CircuitBreaker({
-      failureThreshold: 1,
-      resetTimeout: 100,
-      halfOpenRequests: 3,
-    });
-
-    await breaker.execute(() => rejectRetryable('fail')).catch(() => {});
-    vi.advanceTimersByTime(100);
-
-    await breaker.execute(() => rejectRetryable('still broken')).catch(() => {});
-    expect(breaker.getState()).toBe('open');
-
-    vi.useRealTimers();
-  });
-
-  it('getStats returns accurate stats', async () => {
-    const breaker = new CircuitBreaker({ failureThreshold: 5 });
-
-    await breaker.execute(() => Promise.resolve('ok'));
-    await breaker.execute(() => rejectRetryable('err')).catch(() => {});
-
-    const stats = breaker.getStats();
-    expect(stats.state).toBe('closed');
-    expect(stats.successes).toBe(1);
-    expect(stats.failures).toBe(1);
-    expect(stats.totalRequests).toBe(2);
-    expect(stats.lastSuccess).toBeInstanceOf(Date);
-    expect(stats.lastFailure).toBeInstanceOf(Date);
-  });
-
-  it('reset() restores closed state', async () => {
-    const breaker = new CircuitBreaker({ failureThreshold: 1 });
-    await breaker.execute(() => rejectRetryable('fail')).catch(() => {});
-    expect(breaker.getState()).toBe('open');
-
-    breaker.reset();
-
-    const stats = breaker.getStats();
-    expect(stats.state).toBe('closed');
-    expect(stats.failures).toBe(0);
-    expect(stats.successes).toBe(0);
-    expect(stats.totalRequests).toBe(0);
-    expect(stats.lastFailure).toBeUndefined();
-    expect(stats.lastSuccess).toBeUndefined();
+  it('opens and closes by hand', async () => {
+    const breaker = new CircuitBreaker();
+    breaker.open();
+    await expect(breaker.execute(ok)).rejects.toThrow('Circuit breaker is open');
+    breaker.close();
+    expect(await breaker.execute(ok)).toBe('ok');
   });
 });
 
 describe('CircuitBreakerRegistry', () => {
-  it('creates and retrieves circuit breakers by name', async () => {
-    const registry = new CircuitBreakerRegistry();
-    const breaker1 = registry.get('service-a');
-    const breaker2 = registry.get('service-b');
-    const breaker1Again = registry.get('service-a');
+  it('keeps a breaker of its own for each name', async () => {
+    const registry = new CircuitBreakerRegistry({ failureThreshold: 1 });
+    await registry.get('a').execute(ok);
+    await fail(registry.get('b'));
 
-    expect(breaker1).toBeInstanceOf(CircuitBreaker);
-    expect(breaker2).toBeInstanceOf(CircuitBreaker);
-    expect(breaker1Again).toBe(breaker1);
-    expect(breaker1).not.toBe(breaker2);
+    expect(registry.getAllStats()).toEqual({
+      a: {
+        state: 'closed',
+        failures: 0,
+        successes: 1,
+        totalRequests: 1,
+        lastSuccess: expect.any(Date),
+        lastFailure: undefined,
+      },
+      b: {
+        state: 'open',
+        failures: 1,
+        successes: 0,
+        totalRequests: 1,
+        lastSuccess: undefined,
+        lastFailure: expect.any(Date),
+      },
+    });
   });
 
-  it('getStats returns all breaker stats', async () => {
+  it('closes every breaker on resetAll', async () => {
     const registry = new CircuitBreakerRegistry({ failureThreshold: 1 });
-    const a = registry.get('a');
-    const b = registry.get('b');
+    await fail(registry.get('a'));
+    registry.resetAll();
 
-    await a.execute(() => Promise.resolve('ok'));
-    await b.execute(() => rejectRetryable('err')).catch(() => {});
-
-    const stats = registry.getAllStats();
-    expect(Object.keys(stats)).toEqual(['a', 'b']);
-    expect(stats.a.successes).toBe(1);
-    expect(stats.b.failures).toBe(1);
-    expect(stats.b.state).toBe('open');
+    expect(await registry.get('a').execute(ok)).toBe('ok');
+    expect(registry.getAllStats().a).toMatchObject({ failures: 0, totalRequests: 1 });
   });
 });

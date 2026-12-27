@@ -14,36 +14,19 @@ const toolCall: ToolCall = {
 };
 
 describe('createToolMessage', () => {
-  it('includes error in content when result has error', () => {
-    const result: ToolResult = {
-      callId: 'tc_1',
-      name: 'search',
-      result: null,
-      error: 'Tool not found: search',
-    };
-
-    const msg = createToolMessage(toolCall, result);
-
-    expect(msg.role).toBe('tool');
-    expect(msg.toolCallId).toBe('tc_1');
-    expect(msg.name).toBe('search');
-
-    const parsed = JSON.parse(msg.content as string);
-    expect(parsed.error).toBe('Tool not found: search');
-  });
-
-  it('returns JSON of result when no error', () => {
-    const result: ToolResult = {
-      callId: 'tc_1',
-      name: 'search',
-      result: { items: [1, 2, 3], total: 3 },
-    };
-
-    const msg = createToolMessage(toolCall, result);
-
-    expect(msg.role).toBe('tool');
-    const parsed = JSON.parse(msg.content as string);
-    expect(parsed).toEqual({ items: [1, 2, 3], total: 3 });
+  it.each<[string, Partial<ToolResult>, string]>([
+    ['an object as JSON', { result: { items: [1, 2], total: 2 } }, '{"items":[1,2],"total":2}'],
+    ['a text as a JSON string', { result: 'success' }, '"success"'],
+    ['nothing as null', { result: undefined }, 'null'],
+    [
+      'an error before a result',
+      { result: { data: 1 }, error: 'Timed out' },
+      '{"error":"Timed out"}',
+    ],
+  ])('sends %s', (_name, result, content) => {
+    expect(
+      createToolMessage(toolCall, { callId: 'tc_1', name: 'search', result: null, ...result })
+    ).toEqual({ role: 'tool', toolCallId: 'tc_1', name: 'search', content });
   });
 
   it('delivers a base64 screenshot as an image after the rest of the result', () => {
@@ -87,57 +70,6 @@ describe('createToolMessage', () => {
       { type: 'image_base64', image_base64: { data: '/9j/4AAQ', media_type: 'image/jpeg' } },
     ]);
     expect(caption.content).toBe('{"image":"a cat on a mat"}');
-  });
-
-  it('returns "null" when result is null', () => {
-    const result: ToolResult = {
-      callId: 'tc_1',
-      name: 'search',
-      result: null,
-    };
-
-    const msg = createToolMessage(toolCall, result);
-
-    expect(msg.content).toBe('null');
-  });
-
-  it('returns "null" when result is undefined', () => {
-    const result: ToolResult = {
-      callId: 'tc_1',
-      name: 'search',
-      result: undefined,
-    };
-
-    const msg = createToolMessage(toolCall, result);
-
-    expect(msg.content).toBe('null');
-  });
-
-  it('returns string result correctly', () => {
-    const result: ToolResult = {
-      callId: 'tc_1',
-      name: 'search',
-      result: 'success',
-    };
-
-    const msg = createToolMessage(toolCall, result);
-
-    expect(JSON.parse(msg.content as string)).toBe('success');
-  });
-
-  it('prioritizes error over result', () => {
-    const result: ToolResult = {
-      callId: 'tc_1',
-      name: 'search',
-      result: { data: 'some data' },
-      error: 'Timeout exceeded',
-    };
-
-    const msg = createToolMessage(toolCall, result);
-
-    const parsed = JSON.parse(msg.content as string);
-    expect(parsed.error).toBe('Timeout exceeded');
-    expect(parsed.data).toBeUndefined();
   });
 });
 

@@ -8,6 +8,7 @@ import { tool } from '../tool';
 import { RunLimiter } from '../cogitator/run-limiter';
 import { ContextManager } from '../context/context-manager';
 import { ReflectionEngine } from '../reflection/reflection-engine';
+import { deferred } from './helpers/scripted-backend';
 
 vi.mock('../llm/index', async (importOriginal) => {
   const original = await importOriginal<typeof import('../llm/index')>();
@@ -88,6 +89,8 @@ describe('llm.defaultModel', () => {
 
 describe('a run cut short', () => {
   it('reports what its finished model calls used and cost', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const waiting = deferred();
     let calls = 0;
     const { backend } = scriptedBackend((request) => {
       calls += 1;
@@ -100,6 +103,7 @@ describe('a run cut short', () => {
           usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120, cost: 0.01 },
         });
       }
+      waiting.resolve();
       return new Promise((_resolve, reject) => {
         request.signal?.addEventListener('abort', () => reject(new Error('aborted')));
       });
@@ -116,14 +120,17 @@ describe('a run cut short', () => {
     });
     const onRunError = vi.fn();
 
-    const error = await cog
+    const run = cog
       .run(new Agent({ name: 'a', model: 'openai/x', instructions: 'x', tools: [lookup] }), {
         input: 'hi',
-        timeout: 80,
+        timeout: 60_000,
         onRunError,
         onSpan: (span) => void spans.push(span),
       })
       .catch((e: unknown) => e);
+    await waiting.promise;
+    await vi.advanceTimersByTimeAsync(60_000);
+    const error = await run;
 
     const usage = expect.objectContaining({
       inputTokens: 100,
@@ -133,7 +140,7 @@ describe('a run cut short', () => {
     });
     expect(error).toBeInstanceOf(CogitatorError);
     expect((error as CogitatorError).code).toBe(ErrorCode.RUN_TIMEOUT);
-    expect((error as CogitatorError).details).toEqual({ timeout: 80, usage });
+    expect((error as CogitatorError).details).toEqual({ timeout: 60_000, usage });
     expect(onRunError).toHaveBeenCalledWith(error, expect.any(String), usage);
     expect(observed).toHaveBeenCalledWith(error, expect.any(String), usage);
     expect(spans.find((span) => span.name === 'llm.chat')?.attributes['llm.cost']).toBe(0.01);
@@ -180,18 +187,23 @@ describe('limits.defaultTimeout', () => {
   });
 
   it("does not override the agent's own timeout", async () => {
-    const { backend } = scriptedBackend(
-      () => new Promise((resolve) => setTimeout(() => resolve(answer('slow but fine')), 60))
-    );
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const asked = deferred();
+    const { backend } = scriptedBackend(() => {
+      asked.resolve();
+      return new Promise((resolve) => setTimeout(() => resolve(answer('slow but fine')), 3_000));
+    });
     await useBackend(backend);
-    const cog = new Cogitator({ limits: { defaultTimeout: 20 } });
+    const cog = new Cogitator({ limits: { defaultTimeout: 1_000 } });
 
-    const result = await cog.run(
+    const run = cog.run(
       new Agent({ name: 'a', model: 'openai/x', instructions: 'x', timeout: 5_000 }),
       { input: 'hi' }
     );
+    await asked.promise;
+    await vi.advanceTimersByTimeAsync(3_000);
 
-    expect(result.output).toBe('slow but fine');
+    expect((await run).output).toBe('slow but fine');
     await cog.close();
   });
 });
@@ -247,26 +259,32 @@ describe('limits.maxTokensPerRun', () => {
 
 describe('limits.maxConcurrentRuns', () => {
   it('runs at most the limit at once and queues the rest in order', async () => {
-    let running = 0;
-    let peak = 0;
-    const order: string[] = [];
-    const { backend } = scriptedBackend(async (request) => {
-      running++;
-      peak = Math.max(peak, running);
-      await new Promise((resolve) => setTimeout(resolve, 15));
-      running--;
+    const started: string[] = [];
+    const finish = new Map<string, () => void>();
+    const { backend } = scriptedBackend((request) => {
       const input = String(request.messages.at(-1)?.content);
-      order.push(input);
-      return answer(input);
+      started.push(input);
+      return new Promise((resolve) => finish.set(input, () => resolve(answer(input))));
     });
     await useBackend(backend);
     const cog = new Cogitator({ limits: { maxConcurrentRuns: 2 } });
     const agent = new Agent({ name: 'a', model: 'openai/x', instructions: 'x' });
 
-    await Promise.all(['1', '2', '3', '4', '5'].map((input) => cog.run(agent, { input })));
+    const runs = ['1', '2', '3', '4', '5'].map((input) => cog.run(agent, { input }));
+    await vi.waitFor(() => expect(started).toHaveLength(2));
+    for (const [done, next] of [
+      ['2', '3'],
+      ['1', '4'],
+      ['3', '5'],
+    ]) {
+      finish.get(done)?.();
+      await vi.waitFor(() => expect(started.at(-1)).toBe(next));
+    }
+    expect(started).toEqual(['1', '2', '3', '4', '5']);
+    finish.get('4')?.();
+    finish.get('5')?.();
+    await Promise.all(runs);
 
-    expect(peak).toBe(2);
-    expect(order.slice(2)).toEqual(['3', '4', '5']);
     await cog.close();
   });
 });

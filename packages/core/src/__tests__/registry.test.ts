@@ -1,185 +1,106 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Tool } from '@cogitator-ai/types';
+import { getLogger } from '../logger';
 import { ToolRegistry } from '../registry';
 import { tool } from '../tool';
-import { getLogger } from '../logger';
+
+const named = (name: string): Tool =>
+  tool({
+    name,
+    description: `Test tool: ${name}`,
+    parameters: z.object({ input: z.string() }),
+    execute: async () => 'result',
+  });
 
 describe('ToolRegistry', () => {
   let registry: ToolRegistry;
-
-  const createMockTool = (name: string): Tool =>
-    tool({
-      name,
-      description: `Test tool: ${name}`,
-      parameters: z.object({ input: z.string() }),
-      execute: () => Promise.resolve('result'),
-    }) as Tool;
+  let replaced: unknown[];
 
   beforeEach(() => {
     registry = new ToolRegistry();
-  });
-
-  describe('register()', () => {
-    it('registers a single tool', () => {
-      const myTool = createMockTool('test-tool');
-      registry.register(myTool);
-
-      expect(registry.has('test-tool')).toBe(true);
-    });
-
-    it('overwrites existing tool with same name', () => {
-      const tool1 = createMockTool('same-name');
-      const tool2 = tool({
-        name: 'same-name',
-        description: 'Updated description',
-        parameters: z.object({ x: z.number() }),
-        execute: () => Promise.resolve(42),
-      }) as Tool;
-
-      registry.register(tool1);
-      registry.register(tool2);
-
-      const retrieved = registry.get('same-name');
-      expect(retrieved?.description).toBe('Updated description');
-    });
-
-    it('refuses a hand-built tool whose maxResultLength is not a positive integer', () => {
-      const handBuilt = { ...createMockTool('dump'), maxResultLength: -1 } as Tool;
-      expect(() => registry.register(handBuilt)).toThrow(
-        /maxResultLength of tool "dump" must be a positive integer/
-      );
-      expect(registry.has('dump')).toBe(false);
-    });
-
-    describe('replacing a tool', () => {
-      afterEach(() => vi.restoreAllMocks());
-
-      const replacementWarnings = (warn: { mock: { calls: unknown[][] } }) =>
-        warn.mock.calls.filter(([message]) => String(message).includes('replaces another tool'));
-
-      it('warns when a different tool takes the name', () => {
-        const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
-        registry.register(createMockTool('search'));
-        registry.register(createMockTool('search'));
-
-        const warnings = replacementWarnings(warn);
-        expect(warnings).toHaveLength(1);
-        expect(warnings[0]![0]).toContain('Tool "search"');
-        expect(warnings[0]![1]).toEqual({ tool: 'search' });
-      });
-
-      it('stays quiet when the same tool is registered again', () => {
-        const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
-        const search = createMockTool('search');
-        registry.register(search);
-        registry.register(search);
-
-        expect(replacementWarnings(warn)).toHaveLength(0);
-      });
-
-      it('stays quiet with replace: true, and the new tool wins', () => {
-        const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
-        const replacement = createMockTool('search');
-        registry.register(createMockTool('search'));
-        registry.register(replacement, { replace: true });
-
-        expect(replacementWarnings(warn)).toHaveLength(0);
-        expect(registry.get('search')).toBe(replacement);
-      });
-
-      it('warns for a clash inside one registerMany call and against earlier tools', () => {
-        const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
-        registry.register(createMockTool('a'));
-        registry.registerMany([createMockTool('a'), createMockTool('b'), createMockTool('b')]);
-
-        expect(replacementWarnings(warn).map(([, meta]) => meta)).toEqual([
-          { tool: 'a' },
-          { tool: 'b' },
-        ]);
-      });
+    replaced = [];
+    vi.spyOn(getLogger(), 'warn').mockImplementation((message, meta) => {
+      if (message.includes('replaces another tool')) replaced.push(meta?.tool);
     });
   });
+  afterEach(() => vi.restoreAllMocks());
 
-  describe('registerMany()', () => {
-    it('registers multiple tools at once', () => {
-      const tools = [createMockTool('tool-1'), createMockTool('tool-2'), createMockTool('tool-3')];
+  it('finds tools by name and forgets them on clear', () => {
+    const [a, b] = [named('a'), named('b')];
+    registry.registerMany([a, b]);
 
-      registry.registerMany(tools);
+    expect(registry.get('a')).toBe(a);
+    expect(registry.has('b')).toBe(true);
+    expect(registry.has('c')).toBe(false);
+    expect(registry.getAll()).toEqual([a, b]);
+    expect(registry.getNames()).toEqual(['a', 'b']);
 
-      expect(registry.has('tool-1')).toBe(true);
-      expect(registry.has('tool-2')).toBe(true);
-      expect(registry.has('tool-3')).toBe(true);
-    });
+    registry.clear();
+    expect(registry.getAll()).toEqual([]);
   });
 
-  describe('get()', () => {
-    it('returns the tool if it exists', () => {
-      const myTool = createMockTool('my-tool');
-      registry.register(myTool);
+  it('gives the schemas of the tools, or of the ones asked for', () => {
+    registry.registerMany([named('a'), named('b')]);
 
-      const retrieved = registry.get('my-tool');
-      expect(retrieved).toBe(myTool);
-    });
-
-    it('returns undefined if tool does not exist', () => {
-      const retrieved = registry.get('non-existent');
-      expect(retrieved).toBeUndefined();
-    });
+    expect(registry.getSchemas((each) => each.name === 'b')).toEqual([
+      {
+        name: 'b',
+        description: 'Test tool: b',
+        parameters: {
+          type: 'object',
+          properties: { input: { type: 'string' } },
+          required: ['input'],
+        },
+      },
+    ]);
+    expect(registry.getSchemas()).toHaveLength(2);
   });
 
-  describe('has()', () => {
-    it('returns true if tool exists', () => {
-      registry.register(createMockTool('exists'));
-      expect(registry.has('exists')).toBe(true);
-    });
+  it('gives the schema of a hand-built tool without toJSON', () => {
+    const { toJSON: _toJSON, ...handBuilt } = named('plain');
+    registry.register(handBuilt as Tool);
 
-    it('returns false if tool does not exist', () => {
-      expect(registry.has('does-not-exist')).toBe(false);
-    });
+    expect(registry.getSchemas()[0].parameters.properties).toEqual({ input: { type: 'string' } });
   });
 
-  describe('getAll()', () => {
-    it('returns empty array when no tools registered', () => {
-      expect(registry.getAll()).toEqual([]);
-    });
+  it('lets the later of two tools of one name win, with a warning', () => {
+    const [first, second] = [named('search'), named('search')];
+    registry.register(first);
+    registry.register(first);
+    expect(replaced).toEqual([]);
 
-    it('returns all registered tools', () => {
-      registry.registerMany([createMockTool('a'), createMockTool('b')]);
+    registry.register(second);
+    expect(registry.getAll()).toEqual([second]);
+    expect(replaced).toEqual(['search']);
 
-      const all = registry.getAll();
-      expect(all).toHaveLength(2);
-      expect(all.map((t) => t.name).sort()).toEqual(['a', 'b']);
-    });
+    registry.registerMany([named('search'), named('b'), named('b')]);
+    expect(replaced).toEqual(['search', 'search', 'b']);
   });
 
-  describe('getSchemas()', () => {
-    it('returns empty array when no tools registered', () => {
-      expect(registry.getSchemas()).toEqual([]);
-    });
+  it('replaces a tool on purpose without a warning', () => {
+    const replacement = named('search');
+    registry.register(named('search'));
+    registry.register(replacement, { replace: true });
 
-    it('returns JSON schemas for all tools', () => {
-      registry.registerMany([createMockTool('tool-a'), createMockTool('tool-b')]);
-
-      const schemas = registry.getSchemas();
-      expect(schemas).toHaveLength(2);
-
-      for (const schema of schemas) {
-        expect(schema).toHaveProperty('name');
-        expect(schema).toHaveProperty('description');
-        expect(schema).toHaveProperty('parameters');
-        expect(schema.parameters.type).toBe('object');
-      }
-    });
+    expect(registry.get('search')).toBe(replacement);
+    expect(replaced).toEqual([]);
   });
 
-  describe('clear()', () => {
-    it('removes all registered tools', () => {
-      registry.registerMany([createMockTool('x'), createMockTool('y')]);
-      expect(registry.getAll()).toHaveLength(2);
+  it('takes tools out again, but not the ones that replaced them since', () => {
+    const remove = registry.registerMany([named('a'), named('b')]);
+    const later = named('b');
+    registry.register(later, { replace: true });
 
-      registry.clear();
-      expect(registry.getAll()).toHaveLength(0);
-    });
+    remove();
+
+    expect(registry.getAll()).toEqual([later]);
+  });
+
+  it('refuses a hand-built tool whose maxResultLength is not a positive integer', () => {
+    expect(() => registry.register({ ...named('dump'), maxResultLength: -1 })).toThrow(
+      /maxResultLength of tool "dump" must be a positive integer/
+    );
+    expect(registry.has('dump')).toBe(false);
   });
 });

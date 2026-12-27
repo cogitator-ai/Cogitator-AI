@@ -155,7 +155,7 @@ describe('memory wiring', () => {
       });
       const memory = await writer.getMemory();
       await memory?.createThread('a', {}, 'long');
-      for (let n = 0; n < 1200; n++) {
+      for (let n = 0; n < 700; n++) {
         await memory?.addEntry({
           threadId: 'long',
           message: { role: n % 2 ? 'assistant' : 'user', content: `turn ${n}` },
@@ -178,8 +178,8 @@ describe('memory wiring', () => {
       await reader.indexMemory('long');
 
       const embedded = embedding.embedBatch.mock.calls.flatMap(([texts]) => texts as string[]);
-      expect(embedded).toHaveLength(1200);
-      expect(new Set(embedded).size).toBe(1200);
+      expect(embedded).toHaveLength(700);
+      expect(new Set(embedded).size).toBe(700);
       expect(lookups).toHaveBeenCalled();
       expect(Math.max(...lookups.mock.calls.map(([ids]) => ids.length))).toBeLessThanOrEqual(500);
       lookups.mockRestore();

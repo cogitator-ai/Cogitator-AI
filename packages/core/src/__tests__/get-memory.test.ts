@@ -21,7 +21,7 @@ describe('Cogitator.getMemory', () => {
     await cog.close();
   });
 
-  it('reports memoryConfigured without exposing private config', async () => {
+  it('says with memoryConfigured whether there is memory, before connecting it', async () => {
     const unconfigured = new Cogitator();
     expect(unconfigured.memoryConfigured).toBe(false);
 
@@ -29,11 +29,6 @@ describe('Cogitator.getMemory', () => {
       memory: { adapter: 'memory' },
     });
     expect(configured.memoryConfigured).toBe(true);
-
-    expect('config' in configured).toBe(true);
-    // @ts-expect-error config is private
-    const _privateConfig = configured.config;
-    void _privateConfig;
 
     await unconfigured.close();
     await configured.close();

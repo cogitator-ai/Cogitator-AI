@@ -1,97 +1,67 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { TaskAnalyzer } from '../cost-routing/task-analyzer';
-import { CostTracker } from '../cost-routing/cost-tracker';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { BudgetConfig, TaskRequirements } from '@cogitator-ai/types';
 import { BudgetEnforcer } from '../cost-routing/budget-enforcer';
 import { CostAwareRouter } from '../cost-routing/cost-router';
-import type { BudgetConfig } from '@cogitator-ai/types';
+import { CostTracker } from '../cost-routing/cost-tracker';
+import { TaskAnalyzer } from '../cost-routing/task-analyzer';
+import { getLogger } from '../logger';
+
+const HOUR = 3_600_000;
+
+const call = (
+  cost: number,
+  over: Partial<{ runId: string; agentId: string; model: string }> = {}
+) => ({
+  runId: 'run1',
+  agentId: 'agent1',
+  model: 'gpt-4o',
+  inputTokens: 1000,
+  outputTokens: 500,
+  cost,
+  ...over,
+});
 
 describe('TaskAnalyzer', () => {
-  let analyzer: TaskAnalyzer;
-
-  beforeEach(() => {
-    analyzer = new TaskAnalyzer();
-  });
-
-  it('detects simple tasks', () => {
-    const requirements = analyzer.analyze('What is 2+2?');
-    expect(requirements.complexity).toBe('simple');
-    expect(requirements.needsReasoning).toBe('basic');
-  });
-
-  it('detects complex tasks', () => {
-    const longComplexTask = Array(20)
-      .fill(
-        'Analyze this large codebase and then compare the architecture patterns. ' +
-          'First, identify all the design patterns used. Second, evaluate their effectiveness. ' +
-          'Third, suggest improvements. Finally, create a comprehensive report. ' +
-          'If there are issues, fix them. Otherwise, document the findings.'
-      )
-      .join(' ');
-    const requirements = analyzer.analyze(longComplexTask);
-    expect(requirements.complexity).toBe('complex');
-  });
-
-  it('detects vision requirements', () => {
-    const requirements = analyzer.analyze('Analyze this image and describe what you see');
-    expect(requirements.needsVision).toBe(true);
-  });
-
-  it('detects tool requirements', () => {
-    const requirements = analyzer.analyze('Search the web for the latest news about AI');
-    expect(requirements.needsToolCalling).toBe(true);
-  });
-
-  it('does not match capability keywords inside unrelated words', () => {
-    const vision = analyzer.analyze('I foresee a concise answer');
-    expect(vision.needsVision).toBe(false);
-
-    const tools = analyzer.analyze('Explain capillary action briefly');
-    expect(tools.needsToolCalling).toBe(false);
-  });
-
-  it('detects long context needs', () => {
-    const requirements = analyzer.analyze('Analyze this entire codebase repository');
-    expect(requirements.needsLongContext).toBe(true);
-  });
-
-  it('detects advanced reasoning', () => {
-    const requirements = analyzer.analyze('Analyze and synthesize these complex arguments');
-    expect(requirements.needsReasoning).toBe('advanced');
-  });
-
-  it('detects moderate reasoning', () => {
-    const requirements = analyzer.analyze('Summarize this document');
-    expect(requirements.needsReasoning).toBe('moderate');
-  });
-
-  it('detects speed preferences', () => {
-    const fast = analyzer.analyze('Quick answer: what time is it?');
-    expect(fast.needsSpeed).toBe('fast');
-
-    const slow = analyzer.analyze('Provide a thorough and comprehensive analysis');
-    expect(slow.needsSpeed).toBe('slow-ok');
-  });
-
-  it('detects cost sensitivity', () => {
-    const cheap = analyzer.analyze('Give me a cheap and budget-friendly solution');
-    expect(cheap.costSensitivity).toBe('high');
-
-    const premium = analyzer.analyze('I need the best and most accurate result');
-    expect(premium.costSensitivity).toBe('low');
-  });
-
-  it('detects code domain', () => {
-    const requirements = analyzer.analyze('Write a TypeScript function to parse JSON');
-    expect(requirements.domains).toContain('code');
-  });
-
-  it('detects multiple domains', () => {
-    const requirements = analyzer.analyze(
-      'Analyze financial data and write code to visualize the statistics'
-    );
-    expect(requirements.domains).toContain('code');
-    expect(requirements.domains).toContain('finance');
-    expect(requirements.domains).toContain('analysis');
+  it.each<[string, Partial<TaskRequirements>]>([
+    [
+      'What is 2+2?',
+      {
+        complexity: 'simple',
+        needsReasoning: 'basic',
+        needsSpeed: 'balanced',
+        costSensitivity: 'medium',
+        needsVision: false,
+        needsToolCalling: false,
+        needsLongContext: false,
+        domains: [],
+      },
+    ],
+    ['Analyze this image and describe what you see', { needsVision: true }],
+    ['Search the web for the latest news about AI', { needsToolCalling: true }],
+    ['I foresee a concise answer', { needsVision: false }],
+    ['Explain capillary action briefly', { needsToolCalling: false }],
+    ['Analyze this entire codebase repository', { needsLongContext: true }],
+    ['word '.repeat(501), { needsLongContext: true }],
+    ['Analyze and synthesize these complex arguments', { needsReasoning: 'advanced' }],
+    ['Summarize this document', { needsReasoning: 'moderate' }],
+    ['Quick answer: what time is it?', { needsSpeed: 'fast' }],
+    ['Provide a thorough and comprehensive analysis', { needsSpeed: 'slow-ok' }],
+    ['Give me a cheap and budget-friendly solution', { costSensitivity: 'high' }],
+    ['I need the best and most accurate result', { costSensitivity: 'low' }],
+    ['First look at the logs', { complexity: 'moderate' }],
+    ['word '.repeat(150), { complexity: 'moderate' }],
+    ['One. Two. Three. Four. Five. Six.', { complexity: 'moderate' }],
+    [`First ${'word '.repeat(350)}`, { complexity: 'complex' }],
+    [
+      'First, list the patterns. If any is unused then drop it. One. Two. Three. Four. '.repeat(10),
+      { complexity: 'complex' },
+    ],
+    [
+      'Analyze financial data and write code to visualize the statistics',
+      { domains: ['code', 'math', 'creative', 'analysis', 'finance'] },
+    ],
+  ])('reads %j', (task, expected) => {
+    expect(new TaskAnalyzer().analyze(task)).toMatchObject(expected);
   });
 });
 
@@ -99,354 +69,172 @@ describe('CostTracker', () => {
   let tracker: CostTracker;
 
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_000 * HOUR });
     tracker = new CostTracker();
   });
+  afterEach(() => vi.useRealTimers());
 
-  it('records and retrieves run cost', () => {
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 0.05,
-    });
+  it('sums the calls by run, model and agent', () => {
+    tracker.record(call(0.05));
+    tracker.record(call(0.025));
+    tracker.record(call(0.01, { runId: 'run2', agentId: 'agent2', model: 'gpt-4o-mini' }));
 
-    expect(tracker.getRunCost('run1')).toBe(0.05);
-  });
-
-  it('tracks multiple records for same run', () => {
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 0.05,
-    });
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 500,
-      outputTokens: 250,
-      cost: 0.025,
-    });
-
-    expect(tracker.getRunCost('run1')).toBeCloseTo(0.075, 6);
-  });
-
-  it('returns summary with totals', () => {
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 0.05,
-    });
-    tracker.record({
-      runId: 'run2',
-      agentId: 'agent2',
-      model: 'gpt-4o-mini',
-      inputTokens: 2000,
-      outputTokens: 1000,
-      cost: 0.01,
-    });
-
+    expect(tracker.getRunCost('run1')).toBeCloseTo(0.075, 9);
     const summary = tracker.getSummary();
-
-    expect(summary.totalCost).toBeCloseTo(0.06, 6);
-    expect(summary.totalInputTokens).toBe(3000);
-    expect(summary.totalOutputTokens).toBe(1500);
-    expect(summary.runCount).toBe(2);
-    expect(summary.byModel['gpt-4o']).toBe(0.05);
-    expect(summary.byModel['gpt-4o-mini']).toBe(0.01);
-    expect(summary.byAgent.agent1).toBe(0.05);
-    expect(summary.byAgent.agent2).toBe(0.01);
+    expect(summary).toMatchObject({
+      totalInputTokens: 3000,
+      totalOutputTokens: 1500,
+      runCount: 2,
+      byModel: { 'gpt-4o-mini': 0.01 },
+      byAgent: { agent2: 0.01 },
+    });
+    expect(summary.totalCost).toBeCloseTo(0.085, 9);
+    expect(summary.byModel['gpt-4o']).toBeCloseTo(0.075, 9);
   });
 
-  it('filters summary by agentId', () => {
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 0.05,
-    });
-    tracker.record({
-      runId: 'run2',
-      agentId: 'agent2',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 0.05,
-    });
+  it('counts a call for an hour and a day', () => {
+    tracker.record(call(1));
+    vi.setSystemTime(Date.now() + HOUR - 1);
+    tracker.record(call(2));
+    expect([tracker.getHourlyCost(), tracker.getDailyCost()]).toEqual([3, 3]);
 
-    const summary = tracker.getSummary({ agentId: 'agent1' });
-    expect(summary.totalCost).toBe(0.05);
-    expect(summary.runCount).toBe(1);
+    vi.setSystemTime(Date.now() + 1);
+    expect([tracker.getHourlyCost(), tracker.getDailyCost()]).toEqual([2, 3]);
+
+    vi.setSystemTime(Date.now() + 23 * HOUR);
+    expect([tracker.getHourlyCost(), tracker.getDailyCost()]).toEqual([0, 2]);
+    expect(tracker.getSummary().totalCost).toBe(3);
   });
 
-  it('clears all records', () => {
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 0.05,
-    });
+  it('filters by agent, run and time', () => {
+    tracker.record(call(1));
+    vi.setSystemTime(Date.now() + HOUR);
+    const since = new Date();
+    tracker.record(call(2, { runId: 'run2' }));
+    tracker.record(call(4, { agentId: 'agent2' }));
 
-    tracker.clear();
-    const summary = tracker.getSummary();
-    expect(summary.totalCost).toBe(0);
-    expect(summary.runCount).toBe(0);
+    const costs = (filter: Parameters<CostTracker['getRecords']>[0]) => [
+      tracker.getSummary(filter).totalCost,
+      tracker.getRecords(filter).reduce((sum, record) => sum + record.cost, 0),
+    ];
+    expect(costs({ agentId: 'agent1' })).toEqual([3, 3]);
+    expect(costs({ runId: 'run1' })).toEqual([5, 5]);
+    expect(costs({ since })).toEqual([6, 6]);
   });
 
-  it('caps records at MAX_RECORDS (10000) and drops oldest', { timeout: 120_000 }, () => {
+  it('keeps the newest 10000 records', () => {
     for (let i = 0; i < 10_050; i++) {
-      tracker.record({
-        runId: `run_${i}`,
-        agentId: 'agent1',
-        model: 'gpt-4o',
-        inputTokens: 1,
-        outputTokens: 1,
-        cost: 0.001,
-      });
+      vi.setSystemTime(i * HOUR);
+      tracker.record(call(1, { runId: `run_${i}` }));
     }
 
-    const records = tracker.getRecords();
-    expect(records.length).toBe(10_000);
-
-    expect(tracker.getRunCost('run_0')).toBe(0);
+    expect(tracker.getRecords()).toHaveLength(10_000);
     expect(tracker.getRunCost('run_49')).toBe(0);
-    expect(tracker.getRunCost('run_50')).toBeGreaterThan(0);
-    expect(tracker.getRunCost('run_10049')).toBeGreaterThan(0);
+    expect(tracker.getRunCost('run_50')).toBe(1);
+  });
+
+  it('forgets everything on clear', () => {
+    tracker.record(call(1));
+    tracker.clear();
+
+    expect(tracker.getSummary()).toMatchObject({ totalCost: 0, runCount: 0 });
+    expect([tracker.getHourlyCost(), tracker.getDailyCost()]).toEqual([0, 0]);
   });
 });
 
 describe('BudgetEnforcer', () => {
-  let tracker: CostTracker;
-
-  beforeEach(() => {
-    tracker = new CostTracker();
-  });
-
-  it('lets a run go on until what it really spent reaches a limit', () => {
-    const exceeded = vi.fn();
-    const warned = vi.fn();
+  function enforce(config: BudgetConfig, spent = 0) {
+    const tracker = new CostTracker();
+    if (spent) tracker.record(call(spent));
+    const warned: Array<[number, number]> = [];
+    const exceeded: Array<[number, number]> = [];
     const enforcer = new BudgetEnforcer(
       {
-        maxCostPerRun: 1,
-        maxCostPerHour: 2,
-        maxCostPerDay: 3,
-        warningThreshold: 0.5,
-        onBudgetWarning: warned,
-        onBudgetExceeded: exceeded,
+        ...config,
+        onBudgetWarning: (current, limit) => warned.push([current, limit]),
+        onBudgetExceeded: (current, limit) => exceeded.push([current, limit]),
       },
       tracker
     );
-    const spend = (cost: number) =>
-      tracker.record({
-        runId: 'r',
-        agentId: 'a',
-        model: 'm',
-        inputTokens: 1,
-        outputTokens: 1,
-        cost,
+    return { enforcer, tracker, warned, exceeded };
+  }
+
+  it.each<[string, BudgetConfig, number, number, [number, number]]>([
+    ['per-run limit', { maxCostPerRun: 1 }, 0, 1.5, [1.5, 1]],
+    ['hourly budget', { maxCostPerHour: 5 }, 4.5, 1, [5.5, 5]],
+    ['daily budget', { maxCostPerDay: 100 }, 95, 10, [105, 100]],
+  ])(
+    'refuses to start a run whose estimate would pass the %s, and allows one that just fits',
+    (name, config, spent, estimate, reported) => {
+      const { enforcer, exceeded } = enforce(config, spent);
+
+      expect(enforcer.checkBudget(reported[1] - spent)).toEqual({ allowed: true });
+      expect(exceeded).toEqual([]);
+      expect(enforcer.checkBudget(estimate)).toEqual({
+        allowed: false,
+        reason: expect.stringContaining(name) as unknown,
       });
+      expect(exceeded).toEqual([reported]);
+    }
+  );
 
-    expect(enforcer.checkSpent(0.99).allowed).toBe(true);
-    expect(enforcer.checkSpent(1)).toMatchObject({
+  it.each<[string, BudgetConfig, number, number]>([
+    ['per-run limit', { maxCostPerRun: 1 }, 0, 1],
+    ['hourly budget', { maxCostPerHour: 2 }, 2, 0],
+    ['daily budget', { maxCostPerDay: 3 }, 3, 0],
+  ])('stops a run once what was really spent reaches the %s', (name, config, spent, runCost) => {
+    const { enforcer, tracker, exceeded } = enforce(config);
+    expect(enforcer.checkSpent(runCost - 0.01)).toEqual({ allowed: true });
+
+    if (spent) tracker.record(call(spent));
+    expect(enforcer.checkSpent(runCost)).toEqual({
       allowed: false,
-      reason: expect.stringContaining('per-run limit') as unknown,
+      reason: expect.stringContaining(name) as unknown,
     });
+    expect(exceeded).toHaveLength(1);
+  });
 
-    spend(1.2);
-    expect(enforcer.checkSpent(0).allowed).toBe(true);
-    expect(warned).toHaveBeenCalledWith(1.2, 2);
+  it.each([
+    ['maxCostPerHour', 'checkBudget'],
+    ['maxCostPerHour', 'checkSpent'],
+    ['maxCostPerDay', 'checkBudget'],
+    ['maxCostPerDay', 'checkSpent'],
+  ] as const)('warns once at 80% of %s, asked by %s', (limit, check) => {
+    const { enforcer, tracker, warned } = enforce({ [limit]: 5 }, 3.9);
+    enforcer[check](0);
+    expect(warned).toEqual([]);
 
-    spend(0.8);
-    expect(enforcer.checkSpent(0)).toMatchObject({
-      allowed: false,
-      reason: expect.stringContaining('hourly budget') as unknown,
+    tracker.record(call(0.1));
+    enforcer[check](0);
+    enforcer[check](0);
+    expect(warned).toEqual([[4, 5]]);
+
+    enforcer.resetWarnings();
+    enforcer[check](0);
+    expect(warned).toHaveLength(2);
+  });
+
+  it('warns at the threshold it is given', () => {
+    const { enforcer, warned } = enforce({ maxCostPerHour: 10, warningThreshold: 0.5 }, 5);
+    enforcer.checkSpent(0);
+    expect(warned).toEqual([[5, 10]]);
+  });
+
+  it('reports what is left, never less than nothing', () => {
+    const { enforcer } = enforce({ maxCostPerHour: 1, maxCostPerDay: 100 }, 2);
+
+    expect(enforcer.getBudgetStatus()).toEqual({
+      hourlyUsed: 2,
+      hourlyLimit: 1,
+      hourlyRemaining: 0,
+      dailyUsed: 2,
+      dailyLimit: 100,
+      dailyRemaining: 98,
     });
-    expect(exceeded).toHaveBeenLastCalledWith(2, 2);
-  });
-
-  it('allows within budget', () => {
-    const config: BudgetConfig = {
-      maxCostPerRun: 0.1,
-    };
-    const enforcer = new BudgetEnforcer(config, tracker);
-
-    const result = enforcer.checkBudget(0.05);
-    expect(result.allowed).toBe(true);
-  });
-
-  it('blocks over per-run limit', () => {
-    const config: BudgetConfig = {
-      maxCostPerRun: 0.1,
-    };
-    const enforcer = new BudgetEnforcer(config, tracker);
-
-    const result = enforcer.checkBudget(0.15);
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('per-run limit');
-  });
-
-  it('blocks when hourly limit would be exceeded', () => {
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 4.5,
-    });
-
-    const config: BudgetConfig = {
-      maxCostPerHour: 5.0,
-    };
-    const enforcer = new BudgetEnforcer(config, tracker);
-
-    const result = enforcer.checkBudget(1.0);
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('hourly budget');
-  });
-
-  it('blocks when daily limit would be exceeded', () => {
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 95.0,
-    });
-
-    const config: BudgetConfig = {
-      maxCostPerDay: 100.0,
-    };
-    const enforcer = new BudgetEnforcer(config, tracker);
-
-    const result = enforcer.checkBudget(10.0);
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('daily budget');
-  });
-
-  it('triggers warning callback at threshold', () => {
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 4.0,
-    });
-
-    const onWarning = vi.fn();
-    const config: BudgetConfig = {
-      maxCostPerHour: 5.0,
-      warningThreshold: 0.8,
-      onBudgetWarning: onWarning,
-    };
-    const enforcer = new BudgetEnforcer(config, tracker);
-
-    enforcer.checkBudget(0.1);
-    expect(onWarning).toHaveBeenCalledWith(4.0, 5.0);
-  });
-
-  it('triggers exceeded callback', () => {
-    const onExceeded = vi.fn();
-    const config: BudgetConfig = {
-      maxCostPerRun: 0.1,
-      onBudgetExceeded: onExceeded,
-    };
-    const enforcer = new BudgetEnforcer(config, tracker);
-
-    enforcer.checkBudget(0.15);
-    expect(onExceeded).toHaveBeenCalled();
-  });
-
-  it('returns budget status', () => {
-    tracker.record({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 2.0,
-    });
-
-    const config: BudgetConfig = {
-      maxCostPerHour: 5.0,
-      maxCostPerDay: 100.0,
-    };
-    const enforcer = new BudgetEnforcer(config, tracker);
-
-    const status = enforcer.getBudgetStatus();
-    expect(status.hourlyUsed).toBe(2.0);
-    expect(status.hourlyLimit).toBe(5.0);
-    expect(status.hourlyRemaining).toBe(3.0);
-    expect(status.dailyRemaining).toBe(98.0);
   });
 });
 
 describe('CostAwareRouter', () => {
-  it('creates with default config', () => {
-    const router = new CostAwareRouter();
-    const config = router.getConfig();
-
-    expect(config.enabled).toBe(true);
-    expect(config.autoSelectModel).toBe(false);
-    expect(config.preferLocal).toBe(true);
-    expect(config.trackCosts).toBe(true);
-  });
-
-  it('analyzes task requirements', () => {
-    const router = new CostAwareRouter();
-    const requirements = router.analyzeTask('What is 2+2?');
-
-    expect(requirements.complexity).toBe('simple');
-    expect(requirements.needsReasoning).toBe('basic');
-  });
-
-  it('records and retrieves cost', () => {
-    const router = new CostAwareRouter();
-
-    router.recordCost({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 0.05,
-    });
-
-    expect(router.getRunCost('run1')).toBe(0.05);
-    expect(router.getCostSummary().totalCost).toBe(0.05);
-  });
-
-  it('checks budget when configured', () => {
-    const router = new CostAwareRouter({
-      config: {
-        enabled: true,
-        budget: {
-          maxCostPerRun: 0.1,
-        },
-      },
-    });
-
-    const allowed = router.checkBudget(0.05);
-    expect(allowed.allowed).toBe(true);
-
-    const blocked = router.checkBudget(0.15);
-    expect(blocked.allowed).toBe(false);
-  });
-
   it('recommends only models of available providers, and nothing when none fits', async () => {
     const router = new CostAwareRouter();
 
@@ -457,49 +245,91 @@ describe('CostAwareRouter', () => {
     expect(none).toBeUndefined();
   });
 
+  it('estimates a run by the complexity of its task and the price of its model', () => {
+    const router = new CostAwareRouter({
+      config: { budget: { maxCostPerRun: 0.001 } },
+      pricing: () => ({ input: 1, output: 2.5 }),
+    });
+
+    expect(router.checkRunBudget('What is 2+2?', 'priced').allowed).toBe(true);
+    expect(router.checkRunBudget('First look at the logs', 'priced').allowed).toBe(false);
+  });
+
   it('checks a run against the hourly budget even when the model price is unknown', () => {
-    const router = new CostAwareRouter({ config: { budget: { maxCostPerHour: 0.01 } } });
-
-    expect(router.checkRunBudget('hi', 'unpriced-local-model').allowed).toBe(true);
-    router.recordCost({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 0.02,
-    });
-    expect(router.checkRunBudget('hi', 'unpriced-local-model').allowed).toBe(false);
-  });
-
-  it('allows all when no budget configured', () => {
-    const router = new CostAwareRouter();
-
-    const result = router.checkBudget(1000);
-    expect(result.allowed).toBe(true);
-  });
-
-  it('updates config', () => {
-    const router = new CostAwareRouter();
-    expect(router.getConfig().autoSelectModel).toBe(false);
-
-    router.updateConfig({ autoSelectModel: true });
-    expect(router.getConfig().autoSelectModel).toBe(true);
-  });
-
-  it('clears cost history', () => {
-    const router = new CostAwareRouter();
-
-    router.recordCost({
-      runId: 'run1',
-      agentId: 'agent1',
-      model: 'gpt-4o',
-      inputTokens: 1000,
-      outputTokens: 500,
-      cost: 0.05,
+    const router = new CostAwareRouter({
+      config: { budget: { maxCostPerHour: 0.01 }, trackCosts: false },
+      pricing: () => null,
     });
 
+    expect(router.checkRunBudget('hi', 'unpriced').allowed).toBe(true);
+    router.recordCost(call(0.02));
+    expect(router.checkRunBudget('hi', 'unpriced').allowed).toBe(false);
+    expect(router.checkSpent(0).allowed).toBe(false);
+    expect(router.checkBudget(0).allowed).toBe(false);
+  });
+
+  it('allows any cost without a budget, and follows a budget set later', () => {
+    const router = new CostAwareRouter();
+    expect(router.checkBudget(1000)).toEqual({ allowed: true });
+    expect(router.checkSpent(1000)).toEqual({ allowed: true });
+    expect(router.checkRunBudget('hi', 'gpt-4o')).toEqual({ allowed: true });
+
+    router.recordCost(call(5));
+    router.updateConfig({ budget: { maxCostPerDay: 4 } });
+    expect(router.checkSpent(0).allowed).toBe(false);
+
+    router.updateConfig({ budget: undefined });
+    expect(router.checkSpent(0).allowed).toBe(true);
+  });
+
+  it('says what is spent against each limit that is set', () => {
+    const router = new CostAwareRouter({
+      config: { budget: { maxCostPerRun: 1, maxCostPerHour: 2, maxCostPerDay: 3 } },
+    });
+    router.recordCost(call(0.5));
+
+    expect(router.spentAgainstLimits(0.25)).toEqual([
+      { scope: 'run', used: 0.25, limit: 1 },
+      { scope: 'hour', used: 0.5, limit: 2 },
+      { scope: 'day', used: 0.5, limit: 3 },
+    ]);
+
+    router.updateConfig({ budget: { maxCostPerDay: 3 } });
+    expect(router.spentAgainstLimits(0.25)).toEqual([{ scope: 'day', used: 0.5, limit: 3 }]);
+  });
+
+  it('keeps no costs with trackCosts off and no budget', () => {
+    const router = new CostAwareRouter({ config: { trackCosts: false } });
+    router.recordCost(call(5));
+    expect(router.getCostSummary().totalCost).toBe(0);
+  });
+
+  it('starts anew after clearCostHistory, its warnings included', () => {
+    const warned: number[] = [];
+    const router = new CostAwareRouter({
+      config: { budget: { maxCostPerDay: 1, onBudgetWarning: (spent) => warned.push(spent) } },
+    });
+    router.recordCost(call(0.9));
+    router.checkSpent(0);
     router.clearCostHistory();
     expect(router.getCostSummary().totalCost).toBe(0);
+
+    router.recordCost(call(0.8));
+    router.checkSpent(0);
+    expect(warned).toEqual([0.9, 0.8]);
+  });
+
+  it('says once that a budget cannot count a model without a price', () => {
+    const warn = vi.spyOn(getLogger(), 'warn').mockImplementation(() => undefined);
+    const router = new CostAwareRouter({
+      config: { budget: { maxCostPerDay: 1 } },
+      pricing: (model) => (model === 'priced' ? { input: 1, output: 1 } : null),
+    });
+
+    for (const model of ['priced', 'mystery', 'mystery']) router.noteUnreportedCost(model);
+    new CostAwareRouter({ pricing: () => null }).noteUnreportedCost('mystery');
+
+    expect(warn.mock.calls.map(([, details]) => details)).toEqual([{ model: 'mystery' }]);
+    warn.mockRestore();
   });
 });

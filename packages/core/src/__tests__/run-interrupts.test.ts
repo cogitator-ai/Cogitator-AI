@@ -181,7 +181,7 @@ describe('interrupts from tools', () => {
     await cog.close();
   });
 
-  it('asks again for each later question, and keeps earlier answers', async () => {
+  it('asks again for each later question, and keeps earlier answers as they were given', async () => {
     const answers: unknown[] = [];
     const twice = tool({
       name: 'twice',
@@ -204,6 +204,12 @@ describe('interrupts from tools', () => {
     expect(second.status).toBe('paused');
     expect(second.interrupts?.map((entry) => entry.id)).toEqual(['t1#1']);
     expect(second.checkpoint?.interrupts?.map((entry) => entry.id)).toEqual(['t1#0', 't1#1']);
+
+    await expect(
+      cog.resume(agent, roundTrip(second.checkpoint), {
+        responses: { 't1#0': 'Eve', 't1#1': 36 },
+      })
+    ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR });
 
     const done = await cog.resume(agent, roundTrip(second.checkpoint), {
       responses: { 't1#1': 36 },

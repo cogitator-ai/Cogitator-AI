@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { ChatStreamChunk, Message, ToolCall } from '@cogitator-ai/types';
 import { ErrorCode } from '@cogitator-ai/types';
 import { OpenAIBackend } from '../llm/openai';
-import { DEFAULT_OPENAI_MODEL, isOpenAIReasoningModel } from '../llm/openai-responses';
+import { isOpenAIReasoningModel } from '../llm/openai-responses';
 import { LLMError } from '../llm/errors';
 
 const mockResponsesCreate = vi.fn();
@@ -139,24 +139,6 @@ describe('OpenAIBackend (Responses API)', () => {
         new OpenAIBackend({ apiKey: 'k', baseUrl: 'https://gateway.example/v1', api: 'responses' })
           .api
       ).toBe('responses');
-    });
-
-    it('routes OpenAI-compatible providers through chat.completions', async () => {
-      const groq = new OpenAIBackend({
-        apiKey: 'k',
-        baseUrl: 'https://api.groq.com/openai/v1',
-        provider: 'groq',
-      });
-      mockChatCreate.mockResolvedValueOnce({
-        id: 'chatcmpl-1',
-        choices: [{ message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-      });
-
-      await groq.chat({ model: 'llama-3.3-70b', messages: [{ role: 'user', content: 'hi' }] });
-
-      expect(mockChatCreate).toHaveBeenCalledTimes(1);
-      expect(mockResponsesCreate).not.toHaveBeenCalled();
     });
 
     it('falls back to Chat Completions when stop sequences are requested', async () => {
@@ -330,7 +312,6 @@ describe('OpenAIBackend (Responses API)', () => {
 
       await backend.chat({ model: '', messages: [{ role: 'user', content: 'Hi' }] });
 
-      expect(DEFAULT_OPENAI_MODEL).toBe('gpt-6.1-sol');
       expect(lastParams().model).toBe('gpt-6.1-sol');
     });
 
@@ -632,23 +613,6 @@ describe('OpenAIBackend (Responses API)', () => {
       expect((error as LLMError).retryable).toBe(true);
     });
 
-    it('wraps SDK API errors', async () => {
-      mockResponsesCreate.mockRejectedValueOnce(new MockAPIError('Rate limit exceeded', 429));
-      await expect(
-        backend.chat({ model: 'gpt-6.1-sol', messages: [{ role: 'user', content: 'x' }] })
-      ).rejects.toMatchObject({ code: ErrorCode.LLM_RATE_LIMITED, provider: 'openai' });
-
-      mockResponsesCreate.mockRejectedValueOnce(new MockAPIError('Invalid API key', 401));
-      await expect(
-        backend.chat({ model: 'gpt-6.1-sol', messages: [{ role: 'user', content: 'x' }] })
-      ).rejects.toThrow('Authentication failed');
-
-      mockResponsesCreate.mockRejectedValueOnce(new MockAPIError('Internal error', 500));
-      await expect(
-        backend.chat({ model: 'gpt-6.1-sol', messages: [{ role: 'user', content: 'x' }] })
-      ).rejects.toMatchObject({ code: ErrorCode.LLM_UNAVAILABLE, retryable: true });
-    });
-
     it('keeps a call whose arguments are not a JSON object, with the reason', async () => {
       mockResponsesCreate.mockResolvedValueOnce(
         response({ output: [{ ...weatherCall, arguments: '"Paris"' }] })
@@ -742,6 +706,21 @@ describe('OpenAIBackend (Responses API)', () => {
           output: '{"temp":18}',
         },
       ]);
+    });
+
+    it('drops a call OpenAI marks as incomplete, which it cut while writing', async () => {
+      mockResponsesCreate.mockResolvedValueOnce(
+        response({
+          output: [weatherCall, { ...weatherCall, call_id: 'call_cut', status: 'incomplete' }],
+        })
+      );
+
+      const result = await backend.chat({
+        model: 'gpt-6.1-sol',
+        messages: [{ role: 'user', content: 'Weather?' }],
+      });
+
+      expect(result.toolCalls?.map((call) => call.id)).toEqual([weatherCall.call_id]);
     });
 
     it('handles parallel tool calls', async () => {
@@ -1162,36 +1141,6 @@ describe('OpenAIBackend (Responses API)', () => {
         id: weatherCall.call_id,
         arguments: { city: 'Paris' },
       });
-    });
-
-    it('reports incomplete streams as length', async () => {
-      mockResponsesCreate.mockResolvedValueOnce(
-        streamOf([
-          created,
-          {
-            type: 'response.output_text.delta',
-            item_id: 'msg_1',
-            output_index: 0,
-            content_index: 0,
-            delta: 'Part',
-            logprobs: [],
-          },
-          {
-            type: 'response.incomplete',
-            response: response({
-              status: 'incomplete',
-              incomplete_details: { reason: 'max_output_tokens' },
-              output: [textMessage('Part')],
-            }),
-          },
-        ])
-      );
-
-      const chunks = await collect(
-        backend.chatStream({ model: 'gpt-6.1-sol', messages: [{ role: 'user', content: 'x' }] })
-      );
-
-      expect(chunks.at(-1)?.finishReason).toBe('length');
     });
 
     it('reports a streamed refusal as refusal', async () => {

@@ -1,383 +1,238 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
-import type { ChatStreamChunk, LLMBackend, Message, ToolCall } from '@cogitator-ai/types';
-import { streamChat } from '../cogitator/streaming';
-import { ToolRegistry } from '../registry';
-import type { Agent } from '../agent';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ErrorCode } from '@cogitator-ai/types';
+import type { ChatRequest, ChatStreamChunk, LLMBackend, ToolCall } from '@cogitator-ai/types';
+import { countMessagesTokens } from '@cogitator-ai/memory';
+import { streamChatRequest } from '../cogitator/streaming';
 
-function createMockBackend(chunks: ChatStreamChunk[]): LLMBackend {
+const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15, cost: 0.01 };
+const request: ChatRequest = {
+  model: 'm',
+  messages: [
+    { role: 'system', content: 'You are helpful.' },
+    { role: 'user', content: 'Hello' },
+  ],
+};
+
+function backendOf(chunks: Array<Omit<ChatStreamChunk, 'id'>>): LLMBackend {
   return {
     provider: 'openai',
-    chat: vi.fn(),
+    chat: () => Promise.reject(new Error('only streams')),
     async *chatStream() {
-      for (const chunk of chunks) {
-        yield chunk;
-      }
+      for (const chunk of chunks) yield { id: 's', ...chunk };
     },
-  } as unknown as LLMBackend;
+  };
 }
 
-function createMockAgent(): Agent {
-  return {
-    id: 'agent_test',
-    config: {
-      temperature: 0.7,
-      topP: undefined,
-      maxTokens: undefined,
-      stopSequences: undefined,
-    },
-  } as unknown as Agent;
+async function stream(chunks: Array<Omit<ChatStreamChunk, 'id'>>, signal?: AbortSignal) {
+  const tokens: string[] = [];
+  const reasoning: string[] = [];
+  const timing: { firstChunkAt?: number } = {};
+  const result = await streamChatRequest(
+    backendOf(chunks),
+    { ...request, ...(signal && { signal }) },
+    { onToken: (token) => tokens.push(token), onReasoning: (delta) => reasoning.push(delta) },
+    timing
+  );
+  return { result, tokens, reasoning, timing };
 }
 
-describe('streamChat', () => {
-  let registry: ToolRegistry;
-  let agent: Agent;
-  let messages: Message[];
-  let onToken: Mock<(token: string) => void>;
-
-  beforeEach(() => {
-    registry = new ToolRegistry();
-    agent = createMockAgent();
-    messages = [
-      { role: 'system', content: 'You are helpful.' },
-      { role: 'user', content: 'Hello' },
-    ];
-    onToken = vi.fn<(token: string) => void>();
+describe('a streamed model turn', () => {
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  it('accumulates tool calls by ID across chunks', async () => {
-    const chunks: ChatStreamChunk[] = [
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [{ id: 'tc_1', name: 'search', arguments: { query: 'hello' } }],
-        },
-      },
-      {
-        id: 'chunk_2',
-        delta: {
-          toolCalls: [{ id: 'tc_1', name: 'search', arguments: { limit: 10 } }],
-        },
-      },
-      {
-        id: 'chunk_3',
-        delta: {},
-        finishReason: 'tool_calls',
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-      },
-    ];
+  it('hands text and reasoning on as they arrive and puts them together', async () => {
+    const { result, tokens, reasoning } = await stream([
+      { delta: { reasoning: 'Greet ' } },
+      { delta: { reasoning: 'back.' } },
+      { delta: { content: 'Hello' } },
+      { delta: { content: ' world' } },
+      { delta: {}, finishReason: 'stop', usage },
+    ]);
 
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
-
-    expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls![0]).toEqual({
-      id: 'tc_1',
-      name: 'search',
-      arguments: { query: 'hello', limit: 10 },
+    expect(tokens).toEqual(['Hello', ' world']);
+    expect(reasoning).toEqual(['Greet ', 'back.']);
+    expect(result).toMatchObject({
+      content: 'Hello world',
+      reasoning: 'Greet back.',
+      finishReason: 'stop',
+      usage,
     });
+    expect(result.toolCalls).toBeUndefined();
   });
 
-  it('does not add incomplete tool calls missing id', async () => {
-    const chunks: ChatStreamChunk[] = [
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [{ name: 'search', arguments: { query: 'test' } } as Partial<ToolCall>],
+  it.each<[string, Array<Partial<ToolCall>>, ToolCall[]]>([
+    [
+      'several calls',
+      [
+        { id: 'a', name: 'search', arguments: { q: 'cats' } },
+        { id: 'b', name: 'ping' },
+      ],
+      [
+        { id: 'a', name: 'search', arguments: { q: 'cats' } },
+        { id: 'b', name: 'ping', arguments: {} },
+      ],
+    ],
+    [
+      'one call in pieces under its id',
+      [
+        { id: 'a', name: 'search', arguments: { q: 'cats' } },
+        { id: 'a', name: 'search', arguments: { limit: 5 } },
+      ],
+      [{ id: 'a', name: 'search', arguments: { q: 'cats', limit: 5 } }],
+    ],
+    [
+      'pieces without an id, which belong to the last call',
+      [
+        { id: 'a', name: 'ping', arguments: {} },
+        { id: 'b', name: 'search', arguments: { q: 'cats' } },
+        { arguments: { limit: 5 } },
+        { arguments: { offset: 20 } },
+      ],
+      [
+        { id: 'a', name: 'ping', arguments: {} },
+        { id: 'b', name: 'search', arguments: { q: 'cats', limit: 5, offset: 20 } },
+      ],
+    ],
+    [
+      'what the provider needs back with the call, also in a later piece',
+      [
+        {
+          id: 'a',
+          name: 'search',
+          arguments: {},
+          thoughtSignature: 'sig',
+          replay: { itemId: 'fc_1' },
         },
-      },
-      {
-        id: 'chunk_2',
-        delta: {},
-        finishReason: 'stop',
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-      },
-    ];
+        { id: 'b', name: 'search', arguments: {} },
+        { id: 'b', name: 'search', thoughtSignature: 'late', replay: { itemId: 'fc_2' } },
+      ],
+      [
+        {
+          id: 'a',
+          name: 'search',
+          arguments: {},
+          thoughtSignature: 'sig',
+          replay: { itemId: 'fc_1' },
+        },
+        {
+          id: 'b',
+          name: 'search',
+          arguments: {},
+          thoughtSignature: 'late',
+          replay: { itemId: 'fc_2' },
+        },
+      ],
+    ],
+    [
+      'arguments that could not be read',
+      [
+        { id: 'a', name: 'search', arguments: {}, argumentsError: 'cut' },
+        { id: 'b', name: 'search', arguments: {} },
+        { id: 'b', name: 'search', argumentsError: 'cut later' },
+      ],
+      [
+        { id: 'a', name: 'search', arguments: {}, argumentsError: 'cut' },
+        { id: 'b', name: 'search', arguments: {}, argumentsError: 'cut later' },
+      ],
+    ],
+  ])('puts together %s', async (_name, pieces, calls) => {
+    const { result } = await stream([
+      ...pieces.map((piece) => ({ delta: { toolCalls: [piece] } })),
+      { delta: {}, finishReason: 'tool_calls' as const, usage },
+    ]);
 
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
+    expect(result.toolCalls).toEqual(calls);
+  });
+
+  it.each<[string, Partial<ToolCall>]>([
+    ['an id', { name: 'search', arguments: { q: 'x' } }],
+    ['a name', { id: 'a', arguments: { q: 'x' } }],
+  ])('makes no call of a piece without %s', async (_name, piece) => {
+    const { result } = await stream([
+      { delta: { toolCalls: [piece] } },
+      { delta: {}, finishReason: 'stop', usage },
+    ]);
 
     expect(result.toolCalls).toBeUndefined();
   });
 
-  it('does not add incomplete tool calls missing name', async () => {
-    const chunks: ChatStreamChunk[] = [
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [{ id: 'tc_1', arguments: { query: 'test' } } as Partial<ToolCall>],
-        },
-      },
-      {
-        id: 'chunk_2',
-        delta: {},
-        finishReason: 'stop',
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-      },
-    ];
+  it('counts the tokens itself when the provider reports none', async () => {
+    const { result } = await stream([
+      { delta: { content: 'Twelve chars' } },
+      { delta: {}, finishReason: 'stop' },
+    ]);
 
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
-
-    expect(result.toolCalls).toBeUndefined();
-  });
-
-  it('merges multiple distinct tool calls from separate chunks', async () => {
-    const chunks: ChatStreamChunk[] = [
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [{ id: 'tc_1', name: 'search', arguments: { query: 'cats' } }],
-        },
-      },
-      {
-        id: 'chunk_2',
-        delta: {
-          toolCalls: [{ id: 'tc_2', name: 'fetch', arguments: { url: 'https://example.com' } }],
-        },
-      },
-      {
-        id: 'chunk_3',
-        delta: {},
-        finishReason: 'tool_calls',
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-      },
-    ];
-
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
-
-    expect(result.toolCalls).toHaveLength(2);
-    expect(result.toolCalls![0].id).toBe('tc_1');
-    expect(result.toolCalls![0].name).toBe('search');
-    expect(result.toolCalls![1].id).toBe('tc_2');
-    expect(result.toolCalls![1].name).toBe('fetch');
-  });
-
-  it('merges arguments across chunks for the same tool call ID', async () => {
-    const chunks: ChatStreamChunk[] = [
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [{ id: 'tc_1', name: 'search', arguments: { query: 'hello' } }],
-        },
-      },
-      {
-        id: 'chunk_2',
-        delta: {
-          toolCalls: [{ id: 'tc_1', name: 'search', arguments: { limit: 5 } }],
-        },
-      },
-      {
-        id: 'chunk_3',
-        delta: {
-          toolCalls: [{ id: 'tc_1', name: 'search', arguments: { offset: 0 } }],
-        },
-      },
-      {
-        id: 'chunk_4',
-        delta: {},
-        finishReason: 'tool_calls',
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-      },
-    ];
-
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
-
-    expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls![0].arguments).toEqual({
-      query: 'hello',
-      limit: 5,
-      offset: 0,
+    const inputTokens = countMessagesTokens(request.messages);
+    expect(inputTokens).toBeGreaterThan(0);
+    expect(result.usage).toEqual({
+      inputTokens,
+      outputTokens: 3,
+      totalTokens: inputTokens + 3,
     });
   });
 
-  it('accumulates text content and invokes onToken', async () => {
-    const chunks: ChatStreamChunk[] = [
-      { id: 'c1', delta: { content: 'Hello' } },
-      { id: 'c2', delta: { content: ' world' } },
-      {
-        id: 'c3',
-        delta: {},
-        finishReason: 'stop',
-        usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
-      },
-    ];
+  it('keeps what the provider says about a refused answer', async () => {
+    const { result } = await stream([
+      { delta: {}, finishReason: 'content_filter', finishMessage: 'SAFETY' },
+    ]);
 
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
-
-    expect(result.content).toBe('Hello world');
-    expect(onToken).toHaveBeenCalledTimes(2);
-    expect(onToken).toHaveBeenCalledWith('Hello');
-    expect(onToken).toHaveBeenCalledWith(' world');
+    expect(result).toMatchObject({ finishReason: 'content_filter', finishMessage: 'SAFETY' });
   });
 
-  it('rejects immediately when called with an aborted signal', async () => {
+  it('notes when the first chunk with something of the answer came', async () => {
+    const empty = await stream([{ delta: {} }, { delta: {}, finishReason: 'stop', usage }]);
+    const answered = await stream([{ delta: { content: 'x' } }, { delta: {}, usage }]);
+
+    expect(empty.timing.firstChunkAt).toBeUndefined();
+    expect(answered.timing.firstChunkAt).toEqual(expect.any(Number));
+  });
+
+  it.each([
+    [new Error('Stream cancelled'), 'Stream cancelled'],
+    ['stopped by hand', 'stopped by hand'],
+  ])('takes nothing of a stream once it is aborted (%s)', async (reason, message) => {
     const controller = new AbortController();
-    controller.abort(new Error('Stream cancelled'));
-    const backend = createMockBackend([{ id: 'c1', delta: { content: 'Hello' } }]);
+    controller.abort(reason);
 
-    await expect(
-      streamChat(backend, 'gpt-4', messages, registry, agent, onToken, controller.signal)
-    ).rejects.toThrow('Stream cancelled');
-    expect(onToken).not.toHaveBeenCalled();
+    await expect(stream([{ delta: { content: 'x' } }], controller.signal)).rejects.toThrow(message);
   });
 
-  it('merges continuation chunks without id/name into the last tool call', async () => {
-    const chunks: ChatStreamChunk[] = [
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [{ id: 'tc_1', name: 'search', arguments: { query: 'hello' } }],
-        },
+  it('closes a stream that goes quiet for longer than the chunk timeout', async () => {
+    vi.useFakeTimers();
+    const seen: string[] = [];
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const backend: LLMBackend = {
+      provider: 'openai',
+      chat: () => Promise.reject(new Error('only streams')),
+      async *chatStream() {
+        try {
+          for (const [ms, content] of [
+            [900, 'in time'],
+            [900, 'again'],
+            [5_000, 'late'],
+            [0, 'later still'],
+          ] as const) {
+            await wait(ms);
+            seen.push(content);
+            yield { id: 's', delta: { content } };
+          }
+        } finally {
+          seen.push('closed');
+        }
       },
-      {
-        id: 'chunk_2',
-        delta: {
-          toolCalls: [{ arguments: { limit: 10 } } as Partial<ToolCall>],
-        },
-      },
-      {
-        id: 'chunk_3',
-        delta: {},
-        finishReason: 'tool_calls',
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-      },
-    ];
-
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
-
-    expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls![0]).toEqual({
-      id: 'tc_1',
-      name: 'search',
-      arguments: { query: 'hello', limit: 10 },
-    });
-  });
-
-  it('merges multiple continuation chunks without id/name', async () => {
-    const chunks: ChatStreamChunk[] = [
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [{ id: 'tc_1', name: 'search', arguments: { query: 'cats' } }],
-        },
-      },
-      {
-        id: 'chunk_2',
-        delta: {
-          toolCalls: [{ arguments: { limit: 5 } } as Partial<ToolCall>],
-        },
-      },
-      {
-        id: 'chunk_3',
-        delta: {
-          toolCalls: [{ arguments: { offset: 20 } } as Partial<ToolCall>],
-        },
-      },
-      {
-        id: 'chunk_4',
-        delta: {},
-        finishReason: 'tool_calls',
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-      },
-    ];
-
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
-
-    expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls![0].arguments).toEqual({
-      query: 'cats',
-      limit: 5,
-      offset: 20,
-    });
-  });
-
-  it('ignores continuation chunks when no tool call exists yet', async () => {
-    const chunks: ChatStreamChunk[] = [
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [{ arguments: { stray: true } } as Partial<ToolCall>],
-        },
-      },
-      {
-        id: 'chunk_2',
-        delta: {},
-        finishReason: 'stop',
-        usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
-      },
-    ];
-
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
-
-    expect(result.toolCalls).toBeUndefined();
-  });
-
-  it('defaults arguments to empty object when chunk has no arguments', async () => {
-    const chunks: ChatStreamChunk[] = [
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [{ id: 'tc_1', name: 'ping' } as Partial<ToolCall>],
-        },
-      },
-      {
-        id: 'chunk_2',
-        delta: {},
-        finishReason: 'tool_calls',
-        usage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 },
-      },
-    ];
-
-    const backend = createMockBackend(chunks);
-    const result = await streamChat(backend, 'gpt-4', messages, registry, agent, onToken);
-
-    expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls![0].arguments).toEqual({});
-  });
-
-  it('preserves provider thought signatures on streamed tool calls', async () => {
-    const backend = createMockBackend([
-      {
-        id: 'chunk_1',
-        delta: {
-          toolCalls: [
-            { id: 'tc_1', name: 'lookup', arguments: { q: 'x' }, thoughtSignature: 'sig' },
-          ],
-        },
-        finishReason: 'tool_calls',
-      },
-    ]);
-
-    const result = await streamChat(backend, 'model', messages, registry, agent, onToken);
-
-    expect(result.toolCalls).toEqual([
-      { id: 'tc_1', name: 'lookup', arguments: { q: 'x' }, thoughtSignature: 'sig' },
-    ]);
-  });
-
-  it('preserves provider replay state on streamed tool calls', async () => {
-    const replay = {
-      itemId: 'fc_1',
-      precedingItems: [{ type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'enc' }],
     };
-    const backend = createMockBackend([
-      {
-        id: 'chunk_1',
-        delta: { toolCalls: [{ id: 'call_1', name: 'lookup', arguments: { q: 'x' }, replay }] },
-        finishReason: 'tool_calls',
-      },
-    ]);
+    const tokens: string[] = [];
+    const failed = expect(
+      streamChatRequest(backend, request, { onToken: (token) => tokens.push(token) }, undefined, {
+        chunkTimeout: 1_000,
+      })
+    ).rejects.toMatchObject({ code: ErrorCode.RUN_CHUNK_TIMEOUT });
 
-    const result = await streamChat(backend, 'model', messages, registry, agent, onToken);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await failed;
 
-    expect(result.toolCalls).toEqual([
-      { id: 'call_1', name: 'lookup', arguments: { q: 'x' }, replay },
-    ]);
+    expect(tokens).toEqual(['in time', 'again']);
+    expect(seen).toEqual(['in time', 'again', 'late', 'closed']);
   });
 });

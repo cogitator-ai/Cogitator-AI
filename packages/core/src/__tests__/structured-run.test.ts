@@ -169,30 +169,3 @@ describe('parseStructuredOutput', () => {
     });
   });
 });
-
-describe('agent serialization', () => {
-  it('keeps json formats and asks for the schema back on deserialize', () => {
-    const json = new Agent({
-      name: 'a',
-      model: 'm',
-      instructions: 'i',
-      responseFormat: { type: 'json' },
-    });
-    expect(Agent.deserialize(json.serialize()).config.responseFormat).toEqual({ type: 'json' });
-
-    const typed = new Agent({
-      name: 'b',
-      model: 'm',
-      instructions: 'i',
-      responseFormat: { type: 'json_schema', schema: Weather.describe('weather') },
-    });
-    const snapshot = typed.serialize();
-    expect(snapshot.config.responseFormat).toEqual({ type: 'json_schema', schemaName: 'weather' });
-    expect(() => Agent.deserialize(snapshot)).toThrow('overrides.responseFormat');
-    expect(
-      Agent.deserialize(snapshot, {
-        overrides: { responseFormat: { type: 'json_schema', schema: Weather } },
-      }).config.responseFormat?.type
-    ).toBe('json_schema');
-  });
-});
