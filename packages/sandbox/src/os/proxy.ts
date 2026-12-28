@@ -8,7 +8,7 @@ import {
   localAddressClass,
   ownAddresses,
 } from './addresses';
-import { firstMatch, normalizeHost, type DomainPattern } from './domains';
+import { firstAllowing, firstMatch, normalizeHost, type DomainPattern } from './domains';
 
 /** The lists a proxy checks each host against */
 export interface ProxyRules {
@@ -145,9 +145,9 @@ export class ProxySession {
       };
     }
     const listed =
-      firstMatch(rules.allowed, host, port) ??
+      firstAllowing(rules.allowed, host, port) ??
       (this.options.commandAllowed
-        ? firstMatch(this.options.commandAllowed, host, port)
+        ? firstAllowing(this.options.commandAllowed, host, port)
         : undefined);
     if (!listed) {
       const refusal = await this.decideUnlisted(host, port);
@@ -204,11 +204,13 @@ export class ProxySession {
   /** Why a host no list allows is refused, undefined when the decider lets it through */
   private async decideUnlisted(host: string, port: number): Promise<string | undefined> {
     if (this.options.commandAllowed) {
-      return 'not on the allow list or the hosts the command listed';
+      return `not on the allow list or the hosts the command listed${this.wildcardHint(host)}`;
     }
-    if (this.options.rules.strict) return 'not on the allow list';
+    if (this.options.rules.strict) return `not on the allow list${this.wildcardHint(host)}`;
     const decide = this.options.decide;
-    if (!decide) return 'not on the allow list, and nothing decides other hosts';
+    if (!decide) {
+      return `not on the allow list, and nothing decides other hosts${this.wildcardHint(host)}`;
+    }
     const key = `${host}:${port}`;
     let pending = this.decided.get(key);
     if (!pending) {
@@ -221,6 +223,14 @@ export class ProxySession {
     return (await pending)
       ? undefined
       : 'not on the allow list, and the permission check refused it';
+  }
+
+  /** What to add to the refusal of an address when a list has `*`, which looks as if it allowed it */
+  private wildcardHint(host: string): string {
+    const lists = [...this.options.rules.allowed, ...(this.options.commandAllowed ?? [])];
+    return isAddress(host) && lists.some(({ kind }) => kind === 'any')
+      ? ': * stands for names, list the address itself'
+      : '';
   }
 
   /** Connects to the first of `addresses` (each one checked already) that answers */

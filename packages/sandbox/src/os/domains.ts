@@ -1,5 +1,5 @@
 import { isIPv4, isIPv6 } from 'node:net';
-import { canonicalAddress } from './addresses';
+import { canonicalAddress, isAddress } from './addresses';
 
 /** One entry of a domain list, read */
 export interface DomainPattern {
@@ -151,4 +151,17 @@ export function firstMatch(
   port: number
 ): DomainPattern | undefined {
   return list.find((pattern) => domainMatches(pattern, host, port));
+}
+
+/**
+ * The first pattern of an allow list that lets `host` through on `port`. Wildcards stand for names:
+ * an address, such as a cloud's metadata endpoint, goes through only when it is listed itself
+ */
+export function firstAllowing(
+  list: readonly DomainPattern[],
+  host: string,
+  port: number
+): DomainPattern | undefined {
+  const allowing = isAddress(host) ? list.filter(({ kind }) => kind === 'address') : list;
+  return firstMatch(allowing, host, port);
 }
