@@ -1,5 +1,21 @@
 # @cogitator-ai/core
 
+## 0.87.0
+
+### Minor Changes
+
+- [#453](https://github.com/cogitator-ai/Cogitator-AI/pull/453) [`cc12e4e`](https://github.com/cogitator-ai/Cogitator-AI/commit/cc12e4e8c4e4dc69257a5d7f78ed398adecd1ebd) - `withCache` takes `scope: 'user'`, which gives each user only the answers of their own calls, told apart by the `userId` of the run. A run without one goes past the cache. The default stays a cache shared by everyone.
+
+- [#453](https://github.com/cogitator-ai/Cogitator-AI/pull/453) [`1b53224`](https://github.com/cogitator-ai/Cogitator-AI/commit/1b53224f8650a595d8a9bc031a20d464aa19b1b7) - Spans no longer carry what a tool was given and the text of errors unless content is captured: `tool.arguments`, `tool.error` and the `error` of a failed run, workflow or swarm come with `telemetry: { captureContent: true }`, or for one observer with its own `captureContent: true`. An error may quote a query or a connection string with its password. `error.type` still says what failed.
+
+### Patch Changes
+
+- [#453](https://github.com/cogitator-ai/Cogitator-AI/pull/453) [`14b6c9f`](https://github.com/cogitator-ai/Cogitator-AI/commit/14b6c9fbf7ea8d7a46fb5eacaf8237d12a0c5197) - In `acceptEdits` mode an edit of `.git`, `.claude`, `.cogitator`, `.vscode`, `.idea`, `.mcp.json`, a git config or a shell's startup file asks first, by name or through a symlink, from a file tool or a command. Such a file decides what may run later: an agent could write itself an allow rule or a git hook without anyone asked. An `Edit` allow rule that names the file still lets it through.
+- Updated dependencies [[`14b6c9f`](https://github.com/cogitator-ai/Cogitator-AI/commit/14b6c9fbf7ea8d7a46fb5eacaf8237d12a0c5197), [`cc12e4e`](https://github.com/cogitator-ai/Cogitator-AI/commit/cc12e4e8c4e4dc69257a5d7f78ed398adecd1ebd), [`1b53224`](https://github.com/cogitator-ai/Cogitator-AI/commit/1b53224f8650a595d8a9bc031a20d464aa19b1b7), [`0c91655`](https://github.com/cogitator-ai/Cogitator-AI/commit/0c91655f7d379dfc44ddd602e3f7d192afbbd251), [`58b68eb`](https://github.com/cogitator-ai/Cogitator-AI/commit/58b68eb806516a158e24c7a9d4b71205429379cb)]:
+  - @cogitator-ai/types@0.95.0
+  - @cogitator-ai/memory@0.29.21
+  - @cogitator-ai/sandbox@0.11.10
+
 ## 0.86.9
 
 ### Patch Changes

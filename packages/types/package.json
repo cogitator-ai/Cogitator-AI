@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/types",
-  "version": "0.94.3",
+  "version": "0.95.0",
   "description": "Shared TypeScript types for Cogitator",
   "keywords": [
     "cogitator",

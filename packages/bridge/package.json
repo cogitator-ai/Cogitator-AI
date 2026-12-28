@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/bridge",
-  "version": "0.15.14",
+  "version": "0.15.15",
   "description": "Agent bridge for Cogitator: Claude Code, Codex and other agents hand each other jobs, ask questions and report back, each in its own window (experimental)",
   "keywords": [
     "cogitator",
@@ -88,9 +88,9 @@
     "vitest": "^5.1.1"
   },
   "peerDependencies": {
-    "@cogitator-ai/core": "workspace:>=0.86.9",
-    "@cogitator-ai/memory": "workspace:>=0.29.20",
-    "@cogitator-ai/workflows": "workspace:>=0.15.29",
+    "@cogitator-ai/core": "workspace:>=0.87.0",
+    "@cogitator-ai/memory": "workspace:>=0.29.21",
+    "@cogitator-ai/workflows": "workspace:>=0.15.30",
     "better-sqlite3": "^11.0.0 || ^12.0.0 || ^13.0.0"
   },
   "peerDependenciesMeta": {
