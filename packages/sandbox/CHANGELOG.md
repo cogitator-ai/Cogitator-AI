@@ -1,5 +1,11 @@
 # @cogitator-ai/sandbox
 
+## 0.11.9
+
+### Patch Changes
+
+- [#452](https://github.com/cogitator-ai/Cogitator-AI/pull/452) [`cc22314`](https://github.com/cogitator-ai/Cogitator-AI/commit/cc22314d7c60afb6aa6fa558066c2368f6511543) - A command stopped for passing `maxStreamBytes` in a remote sandbox no longer keeps running when its output was read before the id of its process group.
+
 ## 0.11.8
 
 ### Patch Changes

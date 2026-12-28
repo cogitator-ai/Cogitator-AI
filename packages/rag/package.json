@@ -43,7 +43,7 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@cogitator-ai/memory": "workspace:>=0.29.19"
+    "@cogitator-ai/memory": "workspace:>=0.29.20"
   },
   "peerDependenciesMeta": {
     "@cogitator-ai/memory": {

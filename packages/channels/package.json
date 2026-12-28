@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/channels",
-  "version": "0.23.5",
+  "version": "0.23.6",
   "description": "Messaging channel connectors and Gateway for Cogitator AI agents",
   "keywords": [
     "cogitator",
@@ -72,8 +72,8 @@
     "ws": "^8.23.0"
   },
   "peerDependencies": {
-    "@cogitator-ai/browser": "workspace:>=0.5.5",
-    "@cogitator-ai/mcp": "workspace:^19.12.20",
+    "@cogitator-ai/browser": "workspace:>=0.5.6",
+    "@cogitator-ai/mcp": "workspace:^19.12.21",
     "@cogitator-ai/models": "workspace:^18.8.2",
     "@cogitator-ai/rag": "workspace:>=0.9.33",
     "@huggingface/transformers": ">=3.0.0",

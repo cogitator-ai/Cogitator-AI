@@ -1,5 +1,13 @@
 # @cogitator-ai/core
 
+## 0.86.9
+
+### Patch Changes
+
+- Updated dependencies [[`c4f3fb5`](https://github.com/cogitator-ai/Cogitator-AI/commit/c4f3fb53e89e285a811ca2c6c2190a1276bdbdf8), [`cc22314`](https://github.com/cogitator-ai/Cogitator-AI/commit/cc22314d7c60afb6aa6fa558066c2368f6511543)]:
+  - @cogitator-ai/memory@0.29.20
+  - @cogitator-ai/sandbox@0.11.9
+
 ## 0.86.8
 
 ### Patch Changes

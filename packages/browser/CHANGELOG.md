@@ -1,5 +1,13 @@
 # @cogitator-ai/browser
 
+## 0.5.6
+
+### Patch Changes
+
+- [#452](https://github.com/cogitator-ai/Cogitator-AI/pull/452) [`d1c539b`](https://github.com/cogitator-ai/Cogitator-AI/commit/d1c539b16ae19ac91562b4a4fb7f6ca557d000e5) - `browser_wait_for_response` no longer hangs on a response that never ends, such as an event stream. Its timeout covers the body too, and such a response comes back without it, with `bodyIncomplete: true`. Cancelling the run stops the wait for the body.
+- Updated dependencies []:
+  - @cogitator-ai/core@0.86.9
+
 ## 0.5.5
 
 ### Patch Changes

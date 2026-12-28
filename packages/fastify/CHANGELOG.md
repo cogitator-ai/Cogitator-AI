@@ -1,5 +1,12 @@
 # @cogitator-ai/fastify
 
+## 0.16.26
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.86.9
+
 ## 0.16.25
 
 ### Patch Changes

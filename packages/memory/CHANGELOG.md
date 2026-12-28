@@ -1,5 +1,11 @@
 # @cogitator-ai/memory
 
+## 0.29.20
+
+### Patch Changes
+
+- [#452](https://github.com/cogitator-ai/Cogitator-AI/pull/452) [`c4f3fb5`](https://github.com/cogitator-ai/Cogitator-AI/commit/c4f3fb53e89e285a811ca2c6c2190a1276bdbdf8) - `PostgresGraphAdapter` gives embeddings as arrays of numbers: with `includeEmbedding` it returned pgvector's text form, such as `"[1,0,0]"`. A node without a description and an edge without a label no longer carry `null` in their place, as with SQLite.
+
 ## 0.29.19
 
 ### Patch Changes

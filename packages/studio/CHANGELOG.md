@@ -1,5 +1,15 @@
 # @cogitator-ai/studio
 
+## 0.10.24
+
+### Patch Changes
+
+- Updated dependencies [[`c4f3fb5`](https://github.com/cogitator-ai/Cogitator-AI/commit/c4f3fb53e89e285a811ca2c6c2190a1276bdbdf8)]:
+  - @cogitator-ai/memory@0.29.20
+  - @cogitator-ai/core@0.86.9
+  - @cogitator-ai/swarms@0.16.16
+  - @cogitator-ai/workflows@0.15.29
+
 ## 0.10.23
 
 ### Patch Changes

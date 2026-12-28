@@ -1,5 +1,13 @@
 # @cogitator-ai/openai-compat
 
+## 21.3.66
+
+### Patch Changes
+
+- [#452](https://github.com/cogitator-ai/Cogitator-AI/pull/452) [`675dca4`](https://github.com/cogitator-ai/Cogitator-AI/commit/675dca48b5e9ec54737952292319c6ed7034a012) - A run started without `stream` and resumed with `submitToolOutputsStream` streams its answer in `thread.message.delta` events. It came only whole, in `thread.message.completed`.
+- Updated dependencies []:
+  - @cogitator-ai/core@0.86.9
+
 ## 21.3.65
 
 ### Patch Changes
