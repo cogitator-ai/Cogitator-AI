@@ -693,7 +693,7 @@ const coder = new Agent({
 });
 ```
 
-Command lines are tokenized as a shell reads them and matched on their argument vector: an allow needs every command fully understood and covered (no substitutions, wrappers that run other code, writes outside the workspace or unsafe variables), a deny or ask matches every command the line may run, wrappers, `sh -c` and `git` global options taken off. Path rules use gitignore patterns checked with `..` resolved and symlinks followed, and `Read`/`Edit` rules also cover the files shell commands name, a command that touches a whole directory (`rm -r`, `grep -r`, `find`, `cp -r`...) everything inside it. The grammar is Claude Code's, the differences are listed in the docs. A tool joins a family by declaring `access: { kind: 'read' | 'edit' | 'command', paths?, command? }`, MCP tools carry `mcp: { server, tool }` for `mcp__server__tool` rules. Modes: `default` (edits ask unless allowed), `acceptEdits` (edits inside the workspace run), `dontAsk` (what would ask is refused), `plan` (read-only until the model's `exit_plan_mode` plan is approved through an interrupt of kind `plan`), `auto` (a classifier model, `permissions.classifier`, decides what would ask) and `bypassPermissions` (everything but deny rules, only for isolated environments). `cog.start()` handles switch the mode with `setPermissionMode()`. An approval answers with `updatedArguments` (checked against the schema and the rules again) or `remember` ("always allow", or "always reject" on a rejection, saved to the session or a settings file). `resolvePermission(tool, args, context)` is the one decision behind the run loop, `invokeTool()` and `agentAsTool()`, and every decision is logged as an `approval` entry and reported to `onPermissionDecision`. While a skill is active, its `allowed-tools` are allow rules of the run. Nothing changes without `permissions`. See [Permissions](https://cogitator.app/docs/tools/permissions).
+Command lines are tokenized as a shell reads them and matched on their argument vector: an allow needs every command fully understood and covered (no substitutions, wrappers that run other code, writes outside the workspace or unsafe variables), a deny or ask matches every command the line may run, wrappers, `sh -c` and `git` global options taken off. Path rules use gitignore patterns checked with `..` resolved and symlinks followed, and `Read`/`Edit` rules also cover the files shell commands name, a command that touches a whole directory (`rm -r`, `grep -r`, `find`, `cp -r`...) everything inside it. The grammar is Claude Code's, the differences are listed in the docs. A tool joins a family by declaring `access: { kind: 'read' | 'edit' | 'command', paths?, command? }`, MCP tools carry `mcp: { server, tool }` for `mcp__server__tool` rules. Modes: `default` (edits ask unless allowed), `acceptEdits` (edits inside the workspace run, those of `.git`, `.claude`, `.cogitator`, `.mcp.json` and other files that decide what may run still ask), `dontAsk` (what would ask is refused), `plan` (read-only until the model's `exit_plan_mode` plan is approved through an interrupt of kind `plan`), `auto` (a classifier model, `permissions.classifier`, decides what would ask) and `bypassPermissions` (everything but deny rules, only for isolated environments). `cog.start()` handles switch the mode with `setPermissionMode()`. An approval answers with `updatedArguments` (checked against the schema and the rules again) or `remember` ("always allow", or "always reject" on a rejection, saved to the session or a settings file). `resolvePermission(tool, args, context)` is the one decision behind the run loop, `invokeTool()` and `agentAsTool()`, and every decision is logged as an `approval` entry and reported to `onPermissionDecision`. While a skill is active, its `allowed-tools` are allow rules of the run. Nothing changes without `permissions`. See [Permissions](https://cogitator.app/docs/tools/permissions).
 
 ### Session Budgets
 
@@ -2597,6 +2597,20 @@ await cached.cache.warmup([
 ]);
 ```
 
+### Cache per User
+
+A cache is shared by everyone who makes the same call. For a tool whose answer depends on who asks, `scope: 'user'` gives each user only the answers of their own calls, told apart by the `userId` of the run. A run without one goes past the cache, `invalidate(params, { userId })` and the entries of `warmup()` name the user:
+
+```typescript
+const cachedOrders = withCache(listOrders, {
+  strategy: 'exact',
+  ttl: '5m',
+  maxSize: 1000,
+  storage: 'memory',
+  scope: 'user',
+});
+```
+
 ### Cache Callbacks
 
 ```typescript
@@ -2799,7 +2813,7 @@ import { registerTelemetry } from '@cogitator-ai/core';
 const unregister = registerTelemetry(otlp.observer());
 ```
 
-Spans follow the OpenTelemetry GenAI semantic conventions (`invoke_agent`, `chat`, `execute_tool` with `gen_ai.*` attributes, next to the older `llm.*`, `tool.*` and `run.*` ones), streamed model calls record their time to first chunk, and the OTLP exporter sends the convention's span names. Runs that belong together share one trace: a run started inside a tool joins the run that called the tool, workflows and swarms put their agents under their own span, and `trace` in the run options (with `parseTraceparent` for an incoming `traceparent` header) puts a run under any parent. Prompts and answers go on the spans only when asked for, with `telemetry: { captureContent: true }` or `captureContent` on an observer. See [Observability](https://cogitator.app/docs/deployment/observability).
+Spans follow the OpenTelemetry GenAI semantic conventions (`invoke_agent`, `chat`, `execute_tool` with `gen_ai.*` attributes, next to the older `llm.*`, `tool.*` and `run.*` ones), streamed model calls record their time to first chunk, and the OTLP exporter sends the convention's span names. Runs that belong together share one trace: a run started inside a tool joins the run that called the tool, workflows and swarms put their agents under their own span, and `trace` in the run options (with `parseTraceparent` for an incoming `traceparent` header) puts a run under any parent. Prompts, answers, tool arguments and the text of errors go on the spans only when asked for, with `telemetry: { captureContent: true }` or `captureContent` on an observer. See [Observability](https://cogitator.app/docs/deployment/observability).
 
 ---
 
