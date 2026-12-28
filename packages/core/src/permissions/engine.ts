@@ -57,6 +57,7 @@ import {
   type ShellCommand,
 } from './shell';
 import { own } from '../utils/own';
+import { isGuardedFile } from './guarded';
 import {
   commandWorkspace,
   criticalRemoval,
@@ -769,16 +770,17 @@ function guardsCommands(rules: PermissionRuleSet, tool: Tool, denyOnly = false):
   });
 }
 
-/** Whether the call edits only inside the workspace (or the extra directories), for `acceptEdits` */
+/** Whether the call edits only what is `editable` in the workspace, for `acceptEdits` */
 async function editsInside(
   subject: CallSubject,
-  inside: (absolute: string) => Promise<boolean>
+  inside: (absolute: string) => Promise<boolean>,
+  editable: (absolute: string) => Promise<boolean>
 ): Promise<boolean> {
   if (subject.kind === 'edit') {
     const paths = subject.rawPaths();
     if (paths.length === 0) return false;
     for (const path of paths) {
-      if (!(await inside(absoluteFrom(path, subject.base)))) return false;
+      if (!(await editable(absoluteFrom(path, subject.base)))) return false;
     }
     return true;
   }
@@ -806,7 +808,7 @@ async function editsInside(
           if (isDevice(path)) continue;
           return false;
         }
-        if (!(await inside(absoluteFrom(path, from)))) return false;
+        if (!(await editable(absoluteFrom(path, from)))) return false;
       }
       if (await mergesTree(command, from)) return false;
     }
@@ -924,6 +926,21 @@ function insideOf(
 }
 
 /**
+ * Whether `acceptEdits` may edit `absolute`: inside, and not a file that would let the agent run
+ * more than it may, by its name or by where its symlinks lead
+ */
+function editableOf(
+  inside: (absolute: string) => Promise<boolean>,
+  root: string,
+  ignoreCase: boolean
+): (absolute: string) => Promise<boolean> {
+  return async (absolute) =>
+    (await inside(absolute)) &&
+    !isGuardedFile(resolve(absolute), root, ignoreCase) &&
+    !isGuardedFile(await resolveReal(absolute), await resolveReal(root), ignoreCase);
+}
+
+/**
  * Decides a call of `tool` with `args`: `deny`, `ask` or `allow`, with why and the rule that
  * decided. In order: a `deny` rule of any layer refuses, `plan` mode refuses what is not
  * read-only, an `ask` rule asks (`bypassPermissions` runs it), an `allow` rule runs it,
@@ -963,6 +980,7 @@ async function decide(
     rule?: PermissionRuleRef
   ): PermissionDecision => ({ decision: verdict, reason, decidedBy, mode, ...(rule && { rule }) });
   const inside = insideOf(context, cwd, rules.additionalDirectories);
+  const editable = editableOf(inside, base, subject.ignoreCase);
   const guarded = subject.kind === 'command' && guardsCommands(rules, tool);
   const allow: AllowContext = {
     guarded,
@@ -970,7 +988,8 @@ async function decide(
     writable: async (path) =>
       (mode === 'acceptEdits' || mode === 'bypassPermissions') &&
       (await inside(path.requested)) &&
-      (await inside(path.real)),
+      (await inside(path.real)) &&
+      (mode === 'bypassPermissions' || (await editable(path.requested))),
   };
 
   for (const rule of rules.rules('deny')) {
@@ -1067,7 +1086,7 @@ async function decide(
   if (
     mode === 'acceptEdits' &&
     (subject.kind === 'edit' || subject.kind === 'command') &&
-    (await editsInside(subject, inside))
+    (await editsInside(subject, inside, editable))
   ) {
     return decision('allow', 'mode', 'acceptEdits mode runs edits inside the workspace');
   }
