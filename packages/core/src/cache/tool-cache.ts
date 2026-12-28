@@ -48,12 +48,22 @@ export function withCache<TParams, TResult>(
     }
   };
 
-  const cachedExecute = async (params: TParams, context: ToolContext): Promise<TResult> => {
-    const cacheKey = generateCacheKey({
+  const perUser = config.scope === 'user';
+  const keyOf = (params: TParams, userId: string | undefined): string => {
+    if (perUser && !userId) {
+      throw new Error(`The cache of ${tool.name} is kept per user: name the userId`);
+    }
+    return generateCacheKey({
       toolName: tool.name,
       params,
       prefix,
+      ...(perUser && { userId }),
     });
+  };
+
+  const cachedExecute = async (params: TParams, context: ToolContext): Promise<TResult> => {
+    if (perUser && !context.userId) return tool.execute(params, context);
+    const cacheKey = keyOf(params, context.userId);
 
     const exactMatch = await attempt('look up a call', () => storage.get(cacheKey));
     if (exactMatch) {
@@ -119,12 +129,8 @@ export function withCache<TParams, TResult>(
         await storage.clear();
       },
 
-      invalidate: async (params: TParams): Promise<boolean> => {
-        const key = generateCacheKey({
-          toolName: tool.name,
-          params,
-          prefix,
-        });
+      invalidate: async (params: TParams, options?: { userId?: string }): Promise<boolean> => {
+        const key = keyOf(params, options?.userId);
         const existed = await storage.has(key);
         if (existed) {
           await storage.delete(key);
@@ -133,15 +139,11 @@ export function withCache<TParams, TResult>(
         return existed;
       },
 
-      warmup: async (entries: Array<{ params: TParams; result: TResult }>) => {
+      warmup: async (entries: Array<{ params: TParams; result: TResult; userId?: string }>) => {
         const now = Date.now();
 
-        for (const { params, result } of entries) {
-          const key = generateCacheKey({
-            toolName: tool.name,
-            params,
-            prefix,
-          });
+        for (const { params, result, userId } of entries) {
+          const key = keyOf(params, userId);
 
           const entry: CacheEntry<TResult> = {
             key,

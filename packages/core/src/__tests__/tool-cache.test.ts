@@ -296,6 +296,53 @@ describe.each(['memory', 'redis'] as const)('withCache in %s', (storage) => {
     expect(calls).toEqual(['a', 'b', 'a', 'b']);
   });
 
+  describe('per user', () => {
+    const as = (userId?: string) => createToolContext({ ...(userId !== undefined && { userId }) });
+
+    it('gives a user only the answers of their own calls', async () => {
+      const { cached, calls } = setup({ scope: 'user' });
+      const ask = (query: string, userId: string) => cached.execute({ query }, as(userId));
+
+      expect(await ask('orders', 'ann')).toBe('orders #1');
+      expect(await ask('orders', 'bob')).toBe('orders #2');
+      expect(await ask('orders', 'ann')).toBe('orders #1');
+      expect(await ask('orders', 'bob')).toBe('orders #2');
+      expect(calls).toHaveLength(2);
+    });
+
+    it('caches nothing of a run that names no user', async () => {
+      const { cached, events } = setup({ scope: 'user' });
+
+      expect(await cached.execute({ query: 'orders' }, as())).toBe('orders #1');
+      expect(await cached.execute({ query: 'orders' }, as(''))).toBe('orders #2');
+      expect(events).toEqual([]);
+      expect(cached.cache.stats()).toMatchObject({ size: 0, hits: 0, misses: 0 });
+    });
+
+    it('warms and lets go of the answers of the user named, who has to be', async () => {
+      const { cached } = setup({ scope: 'user' });
+      const params = { query: 'orders' };
+      await cached.cache.warmup([
+        { params, result: 'of ann', userId: 'ann' },
+        { params, result: 'of bob', userId: 'bob' },
+      ]);
+
+      expect(await cached.execute(params, as('ann'))).toBe('of ann');
+      expect(await cached.cache.invalidate(params, { userId: 'ann' })).toBe(true);
+      expect(await cached.execute(params, as('ann'))).toBe('orders #1');
+      expect(await cached.execute(params, as('bob'))).toBe('of bob');
+      await expect(cached.cache.invalidate(params)).rejects.toThrow('userId');
+      await expect(cached.cache.warmup([{ params, result: 'x' }])).rejects.toThrow('userId');
+    });
+
+    it('shares the answers with everyone unless told otherwise', async () => {
+      const { cached } = setup();
+
+      expect(await cached.execute({ query: 'orders' }, as('ann'))).toBe('orders #1');
+      expect(await cached.execute({ query: 'orders' }, as('bob'))).toBe('orders #1');
+    });
+  });
+
   it('answers from what it was warmed with', async () => {
     const { ask, calls, cached } = setup();
     await cached.cache.warmup([
@@ -363,6 +410,19 @@ describe.each(['memory', 'redis'] as const)('withCache in %s', (storage) => {
 
       expect(await named('news').execute({ query: '2' }, context)).toBe('from news');
       expect(await ask('3')).toBe('0 #1');
+    });
+
+    it('never takes the answer of another user, nor of a shared cache under one prefix', async () => {
+      const shared = { redisClient: new FakeRedis(), embeddingService: angles() };
+      const everyone = semantic(shared);
+      const { cached } = semantic({ ...shared, scope: 'user' });
+      const ask = (query: string, userId: string) =>
+        cached.execute({ query }, createToolContext({ userId }));
+      expect(await ask('0', 'ann')).toBe('0 #1');
+
+      expect(await ask('1', 'bob')).toBe('1 #2');
+      expect(await ask('2', 'ann')).toBe('0 #1');
+      expect(await everyone.ask('3')).toBe('3 #1');
     });
 
     it('takes the closest of the answers that would do', async () => {

@@ -50,6 +50,7 @@ interface WithCacheOptions {
   storage: 'memory' | 'redis';
   similarity?: number;
   keyPrefix?: string;
+  scope?: 'shared' | 'user';
   embeddingService?: EmbeddingService;
   redisClient?: RedisClientLike;
   onHit?: (key: string, params: unknown) => void;
@@ -58,19 +59,20 @@ interface WithCacheOptions {
 }
 ```
 
-| Field              | Type                    | Default       | Description                                       |
-| ------------------ | ----------------------- | ------------- | ------------------------------------------------- |
-| `strategy`         | `'exact' \| 'semantic'` | required      | Cache matching strategy                           |
-| `ttl`              | `DurationString`        | required      | Time-to-live: `"30s"`, `"5m"`, `"2h"`, `"1d"`     |
-| `maxSize`          | `number`                | required      | Maximum number of cached entries                  |
-| `storage`          | `'memory' \| 'redis'`   | required      | Storage backend                                   |
-| `similarity`       | `number`                | `0.95`        | Cosine similarity threshold for semantic matching |
-| `keyPrefix`        | `string`                | `"toolcache"` | Key prefix; a trailing `:` is not doubled         |
-| `embeddingService` | `EmbeddingService`      | --            | Required for semantic strategy                    |
-| `redisClient`      | `RedisClientLike`       | --            | Required for redis storage (throws without it)    |
-| `onHit`            | `function`              | --            | Called on an exact or semantic hit                |
-| `onMiss`           | `function`              | --            | Called before the tool runs on a miss             |
-| `onEvict`          | `function`              | --            | Called when an entry is invalidated or evicted    |
+| Field              | Type                    | Default       | Description                                         |
+| ------------------ | ----------------------- | ------------- | --------------------------------------------------- |
+| `strategy`         | `'exact' \| 'semantic'` | required      | Cache matching strategy                             |
+| `ttl`              | `DurationString`        | required      | Time-to-live: `"30s"`, `"5m"`, `"2h"`, `"1d"`       |
+| `maxSize`          | `number`                | required      | Maximum number of cached entries                    |
+| `storage`          | `'memory' \| 'redis'`   | required      | Storage backend                                     |
+| `similarity`       | `number`                | `0.95`        | Cosine similarity threshold for semantic matching   |
+| `keyPrefix`        | `string`                | `"toolcache"` | Key prefix; a trailing `:` is not doubled           |
+| `scope`            | `'shared' \| 'user'`    | `'shared'`    | Who gets a cached answer, see [Per User](#per-user) |
+| `embeddingService` | `EmbeddingService`      | --            | Required for semantic strategy                      |
+| `redisClient`      | `RedisClientLike`       | --            | Required for redis storage (throws without it)      |
+| `onHit`            | `function`              | --            | Called on an exact or semantic hit                  |
+| `onMiss`           | `function`              | --            | Called before the tool runs on a miss               |
+| `onEvict`          | `function`              | --            | Called when an entry is invalidated or evicted      |
 
 `maxSize` caps the number of entries per storage; when it is reached, the least recently used entry is dropped. Expired entries are dropped when they are read.
 
@@ -131,6 +133,24 @@ The lookup flow:
 4. Otherwise, execute the tool and cache the result with its embedding
 
 Embedding failures are ignored: the lookup falls back to running the tool, and the entry is stored without an embedding. A semantic lookup only finds answers of the same tool, also when several tools share one Redis prefix.
+
+### Per User
+
+A cache is shared by default: whoever makes the same call gets the same answer. When the answer depends on who asks (their orders, their files), keep the cache per user:
+
+```typescript
+const cachedOrders = withCache(listOrders, {
+  strategy: 'exact',
+  ttl: '5m',
+  maxSize: 1000,
+  storage: 'memory',
+  scope: 'user',
+});
+
+await cog.run(agent, { input: 'Where is my order?', userId: 'user-42' });
+```
+
+A user is told apart by the `userId` of the run, for exact and semantic matches alike, and the key holds a hash of it. A run without a `userId` goes past the cache: the tool runs and nothing is kept. `cache.invalidate(params, { userId })` and the entries of `cache.warmup([{ params, result, userId }])` name the user, and throw without one.
 
 ---
 
@@ -303,7 +323,7 @@ Avoid caching tools that:
 - **Have side effects** (file_write, send_email, exec) -- caching would silently skip the action
 - **Must return real-time data** (datetime, random_number) -- cached values would be stale
 - **Depend on external state** that changes frequently between calls
-- **Answer by who asks** (the `userId` or `threadId` of the tool context) -- the key holds the parameters only, so one user would get the answer cached for another
+- **Answer by who asks** -- a shared cache keys on the parameters only, so one user would get the answer cached for another. Set [`scope: 'user'`](#per-user) when the answer depends on the `userId`, and do not cache a tool whose answer depends on the `threadId`
 
 ---
 

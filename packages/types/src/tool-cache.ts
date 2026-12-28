@@ -12,6 +12,12 @@ export interface ToolCacheConfig {
   maxSize: number;
   storage: 'memory' | 'redis';
   keyPrefix?: string;
+  /**
+   * Who gets a cached answer: `shared` (default) everyone who makes the same call, `user` only the
+   * user it was made for (`RunOptions.userId`). For a tool whose answer depends on who asks. A run
+   * without a user goes past a cache kept per user.
+   */
+  scope?: 'shared' | 'user';
   embeddingService?: EmbeddingService;
   onHit?: (key: string, params: unknown) => void;
   onMiss?: (key: string, params: unknown) => void;
@@ -62,8 +68,10 @@ export interface CachedTool<TParams = unknown, TResult = unknown> extends Tool<T
   cache: {
     stats(): CacheStats;
     clear(): Promise<void>;
-    invalidate(params: TParams): Promise<boolean>;
-    warmup(entries: Array<{ params: TParams; result: TResult }>): Promise<void>;
+    /** Drops the answer of a call, of `userId` in a cache kept per user, which needs it */
+    invalidate(params: TParams, options?: { userId?: string }): Promise<boolean>;
+    /** Keeps answers ahead of the calls, each of its `userId` in a cache kept per user */
+    warmup(entries: Array<{ params: TParams; result: TResult; userId?: string }>): Promise<void>;
   };
 }
 

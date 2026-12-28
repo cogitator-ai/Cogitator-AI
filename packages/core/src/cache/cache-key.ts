@@ -5,14 +5,20 @@ export interface CacheKeyOptions {
   params: unknown;
   /** Key prefix (default `toolcache`); a `:` is added when it does not end with one */
   prefix?: string;
+  /** The user whose answer it is; a key without one is shared */
+  userId?: string;
 }
 
 export function generateCacheKey(options: CacheKeyOptions): string {
-  const { toolName, params, prefix = 'toolcache' } = options;
+  const { toolName, params, prefix = 'toolcache', userId } = options;
   const paramsStr = stableStringify(params);
   const hash = createHash('sha256').update(`${toolName}:${paramsStr}`).digest('hex').slice(0, 16);
   const separator = prefix.endsWith(':') ? '' : ':';
-  return `${prefix}${separator}${toolName}:${hash}`;
+  const owner =
+    userId === undefined
+      ? ''
+      : `user-${createHash('sha256').update(userId).digest('hex').slice(0, 32)}:`;
+  return `${prefix}${separator}${toolName}:${owner}${hash}`;
 }
 
 export function stableStringify(obj: unknown): string {
@@ -41,7 +47,10 @@ export function stableStringify(obj: unknown): string {
   return '{' + pairs.join(',') + '}';
 }
 
-/** The part of a cache key before its hash, the same for every call of one tool */
+/**
+ * The part of a cache key before its hash, the same for every call of one tool (and of one user,
+ * in a cache kept per user)
+ */
 export function toolKeyPrefix(cacheKey: string): string {
   return cacheKey.slice(0, cacheKey.lastIndexOf(':') + 1);
 }
