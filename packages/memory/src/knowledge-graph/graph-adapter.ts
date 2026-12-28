@@ -789,14 +789,17 @@ export class PostgresGraphAdapter implements GraphAdapter {
     sourceNodeIds: string[]
   ): Promise<MemoryResult<GraphNode>> {
     return this.run(async () => {
-      if (!unwrap(await this.getNode(targetNodeId))) {
+      const targetNode = unwrap(await this.getNode(targetNodeId));
+      if (!targetNode) {
         return this.failure(`Target node not found: ${targetNodeId}`);
       }
+      let properties = targetNode.properties;
       const sourceEvidence: (Evidence[] | undefined)[] = [];
       for (const sourceId of sourceNodeIds) {
         if (sourceId === targetNodeId) continue;
         const sourceNode = unwrap(await this.getNode(sourceId));
         sourceEvidence.push(sourceNode?.evidence);
+        properties = { ...sourceNode?.properties, ...properties };
 
         await this.pool.query(
           `UPDATE ${this.schema}.graph_edges
@@ -833,8 +836,7 @@ export class PostgresGraphAdapter implements GraphAdapter {
       }
 
       const evidence = mergeEvidence(mergedNode.evidence, sourceEvidence);
-      if (!evidence) return this.success(mergedNode);
-      return this.updateNode(targetNodeId, { evidence });
+      return this.updateNode(targetNodeId, { properties, ...(evidence && { evidence }) });
     });
   }
 

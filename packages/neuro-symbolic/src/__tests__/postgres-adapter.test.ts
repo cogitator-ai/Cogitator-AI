@@ -660,9 +660,13 @@ describe('PostgresGraphAdapter mergeNodes', () => {
 
   it('moves the edges of every source in one transaction and gives the target the rest', async () => {
     put('t', { aliases: ['T'], properties: { own: 1 }, evidence: [first] });
-    put('a', { aliases: ['A2'], properties: { size: 2 }, evidence: [second, first] });
+    put('a', {
+      aliases: ['A2'],
+      properties: { size: 2, own: 'of the duplicate' },
+      evidence: [second, first],
+    });
     put('b');
-    put('c', { evidence: [{ ...second }, extra] });
+    put('c', { properties: { size: 3, last: true }, evidence: [{ ...second }, extra] });
     put('foreign', { agent_id: 'other', properties: { leaked: true } });
 
     const merged = unwrap(
@@ -671,7 +675,7 @@ describe('PostgresGraphAdapter mergeNodes', () => {
 
     expect(merged).toMatchObject({
       aliases: ['T', 'a', 'A2', 'b', 'c'],
-      properties: { own: 1, size: 2 },
+      properties: { own: 1, size: 2, last: true },
       evidence: [first, second, extra],
     });
     expect(merged.properties).not.toHaveProperty('leaked');

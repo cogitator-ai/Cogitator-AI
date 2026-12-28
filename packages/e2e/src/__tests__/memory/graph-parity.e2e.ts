@@ -270,10 +270,13 @@ const asked: Record<string, (graph: GraphAdapter, world: World) => Promise<unkno
     ),
   'the edges left after a merge': async (graph, world) => {
     const { ids } = world;
+    must(await graph.updateNode(ids.Cid, { properties: { city: 'Lisbon' } }));
+    must(await graph.updateNode(ids.Bob, { properties: { city: 'Porto', age: 40 } }));
     const merged = given(await graph.mergeNodes(ids.Cid, [ids.Bob]));
     const edges = given(await graph.queryEdges({ agentId: AGENT }));
     return {
       aliases: merged === 'failed' ? merged : merged.aliases,
+      properties: merged === 'failed' ? merged : merged.properties,
       bob: given(await graph.getNode(ids.Bob)),
       edges:
         edges === 'failed'

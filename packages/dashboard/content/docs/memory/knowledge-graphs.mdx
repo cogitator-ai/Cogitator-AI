@@ -294,7 +294,7 @@ const nodes = unwrap(
 
 ### Node Merging
 
-Merge duplicate nodes into a target node: edges are redirected to it, the duplicates' names and aliases become its aliases, and the duplicates are deleted:
+Merge duplicate nodes into a target node: edges are redirected to it, the duplicates' names and aliases become its aliases, and the duplicates are deleted. The target keeps its own properties and takes from the duplicates those it lacks, from the one named first when several have it:
 
 ```typescript
 const merged = unwrap(await graph.mergeNodes(primaryNodeId, [duplicateId1, duplicateId2]));
