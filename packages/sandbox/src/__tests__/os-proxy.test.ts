@@ -258,7 +258,7 @@ describe('ProxySession', () => {
 
   it('lets a deny win over an allow', async () => {
     const session = await start({
-      rules: rules(['*'], [`127.0.0.1:${upstreamPort}`]),
+      rules: rules([`127.0.0.1:${upstreamPort}`], [`127.0.0.1:${upstreamPort}`]),
     });
     const reply = await exchange(
       session.port!,
@@ -282,6 +282,52 @@ describe('ProxySession', () => {
       'resolved to a deny-listed address',
       'resolved to a deny-listed address',
     ]);
+  });
+
+  it('takes `*` for names only: an address is let through when it is listed itself', async () => {
+    const session = await start({ rules: rules(['*', '*:80']) });
+    for (const target of ['169.254.169.254:80', `127.0.0.1:${echoPort}`, '[2001:db8::1]:443']) {
+      expect(await exchange(session.port!, `CONNECT ${target} HTTP/1.1\r\n\r\n`), target).toMatch(
+        /^HTTP\/1\.1 403/
+      );
+    }
+    expect(socksCode(await exchange(session.port!, socksRequest([127, 0, 0, 1], echoPort)))).toBe(
+      0x02
+    );
+    expect(new Set(session.violations.map((violation) => violation.reason))).toEqual(
+      new Set([
+        'not on the allow list, and nothing decides other hosts: * stands for names, list the address itself',
+      ])
+    );
+
+    const listed = await start({ rules: rules(['*', `127.0.0.1:${echoPort}`]) });
+    expect(
+      await exchange(listed.port!, `CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\n\r\nok`, /ok$/)
+    ).toContain('200');
+  });
+
+  it('asks the decider about an address `*` does not cover, but not under a command list', async () => {
+    const decide = vi.fn(async () => true);
+    const asked = await start({ rules: rules(['*']), decide });
+    const request = `CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\n\r\nok`;
+    expect(await exchange(asked.port!, request, /ok$/)).toContain('200');
+    expect(decide).toHaveBeenCalledTimes(1);
+
+    const command = await start({
+      rules: rules([]),
+      decide,
+      commandAllowed: parseDomainList(['*'], 'allow').patterns,
+    });
+    expect(await exchange(command.port!, request)).toMatch(/403/);
+    expect(decide).toHaveBeenCalledTimes(1);
+  });
+
+  it('denies addresses too with `*` on the deny list', async () => {
+    const session = await start({ rules: rules([`127.0.0.1:${echoPort}`], ['*']) });
+    expect(await exchange(session.port!, `CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\n\r\n`)).toMatch(
+      /403/
+    );
+    expect(session.violations[0].reason).toBe('denied by the deniedDomains entry *');
   });
 
   it('refuses a host whose decision fails', async () => {

@@ -62,7 +62,7 @@ Inside the writable roots a command still cannot write what Cogitator and Claude
 Commands get `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (SOCKS5) pointing at a proxy that serves that command alone, so every connection is attributed to it. For each host:
 
 1. a `deniedDomains` entry refuses it, whatever allows it
-2. an `allowedDomains` entry lets it through: `github.com` that host only, `*.npmjs.org` its subdomains, `*` every host, an IPv4 address or a bracketed IPv6 one (`[::1]`), each with an optional `:port`
+2. an `allowedDomains` entry lets it through: `github.com` that host only, `*.npmjs.org` its subdomains, `*` every host name, an IPv4 address or a bracketed IPv6 one (`[::1]`), each with an optional `:port`. A wildcard lets no IP address through: `169.254.169.254` or `10.0.0.5` has to be listed itself, else it is decided as an unknown host. In `deniedDomains`, `*` covers addresses too
 3. the hosts the command lists for itself (`allowedDomains` of the call) let it through, and with such a list any other host is refused without asking
 4. `strictAllowlist` refuses it
 5. the call's `onUnknownHost` decides, else the sandbox's own `onUnknownHost`, else it is refused

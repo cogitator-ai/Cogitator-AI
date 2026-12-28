@@ -41,8 +41,9 @@ export interface OsSandboxFilesystemPolicy {
 /**
  * Which hosts sandboxed commands reach. A command has no route out but the sandbox's proxy
  * (HTTP `CONNECT` and SOCKS5), which checks each host against these lists. An entry is a host
- * (`github.com`, exactly that host), a wildcard (`*.npmjs.org`, its subdomains), `*` (every host),
- * an IPv4 address or a bracketed IPv6 one (`[::1]`), each with an optional `:port`
+ * (`github.com`, exactly that host), a wildcard (`*.npmjs.org`, its subdomains), `*` (every host
+ * name), an IPv4 address or a bracketed IPv6 one (`[::1]`), each with an optional `:port`. Wildcards
+ * allow no IP address, which has to be listed itself, and `*` denies addresses too
  */
 export interface OsSandboxNetworkPolicy {
   /** Hosts commands reach without anyone asked */
