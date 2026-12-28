@@ -481,6 +481,18 @@ describe('SQLiteGraphAdapter', () => {
     ]);
   });
 
+  it('keeps the properties of the node others merge into, and takes what it lacks', async () => {
+    const target = await node('Alice', { properties: { city: 'Lisbon', phone: null } });
+    const first = await node('Ali', { properties: { city: 'Porto', phone: '1', age: 30 } });
+    const second = await node('A.', { properties: { age: 31, team: 'Atlas' } });
+
+    const merged = ok(await adapter.mergeNodes(target.id, [first.id, second.id]));
+
+    const properties = { city: 'Lisbon', phone: null, age: 30, team: 'Atlas' };
+    expect(merged.properties).toEqual(properties);
+    expect(ok(await adapter.getNode(target.id))?.properties).toEqual(properties);
+  });
+
   it('deletes nothing when it merges into a missing node or a node into itself', async () => {
     const alice = await node('Alice');
     const bob = await node('Bob');

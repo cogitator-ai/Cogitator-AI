@@ -134,7 +134,11 @@ describe('MemoryGraphAdapter', () => {
   });
 
   it('merges nodes: names, properties and edges move to the target', async () => {
-    await graph.node('ACME Inc', { aliases: ['Acme Corp'], properties: { size: 9 } });
+    unwrap(await adapter.updateNode(ids.Acme, { properties: { city: 'Lisbon', ceo: null } }));
+    await graph.node('ACME Inc', {
+      aliases: ['Acme Corp'],
+      properties: { size: 9, city: 'Porto', ceo: 'Bob' },
+    });
     await graph.node('Foreign', { agentId: 'other' });
     await graph.edge('ACME Inc', 'France', { type: 'located_in', weight: 4 });
     await graph.edge('Bob', 'ACME Inc', { type: 'works_at', weight: 5 });
@@ -148,7 +152,7 @@ describe('MemoryGraphAdapter', () => {
     expect(merged).toMatchObject({
       id: ids.Acme,
       aliases: ['ACME Inc', 'Acme Corp'],
-      properties: { size: 9 },
+      properties: { size: 9, city: 'Lisbon', ceo: null },
     });
     expect(unwrap(await adapter.getNode(ids['ACME Inc']))).toBeNull();
     expect(unwrap(await adapter.getNode(ids.Foreign))).not.toBeNull();

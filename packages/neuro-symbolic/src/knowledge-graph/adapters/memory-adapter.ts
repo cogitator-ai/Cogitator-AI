@@ -502,7 +502,7 @@ export class MemoryGraphAdapter implements GraphAdapter {
     }
 
     const allAliases = new Set(targetNode.aliases);
-    const allProperties = { ...targetNode.properties };
+    let allProperties = targetNode.properties;
     const sourceEvidence: (Evidence[] | undefined)[] = [];
 
     for (const sourceId of sourceNodeIds) {
@@ -513,7 +513,7 @@ export class MemoryGraphAdapter implements GraphAdapter {
 
       allAliases.add(sourceNode.name);
       sourceNode.aliases.forEach((a) => allAliases.add(a));
-      Object.assign(allProperties, sourceNode.properties);
+      allProperties = { ...sourceNode.properties, ...allProperties };
 
       const edgesToRepoint: Omit<GraphEdge, 'id' | 'createdAt' | 'updatedAt'>[] = [];
 

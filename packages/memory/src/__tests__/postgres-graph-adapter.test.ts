@@ -658,8 +658,12 @@ describe('PostgresGraphAdapter', () => {
           if (text.startsWith('UPDATE cogitator.graph_nodes SET') && text.includes('RETURNING *')) {
             const id = values.at(-1) as string;
             const row = { ...stored.get(id) };
-            if (text.includes('evidence = $1::jsonb'))
-              row.evidence = JSON.parse(values[0] as string);
+            for (const [, column, position, json] of text.matchAll(
+              /(properties|evidence) = \$(\d+)(::jsonb)?/g
+            )) {
+              const value = values[Number(position) - 1];
+              row[column] = json ? JSON.parse(value as string) : value;
+            }
             stored.set(id, row);
             return { rows: [row] };
           }
@@ -667,8 +671,20 @@ describe('PostgresGraphAdapter', () => {
         });
       });
 
-      const put = (id: string, own?: Evidence[]) =>
-        stored.set(id, { ...nodeRow(id, id), ...(own ? { evidence: own } : {}) });
+      const put = (id: string, own?: Evidence[], properties: Record<string, unknown> = {}) =>
+        stored.set(id, { ...nodeRow(id, id), properties, ...(own ? { evidence: own } : {}) });
+
+      it('keeps the properties of the target and takes from the sources those it lacks', async () => {
+        put('node_t', undefined, { city: 'Lisbon' });
+        put('node_a', undefined, { city: 'Porto', age: 30 });
+        put('node_b', undefined, { age: 31, team: 'Atlas' });
+
+        const res = await adapter.mergeNodes('node_t', ['node_a', 'node_b']);
+
+        const properties = { city: 'Lisbon', age: 30, team: 'Atlas' };
+        expect(res.success && res.data.properties).toEqual(properties);
+        expect(stored.get('node_t')?.properties).toEqual(properties);
+      });
 
       it('gives the target its own evidence and that of every source once, in order', async () => {
         put('node_t', [evidence[0]]);

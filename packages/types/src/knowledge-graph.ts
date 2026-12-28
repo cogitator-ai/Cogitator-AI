@@ -263,6 +263,11 @@ export interface GraphAdapter {
     direction?: TraversalDirection
   ): Promise<MemoryResult<{ node: GraphNode; edge: GraphEdge }[]>>;
 
+  /**
+   * Merges duplicates into one node: it takes their names as aliases, their edges and their
+   * evidence, and the properties it lacks. Its own properties stay, and of two duplicates the one
+   * named first gives a property.
+   */
   mergeNodes(targetNodeId: string, sourceNodeIds: string[]): Promise<MemoryResult<GraphNode>>;
   clearGraph(agentId: string): Promise<MemoryResult<void>>;
   getGraphStats(agentId: string): Promise<MemoryResult<GraphStats>>;

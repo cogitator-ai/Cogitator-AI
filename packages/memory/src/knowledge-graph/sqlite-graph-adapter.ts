@@ -886,15 +886,18 @@ export class SQLiteGraphAdapter implements GraphAdapter {
   ): Promise<MemoryResult<GraphNode>> {
     return this.run(async () => {
       const db = this.ensureDb();
-      if (!unwrap(await this.getNode(targetNodeId))) {
+      const targetNode = unwrap(await this.getNode(targetNodeId));
+      if (!targetNode) {
         return this.failure(`Target node not found: ${targetNodeId}`);
       }
+      let properties = targetNode.properties;
       const sourceEvidence: (Evidence[] | undefined)[] = [];
 
       for (const sourceId of sourceNodeIds) {
         if (sourceId === targetNodeId) continue;
         const sourceNode = unwrap(await this.getNode(sourceId));
         sourceEvidence.push(sourceNode?.evidence);
+        properties = { ...sourceNode?.properties, ...properties };
 
         db.prepare(`UPDATE graph_edges SET source_node_id = ? WHERE source_node_id = ?`).run(
           targetNodeId,
@@ -936,8 +939,7 @@ export class SQLiteGraphAdapter implements GraphAdapter {
       }
 
       const evidence = mergeEvidence(mergedNode.evidence, sourceEvidence);
-      if (!evidence) return this.success(mergedNode);
-      return this.updateNode(targetNodeId, { evidence });
+      return this.updateNode(targetNodeId, { properties, ...(evidence && { evidence }) });
     });
   }
 

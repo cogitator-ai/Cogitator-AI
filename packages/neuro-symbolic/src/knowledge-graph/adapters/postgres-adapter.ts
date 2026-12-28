@@ -901,7 +901,7 @@ export class PostgresGraphAdapter implements GraphAdapter {
 
     const targetNode = targetNodeResult.data;
     const allAliases = new Set(targetNode.aliases);
-    const allProperties = { ...targetNode.properties };
+    let allProperties = targetNode.properties;
     const mergeIds: string[] = [];
     const sourceEvidence: (Evidence[] | undefined)[] = [];
 
@@ -916,7 +916,7 @@ export class PostgresGraphAdapter implements GraphAdapter {
       sourceEvidence.push(sourceNode.evidence);
       allAliases.add(sourceNode.name);
       sourceNode.aliases.forEach((a) => allAliases.add(a));
-      Object.assign(allProperties, sourceNode.properties);
+      allProperties = { ...sourceNode.properties, ...allProperties };
     }
 
     const client = await this.pool.connect();

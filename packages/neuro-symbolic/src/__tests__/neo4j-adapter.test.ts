@@ -618,11 +618,14 @@ describe('Neo4jGraphAdapter evidence and merging', () => {
     });
     const { id: ali } = await graph.node('Ali', {
       aliases: ['A2'],
-      properties: { size: 2 },
+      properties: { size: 2, own: 'of the duplicate' },
       evidence: [second, first],
     });
     const { id: plain } = await graph.node('A.');
-    const { id: last } = await graph.node('Alice S.', { evidence: [{ ...second }, extra] });
+    const { id: last } = await graph.node('Alice S.', {
+      properties: { size: 3, last: true },
+      evidence: [{ ...second }, extra],
+    });
     const { id: foreign } = await graph.node('Eve', {
       agentId: 'other',
       properties: { leaked: 1 },
@@ -633,7 +636,7 @@ describe('Neo4jGraphAdapter evidence and merging', () => {
     );
 
     expect(merged.aliases).toEqual(['Al', 'Ali', 'A2', 'A.', 'Alice S.']);
-    expect(merged.properties).toEqual({ own: 1, size: 2 });
+    expect(merged.properties).toEqual({ own: 1, size: 2, last: true });
     expect(merged.evidence).toEqual([first, second, extra]);
     expect(JSON.parse(store.nodes.get(target)?.evidence as string)).toEqual(merged.evidence);
     expect(store.transaction.map(({ params }) => params)).toEqual(
