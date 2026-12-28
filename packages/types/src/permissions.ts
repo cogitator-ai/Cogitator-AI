@@ -14,7 +14,9 @@ export type PermissionBehavior = 'allow' | 'ask' | 'deny';
  * - `default`: a call asks when its tool needs approval (`requiresApproval`, the guardrails), and
  *   every edit (tools whose `access` is `edit`) asks unless an allow rule covers it
  * - `acceptEdits`: as `default`, and edits of files inside the workspace (tools whose `access`
- *   is `edit`, and `mkdir`, `touch`, `mv`, `cp` commands on workspace paths) run without asking
+ *   is `edit`, and `mkdir`, `touch`, `mv`, `cp` commands on workspace paths) run without asking,
+ *   except of files that would let the agent run more than it may (`.git`, `.claude`,
+ *   `.cogitator`, `.mcp.json`, a shell's startup files and the like)
  * - `plan`: only read-only tools of the runtime (`annotations.readOnlyHint` or `access.kind`
  *   `read`, never those an MCP server describes) and read-only shell commands run, every other call
  *   is refused until the model presents its plan with `exit_plan_mode` and a person approves it

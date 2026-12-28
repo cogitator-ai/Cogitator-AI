@@ -36,6 +36,8 @@ beforeAll(async () => {
   root = join(base, 'project');
   mkdirSync(join(root, 'src'), { recursive: true });
   mkdirSync(join(root, 'private'));
+  mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+  symlinkSync(join(root, '.git', 'hooks'), join(root, 'hooks'));
   mkdirSync(join(base, 'shared'));
   mkdirSync(join(base, 'outside'));
   writeFileSync(join(root, 'src', 'app.ts'), '');
@@ -547,6 +549,60 @@ describe('links on the way of a command', () => {
     expect(await write('link/../key')).toBe('ask');
     expect(await write('dist/a')).toBe('ask');
     expect(await write('app/../b')).toBe('allow');
+  });
+});
+
+describe('files that would let an agent run more than it may', () => {
+  const write = (path: string, mode: PermissionMode = 'acceptEdits') =>
+    verdict(ws('write_file'), { path, content: '' }, {}, mode);
+
+  it.each([
+    '.cogitator/settings.local.json',
+    '.claude/hooks/a.sh',
+    '.git/hooks/pre-commit',
+    'src/.git/config',
+    '.vscode/tasks.json',
+    '.mcp.json',
+    'src/.zshrc',
+    'hooks/pre-commit',
+  ])('acceptEdits asks before %s', async (path) => {
+    expect(await write(path)).toBe('ask');
+    expect(await command(`cp src/app.ts ${path}`, {}, 'acceptEdits')).toBe('ask');
+    expect(await command(`echo x > ${path}`, { allow: ['Bash(echo *)'] }, 'acceptEdits')).toBe(
+      'ask'
+    );
+  });
+
+  it('leaves other files and other modes alone', async () => {
+    for (const path of ['.gitignore', '.github/ci.yml', '.env', 'src/git/config']) {
+      expect(await write(path)).toBe('allow');
+    }
+    expect(await write('.git/hooks/pre-commit', 'bypassPermissions')).toBe('allow');
+    expect(
+      await verdict(
+        ws('write_file'),
+        { path: '.git/hooks/pre-commit', content: '' },
+        { allow: ['Edit(./.git/hooks/**)'] },
+        'acceptEdits'
+      )
+    ).toBe('allow');
+  });
+
+  it('counts only folders inside the workspace, which may be a worktree of an agent', async () => {
+    const worktree = new LocalWorkspace({ root: join(root, '.claude', 'worktrees', 'a') });
+    await worktree.start();
+    const { decision } = await resolvePermission(
+      ws('write_file'),
+      { path: 'src/a.ts', content: '' },
+      {
+        mode: 'acceptEdits',
+        rules: new PermissionRuleSet([]),
+        needsApproval: true,
+        workspace: worktree,
+      }
+    );
+    await worktree.dispose();
+    expect(decision).toBe('allow');
   });
 });
 
