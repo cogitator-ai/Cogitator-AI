@@ -105,6 +105,12 @@ function parseToolContent(content: string): unknown {
   }
 }
 
+/** The error a failed call's tool message gave the model: spans leave its text out by default */
+function errorOfResult(result: unknown): string | undefined {
+  if (typeof result !== 'object' || result === null || !('error' in result)) return undefined;
+  return typeof result.error === 'string' ? result.error : undefined;
+}
+
 function extractSteps(runResult: RunResult): ExecutionStep[] {
   const steps: ExecutionStep[] = [];
   const toolResults = toolResultsByCallId(runResult.messages);
@@ -127,7 +133,12 @@ function extractSteps(runResult: RunResult): ExecutionStep[] {
       const resultName = toolCall?.name ?? toolName;
       const error =
         span.status === 'error' || span.attributes['tool.success'] === false
-          ? String(span.attributes['tool.error'] ?? span.attributes.error ?? 'Unknown error')
+          ? String(
+              span.attributes['tool.error'] ??
+                span.attributes.error ??
+                errorOfResult(resultCallId ? toolResults.get(resultCallId) : undefined) ??
+                'Unknown error'
+            )
           : undefined;
 
       steps.push({

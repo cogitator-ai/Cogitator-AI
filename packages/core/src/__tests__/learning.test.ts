@@ -776,6 +776,37 @@ describe('AgentOptimizer', () => {
     expect(await traceStore.get('r1')).toEqual(captured);
   });
 
+  it('reads why a call failed from its message when the span does not say', async () => {
+    const captured = await optimizer().captureTrace(
+      runResult('r1', {
+        toolCalls: [{ id: 'c1', name: 'search', arguments: {} }],
+        messages: [
+          { role: 'user', content: 'q' },
+          { role: 'tool', content: '{"error":"no such file"}', toolCallId: 'c1', name: 'search' },
+        ],
+        trace: {
+          traceId: 'tr',
+          spans: [
+            {
+              id: 's1',
+              traceId: 'tr',
+              name: 'tool.search',
+              kind: 'internal',
+              status: 'error',
+              startTime: 0,
+              endTime: 1,
+              duration: 1,
+              attributes: { 'tool.name': 'search', 'tool.call_id': 'c1', 'tool.success': false },
+            },
+          ],
+        },
+      }),
+      'q'
+    );
+
+    expect(captured.steps[0].toolResult?.error).toBe('no such file');
+  });
+
   it('counts the share of tool calls that worked', async () => {
     const spans = ['c1', 'c2', 'c3'].map((id, i) => ({
       id,

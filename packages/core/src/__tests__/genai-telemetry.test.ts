@@ -240,6 +240,87 @@ describe('GenAI semantic conventions on run spans', () => {
     expect(has([...result.trace.spans])).toBe(false);
   });
 
+  describe('what a tool was given and what failed', () => {
+    const SECRET = 'postgres://admin:secret@db';
+    const failing = new Agent({
+      name: 'failing',
+      model: 'test/model-1',
+      instructions: 'Answer.',
+      tools: [
+        tool({
+          name: 'lookup',
+          description: 'Fails',
+          parameters: z.object({ term: z.string() }),
+          execute: async (): Promise<string> => {
+            throw new Error(`cannot reach ${SECRET}`);
+          },
+        }),
+      ],
+    });
+
+    it('reaches only the observer that asked for content', async () => {
+      const plain: Span[] = [];
+      const curious: Span[] = [];
+      const runSpans: Span[] = [];
+      const { cog } = runtime({
+        observers: [
+          { onSpan: (span) => plain.push(span) },
+          { captureContent: true, onSpan: (span) => curious.push(span) },
+        ],
+      });
+      const result = await cog.run(failing, {
+        input: 'please look it up',
+        onSpan: (span) => runSpans.push(span),
+      });
+
+      for (const spans of [plain, runSpans, result.trace.spans]) {
+        const [span] = byName(spans, 'tool.lookup');
+        expect(span.status).toBe('error');
+        expect(span.attributes).toMatchObject({
+          'tool.name': 'lookup',
+          'tool.success': false,
+          [GEN_AI.errorType]: 'tool_error',
+        });
+        expect(JSON.stringify(spans)).not.toMatch(/secret|otel/);
+      }
+      const [span] = byName(curious, 'tool.lookup');
+      expect(span.attributes['tool.arguments']).toBe('{"term":"otel"}');
+      expect(span.attributes['tool.error']).toContain(SECRET);
+    });
+
+    it('is on the spans of a runtime that captures content', async () => {
+      const { cog } = runtime({ captureContent: true });
+      const result = await cog.run(failing, { input: 'please look it up' });
+      const [span] = byName(result.trace.spans, 'tool.lookup');
+      expect(span.attributes['tool.arguments']).toBe('{"term":"otel"}');
+      expect(span.attributes['tool.error']).toContain(SECRET);
+    });
+
+    it('keeps the text of the error off a failed run and other failed spans', async () => {
+      const plain: Span[] = [];
+      const curious: Span[] = [];
+      const { cog, llm } = runtime({
+        observers: [
+          { onSpan: (span) => plain.push(span) },
+          { captureContent: true, onSpan: (span) => curious.push(span) },
+        ],
+      });
+      vi.mocked(llm.chat).mockRejectedValue(new TypeError(`cannot reach ${SECRET}`));
+      await expect(cog.run(failing, { input: 'hello' })).rejects.toThrow(SECRET);
+      const root = byName(plain, 'agent.run')[0];
+      cog.recordSpan(
+        { ...root, name: 'swarm.run', attributes: { error: SECRET } },
+        { runId: 'swarm-1' }
+      );
+
+      expect(root.attributes[GEN_AI.errorType]).toBe('TypeError');
+      expect(plain.map((span) => span.name)).toContain('swarm.run');
+      expect(JSON.stringify(plain)).not.toContain('secret');
+      expect(byName(curious, 'agent.run')[0].attributes.error).toContain(SECRET);
+      expect(byName(curious, 'swarm.run')[0].attributes.error).toBe(SECRET);
+    });
+  });
+
   it('measures the time to the first chunk of a streamed answer', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const { cog } = runtime();

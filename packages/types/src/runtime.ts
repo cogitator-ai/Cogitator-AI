@@ -78,9 +78,10 @@ export interface TelemetryConfig {
    * Record the GenAI content attributes on the spans: what the model was sent and answered
    * (`gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`,
    * `gen_ai.tool.definitions`) and tool arguments and results (`gen_ai.tool.call.arguments`,
-   * `gen_ai.tool.call.result`). Off by default: prompts and answers are often sensitive and large.
-   * Cogitator's own `tool.arguments`, `tool.error` and `decision.answers` attributes are recorded
-   * as before, whatever this says.
+   * `gen_ai.tool.call.result`, `tool.arguments`), and the text of errors (`tool.error` of a tool,
+   * `error` of a run, a workflow or a swarm). Off by default: prompts, answers and errors are often
+   * sensitive and large. A failed span says what failed in `error.type` either way.
+   * `decision.answers` of `decide()` is recorded whatever this says.
    */
   captureContent?: boolean;
 }

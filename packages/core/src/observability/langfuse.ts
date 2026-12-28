@@ -13,6 +13,7 @@ import type {
   LangfuseSpanClient,
   LangfuseTraceClient,
 } from 'langfuse';
+import { GEN_AI } from './genai';
 
 export interface LangfuseConfig {
   publicKey: string;
@@ -175,7 +176,8 @@ export class LangfuseExporter {
     const langfuseSpan = this.activeSpans.get(span.id);
     if (!langfuseSpan) return;
 
-    const failure = span.attributes['tool.error'] ?? span.attributes.error;
+    const failure =
+      span.attributes['tool.error'] ?? span.attributes.error ?? span.attributes[GEN_AI.errorType];
     langfuseSpan.update({
       output: span.attributes.output,
       endTime: new Date(span.endTime),

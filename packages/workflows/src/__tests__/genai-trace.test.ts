@@ -85,11 +85,14 @@ describe('one trace for a workflow', () => {
     await new WorkflowExecutor(cog).execute(workflow);
     const reported = spans.find((span) => span.name === 'workflow.run');
     expect(reported?.status).toBe('error');
-    expect(reported?.attributes).toMatchObject({
-      [GEN_AI.errorType]: 'TypeError',
-      error: 'no such field',
-    });
+    expect(reported?.attributes[GEN_AI.errorType]).toBe('TypeError');
+    expect(reported?.attributes).not.toHaveProperty('error');
     expect(reported).not.toHaveProperty('parentId');
+
+    const withText: Span[] = [];
+    cog.observe({ captureContent: true, onSpan: (span) => withText.push(span) });
+    await new WorkflowExecutor(cog).execute(workflow);
+    expect(withText.at(-1)?.attributes.error).toBe('no such field');
 
     const tracer = createTracer({ exporter: 'noop' });
     const startWorkflowSpan = vi.spyOn(tracer, 'startWorkflowSpan');

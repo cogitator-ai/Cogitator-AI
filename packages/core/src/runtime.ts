@@ -3669,9 +3669,7 @@ export class Cogitator implements ToolInvoker {
           {
             'tool.name': toolCall.name,
             'tool.call_id': toolCall.id,
-            'tool.arguments': JSON.stringify(toolCall.arguments),
             'tool.success': !result.error,
-            'tool.error': result.error,
             [GEN_AI.operationName]: 'execute_tool',
             [GEN_AI.toolName]: toolCall.name,
             [GEN_AI.toolCallId]: toolCall.id,
@@ -3680,10 +3678,11 @@ export class Cogitator implements ToolInvoker {
             ...(conversationId && { [GEN_AI.conversationId]: conversationId }),
             ...(result.error && { [GEN_AI.errorType]: result.errorCode ?? TOOL_ERROR_TYPE }),
             ...(captureContent && {
+              'tool.arguments': safeJson(toolCall.arguments),
               [GEN_AI.toolCallArguments]: safeJson(toolCall.arguments),
-              ...(!result.error && {
-                [GEN_AI.toolCallResult]: toolResultContent(result.result, span.maxLength),
-              }),
+              ...(result.error
+                ? { 'tool.error': result.error }
+                : { [GEN_AI.toolCallResult]: toolResultContent(result.result, span.maxLength) }),
             }),
           },
           result.error ? 'error' : 'ok',
