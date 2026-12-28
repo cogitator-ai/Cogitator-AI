@@ -19,10 +19,10 @@ Every run produces spans, returned in `result.trace.spans` and streamed one by o
 | --------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `agent.run`     | `internal` | `agent.id`, `agent.name`, `agent.model`, `run.id`, `run.thread_id`, `run.iterations`, `run.tool_calls`, `run.input_tokens`, `run.output_tokens`           |
 | `llm.chat`      | `client`   | `llm.model`, `llm.iteration`, `llm.input_tokens`, `llm.output_tokens`, `llm.cost`, `llm.cached_input_tokens`, `llm.reasoning_tokens`, `llm.finish_reason` |
-| `tool.<name>`   | `internal` | `tool.name`, `tool.call_id`, `tool.arguments`, `tool.success`, `tool.error`                                                                               |
+| `tool.<name>`   | `internal` | `tool.name`, `tool.call_id`, `tool.success`, with content also `tool.arguments`, `tool.error`                                                             |
 | `agent.handoff` | `internal` | `handoff.from`, `handoff.to`                                                                                                                              |
 
-The root `agent.run` span is emitted last (when the run ends). A failed run emits it with status `error`, an `error` attribute and `error.type` (the Cogitator error code, such as `RUN_TIMEOUT`, else the error's class).
+The root `agent.run` span is emitted last (when the run ends). A failed run emits it with status `error` and `error.type` (the Cogitator error code, such as `RUN_TIMEOUT`, else the error's class). The text of the error, which may quote a query or a URL with its password, is the `error` attribute, recorded with [content](#recording-prompts-and-answers) only.
 
 Trace and span ids are W3C ids: 32 hex characters for a trace, 16 for a span.
 
@@ -43,19 +43,19 @@ Next to the attributes above, which stay for compatibility, every span carries t
 
 ### Recording Prompts and Answers
 
-What the model was sent and answered is sensitive and often large, so it is off by default. Turn it on for a runtime:
+What the model was sent and answered, what tools were given and the text of errors are sensitive and often large, so they are off by default. Turn them on for a runtime:
 
 ```typescript
 const cog = new Cogitator({ telemetry: { captureContent: true } });
 ```
 
-Model call spans then carry `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages` and `gen_ai.tool.definitions`, and tool spans `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`, as JSON strings in the convention's shapes:
+Model call spans then carry `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages` and `gen_ai.tool.definitions`, and tool spans `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result` (also as `tool.arguments`), as JSON strings in the convention's shapes. Failed spans carry the text of the error: `tool.error` of a tool, `error` of a run, a workflow or a swarm:
 
 ```json
 [{ "role": "user", "parts": [{ "type": "text", "content": "What is the weather in Paris?" }] }]
 ```
 
-An observer can also ask for content for itself with `captureContent: true`. Content is then recorded while it watches, and only the observers that asked for it receive it: the others, the run's own `onSpan` and `result.trace.spans` get the spans without those attributes. This is how [Cogitator Studio](/docs/getting-started/studio) shows the prompt and the answer of every model call without sending them to your OTLP backend.
+An observer can also ask for content for itself with `captureContent: true`, an exporter's too: `{ ...langfuse.observer(), captureContent: true }`. Content is then recorded while it watches, and only the observers that asked for it receive it: the others, the run's own `onSpan` and `result.trace.spans` get the spans without those attributes. This is how [Cogitator Studio](/docs/getting-started/studio) shows the prompt and the answer of every model call without sending them to your OTLP backend.
 
 ## One Trace Across Runs
 

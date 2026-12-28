@@ -113,21 +113,28 @@ export function toolResultContent(result: unknown, maxLength: number): string {
   return truncateToolResultText(text, maxLength);
 }
 
-/** The attributes that carry model and tool content, recorded only on opt-in. */
-export const GEN_AI_CONTENT_ATTRIBUTES: readonly string[] = [
+/**
+ * The attributes that carry model and tool content, recorded only on opt-in. The text of an error
+ * is content too: it quotes what a tool was given, a query, a URL with its password. `error.type`
+ * says what failed without it.
+ */
+const CONTENT_ATTRIBUTES: readonly string[] = [
   GEN_AI.systemInstructions,
   GEN_AI.inputMessages,
   GEN_AI.outputMessages,
   GEN_AI.toolDefinitions,
   GEN_AI.toolCallArguments,
   GEN_AI.toolCallResult,
+  'tool.arguments',
+  'tool.error',
+  'error',
 ];
 
 /** `span` without the content attributes, the span itself when it has none. */
 export function withoutContent(span: Span): Span {
-  if (!GEN_AI_CONTENT_ATTRIBUTES.some((key) => key in span.attributes)) return span;
+  if (!CONTENT_ATTRIBUTES.some((key) => key in span.attributes)) return span;
   const attributes = { ...span.attributes };
-  for (const key of GEN_AI_CONTENT_ATTRIBUTES) delete attributes[key];
+  for (const key of CONTENT_ATTRIBUTES) delete attributes[key];
   return { ...span, attributes };
 }
 

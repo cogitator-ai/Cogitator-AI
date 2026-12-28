@@ -222,6 +222,18 @@ describe('LangfuseExporter', () => {
     expect(run).not.toHaveProperty('level');
   });
 
+  it('says what kind of failure it was when the span carries no text of it', async () => {
+    const exporter = await langfuse();
+    const observer = exporter.observer();
+    observer.onRunStart?.(start('run-1'));
+    const attributes = { 'error.type': 'tool_error' };
+    observer.onSpan?.(span('read', { status: 'error', attributes }), { runId: 'run-1' } as never);
+
+    const { read } = await received(exporter);
+
+    expect(read).toMatchObject({ level: 'ERROR', statusMessage: 'tool_error' });
+  });
+
   it('sends a model call with its settings, its answer and the tokens it used', async () => {
     const exporter = await langfuse();
     exporter.onRunStart(start('run-1'));
