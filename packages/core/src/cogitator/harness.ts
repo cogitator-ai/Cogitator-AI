@@ -368,6 +368,7 @@ export class RunHarness {
     return catalog.skills
       .filter(
         (skill) =>
+          skill.source !== 'mcp' &&
           skill.allowedTools !== undefined &&
           active.has(skillKey(skill)) &&
           (workspaceTrusted || skill.source !== 'workspace')

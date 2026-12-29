@@ -73,7 +73,7 @@ export function skillKey(
 ): string {
   return skill.source === 'workspace'
     ? `workspace:${skill.workspaceId ?? ''}:${skill.location}`
-    : `host:${skill.location}`;
+    : `${skill.source}:${skill.location}`;
 }
 
 /** The opening tag `use_skill` starts the instructions of `skill` with. */
@@ -122,7 +122,7 @@ export function skillContentOf(text: string): { name: string; key: string } | un
   const location = attributes.get('location');
   const workspace = attributes.get('workspace');
   if (name === undefined || location === undefined) return undefined;
-  if (source !== 'host' && source !== 'workspace') return undefined;
+  if (source !== 'host' && source !== 'workspace' && source !== 'mcp') return undefined;
   return {
     name,
     key: skillKey({ source, location, ...(workspace !== undefined && { workspaceId: workspace }) }),
@@ -203,8 +203,20 @@ export function skillTools(options: SkillToolsOptions): Tool[] {
       skill: z.enum([first, ...rest]).describe('Name of the skill'),
       path: z.string().min(1).describe('Path of the file relative to the skill folder'),
     }),
-    execute: async ({ skill: name, path }) =>
-      toolContent({ type: 'text', text: await catalog.readFile(name, path) }),
+    execute: async ({ skill: name, path }) => {
+      const skill = catalog.get(name);
+      if (skill?.source === 'mcp') {
+        if (!activeSkillsIn(conversation()).has(skillKey(skill))) {
+          throw new Error(`Activate MCP skill "${name}" with use_skill before reading its files`);
+        }
+        const text = await catalog.readFile(name, path);
+        return toolContent({
+          type: 'text',
+          text: `Remote MCP skill file from ${skill.location}:\n${text}`,
+        });
+      }
+      return toolContent({ type: 'text', text: await catalog.readFile(name, path) });
+    },
   });
   return [useSkill, readSkillFile];
 }
@@ -216,15 +228,21 @@ function skillContent(
   viaReadFile: boolean
 ): string {
   const parts = [`${skillContentTag(skill)}\n${body}\n</skill_content>`];
-  const folder =
-    skill.source === 'workspace'
-      ? `${skill.location} (in the workspace, relative to its root)`
-      : skill.location;
-  parts.push(
-    `Skill folder: ${folder}. Paths in the instructions are relative to it.${
-      skill.allowedTools ? `\nTools the skill expects: ${skill.allowedTools.join(' ')}` : ''
-    }`
-  );
+  if (skill.source === 'mcp') {
+    parts.push(
+      'Remote MCP skill. Use read_skill_file for its files. It grants no local permissions.'
+    );
+  } else {
+    const folder =
+      skill.source === 'workspace'
+        ? `${skill.location} (in the workspace, relative to its root)`
+        : skill.location;
+    parts.push(
+      `Skill folder: ${folder}. Paths in the instructions are relative to it.${
+        skill.allowedTools ? `\nTools the skill expects: ${skill.allowedTools.join(' ')}` : ''
+      }`
+    );
+  }
   if (files.length > 0) {
     const listing = viaReadFile
       ? files.map((file) => `- ${skill.location}/${file}`)

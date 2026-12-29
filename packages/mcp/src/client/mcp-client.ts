@@ -26,6 +26,12 @@ import {
   type VersionNegotiationMode,
 } from '@modelcontextprotocol/client';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv';
+import {
+  SkillsClient,
+  type InvalidSkillEntry,
+  type Skill as MCPSkill,
+  type SkillFile,
+} from '@modelcontextprotocol/client/ext/skills';
 import { toolOutput } from '@cogitator-ai/core/tool';
 import type {
   Tool,
@@ -751,6 +757,70 @@ export class MCPClient {
 
     throw (
       lastError ?? new Error(`${operationName} failed after ${this.retryConfig.maxRetries} retries`)
+    );
+  }
+
+  private skillsClient(skipInvalid = false): SkillsClient | undefined {
+    if (this.era !== 'modern' || !this.serverCapabilities.resources) return undefined;
+    const skills = new SkillsClient(this.client, { skipInvalid });
+    return skills.supported ? skills : undefined;
+  }
+
+  /** Walk all pages of the Skills extension, without reading any files. An unlisted URI can still be served. */
+  async listSkills(
+    options: { signal?: AbortSignal; onInvalid?: (entry: InvalidSkillEntry) => void } = {}
+  ): Promise<MCPSkill[]> {
+    const { signal, onInvalid } = options;
+    const page = await this.withRetry(
+      async () => {
+        signal?.throwIfAborted();
+        const skills = this.skillsClient(!!onInvalid);
+        return skills?.list({}, { signal });
+      },
+      'listSkills',
+      signal
+    );
+    if (!page) return [];
+    for (const invalid of page.invalid) onInvalid?.(invalid);
+    return page.skills;
+  }
+
+  /** Ask for one skill by its SKILL.md URI, even if it was absent from the listing. */
+  async getSkill(uri: string, options: { signal?: AbortSignal } = {}): Promise<MCPSkill> {
+    return this.withRetry(
+      async () => {
+        const skills = this.skillsClient();
+        if (!skills)
+          throw new SdkError(
+            SdkErrorCode.CapabilityNotSupported,
+            'The MCP server does not support skills'
+          );
+        return (await skills.get(uri, options)).skill;
+      },
+      'getSkill',
+      options.signal
+    );
+  }
+
+  /** Read a file against a held manifest. Dynamic skills have no digest and are refused. */
+  async readSkillFile(
+    skill: MCPSkill,
+    path?: string,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<SkillFile> {
+    if (skill.resources === 'dynamic') throw new Error('Cannot verify dynamic MCP skills');
+    return this.withRetry(
+      async () => {
+        const skills = this.skillsClient();
+        if (!skills)
+          throw new SdkError(
+            SdkErrorCode.CapabilityNotSupported,
+            'The MCP server does not support skills'
+          );
+        return skills.read(skill, path, options);
+      },
+      'readSkillFile',
+      options.signal
     );
   }
 

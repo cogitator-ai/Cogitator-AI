@@ -410,6 +410,22 @@ describe('SkillRegistry catalog', () => {
     await workspace.dispose();
   });
 
+  it('refuses a remote name collision regardless of catalog precedence', async () => {
+    addSkill(base, 'shared', 'A local skill.');
+    const local = await new SkillRegistry({ dirs: [base] }).discover();
+    const skill = { ...local.skills[0]!, source: 'mcp' as const };
+    const remote = {
+      ...local,
+      skills: [skill],
+      get: () => skill,
+      body: async () => '',
+      files: async () => [],
+      readFile: async () => '',
+    };
+    expect(() => mergeSkillCatalogs([local, remote])).toThrow('Ambiguous MCP skill');
+    expect(() => mergeSkillCatalogs([remote, local])).toThrow('Ambiguous MCP skill');
+  });
+
   it('merges catalogs, the first winning a name', async () => {
     const first = join(base, 'first');
     const second = join(base, 'second');

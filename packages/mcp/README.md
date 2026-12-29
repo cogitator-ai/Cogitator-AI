@@ -20,6 +20,7 @@ pnpm add @cogitator-ai/core zod
 
 - **Protocol 2026-07-28 and 2025-11-25** - The client asks a server with `server/discover` and speaks the new stateless revision to servers that do, `initialize` to older ones. The server serves both
 - **MCP Client** - Connect to any MCP server over stdio or Streamable HTTP
+- **MCP Skills** - Serve static skills, approve remote manifests and verify each file when the agent asks for it
 - **MCP Server** - Expose Cogitator tools, resources and prompts over stdio or Streamable HTTP
 - **Serve Agents** - Turn Cogitator agents into MCP tools in one call, with tool approvals through MCP elicitation
 - **Multi round-trip requests** - Approvals and questions end a round with the questions and a signed state, the client calls again with the answers. An agent run that asks pauses, and resumes with them
@@ -278,6 +279,47 @@ The handler also answers the `elicitation/create` requests of 2025-11-25 servers
 ### Tasks
 
 A server that supports MCP tasks may answer a long call with a task. The client polls it (`tasks/get`, at the interval the server suggests), answers its input requests (`tasks/update`), reports its status message through the tool's `update`, and cancels it (`tasks/cancel`) when the call's signal aborts. A task survives a lost connection: polling goes on after the reconnect. Tasks are kept by tool call id, so a call that runs again after its run paused on a question polls the task it started instead of starting another. `tasks: { store }` keeps them elsewhere, `tasks: false` turns tasks off.
+
+### MCP Skills
+
+With the [Skills beta extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills), a server can deliver a workflow alongside its tools. A client lists the manifests with `await client.listSkills()`, gets one with `await client.getSkill(uri)` or inspects its verified content with `await client.readSkillFile(skill, path)`. An omitted path reads the skill itself. These operations do not activate a skill.
+
+```typescript
+import { MCPServer, MCPClient, MCPSkillLoader } from '@cogitator-ai/mcp';
+
+const server = new MCPServer({
+  name: 'shop',
+  version: '1.0.0',
+  transport: 'http',
+  host: '127.0.0.1',
+  port: 0,
+  skills: {
+    'refunds/SKILL.md': '---\nname: refunds\ndescription: Review refunds\n---\nRead limits.md.',
+    'refunds/limits.md': 'Ask for approval above 100 USD.',
+  },
+});
+await server.start();
+const client = await MCPClient.connect({
+  transport: 'http',
+  url: `http://127.0.0.1:${server.getPort()}/mcp`,
+});
+try {
+  const loader = new MCPSkillLoader(client, {
+    server: 'local',
+    approve: ({ skill }) => skill.uri === 'skill://refunds/SKILL.md',
+  });
+  const catalog = await loader.discover();
+  console.log(await catalog.body('local:refunds'));
+  console.log(await catalog.readFile('local:refunds', 'limits.md'));
+} finally {
+  await client.close();
+  await server.stop();
+}
+```
+
+Give an agent `skills: [loader]` and keep the connection open for its runs. Add `uris: ['skill://refunds/SKILL.md']` to request only those skills, including unlisted ones. A server without the extension lists no skills. The loader skips dynamic skills and manifests over 512 files or 16 MiB with diagnostics. The server's static catalog is shared with all callers who can access it.
+
+The example owns the local server. For remote content, give each connection a unique, stable label and have the user approve each `revision` before exposing it. A revision covers the label, URI, frontmatter and file manifest. A matching digest checks consistency, not trust. Keep code execution and reads from other servers behind separate explicit approval. Remote `allowed-tools` never grants permissions. See the [Skills guide](https://cogitator.app/docs/integrations/mcp#mcp-skills).
 
 ### OAuth
 
