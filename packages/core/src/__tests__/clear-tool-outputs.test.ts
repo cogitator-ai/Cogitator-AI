@@ -475,6 +475,66 @@ describe('context.clearToolOutputs in a run', () => {
     expect(root?.attributes['context.cleared_tool_outputs']).toBeUndefined();
   });
 
+  it.each([
+    ['wait', 0.001, 1, true],
+    ['clear', 0.9, 1, true],
+    ['pressure', 0.001, 0.22, true],
+    [undefined, 0.001, 1, false],
+    [undefined, undefined, 1, true],
+  ] as const)(
+    'prices the reusable suffix before clearing (%s, %s, %s, %s)',
+    async (decision, read, threshold, signal) => {
+      const next = callTool('fetch', { page: 2 }, 'c2');
+      next.usage = {
+        inputTokens: 1500,
+        outputTokens: 5,
+        totalTokens: 1505,
+        ...(signal && { cacheWriteTokens: 1500 }),
+      };
+      const { backend, requests } = scripted(
+        callTool('fetch', { page: 1 }, 'c1'),
+        next,
+        answer('done')
+      );
+      const callback = vi.fn();
+      cog = new Cogitator({
+        llm: {
+          backends: { mock: backend },
+          pricing: { 'mock/m': { input: 1, output: 1, inputCached: read } },
+        },
+        context: {
+          compressionThreshold: threshold,
+          clearToolOutputs: { trigger: 0, keep: 1, cacheAware: true, onBeforeClear: callback },
+        },
+      });
+      const result = await cog.run(researcher(), { input: 'Go' });
+      const preserved = decision === 'wait';
+      expect(toolMessage(requests[2], 'c1')?.content).toEqual(
+        preserved ? originalOutput(1) : clearedOutputNote('c1')
+      );
+      expect(callback).toHaveBeenCalledTimes(preserved ? 0 : 1);
+      const attrs = result.trace.spans
+        .filter((span) => span.name === 'llm.chat')
+        .at(-1)?.attributes;
+      expect(attrs?.['context.cache.decision']).toEqual(decision);
+      if (preserved) {
+        expect(attrs?.['context.cache.reprice_usd']).toBeGreaterThan(
+          Number(attrs?.['context.cache.saving_usd'])
+        );
+      } else {
+        expect(attrs?.['context.cache.change']).toEqual('message');
+        expect(attrs?.['context.cache.changed_index']).toEqual(3);
+      }
+      expect(JSON.stringify(attrs)).not.toContain(BIG);
+    }
+  );
+
+  it('requires a positive whole number of forecast turns', () => {
+    expect(() => clearToolOutputsMiddleware({ cacheAware: { expectedTurns: 0 } })).toThrow(
+      /expectedTurns/
+    );
+  });
+
   it('clears old outputs over later turns, keeps pairs valid and reports it on the run span', async () => {
     const { backend, requests } = scripted(
       callTool('fetch', { page: 1 }, 'c1'),

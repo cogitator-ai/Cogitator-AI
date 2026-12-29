@@ -136,6 +136,58 @@ describe('createHarnessAgent: the coding preset', () => {
   });
 });
 
+describe('createHarnessAgent: the adaptive preset', () => {
+  it('keeps the coding permissions and limits without prescribing a plan', () => {
+    const adaptive = createHarnessAgent({ preset: 'adaptive', workspace: dir });
+    const coding = createHarnessAgent({ workspace: dir });
+    expect(adaptive.agent.config.permissions).toEqual(coding.agent.config.permissions);
+    expect(adaptive.agent.config.maxIterations).toEqual(coding.agent.config.maxIterations);
+    expect(adaptive.config.limits).toEqual(coding.config.limits);
+    expect(adaptive.config.instructions).toEqual(coding.config.instructions);
+    expect(adaptive.agent.instructions).toContain('## Approvals');
+    expect(adaptive.agent.instructions).not.toContain('## Planning');
+    expect(adaptive.agent.config.todos).toBeUndefined();
+    expect(adaptive.config.subagents).toBeUndefined();
+    expect(adaptive.config.commands).toBeUndefined();
+    expect(names(adaptive.agent.tools)).toEqual(
+      expect.arrayContaining(['context_meter', 'run_command', 'edit_file'])
+    );
+    expect(names(coding.agent.tools)).not.toContain('context_meter');
+  });
+
+  it('leaves a user tool called context_meter alone', async () => {
+    const custom = tool({
+      name: 'context_meter',
+      description: 'Custom',
+      parameters: z.object({}),
+      execute: async () => 'custom',
+    });
+    const harness = createHarnessAgent({
+      preset: 'adaptive',
+      tools: [custom],
+      model: 'mock/m',
+      workspace: dir,
+      todos: true,
+      harnessPrompt: true,
+    });
+    expect(harness.agent.instructions).toContain('## Planning');
+    const backend = new MockLLMBackend().setResponses([
+      turn(call('own', 'context_meter', {})),
+      { content: 'Done' },
+    ]);
+    const cog = new Cogitator(harness.mergeConfig({ llm: { backends: { mock: backend } } }));
+    try {
+      await cog.run(harness.agent, { input: 'Run' });
+      expect(
+        backend.getCalls()[1]?.messages.find((m) => m.toolCallId === 'own')?.content
+      ).toContain('custom');
+    } finally {
+      await cog.close();
+      await harness.dispose();
+    }
+  });
+});
+
 describe('createHarnessAgent: the assistant preset', () => {
   it('has no shell, subagents, commands or project instructions', () => {
     const harness = createHarnessAgent({ preset: 'assistant', workspace: dir });

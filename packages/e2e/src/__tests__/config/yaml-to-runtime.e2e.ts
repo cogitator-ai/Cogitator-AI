@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig, loadDotenvFile } from '@cogitator-ai/config';
-import { Agent, Cogitator } from '@cogitator-ai/core';
+import { Agent, Cogitator, tool } from '@cogitator-ai/core';
+import { MockLLMBackend } from '@cogitator-ai/test-utils';
+import { z } from 'zod';
 import { startFakeOllama } from '../../helpers/fake-ollama';
 
 describe('A Cogitator configured by cogitator.yml', () => {
@@ -19,6 +21,61 @@ describe('A Cogitator configured by cogitator.yml', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    [1, 'wait'],
+    [8, 'clear'],
+  ] as const)('uses the YAML cache horizon of %i calls to %s', async (expectedTurns, decision) => {
+    const configPath = join(dir, 'cogitator.yml');
+    writeFileSync(
+      configPath,
+      `llm:
+  pricing:
+    mock/m: { input: 1, inputCached: 0.01, output: 1 }
+context:
+  clearToolOutputs:
+    trigger: 0
+    keep: 1
+    cacheAware: { expectedTurns: ${expectedTurns} }
+`
+    );
+    const config = loadConfig({ configPath });
+    const backend = new MockLLMBackend().setResponses([
+      { toolCalls: [{ id: 'first', name: 'page', arguments: { page: 1 } }] },
+      {
+        toolCalls: [{ id: 'last', name: 'page', arguments: { page: 2 } }],
+        usage: { inputTokens: 2000, cacheWriteTokens: 2000, outputTokens: 5, totalTokens: 2005 },
+      },
+      { content: 'Done' },
+    ]);
+    const cog = new Cogitator({ ...config, llm: { ...config.llm, backends: { mock: backend } } });
+    try {
+      const page = tool({
+        name: 'page',
+        description: 'Read one page',
+        parameters: z.object({ page: z.number() }),
+        execute: async () => 'x'.repeat(4000),
+      });
+      const agent = new Agent({
+        name: 'reader',
+        instructions: 'Read',
+        model: 'mock/m',
+        tools: [page],
+      });
+      const result = await cog.run(agent, { input: 'Go' });
+      const spans = result.trace.spans.filter((span) => span.name === 'llm.chat');
+      expect(spans.at(-1)?.attributes['context.cache.decision']).toBe(decision);
+      const first = backend
+        .getCalls()
+        .at(-1)
+        ?.messages.find((m) => m.toolCallId === 'first');
+      expect(String(first?.content)).toContain(
+        decision === 'wait' ? 'x'.repeat(4000) : 'Output cleared'
+      );
+    } finally {
+      await cog.close();
+    }
   });
 
   it('runs on the model and the server its file and .env name, and keeps memory where told', async () => {

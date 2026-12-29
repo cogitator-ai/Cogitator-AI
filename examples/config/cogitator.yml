@@ -4,3 +4,7 @@ llm:
   providers:
     ollama:
       baseUrl: http://localhost:11434
+context:
+  clearToolOutputs:
+    cacheAware:
+      expectedTurns: 4

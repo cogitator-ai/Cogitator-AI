@@ -27,6 +27,68 @@ const turn = (...calls: ToolCall[]): MockChatResponse => ({
 });
 
 describe('Harness agent in a runtime', () => {
+  it('lets an adaptive agent release and recall one output while preserving approvals and limits', async () => {
+    const root = join(base, 'project');
+    harness = createHarnessAgent({
+      workspace: root,
+      preset: 'adaptive',
+      model: 'mock/m',
+      maxIterations: 6,
+      budget: { session: { maxToolCalls: 8 } },
+      compaction: { clearToolOutputs: { keep: 1, cacheAware: true } },
+    });
+    await harness.workspace?.start();
+    const content = 'observed-'.repeat(200);
+    writeFileSync(join(root, 'notes.txt'), content);
+    writeFileSync(join(root, 'more.txt'), content);
+    const backend = new MockLLMBackend().setResponses([
+      turn({ id: 'first', name: 'read_file', arguments: { path: 'notes.txt' } }),
+      turn({ id: 'last', name: 'read_file', arguments: { path: 'more.txt' } }),
+      turn({
+        id: 'meter',
+        name: 'context_meter',
+        arguments: { release: ['first', 'last', 'unknown'] },
+      }),
+      turn({ id: 'again', name: 'recall_tool_output', arguments: { toolCallId: 'first' } }),
+      turn({
+        id: 'denied',
+        name: 'write_file',
+        arguments: { path: 'notes.txt', content: 'replaced' },
+      }),
+      { content: 'Done.' },
+    ]);
+    const cog = new Cogitator(
+      harness.mergeConfig({ llm: { backends: { mock: backend }, retry: false } })
+    );
+    try {
+      const asked: string[] = [];
+      const result = await cog.run(harness.agent, {
+        input: 'Inspect the file',
+        ...harness.runOptions,
+        onApproval: (request) => {
+          asked.push(request.toolName);
+          return { approved: false };
+        },
+      });
+      const message = (turn: number, id: string) =>
+        backend.getCalls()[turn]?.messages.find((m) => m.toolCallId === id)?.content;
+      expect(JSON.parse(String(message(3, 'meter')))).toMatchObject({
+        iteration: 3,
+        remainingTurns: 3,
+        requested: ['first'],
+        limits: [{ scope: 'session', metric: 'toolCalls', limit: 8, remaining: 5 }],
+      });
+      expect(message(3, 'first')).toContain('Output cleared');
+      expect(message(3, 'last')).toContain('observed-');
+      expect(message(4, 'again')).toContain('observed-');
+      expect(result.messages.find((m) => m.toolCallId === 'first')?.content).toContain('observed-');
+      expect(asked).toEqual(['write_file']);
+      expect(readFileSync(join(root, 'notes.txt'), 'utf8')).toEqual(content);
+    } finally {
+      await cog.close();
+    }
+  });
+
   it('reads the project, delegates to the general-purpose subagent and asks before it writes', async () => {
     const root = join(base, 'project');
     harness = createHarnessAgent({

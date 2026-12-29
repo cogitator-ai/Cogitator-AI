@@ -88,7 +88,7 @@ console.log(result.output);
 - **PII Masking** - Personal data and secrets replaced with placeholders before they reach the provider
 - **Run Middleware** - Hooks around every model and tool call, tripwire guards that stop a run
 - **Agent Skills** - `SKILL.md` skills from the host or the workspace, activated on demand with `use_skill`, `write_todos` planning kept in the thread, deferred tools found with `tool_search`
-- **Harness Agent** - `createHarnessAgent()` assembles a coding or assistant agent from all of the above in one call: presets `coding` and `assistant`, every piece overridable, the result plain values
+- **Harness Agent** - `createHarnessAgent()` assembles a coding or assistant agent from all of the above in one call: presets `coding`, `assistant` and experimental `adaptive`, every piece overridable, the result plain values
 - **Workspace** - Files and commands confined to one directory (`LocalWorkspace`, `DockerWorkspace`), `workspaceTools()`, long tool results saved there for the model to page through
 - **Observability** - OpenTelemetry GenAI spans, one trace across runs, workflows and swarms, OTLP and Langfuse exporters
 
@@ -131,6 +131,8 @@ await harness.dispose();
 | `tool_search` (`toolSearch`)                        | your tools deferred once the model would see more than 20 tools   | the same                              |
 | Parallel read-only calls (`parallelToolCalls`)      | yes                                                               | yes                                   |
 | `maxIterations`                                     | 100                                                               | 30                                    |
+
+The experimental `adaptive` preset starts with the coding workspace, project instructions, approvals and limits. It leaves todo lists, commands from Markdown files and delegation off by default. `context_meter({})` reports remaining turns, budget limits, estimated context space and eligible old tool results. `context_meter({ release: ['call_7'] })` requests an earlier clearing on the next turn. The same exclusions, pinning, `keep`, `clearAtLeast` and recall rules apply. Compare both coding presets on one edit with `npx tsx examples/core/29-harness-agent.ts`.
 
 Every row is an option: `false` turns a piece off (also in the config `mergeConfig()` merges into), a value changes it, `agent` sets any other field of the agent. The project's own subagents, commands, hooks and allow rules apply only with `trusted: true`, settings files are read only with `settings: true`, both from `projectRoot` on this machine (the root of a `LocalWorkspace` by default, none for a remote workspace). The system prompt is your `instructions` (or the preset's) and a short section on the workspace, todos, subagents, deferred tools and approvals, only for what the agent has (`harnessPrompt: false` drops it). The runtime then adds the project's instructions and the skills.
 
@@ -2764,6 +2766,8 @@ const cog = new Cogitator({
 ```
 
 Once a turn's conversation reaches `trigger` tokens, every tool result but the `keep` most recent ones gets a note in place of its output, which names the call and tells the model to get it back with the built-in tool `recall_tool_output({ toolCallId })` (from the run, or from the thread's memory). `clearInputs` clears the calls' arguments too, `clearAtLeast` waits until a clearing frees that many tokens so the prompt cache is not broken for little, and an awaited `onBeforeClear({ calls, tokens, tokensFreed, model }, context)` lets the application keep what matters first. It hears only of the calls the run made itself, since outputs loaded from memory are in memory already. The run goes on with the notes, while `RunResult.messages` and a paused run's checkpoint get the cleared outputs and arguments back. `recall_tool_output` reads memory only for a run that uses it, and only the branch the run is on. The `agent.run` span reports `context.cleared_tool_outputs`, `context.cleared_tool_output_tokens` and `context.clearings`.
+
+Set `context.clearToolOutputs.cacheAware` to `true` or `{ expectedTurns: 4 }` to defer clearing when rebuilding the previously cached suffix would cost more than the savings over those calls. The estimate uses reported cache usage and the model's prices, including `llm.pricing` overrides. It falls back to the static policy without cache data or under context pressure. See [Context Management](https://cogitator.app/docs/advanced/context-management) for the `context.cache.*` chat span attributes.
 
 ---
 

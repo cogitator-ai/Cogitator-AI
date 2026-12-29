@@ -460,7 +460,14 @@ context:
   outputReserve: 0.15
   summaryModel: openai/gpt-6-luna
   windowSize: 10
+  clearToolOutputs:
+    trigger: 100000
+    keep: 3
+    cacheAware:
+      expectedTurns: 4
 ```
+
+With `cacheAware: true` clearing compares the cost of rebuilding the cached prefix with estimated savings over four calls. Set a positive integer `expectedTurns` for a different horizon. Without reported cache usage or a discount, the [normal clearing rules](https://cogitator.app/docs/advanced/context-management) apply.
 
 ### Deploy Configuration
 

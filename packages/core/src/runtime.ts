@@ -299,10 +299,13 @@ import {
   type CompactionNotices,
 } from './middleware/builtins';
 import { hooksMiddleware } from './hooks/middleware';
+import { cacheAttributes } from './middleware/clear-cache';
+import { contextMeterTool, isContextMeter } from './tools/context-meter';
 import {
   clearedToolOutputsAttributes,
   clearToolOutputsMiddleware,
   PINNED_TOOL_OUTPUTS,
+  requestClearing,
   restoreClearedOutputs,
 } from './middleware/clear-tool-outputs';
 import { recallToolOutputTool } from './tools/recall-tool-output';
@@ -3054,6 +3057,35 @@ export class Cogitator implements ToolInvoker {
           pluginSnapshot.tools.filter((t) => !own.has(t.name) && !this.tools.has(t.name))
         );
         ownerRegistry.registerMany(owner.tools);
+        if (isContextMeter(ownerRegistry.get('context_meter'))) {
+          ownerRegistry.register(
+            contextMeterTool((release, caller) => {
+              if (caller !== runId || active !== owner)
+                throw new Error('context_meter belongs to a different run');
+              const contextWindow = this.servedWindow(effectiveModel, routeProvider);
+              const messageTokens = countMessagesTokens(messages);
+              const outputReserve = answerRoom(active, contextWindow);
+              const toolTokens = countTokens(
+                JSON.stringify(harness.schemas(ownerRegistry, messages))
+              );
+              return {
+                iteration: iterations,
+                remainingTurns: Math.max(0, iterationCap - iterations),
+                contextWindow,
+                messageTokens,
+                toolTokens,
+                outputReserve,
+                availableTokens: Math.max(
+                  0,
+                  contextWindow - messageTokens - outputReserve - toolTokens
+                ),
+                limits: runBudget.remaining(budgetKey(active)),
+                ...requestClearing(middlewareState, messages, release),
+              };
+            }),
+            { replace: true }
+          );
+        }
         ownerRegistry.registerMany(handoff.tools);
         harness.addTools(owner, ownerRegistry);
         if (subagents && subagentCatalog) {
@@ -5492,6 +5524,28 @@ export class Cogitator implements ToolInvoker {
                   ...chatRequestAttributes(sentRequest),
                   ...(timing && { [GEN_AI.requestStream]: true }),
                   ...chatResponseAttributes(answer),
+                  ...(answer.finishReason !== 'error' &&
+                    cacheAttributes(
+                      middlewareState,
+                      sentRequest,
+                      answer.usage,
+                      priced,
+                      (schemas) => {
+                        const price = this.pricer.pricing(priced);
+                        if (!price || candidate !== candidates[0] || rerouted) return undefined;
+                        const window = this.servedWindow(effectiveModel, routeProvider);
+                        return {
+                          model: effectiveModel,
+                          price,
+                          remainingTurns: Math.max(1, iterationCap - iterations),
+                          pressureAt: Math.min(
+                            this.state.contextManager?.compressionThreshold(effectiveModel) ??
+                              Infinity,
+                            window - answerRoom(active, window) - schemas
+                          ),
+                        };
+                      }
+                    )),
                   ...(conversationId && { [GEN_AI.conversationId]: conversationId }),
                   ...(answer.finishReason === 'error' && {
                     [GEN_AI.errorType]: ErrorCode.LLM_INVALID_RESPONSE,

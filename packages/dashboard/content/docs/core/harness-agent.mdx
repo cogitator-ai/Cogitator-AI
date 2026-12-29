@@ -52,6 +52,23 @@ It is a composition layer and nothing more: the agent is an ordinary `Agent`, th
 
 Pieces that are off in a preset stay off unless you turn them on: `createHarnessAgent({ preset: 'assistant', shell: true })` is an assistant that runs commands, `subagents: false` a coding agent that does everything itself.
 
+### Adaptive (experimental)
+
+`adaptive` has the workspace, shell, project instructions, skills, approval rules, result limits and iteration cap of `coding`. The agent chooses how to organize the task. Todo lists, subagents and Markdown commands start off. The prompt keeps approval and tool discovery guidance. `harnessPrompt: true` restores the full guidance.
+
+```typescript
+const harness = createHarnessAgent({
+  preset: 'adaptive',
+  workspace: './my-app',
+  budget: { session: { maxToolCalls: 40 } },
+  compaction: { clearToolOutputs: { keep: 3, cacheAware: true } },
+});
+```
+
+The agent can call `context_meter({})` to see remaining model turns, active run, session and agent limits, estimated message, tool and answer budgets in tokens and up to 50 eligible tool results with their IDs and token savings. The meter call itself counts toward the tool budget. `context_meter({ release: ['call_7'] })` requests clearing that output before the next model call, even below the automatic trigger. Clearing rechecks eligibility and respects `keep`, exclusions, pinned results and `clearAtLeast`. The meter reports `clearing: "below_minimum"` for a request held until enough tokens qualify, and `clearing: "disabled"` when [clearing](/docs/advanced/context-management) is off. Automatic clearing and compression still run when enabled. Requests are local to a run and expire on pause.
+
+Run `npx tsx examples/core/29-harness-agent.ts` with `EXAMPLE_MODEL` set to a tool-capable model. It gives each preset the same fixture in a fresh workspace, permits only the example edit and reports an exact file check alongside usage and duration. A single comparison is a smoke test. Repeat on representative tasks before choosing a preset.
+
 ## Options
 
 Every row of the table is an option. `false` turns a piece off, also in the configuration `mergeConfig()` merges into (`subagents: false` drops a `subagents` section of your `cogitator.yml`, `settings: false` its settings files), `true` turns it on with the preset's defaults, an object changes it:
@@ -117,7 +134,7 @@ It names no paths and no dates, so it stays in the provider's prompt cache. The 
 
 ```typescript
 interface HarnessAgent {
-  preset: 'coding' | 'assistant';
+  preset: 'coding' | 'assistant' | 'adaptive';
   agent: Agent; // tools, prompt, workspace, todos, skills, permission mode and rules, limits
   config: HarnessRuntimeConfig; // the Cogitator fields the pieces need
   runOptions: { parallelToolCalls?: boolean; maxParallelToolCalls?: number };

@@ -12,6 +12,7 @@ describe('CogitatorConfigSchema', () => {
       exclude: ['read_file'],
       clearInputs: true,
       clearAtLeast: 4_000,
+      cacheAware: { expectedTurns: 7 },
     };
     expect(
       CogitatorConfigSchema.parse({ context: { enabled: false, clearToolOutputs: options } })
@@ -21,6 +22,20 @@ describe('CogitatorConfigSchema', () => {
       CogitatorConfigSchema.parse({ context: { clearToolOutputs: { keep: -1 } } })
     ).toThrow();
   });
+
+  it.each([true, false, { expectedTurns: 1 }])('preserves cacheAware %j', (cacheAware) => {
+    const context = { clearToolOutputs: { cacheAware } };
+    expect(CogitatorConfigSchema.parse({ context }).context).toEqual(context);
+  });
+
+  it.each([null, {}, { expectedTurns: 0 }, { expectedTurns: 1.5 }])(
+    'rejects invalid cacheAware %j',
+    (cacheAware) => {
+      expect(() =>
+        CogitatorConfigSchema.parse({ context: { clearToolOutputs: { cacheAware } } })
+      ).toThrow();
+    }
+  );
 
   it('accepts a base URL and headers for Anthropic and Google', () => {
     const result = CogitatorConfigSchema.parse({

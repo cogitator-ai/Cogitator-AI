@@ -25,6 +25,7 @@ import type {
 } from '@cogitator-ai/types';
 import { Agent } from '../agent';
 import { isRecallToolOutput } from '../tools/recall-tool-output';
+import { contextMeterTool } from '../tools/context-meter';
 import {
   readFileBinding,
   WORKSPACE_TOOL_NAMES,
@@ -39,13 +40,14 @@ import { harnessPrompt } from './prompt';
  * What a harness agent is for:
  * - `coding`: a coding agent in a project, with every workspace tool (`run_command` included),
  *   the project's `AGENTS.md`, subagents and commands from Markdown files, skills and todos
+ * - `adaptive` (experimental): a coding agent that chooses how to plan and manage its context
  * - `assistant`: a personal assistant with a folder of files it reads and writes, no shell,
  *   skills, todos and memory files when the runtime has memory
  */
-export type HarnessPreset = 'coding' | 'assistant';
+export type HarnessPreset = 'coding' | 'assistant' | 'adaptive';
 
 /** Every {@link HarnessPreset} */
-export const HARNESS_PRESETS: readonly HarnessPreset[] = ['coding', 'assistant'];
+export const HARNESS_PRESETS: readonly HarnessPreset[] = ['coding', 'assistant', 'adaptive'];
 
 /** A workspace for a harness agent: one you made, or a directory (or the options) of a `LocalWorkspace` */
 export type HarnessWorkspace = Workspace | string | LocalWorkspaceOptions;
@@ -87,7 +89,7 @@ export interface HarnessAgentOptions<TDeps = unknown> {
    * project's instructions and the skills
    */
   instructions?: string;
-  /** Add the section that tells the model how to use the workspace, todos and subagents (default true) */
+  /** Add workspace and planning guidance. Adaptive defaults to only approvals and tool discovery. */
   harnessPrompt?: boolean;
   /**
    * The workspace the agent's tools work in: a `Workspace` (local, Docker, E2B, Daytona, Vercel
@@ -119,7 +121,7 @@ export interface HarnessAgentOptions<TDeps = unknown> {
    * configuration (its `dirs` searched first), a list of skill sources, or `false` for none
    */
   skills?: false | SkillRegistryConfig | readonly AgentSkillSource[];
-  /** Give the agent `write_todos` to plan long tasks (default true) */
+  /** Give the agent `write_todos` to plan long tasks (default true except on adaptive) */
   todos?: boolean;
   /**
    * Subagents the agent hands tasks to with the `agent` tool. `coding` default: the Markdown
@@ -203,7 +205,7 @@ export interface HarnessAgentOptions<TDeps = unknown> {
   parallelToolCalls?: boolean | number;
   /** Deadlines of a run's stages, see `RunTimeouts` */
   timeouts?: RunTimeouts;
-  /** Most model turns of a run (default 100 for `coding`, 30 for `assistant`) */
+  /** Most model turns of a run (default 100 for `coding` and `adaptive`, 30 for `assistant`) */
   maxIterations?: number;
   /** Middleware of the agent */
   middleware?: RunMiddleware<TDeps>[];
@@ -266,21 +268,30 @@ interface PresetDefaults {
   maxIterations: number;
 }
 
+const CODING: PresetDefaults = {
+  name: 'coder',
+  instructions: [
+    'You are a coding agent working in a software project with the user.',
+    'Fix bugs, add features, refactor and explain code. Follow the conventions of the code around you, keep changes focused on the task, and say what you changed and what you could not check.',
+    'Keep answers short and direct.',
+  ].join('\n'),
+  workspace: () => process.cwd(),
+  shell: true,
+  subagents: true,
+  commands: true,
+  projectInstructions: true,
+  memoryFiles: false,
+  maxIterations: 100,
+};
+
 const PRESETS: Record<HarnessPreset, PresetDefaults> = {
-  coding: {
-    name: 'coder',
-    instructions: [
-      'You are a coding agent working in a software project with the user.',
-      'Fix bugs, add features, refactor and explain code. Follow the conventions of the code around you, keep changes focused on the task, and say what you changed and what you could not check.',
-      'Keep answers short and direct.',
-    ].join('\n'),
-    workspace: () => process.cwd(),
-    shell: true,
-    subagents: true,
-    commands: true,
-    projectInstructions: true,
-    memoryFiles: false,
-    maxIterations: 100,
+  coding: CODING,
+  adaptive: {
+    ...CODING,
+    name: 'adaptive',
+    instructions: 'Work on the project. Choose your own approach and report what you verified.',
+    subagents: false,
+    commands: false,
   },
   assistant: {
     name: 'assistant',
@@ -352,14 +363,16 @@ export function createHarnessAgent<TDeps = unknown>(
 
   const own = options.tools ?? [];
   const ownNames = new Set(own.map((candidate) => candidate.name));
-  const harnessTools = workspaceToolsOf(options, defaults, workspace).filter(
-    (candidate) => !ownNames.has(candidate.name)
-  );
+  const adaptive = preset === 'adaptive';
+  const harnessTools = [
+    ...workspaceToolsOf(options, defaults, workspace),
+    ...(adaptive ? [contextMeterTool()] : []),
+  ].filter((candidate) => !ownNames.has(candidate.name));
   const tools: Tool<unknown, unknown, TDeps>[] = [...harnessTools, ...own];
 
   const permissions = options.permissions === false ? undefined : (options.permissions ?? {});
   const agentPermissions = permissions ? permissionOptionsOf(permissions) : undefined;
-  const todos = options.todos ?? true;
+  const todos = options.todos ?? !adaptive;
   const subagentsOn =
     options.subagents === undefined ? defaults.subagents : options.subagents !== false;
   const delegates = subagentsOn && options.agent?.subagents !== false;
@@ -380,17 +393,18 @@ export function createHarnessAgent<TDeps = unknown>(
     (skills.length > 0 ? SKILL_TOOL_COUNT : 0);
   const deferredTools = deferredNamesOf(own, harnessTools.length + builtIn, options.toolSearch);
 
+  const guide = !adaptive || options.harnessPrompt === true;
   const prompt =
     options.harnessPrompt === false
       ? ''
       : harnessPrompt({
-          workspaceTools: harnessTools
-            .map((candidate) => candidate.name)
-            .filter(isWorkspaceToolName),
+          workspaceTools: guide
+            ? harnessTools.map((candidate) => candidate.name).filter(isWorkspaceToolName)
+            : [],
           offload: workspace !== undefined || options.workspace === false,
           parallelToolCalls: parallel !== false,
-          todos,
-          subagents: delegates,
+          todos: guide && todos,
+          subagents: guide && delegates,
           toolSearch: deferredTools.length > 0 || tools.some((candidate) => candidate.deferred),
           permissions: permissions !== undefined || tools.some(needsApproval),
         });
