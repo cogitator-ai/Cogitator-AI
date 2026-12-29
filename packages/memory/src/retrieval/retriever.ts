@@ -10,6 +10,7 @@ import type {
   MemoryItemAdapter,
   MemoryItemScope,
 } from '@cogitator-ai/types';
+import { feedbackWeights, type MemoryFeedback } from './feedback';
 import { BM25Index } from '../search/bm25';
 import { tokenize } from '../search/tokenizer';
 import { indexedText } from '../message-index';
@@ -131,6 +132,7 @@ export interface RetrievalRequest {
   /** Memory items to search, and whose they are */
   items?: MemoryItems;
   itemAdapter?: MemoryItemAdapter;
+  feedback?: readonly MemoryFeedback[];
   scope?: MemoryItemScope;
   /**
    * How close each of the items found is to the input, by item id, such as the cosines of their
@@ -215,6 +217,9 @@ export class MemoryRetriever {
   private readonly threads = new Map<string, ThreadIndex>();
 
   async retrieve(request: RetrievalRequest): Promise<Retrieval> {
+    if (request.feedback?.length && !request.scope) {
+      throw new TypeError('Memory feedback requires a reader scope');
+    }
     const analysis = analyzeQuery(request.input, request.anchor, request.timeZone);
     if (!analysis.retrieve) return { analysis, hits: [] };
     const held = request.held ?? new Set<string>();
@@ -289,6 +294,10 @@ export class MemoryRetriever {
 
     const byId = new Map(request.history.map((entry) => [entry.id, entry]));
     const itemById = new Map(items.map((item) => [item.id, item]));
+    const weightsByItem =
+      request.feedback?.length && request.scope
+        ? feedbackWeights(request.feedback, request.scope, itemById, request.anchor)
+        : undefined;
     const df = documentFrequency(
       [...fused.keys()].map((id) => textOf(id, byId, itemById) ?? ''),
       analysis.terms
@@ -303,6 +312,7 @@ export class MemoryRetriever {
         score *= recencyBias(turnsAgo);
       } else {
         const item = itemById.get(id.slice(2));
+        if (item && weightsByItem) score *= weightsByItem.get(item.id) ?? 1;
         if (item?.timesRetrieved) score *= 1 + 0.05 * Math.log2(1 + item.timesRetrieved);
         if (item && analysis.type === 'update' && item.validTo === undefined) score *= 1.2;
         if (

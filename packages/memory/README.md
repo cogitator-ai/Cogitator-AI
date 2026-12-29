@@ -483,6 +483,34 @@ context.recalled; // { entries, items }
 
 The search is `MemoryRetriever` (`retrieve({ input, anchor, timeZone?, history, held?, cosines?, items?, itemAdapter?, scope?, itemCosines?, agentIds? })`, which returns `{ analysis, hits }`, turns and items in one ranked list), and `analyzeQuery(input, anchor, timeZone?)` reads a turn as it does: whether to search, the kind of question, the time it names and its terms. The memory search tools of `@cogitator-ai/core` (`search_memory`) and its `recall` tool rank with it too.
 
+### Learning from an outcome
+
+Pass `feedback` to `MemoryRetriever.retrieve()` or a hybrid `ContextBuilder.build()`.
+The application supplies evidence for the specific item a verified action used.
+A retrieved item or a successful run alone is insufficient. For example, after a
+verified return to the wrong warehouse, record a harmful outcome for the routing
+instruction that led to it.
+
+```ts
+const result = await builder.build({
+  ...scope,
+  currentInput: 'Where should this return go?',
+  feedback: [{ scope, itemId, runId, outcome: 'harmful', at: verifiedAt }],
+});
+```
+
+Supply a bounded slice of relevant events with real `Date` values. A direct
+retrieval with feedback requires a scope. Malformed events (including date strings
+and extra scope fields) are ignored. Use the reader's exact scope, including the
+thread in a context build. Supply project-specific feedback directly to
+`MemoryRetriever.retrieve()` with a project scope. The agent
+is `memoryAgentId` when supplied. Only visible items get a vote, from their
+recording time through the query time. A run votes once per item, contradictory
+votes cancel, and evidence loses half its weight every 30 days. The multiplier
+stays between 0.65 and 1.35 before diversity selection. This affects recall,
+not the separate facts section. Keep the evidence log in the application, scope
+it before retrieval and delete it when forgetting its source.
+
 ### Partitions and Message Order
 
 A context is assembled by a `ContextAssembler` from partitions, each with a `share` of the budget it may take, and some `required`:

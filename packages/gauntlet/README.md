@@ -87,11 +87,14 @@ When a stage exposes a bug in a package, keep the check that exposes it and fix 
 ```bash
 pnpm memory-bench --estimate                                   # questions, tokens and cost, no calls
 pnpm memory-bench --datasets longmemeval-s --sample longmemeval-s=100 --strategies recent,hybrid
+pnpm memory-bench --policy-shift                               # compare refund routing with and without feedback, free
 pnpm memory-bench --consistency-only                           # fork and rewind, compaction loss, free
 pnpm memory-bench --datasets beam-100k --turns 3               # two follow-ups per question, for the prompt cache
 pnpm memory-bench --datasets longmemeval-s --strategies recent,compacted --estimate
 pnpm memory-bench --datasets longmemeval-s --sample longmemeval-s=40 --strategies recent,extracted
 ```
+
+`--policy-shift` runs offline. A deterministic client submits each refund to the route of the top procedure from `MemoryRetriever`. The service accepts one of two routes. After six daily requests the rule flips for another 18 days. Each initial rule runs twice on fresh stores, with and without feedback from the preceding requests. The JSON shows every choice, successes in each phase and `recovery` (rejections after the switch before the first acceptance, null if never accepted). Compare both directions together. An unchanged ranking can win in one direction. This measures how ranking responds to outcomes under one controlled policy change. It makes no model calls.
 
 | Dataset                             | Source and license                                       | Scored by                                            |
 | ----------------------------------- | -------------------------------------------------------- | ---------------------------------------------------- |

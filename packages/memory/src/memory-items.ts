@@ -148,7 +148,7 @@ export function byRecorded(a: MemoryItem, b: MemoryItem): number {
   );
 }
 
-function sameScope(a: MemoryItemScope, b: MemoryItemScope): boolean {
+export function sameScope(a: MemoryItemScope, b: MemoryItemScope): boolean {
   return (
     a.agentId === b.agentId &&
     a.userId === b.userId &&
