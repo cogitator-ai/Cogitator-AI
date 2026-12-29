@@ -11,8 +11,10 @@ import {
   clearToolOutputsMiddleware,
   clearedOutputNote,
   isClearedArguments,
+  requestClearing,
   restoreClearedOutputs,
 } from '../middleware/clear-tool-outputs';
+import { cacheAttributes } from '../middleware/clear-cache';
 
 const BIG = 'x'.repeat(1_000);
 
@@ -57,6 +59,62 @@ const clearedIn = (messages: readonly Message[]) =>
   );
 
 describe('clearing tool outputs', () => {
+  it('reports disabled clearing and holds requests below clearAtLeast until they qualify', async () => {
+    const messages = [
+      asks(call('one', 'fetch'), call('two', 'fetch')),
+      answer('one'),
+      answer('two'),
+    ];
+    const context = contextWith();
+    const request = (...ids: string[]) => requestClearing(context.state, messages, ids);
+    const options = { trigger: 100_000, clearAtLeast: 300 };
+    expect(request('one')).toMatchObject({ clearing: 'disabled', requested: [] });
+    await clear(messages, context, options);
+    expect(request('one')).toMatchObject({
+      clearing: 'below_minimum',
+      clearAtLeast: 300,
+      requested: ['one'],
+    });
+    expect(await clear(messages, context, options)).toEqual(messages);
+    expect(request('two')).toMatchObject({ clearing: 'enabled', requested: ['one', 'two'] });
+    expect(clearedIn(await clear(messages, context, options))).toEqual(['one', 'two']);
+  });
+
+  it('limits a manual release to the selected outputs when the full batch costs too much', async () => {
+    const context = contextWith();
+    const messages = [asks(call('a', 'fetch'), call('b', 'fetch')), answer('a'), answer('b')];
+    const usage = {
+      inputTokens: 2000,
+      outputTokens: 5,
+      totalTokens: 2005,
+      cachedInputTokens: 2000,
+    };
+    const observe = (next: Message[], route = 'mock/m') =>
+      cacheAttributes(context.state, { model: 'm', messages: next }, usage, route, () => ({
+        model: 'm',
+        price: { input: 1, output: 1, inputCached: 0.001 },
+        pressureAt: 100_000,
+        remainingTurns: 1,
+      }));
+    await clear(messages, context, { trigger: 100_000, cacheAware: true });
+    observe(messages);
+    expect(requestClearing(context.state, messages, ['a']).requested).toEqual(['a']);
+    const updated = await clear(messages, context, { cacheAware: true });
+    expect(clearedIn(updated)).toEqual(['a']);
+    expect(observe(updated)).toMatchObject({
+      'context.cache.decision': 'manual',
+      'context.cache.changed_index': 1,
+    });
+    const kept = await clear(updated, context, { cacheAware: true, clearInputs: true });
+    expect(kept).toEqual(updated);
+    expect(observe(kept)).toMatchObject({
+      'context.cache.edit_index': 0,
+      'context.cache.decision': 'wait',
+    });
+    await clear(kept, context, { cacheAware: true });
+    expect(observe(kept, 'fallback/m')).toEqual({ 'context.cache.change': 'model' });
+  });
+
   it('keeps the newest outputs of a pinned tool that fit its budget, also of parts', async () => {
     const messages = [
       asks(call('old', 'use_skill'), call('huge', 'use_skill'), call('other', 'fetch')),

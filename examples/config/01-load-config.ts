@@ -16,6 +16,7 @@ const fileConfig = loadConfig({ configPath });
 console.log('Loaded from cogitator.yml:');
 console.log(`  Provider: ${fileConfig.llm?.defaultProvider}`);
 console.log(`  Model:    ${fileConfig.llm?.defaultModel}`);
+console.log('  Clearing', fileConfig.context?.clearToolOutputs);
 
 section('2. Override file value via environment variable');
 

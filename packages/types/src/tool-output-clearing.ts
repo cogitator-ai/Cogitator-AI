@@ -62,6 +62,13 @@ export interface ClearToolOutputsConfig {
    */
   clearAtLeast?: number;
   /**
+   * Wait when rewriting a previously cached prefix would cost more than the tokens saved
+   * over the next model calls. Off by default. True estimates four calls including this
+   * one. Compression pressure takes precedence. Uses the model price and the provider's
+   * last reported cache reads and writes, otherwise keeps the static policy.
+   */
+  cacheAware?: boolean | { expectedTurns: number };
+  /**
    * Called before a clearing with the calls it is about to clear, and awaited, so the
    * application can keep what matters from their outputs (in memory, a store, a note) first.
    * An error it throws fails the run

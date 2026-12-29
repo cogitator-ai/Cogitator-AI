@@ -442,7 +442,8 @@ export class RunBudget {
     agentId: string,
     runCost: number,
     runTokens: number,
-    metrics: readonly BudgetMetric[]
+    metrics: readonly BudgetMetric[],
+    inspect = false
   ): LimitState[] {
     const totals = this.sessionTotals();
     const agentTotals = own(totals.agents, agentId) ?? emptyTotals();
@@ -456,9 +457,9 @@ export class RunBudget {
       given?: number
     ) => {
       const key = keyOf(usage);
-      if (given !== undefined) this.lifted.delete(key);
+      if (given !== undefined && !inspect) this.lifted.delete(key);
       const limit = this.limitOf(key, configured, given);
-      if (limit === undefined || this.lifted.has(key)) return;
+      if (limit === undefined || (given === undefined && this.lifted.has(key))) return;
       states.push({ usage: { ...usage, limit } });
     };
     for (const metric of metrics) {
@@ -485,6 +486,22 @@ export class RunBudget {
       }
     }
     return states;
+  }
+
+  /** Limits the agent can plan against, without disclosing account-wide spending. */
+  remaining(agentId: string): (BudgetUsage & { remaining: number })[] {
+    const totals = this.runTotals();
+    return this.limits(
+      agentId,
+      totals.costUsd,
+      totals.tokens,
+      ['cost', 'tokens', 'toolCalls'],
+      true
+    )
+      .filter(
+        ({ usage }) => usage.scope === 'session' || usage.scope === 'agent' || usage.scope === 'run'
+      )
+      .map(({ usage }) => ({ ...usage, remaining: Math.max(0, usage.limit - usage.used) }));
   }
 
   /** The first limit the run reached, before its next model call */

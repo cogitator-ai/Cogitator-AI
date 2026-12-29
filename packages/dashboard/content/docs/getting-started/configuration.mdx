@@ -83,6 +83,19 @@ const config = loadConfig({
 | `deploy`      | Target, server, port, registry, resources, the Fly app and org and the Ollama service for `cogitator deploy` ([Deploy](/docs/deployment/deploy-package))     |
 | `logging`     | `level`, `format`, `destination`, `filePath` of the process-wide logger (see below)                                                                          |
 
+### Cache-aware clearing
+
+To let the runtime weigh the cost of rebuilding a cached prompt against future savings, set `context.clearToolOutputs.cacheAware` to `true` (four calls) or choose a positive whole number of calls. See [Context management](/docs/advanced/context-management#cache-aware-clearing) for the decision and telemetry.
+
+```yaml title="cogitator.yml"
+context:
+  clearToolOutputs:
+    trigger: 100000
+    keep: 3
+    cacheAware:
+      expectedTurns: 6
+```
+
 ### Memory
 
 `memory.adapter` names the thread store, with its settings under the key of the same name. The runtime builds and connects it on the first run (or on `getMemory()`):

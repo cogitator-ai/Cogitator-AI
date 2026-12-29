@@ -14,7 +14,41 @@ import { Cogitator } from '../cogitator';
 import { Agent } from '../agent';
 import { tool } from '../tool';
 import { agentAsTool } from '../agent-tool';
-import { SESSION_BUDGET_KEY, freshestSpend } from '../cogitator/run-budget';
+import {
+  RunBudget,
+  SESSION_BUDGET_KEY,
+  freshestSpend,
+  readSessionSpend,
+} from '../cogitator/run-budget';
+
+it('reports explicit resumed limits without changing lifted ones or exposing global spending', () => {
+  const budget = new RunBudget(
+    {
+      runId: 'r',
+      threadId: 't',
+      config: { allowRaise: true, session: { maxToolCalls: 8, maxTokens: 500 } },
+      explicit: { session: { maxToolCalls: 3 } },
+      agentLimits: () => undefined,
+      costLimits: () => [{ scope: 'day', used: 1, limit: 20 }],
+    },
+    readSessionSpend(undefined)
+  );
+  budget.noteToolCalls('a', 2);
+  budget.answer(
+    { scope: 'session', metric: 'toolCalls', used: 2, limit: 2 },
+    { action: 'continue' }
+  );
+  budget.answer(
+    { scope: 'session', metric: 'tokens', used: 500, limit: 500 },
+    { action: 'continue' }
+  );
+  const saved = budget.state();
+  expect(budget.remaining('a')).toEqual([
+    { scope: 'session', metric: 'toolCalls', limit: 3, used: 2, remaining: 1 },
+  ]);
+  expect(budget.state()).toEqual(saved);
+  expect(budget.beforeTools('a', 2)).toMatchObject({ limit: 3 });
+});
 
 const lookups = vi.fn(async ({ id }: { id: string }) => `found ${id}`);
 const lookup = tool({

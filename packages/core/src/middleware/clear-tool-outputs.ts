@@ -16,6 +16,7 @@ import {
   type ToolCall,
 } from '@cogitator-ai/types';
 import { getLogger } from '../logger';
+import { clearingCache } from './clear-cache';
 import {
   isRecallToolOutput,
   outputContent,
@@ -29,6 +30,9 @@ const optionsSchema = z.object({
   exclude: z.array(z.string()).readonly().default([]),
   clearInputs: z.boolean().default(false),
   clearAtLeast: z.number().int().nonnegative().default(0),
+  cacheAware: z
+    .union([z.boolean(), z.strictObject({ expectedTurns: z.number().int().positive() })])
+    .optional(),
 });
 
 const STATE_KEY = 'cogitator:clear-tool-outputs';
@@ -87,6 +91,41 @@ class ClearingLedger {
   cleared = 0;
   tokensFreed = 0;
   clearings = 0;
+  minimum = 0;
+  select?: (messages: readonly Message[]) => Candidate[];
+  readonly requested = new Set<string>();
+}
+
+/** An adaptive agent may request an earlier clearing. The next turn checks eligibility again. */
+export function requestClearing(
+  state: ReadonlyMap<string, unknown>,
+  messages: readonly Message[],
+  release: string[]
+): {
+  clearing: 'disabled' | 'enabled' | 'below_minimum';
+  clearAtLeast?: number;
+  available: { toolCallId: string; tokens: number }[];
+  requested: string[];
+} {
+  const ledger = state.get(STATE_KEY);
+  if (!(ledger instanceof ClearingLedger) || !ledger.select)
+    return { clearing: 'disabled', available: [], requested: [] };
+  const available = ledger.select(messages).map(({ call }) => ({
+    toolCallId: call.toolCallId,
+    tokens: call.tokens,
+  }));
+  let requestedTokens = 0;
+  for (const { toolCallId, tokens } of available) {
+    if (release.includes(toolCallId)) ledger.requested.add(toolCallId);
+    if (ledger.requested.has(toolCallId)) requestedTokens += tokens;
+  }
+  return {
+    clearing:
+      ledger.requested.size && requestedTokens < ledger.minimum ? 'below_minimum' : 'enabled',
+    clearAtLeast: ledger.minimum,
+    available: available.filter(({ toolCallId }) => !ledger.requested.has(toolCallId)).slice(0, 50),
+    requested: [...ledger.requested],
+  };
 }
 
 /** The note a cleared tool output is replaced with. */
@@ -168,6 +207,8 @@ function toolCallsOf(message: Message): ToolCall[] | undefined {
 
 interface Candidate {
   readonly index: number;
+  readonly inputIndex: number;
+  readonly inputTokens: number;
   readonly call: ClearedToolCall;
   readonly clearsInput: boolean;
 }
@@ -197,7 +238,7 @@ export function clearToolOutputsMiddleware(config: ClearToolOutputsConfig = {}):
       code: ErrorCode.VALIDATION_ERROR,
     });
   }
-  const { trigger, keep, clearInputs, clearAtLeast } = parsed.data;
+  const { trigger, keep, clearInputs, clearAtLeast, cacheAware } = parsed.data;
   const exclude = new Set(parsed.data.exclude);
   const onBeforeClear = config.onBeforeClear;
 
@@ -206,9 +247,13 @@ export function clearToolOutputsMiddleware(config: ClearToolOutputsConfig = {}):
     pinned: ReadonlyMap<string, number> | undefined
   ): Candidate[] => {
     const calls = new Map<string, ToolCall>();
+    const positions = new Map<string, number>();
     const results: number[] = [];
     messages.forEach((message, index) => {
-      for (const call of toolCallsOf(message) ?? []) calls.set(call.id, call);
+      for (const call of toolCallsOf(message) ?? []) {
+        calls.set(call.id, call);
+        positions.set(call.id, index);
+      }
       if (message.role === 'tool' && message.toolCallId !== undefined) results.push(index);
     });
     const nameOf = (message: Message) =>
@@ -237,6 +282,8 @@ export function clearToolOutputsMiddleware(config: ClearToolOutputsConfig = {}):
         : 0;
       candidates.push({
         index,
+        inputIndex: positions.get(toolCallId) ?? index,
+        inputTokens,
         call: {
           toolCallId,
           toolName,
@@ -253,13 +300,46 @@ export function clearToolOutputsMiddleware(config: ClearToolOutputsConfig = {}):
   return {
     name: 'cogitator:clear-tool-outputs',
     async beforeModel({ messages, model }, context) {
+      const cache = cacheAware ? clearingCache(context.state) : undefined;
+      const ledger = ledgerOf(context);
+      ledger.minimum = clearAtLeast;
+      ledger.select = (current) => candidatesIn(current, pinnedOf(context));
       const tokens = countMessagesTokens([...messages]);
-      if (tokens < trigger) return;
-      const candidates = candidatesIn(messages, pinnedOf(context));
-      const tokensFreed = candidates.reduce((sum, candidate) => sum + candidate.call.tokens, 0);
+      if (tokens < trigger && !ledger.requested.size) return;
+      const eligible = ledger.select(messages);
+      const selected = eligible.filter(({ call }) => ledger.requested.has(call.toolCallId));
+      if (selected.length !== ledger.requested.size) {
+        ledger.requested.clear();
+        for (const { call } of selected) ledger.requested.add(call.toolCallId);
+      }
+      let candidates = tokens < trigger ? selected : eligible;
+      const savings = (batch: Candidate[]) =>
+        batch.reduce((sum, candidate) => sum + candidate.call.tokens, 0);
+      let tokensFreed = savings(candidates);
       if (candidates.length === 0 || tokensFreed < clearAtLeast) return;
 
-      const ledger = ledgerOf(context);
+      if (cache && cacheAware && tokens >= trigger) {
+        const edits = candidates.flatMap(
+          ({ index, call, clearsInput, inputIndex, inputTokens }) => [
+            { index, saved: call.tokens - Math.max(inputTokens, 0) },
+            ...(clearsInput ? [{ index: inputIndex, saved: Math.max(inputTokens, 0) }] : []),
+          ]
+        );
+        if (
+          !cache.consider(
+            model,
+            messages,
+            tokens,
+            edits,
+            cacheAware === true ? 4 : cacheAware.expectedTurns
+          )
+        ) {
+          candidates = selected;
+          tokensFreed = savings(candidates);
+          if (!candidates.length || tokensFreed < clearAtLeast) return;
+          cache.manual();
+        }
+      }
       const ownCalls = candidates
         .filter((candidate) => ledger.ran.has(candidate.call.toolCallId))
         .map((candidate) => candidate.call);
@@ -292,6 +372,7 @@ export function clearToolOutputsMiddleware(config: ClearToolOutputsConfig = {}):
       }
 
       ledger.cleared += candidates.length;
+      ledger.requested.clear();
       ledger.tokensFreed += tokensFreed;
       ledger.clearings += 1;
       getLogger().debug('Cleared tool outputs', {

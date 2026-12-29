@@ -43,7 +43,7 @@ cp .env.example .env  # add GOOGLE_API_KEY at minimum
 | 26  | `26-permissions.ts`       | Claude Code rules from `.claude/settings.json`, plan mode, the audit log, a session budget                                       |
 | 27  | `27-hooks.ts`             | Claude Code hooks from `.claude/settings.json`, `AGENTS.md` in the system prompt                                                 |
 | 28  | `28-subagents.ts`         | `.claude/agents` subagents, an approval that bubbles up, a `.claude/commands` command                                            |
-| 29  | `29-harness-agent.ts`     | `createHarnessAgent()`: the `coding` preset fixes a bug with approvals, the `assistant` preset                                   |
+| 29  | `29-harness-agent.ts`     | `createHarnessAgent()`: compare the `coding` and experimental `adaptive` presets on the same edit with approvals                 |
 | 30  | `30-durable-runs.ts`      | A durable run killed with `SIGKILL` mid-tool, recovered by another process with `recoverRuns()`                                  |
 | 31  | `31-rewind.ts`            | File checkpoints per message, a rewind of conversation and files, a fork into another directory                                  |
 | 32  | `32-plugins.ts`           | A Claude Code plugin loaded unchanged, a plugin in code, an isolated plugin refused by its permissions, hot reload by generation |

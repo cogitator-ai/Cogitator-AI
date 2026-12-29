@@ -724,6 +724,9 @@ export const ClearToolOutputsConfigSchema = z.object({
   exclude: z.array(z.string()).optional(),
   clearInputs: z.boolean().optional(),
   clearAtLeast: z.number().int().nonnegative().optional(),
+  cacheAware: z
+    .union([z.boolean(), z.strictObject({ expectedTurns: z.number().int().positive() })])
+    .optional(),
 });
 
 export const ContextManagerConfigSchema = z.object({
