@@ -66,6 +66,7 @@ export {
 } from './workspace/remote/vercel-workspace';
 
 export type {
+  CodeModeLimits,
   SandboxType,
   SandboxConfig,
   SandboxResourceLimits,
@@ -88,3 +89,5 @@ export type {
   SandboxHostRequest,
   SandboxHostDecider,
 } from '@cogitator-ai/types';
+
+export { CodeModeToolError, runCodeMode, type CodeModeRequest } from './code-mode';

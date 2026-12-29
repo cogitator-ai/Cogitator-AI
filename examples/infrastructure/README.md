@@ -37,7 +37,7 @@ DATABASE_URL=postgresql://postgres:cogitator@localhost:5432/cogitator
 | 02  | `02-postgres-memory.ts`   | PostgreSQL                     | PostgreSQL memory with facts, long-term persistence                               |
 | 03  | `03-worker-queue.ts`      | Redis                          | BullMQ job queue, worker pool, Prometheus metrics                                 |
 | 04  | `04-deploy-docker.ts`     | Docker                         | Project analysis, deployment planning, dry-run deploy                             |
-| 05  | `05-sandbox-execution.ts` | Docker                         | Docker and WASM sandboxing, resource limits, native fallback                      |
+| 05  | `05-sandbox-execution.ts` | Docker                         | Resource limits and Code Mode (preload the node:22 image)                         |
 | 06  | `06-redis-client.ts`      | Redis                          | Shared Redis client, key prefix, TTL, atomic counter, pub/sub                     |
 | 07  | `07-remote-workspace.ts`  | E2B, Daytona or Vercel Sandbox | Workspace in a cloud sandbox: files, commands, symlink guard, timeouts, snapshots |
 | 08  | `08-os-sandbox.ts`        | macOS, or Linux with bwrap     | Local commands under Seatbelt or bubblewrap, policy from `.claude/settings.json`  |
