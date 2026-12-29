@@ -199,6 +199,9 @@ jobs:
           bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net --unshare-pid /bin/true \
             || echo "::warning::bwrap cannot create its namespaces on this runner, the live OS sandbox tests skip"
 
+      - name: Preload the offline Code Mode image
+        run: docker pull node:22
+
       - name: OS sandbox tests under bubblewrap
         if: matrix.half == 1
         run: pnpm --filter @cogitator-ai/sandbox exec vitest run src/__tests__/os-

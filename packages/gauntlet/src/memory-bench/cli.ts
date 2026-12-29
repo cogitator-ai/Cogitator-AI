@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import Anthropic from '@anthropic-ai/sdk';
 import { countTokens } from '@cogitator-ai/memory';
@@ -162,8 +163,9 @@ function judgeTokens(question: BenchQuestion): number {
   }
 }
 
-async function main(): Promise<number> {
+async function main(args: string[], log: (line: string) => void): Promise<number> {
   const { values, tokens } = parseArgs({
+    args,
     tokens: true,
     options: {
       datasets: { type: 'string', default: 'longmemeval-s,beam-100k,mab-conflict' },
@@ -186,10 +188,9 @@ async function main(): Promise<number> {
     },
   });
   if (values.help) {
-    process.stdout.write(`${HELP}\n`);
+    log(HELP);
     return 0;
   }
-  const log = (line: string) => process.stdout.write(`${line}\n`);
 
   if (values['policy-shift']) {
     if (tokens.some((token) => token.kind === 'option' && token.name !== 'policy-shift')) {
@@ -545,19 +546,27 @@ async function main(): Promise<number> {
   return stopped ? 2 : 0;
 }
 
-main().then(
-  (code) => {
-    process.exitCode = code;
-  },
-  (error: unknown) => {
+export async function runMemoryBench(
+  args: string[],
+  log: (line: string) => void,
+  reportError: (line: string) => void
+): Promise<number> {
+  try {
+    return await main(args, log);
+  } catch (error) {
     if (error instanceof UsageError) {
-      process.stderr.write(`${error.message}\n\n${HELP}\n`);
-      process.exitCode = 64;
-      return;
+      reportError(`${error.message}\n\n${HELP}`);
+      return 64;
     }
-    process.stderr.write(
-      `${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`
-    );
-    process.exitCode = 1;
+    reportError(error instanceof Error ? (error.stack ?? error.message) : String(error));
+    return 1;
   }
-);
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  process.exitCode = await runMemoryBench(
+    process.argv.slice(2),
+    (line) => process.stdout.write(`${line}\n`),
+    (line) => process.stderr.write(`${line}\n`)
+  );
+}

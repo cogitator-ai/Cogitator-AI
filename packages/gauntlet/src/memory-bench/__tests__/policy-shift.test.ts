@@ -1,6 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
+import { runMemoryBench } from '../cli.js';
 import { policyShiftBenchmark } from '../policy-shift.js';
 
 it('runs both policy directions from the same priors and only learns from earlier requests', async () => {
@@ -26,21 +25,21 @@ it('runs both policy directions from the same priors and only learns from earlie
   expect(accepted(true)).toBeGreaterThan(accepted(false));
 });
 
-it(
-  'runs the offline benchmark in isolation and rejects unrelated CLI flags',
-  { timeout: 30000 },
-  () => {
-    const cli = fileURLToPath(new URL('../cli.ts', import.meta.url));
-    const run = (...options: string[]) =>
-      spawnSync(process.execPath, ['--import', 'tsx', cli, '--policy-shift', ...options], {
-        encoding: 'utf8',
-        timeout: 12000,
-      });
-    const report = run();
-    expect(report.status, report.stderr).toBe(0);
-    expect(JSON.parse(report.stdout)).toHaveLength(4);
-    const conflict = run('--estimate');
-    expect(conflict.status).toBe(64);
-    expect(conflict.stderr).toContain('Run --policy-shift on its own');
-  }
-);
+it('prints only the policy report and rejects unrelated CLI flags', async () => {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const run = (...args: string[]) =>
+    runMemoryBench(
+      ['--policy-shift', ...args],
+      (line) => stdout.push(line),
+      (line) => stderr.push(line)
+    );
+
+  expect(await run()).toBe(0);
+  expect(stderr).toEqual([]);
+  expect(JSON.parse(stdout.join('\n'))).toHaveLength(4);
+  stdout.length = 0;
+  expect(await run('--estimate')).toBe(64);
+  expect(stdout).toEqual([]);
+  expect(stderr.join('\n')).toContain('Run --policy-shift on its own');
+});
