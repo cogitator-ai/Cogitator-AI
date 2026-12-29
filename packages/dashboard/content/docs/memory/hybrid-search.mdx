@@ -267,3 +267,31 @@ The balance between BM25 and vector search depends on your data:
 | Code search                       | `{ bm25: 0.7, vector: 0.3 }` |
 
 The `HybridSearch` class oversamples by 3x (fetches `limit * 3` from each backend) before fusion, ensuring good candidate coverage for the final ranking.
+
+### Learning from an outcome
+
+Pass `feedback` to `MemoryRetriever.retrieve()` or a hybrid `ContextBuilder.build()`.
+The application supplies evidence for the specific item a verified action used.
+A retrieved item or a successful run alone is insufficient. For example, after a
+verified return to the wrong warehouse, record a harmful outcome for the routing
+instruction that led to it.
+
+```ts
+const result = await builder.build({
+  ...scope,
+  currentInput: 'Where should this return go?',
+  feedback: [{ scope, itemId, runId, outcome: 'harmful', at: verifiedAt }],
+});
+```
+
+Supply a bounded slice of relevant events with real `Date` values. A direct
+retrieval with feedback requires a scope. Malformed events (including date strings
+and extra scope fields) are ignored. Use the reader's exact scope, including the
+thread in a context build. Supply project-specific feedback directly to
+`MemoryRetriever.retrieve()` with a project scope. The agent
+is `memoryAgentId` when supplied. Only visible items get a vote, from their
+recording time through the query time. A run votes once per item, contradictory
+votes cancel, and evidence loses half its weight every 30 days. The multiplier
+stays between 0.65 and 1.35 before diversity selection. This affects recall,
+not the separate facts section. Keep the evidence log in the application, scope
+it before retrieval and delete it when forgetting its source.

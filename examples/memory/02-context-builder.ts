@@ -1,5 +1,5 @@
 import { header, section } from '../_shared/setup.js';
-import { InMemoryAdapter, ContextBuilder, countTokens } from '@cogitator-ai/memory';
+import { InMemoryAdapter, ContextBuilder, countTokens, MemoryItems } from '@cogitator-ai/memory';
 
 async function main() {
   header('02 — Context Builder: Token-Aware Context Windows');
@@ -178,6 +178,37 @@ async function main() {
   console.log('  Tokens:', withoutPrompt.tokenCount);
   console.log('  More room for history:', withoutPrompt.metadata.includedMessageCount, 'messages');
 
+  section('Outcome feedback');
+  const memoryItems = new MemoryItems({ adapter: memory });
+  const scope = { agentId, threadId };
+  const at = new Date();
+  const [lesson] = await memoryItems.write([
+    {
+      scope,
+      kind: 'lesson',
+      content: 'Use express trains to Kyoto',
+      trust: 'system',
+      confidence: 1,
+      evidence: [],
+      verified: true,
+      saidAt: at,
+      sessionAt: at,
+      recordedAt: at,
+    },
+  ]);
+  const hybrid = new ContextBuilder(
+    { maxTokens: 4000, strategy: 'hybrid', includeFacts: false },
+    { memoryAdapter: memory, memoryItems }
+  );
+  const result = await hybrid.build({
+    ...scope,
+    currentInput: 'Which trains go to Kyoto?',
+    feedback: [{ scope, itemId: lesson.id, runId: 'verified-booking', outcome: 'helpful', at }],
+  });
+  console.log(
+    'Recalled lessons:',
+    result.recalled?.items.map((item) => item.content)
+  );
   await memory.disconnect();
   console.log('\nDone.');
 }

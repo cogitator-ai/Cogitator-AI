@@ -337,6 +337,7 @@ export {
   type MemoryFilePlace,
   type MemoryFilesOptions,
 } from './memory-files';
+export type { MemoryFeedback } from './retrieval/feedback';
 export {
   MemoryRetriever,
   MIN_COSINE,

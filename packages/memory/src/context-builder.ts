@@ -32,6 +32,7 @@ import { historyMessage } from '@cogitator-ai/types';
 import { isMemoryItemAdapter, onePerSlot, visibleIn, type MemoryItems } from './memory-items';
 import { inert } from './memory-files';
 import { namedIn, type MemoryObservation, type MemoryObservations } from './memory-observations';
+import type { MemoryFeedback } from './retrieval/feedback';
 import { MemoryRetriever, type Retrieval } from './retrieval/retriever';
 import { analyzeQuery } from './retrieval/query';
 import type { GraphContextBuilder } from './knowledge-graph/graph-context-builder';
@@ -396,6 +397,7 @@ export interface ContextBuilderDeps {
 }
 
 export interface BuildContextOptions {
+  feedback?: readonly MemoryFeedback[];
   threadId: string;
   agentId: string;
   /**
@@ -1087,6 +1089,7 @@ export class ContextBuilder {
         isMemoryItemAdapter(memory) && {
           items,
           itemAdapter: memory,
+          feedback: options.feedback,
           scope: {
             agentId: options.memoryAgentId ?? options.agentId,
             ...(options.userId !== undefined && { userId: options.userId }),

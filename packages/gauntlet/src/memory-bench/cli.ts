@@ -27,6 +27,7 @@ import {
   embeddingProvider,
   RateLimitedEmbeddingService,
 } from './embeddings.js';
+import { policyShiftBenchmark } from './policy-shift.js';
 import { judge, JudgeStore } from './judge.js';
 import { markdownReport, summarize } from './report.js';
 import {
@@ -122,6 +123,7 @@ Usage: pnpm memory-bench [options]
   --estimate             print the questions, tokens and cost the run would take, and exit
                          (compacted: the closing turn and one chapter call per 4000 tokens
                          of conversation, extracted: one call per ${EXTRACTION_WINDOW_TOKENS} tokens, roughly)
+  --policy-shift         only the offline comparison of refund routing with and without feedback
   --consistency-only     only the offline suites, fork and rewind and compaction loss (no API
                          calls)
   -h, --help             show this help
@@ -161,7 +163,8 @@ function judgeTokens(question: BenchQuestion): number {
 }
 
 async function main(): Promise<number> {
-  const { values } = parseArgs({
+  const { values, tokens } = parseArgs({
+    tokens: true,
     options: {
       datasets: { type: 'string', default: 'longmemeval-s,beam-100k,mab-conflict' },
       strategies: { type: 'string', default: 'recent,relevant,hybrid' },
@@ -177,6 +180,7 @@ async function main(): Promise<number> {
       run: { type: 'string' },
       'no-batch': { type: 'boolean', default: false },
       estimate: { type: 'boolean', default: false },
+      'policy-shift': { type: 'boolean', default: false },
       'consistency-only': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
@@ -186,6 +190,14 @@ async function main(): Promise<number> {
     return 0;
   }
   const log = (line: string) => process.stdout.write(`${line}\n`);
+
+  if (values['policy-shift']) {
+    if (tokens.some((token) => token.kind === 'option' && token.name !== 'policy-shift')) {
+      throw new UsageError('Run --policy-shift on its own');
+    }
+    log(JSON.stringify(await policyShiftBenchmark(), null, 2));
+    return 0;
+  }
 
   for (const envFile of [join(PACKAGE_DIR, '.env'), resolve(PACKAGE_DIR, '../../.env')]) {
     if (existsSync(envFile)) process.loadEnvFile(envFile);
