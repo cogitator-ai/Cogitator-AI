@@ -1,3 +1,5 @@
+import { Cogitator, createCodeModeTool, tool } from '@cogitator-ai/core';
+import { z } from 'zod';
 import { header, section } from '../_shared/setup.js';
 import {
   SandboxManager,
@@ -50,7 +52,7 @@ async function main() {
     },
     {
       type: dockerAvailable ? 'docker' : 'native',
-      image: 'node:20-alpine',
+      image: 'node:22',
     }
   );
 
@@ -80,6 +82,30 @@ async function main() {
   }
 
   await manager.shutdown();
+  if (dockerAvailable) {
+    section('5. Code Mode in a disposable container');
+    const runtime = new Cogitator({});
+    const orders = tool({
+      name: 'orders',
+      description: 'Read orders by region',
+      parameters: z.strictObject({ region: z.enum(['east', 'west']) }),
+      execute: async ({ region }) => [{ region, count: region === 'east' ? 3 : 5 }],
+    });
+    const mode = createCodeModeTool({
+      tools: [orders],
+      authorize: (name) => name === 'orders',
+      limits: { maxCalls: 2, timeoutMs: 15_000 },
+    });
+    try {
+      const result = await runtime.invokeTool(mode, {
+        code: 'const rows = await Promise.all(["east","west"].map(region => tools.orders({region}))); return rows.flat().reduce((sum, row) => sum + row.count, 0);',
+      });
+      if (result.error) throw new Error(result.error);
+      console.log(result.result);
+    } finally {
+      await runtime.close();
+    }
+  }
   console.log('\n  Sandbox manager shut down.');
 }
 

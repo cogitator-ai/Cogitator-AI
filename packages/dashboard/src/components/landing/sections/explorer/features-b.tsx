@@ -216,7 +216,7 @@ export async function featuresB(): Promise<ExplorerFeature[]> {
       pkg: '@cogitator-ai/sandbox · @cogitator-ai/wasm-tools',
       title: 'Sandboxed execution',
       summary:
-        "Model-written code runs in a fresh Docker container with no network and capped memory, CPU and time, or as a WASM module with no Docker at all. An agent's local commands run under Seatbelt or bubblewrap: writes kept to the project, hosts to your list, no approval needed.",
+        "Code Mode runs an agent's TypeScript in a fresh offline Docker container. The host checks each tool call. Use WASM for modules or Seatbelt and bubblewrap for local commands.",
       href: '/docs/deployment/sandbox',
       code: sandbox,
     },

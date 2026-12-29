@@ -6,6 +6,15 @@ import type { OsSandboxPolicy } from './os-sandbox';
 
 export type SandboxType = 'docker' | 'native' | 'wasm' | 'os';
 
+/** Host-controlled Docker image and hard per-program limits. */
+export interface CodeModeLimits {
+  image?: string;
+  timeoutMs?: number;
+  maxCalls?: number;
+  /** Combined guest requests, tool replies and final output, in bytes. */
+  maxBytes?: number;
+}
+
 export interface SandboxResourceLimits {
   /** Memory limit (e.g., '256MB', '1GB') */
   memory?: string;

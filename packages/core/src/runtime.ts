@@ -308,6 +308,7 @@ import {
   requestClearing,
   restoreClearedOutputs,
 } from './middleware/clear-tool-outputs';
+import { bindCodeMode } from './tools/code-mode';
 import { recallToolOutputTool } from './tools/recall-tool-output';
 import { createLoggerFromConfig, getLogger, setLogger } from './logger';
 import { CallPricer, RunCostMeter } from './cogitator/run-cost';
@@ -1365,7 +1366,18 @@ export class Cogitator implements ToolInvoker {
     snapshot: PluginSnapshot,
     tool: Tool<TParams, TResult, TDeps>,
     args: unknown,
-    options: ToolInvocationOptions & { deps?: TDeps }
+    options: ToolInvocationOptions & { deps?: TDeps },
+    nested?: {
+      permissions: RunPermissions;
+      middleware: MiddlewarePipeline;
+      context: RunMiddlewareContext;
+      permissionCall?: (tool: Tool, call: ToolCall, approval: boolean) => PermissionCall;
+      dispatch?: () => string | undefined;
+      dispatched?: () => Promise<void>;
+      defaultTimeout?: number;
+      stopped?: () => boolean;
+      onStarted?: (execution: Promise<unknown>) => void;
+    }
   ): Promise<ToolInvocationResult> {
     let toolCall: ToolCall = {
       id: options.toolCallId ?? `call_${nanoid(12)}`,
@@ -1390,26 +1402,29 @@ export class Cogitator implements ToolInvoker {
     const permissionService = this.permissionsOf();
     /** The decision recorded last for the call: what `result.permission` reports */
     let lastDecision: PermissionDecision | undefined;
-    const permissions = await RunPermissions.create({
-      service: permissionService,
-      threadId: options.threadId ?? `invoke_${toolCall.id}`,
-      runtime: { options: this.config.permissions, origin: 'runtime' },
-      agent: { options: agent?.config.permissions, origin: `agent:${agent?.name ?? agentId}` },
-      run: options.permissions,
-      root: resolvePath(
-        permissionService.settingsOptions?.root ?? workspace?.root ?? process.cwd()
-      ),
-      record: async (event) => {
-        lastDecision = {
-          decision: event.decision,
-          reason: event.reason,
-          ...(event.rule && { rule: event.rule }),
-          decidedBy: event.decidedBy,
-          mode: event.mode,
-        };
-        notify('onPermissionDecision', () => options.onPermissionDecision?.(event));
-      },
-    });
+    const permissions =
+      nested?.permissions ??
+      (await RunPermissions.create({
+        service: permissionService,
+        threadId: options.threadId ?? `invoke_${toolCall.id}`,
+        runtime: { options: this.config.permissions, origin: 'runtime' },
+        agent: { options: agent?.config.permissions, origin: `agent:${agent?.name ?? agentId}` },
+        run: options.permissions,
+        root: resolvePath(
+          permissionService.settingsOptions?.root ?? workspace?.root ?? process.cwd()
+        ),
+        record: async (event) => {
+          if (event.toolCallId === toolCall.id)
+            lastDecision = {
+              decision: event.decision,
+              reason: event.reason,
+              ...(event.rule && { rule: event.rule }),
+              decidedBy: event.decidedBy,
+              mode: event.mode,
+            };
+          notify('onPermissionDecision', () => options.onPermissionDecision?.(event));
+        },
+      }));
     const baseTool: Tool = tool;
     let reported: PermissionDecision | undefined;
     const withPermission = (result: ToolInvocationResult): ToolInvocationResult => {
@@ -1417,30 +1432,34 @@ export class Cogitator implements ToolInvoker {
       return permissions.active && permission ? { ...result, permission } : result;
     };
     const runId = options.runId ?? `run_${nanoid(12)}`;
-    const middleware = new MiddlewarePipeline([
-      ...this.hooksMiddlewareLayers(snapshot),
-      ...(this.config.middleware ?? []),
-      ...snapshot.middleware,
-      ...(agent?.config.middleware ?? []),
-      ...this.builtinMiddleware(),
-    ]);
-    const middlewareContext: RunMiddlewareContext = {
-      runId,
-      agentId,
-      agentName: agent?.name ?? agentId,
-      iteration: 0,
-      signal: signal ?? new AbortController().signal,
-      state: new Map(),
-      ...(options.threadId !== undefined && { threadId: options.threadId }),
-      ...(options.userId !== undefined && { userId: options.userId }),
-      ...(options.channelType !== undefined && { channelType: options.channelType }),
-      ...(options.channelId !== undefined && { channelId: options.channelId }),
-      ...(options.topicId !== undefined && { topicId: options.topicId }),
-      ...(options.conversationId !== undefined && { conversationId: options.conversationId }),
-      ...(options.deps !== undefined && { deps: options.deps }),
-      ...(workspace && { workspace }),
-      ...(permissions.active && { permissionMode: permissions.mode }),
-    };
+    const middleware =
+      nested?.middleware ??
+      new MiddlewarePipeline([
+        ...this.hooksMiddlewareLayers(snapshot),
+        ...(this.config.middleware ?? []),
+        ...snapshot.middleware,
+        ...(agent?.config.middleware ?? []),
+        ...this.builtinMiddleware(),
+      ]);
+    const middlewareContext: RunMiddlewareContext = nested
+      ? { ...nested.context, signal: signal ?? nested.context.signal }
+      : {
+          runId,
+          agentId,
+          agentName: agent?.name ?? agentId,
+          iteration: 0,
+          signal: signal ?? new AbortController().signal,
+          state: new Map(),
+          ...(options.threadId !== undefined && { threadId: options.threadId }),
+          ...(options.userId !== undefined && { userId: options.userId }),
+          ...(options.channelType !== undefined && { channelType: options.channelType }),
+          ...(options.channelId !== undefined && { channelId: options.channelId }),
+          ...(options.topicId !== undefined && { topicId: options.topicId }),
+          ...(options.conversationId !== undefined && { conversationId: options.conversationId }),
+          ...(options.deps !== undefined && { deps: options.deps }),
+          ...(workspace && { workspace }),
+          ...(permissions.active && { permissionMode: permissions.mode }),
+        };
     const hooked = middleware.checksToolCalls
       ? await middleware.beforeToolCall(
           { toolCall, tool: baseTool, resumed: false },
@@ -1497,6 +1516,11 @@ export class Cogitator implements ToolInvoker {
         ...(signal && { signal }),
       }),
     };
+    if (nested?.permissionCall)
+      Object.assign(
+        permissionCall,
+        nested.permissionCall(baseTool, toolCall, permissionCall.needsApproval)
+      );
     const verdict = hookedVerdict(
       await permissions.decide(baseTool, toolCall.arguments, permissionCall),
       hooked
@@ -1642,6 +1666,15 @@ export class Cogitator implements ToolInvoker {
       signal,
       extraContext: {
         ...options.context,
+        ...bindCodeMode(baseTool, (target, params, id, childSignal) =>
+          this.invokeToolIn(
+            snapshot,
+            target,
+            params,
+            { ...options, toolCallId: id, signal: childSignal },
+            { permissions, middleware, context: middlewareContext }
+          )
+        ),
         ...(options.threadId !== undefined && { threadId: options.threadId }),
         ...(options.userId !== undefined && { userId: options.userId }),
         ...(options.channelType !== undefined && { channelType: options.channelType }),
@@ -1674,14 +1707,16 @@ export class Cogitator implements ToolInvoker {
                 constitutionalAI?.toolNeedsApproval(changedTool, changedArgs) === true,
               guardrailsApproval:
                 constitutionalAI?.toolNeedsApproval(changedTool, changedArgs) === true,
-              classifierInput: () => ({
-                toolName: tool.name,
-                description: tool.description,
-                arguments: changedArgs,
-                request: 'A direct call of the tool by the application, outside an agent run',
-                transcript: [],
-                ...(signal && { signal }),
-              }),
+              classifierInput:
+                nested?.permissionCall?.(changedTool, changed, false).classifierInput ??
+                (() => ({
+                  toolName: tool.name,
+                  description: tool.description,
+                  arguments: changedArgs,
+                  request: 'A direct call of the tool by the application, outside an agent run',
+                  transcript: [],
+                  ...(signal && { signal }),
+                })),
             },
             request: {
               ...((options.agentId !== undefined || agent) && { agentId }),
@@ -1723,14 +1758,17 @@ export class Cogitator implements ToolInvoker {
               guardrailsApproval:
                 !personApproved &&
                 constitutionalAI?.toolNeedsApproval(finalTool, finalArgs) === true,
-              classifierInput: () => ({
-                toolName: tool.name,
-                description: tool.description,
-                arguments: finalArgs,
-                request: 'A direct call of the tool by the application, outside an agent run',
-                transcript: [],
-                ...(signal && { signal }),
-              }),
+              classifierInput:
+                nested?.permissionCall?.(finalTool, { ...toolCall, arguments: finalArgs }, false)
+                  .classifierInput ??
+                (() => ({
+                  toolName: tool.name,
+                  description: tool.description,
+                  arguments: finalArgs,
+                  request: 'A direct call of the tool by the application, outside an agent run',
+                  transcript: [],
+                  ...(signal && { signal }),
+                })),
             },
             human: personApproved,
             judged: verdict.decidedBy === 'classifier' || changedJudged,
@@ -1742,6 +1780,13 @@ export class Cogitator implements ToolInvoker {
       }),
       middleware,
       context: middlewareContext,
+      ...(nested && {
+        dispatch: nested.dispatch,
+        dispatched: nested.dispatched,
+        defaultTimeout: nested.defaultTimeout,
+        stopped: nested.stopped,
+        onStarted: nested.onStarted,
+      }),
     });
     return withPermission(
       changedRequest && result.errorCode === 'PERMISSION_DENIED'
@@ -4568,9 +4613,10 @@ export class Cogitator implements ToolInvoker {
           }
           /** The journal write of what the call was charged, awaited before the tool starts */
           let charging: Promise<void> | undefined;
-          const dispatch = (): string | undefined => {
-            if (askedBefore.some((entry) => entry.toolCallId === toolCall.id)) return undefined;
-            if (resumed?.children?.has(toolCall.id)) return undefined;
+          const dispatch = (child = false): string | undefined => {
+            if (!child && askedBefore.some((entry) => entry.toolCallId === toolCall.id))
+              return undefined;
+            if (!child && resumed?.children?.has(toolCall.id)) return undefined;
             const parents = budgetAncestors.flatMap((ancestor) => {
               const parent = this.runBudgets.get(ancestor);
               return parent ? [parent] : [];
@@ -4615,6 +4661,43 @@ export class Cogitator implements ToolInvoker {
                   }),
                   onStarted: (started) => workspaceSeat?.track(started),
                   extraContext: {
+                    ...bindCodeMode(called, (target, params, id, childSignal) =>
+                      this.invokeToolIn(
+                        pluginSnapshot,
+                        target,
+                        params,
+                        {
+                          agent: active,
+                          agentId: active.id,
+                          runId,
+                          threadId,
+                          userId: options.userId,
+                          toolCallId: id,
+                          signal: childSignal,
+                          workspace: workspaceOf(active),
+                          deps: options.deps,
+                          onApproval: options.onApproval,
+                          onUpdate: options.onToolUpdate,
+                          channelType: options.channelType,
+                          channelId: options.channelId,
+                          topicId: options.topicId,
+                          conversationId: options.conversationId,
+                        },
+                        {
+                          permissions,
+                          middleware: pipeline,
+                          context: middlewareContext(),
+                          permissionCall,
+                          dispatch: () => dispatch(true),
+                          dispatched: async () => {
+                            await charging;
+                          },
+                          defaultTimeout: timeouts.toolMs,
+                          stopped: () => stopRequest !== undefined,
+                          onStarted: (started) => workspaceSeat?.track(started),
+                        }
+                      )
+                    ),
                     threadId,
                     userId: options.userId,
                     channelType: options.channelType,

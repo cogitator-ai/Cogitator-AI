@@ -37,6 +37,65 @@ if (result.success) {
 
 `execute()` returns a `SandboxResult`: `{ success: true, data }` or `{ success: false, error }`. A command that exits non-zero is still a success; check `data.exitCode`.
 
+## Code Mode
+
+Install `@cogitator-ai/core`, `@cogitator-ai/sandbox` and `zod`. Install the Docker
+CLI and run `docker pull node:22` once. Use a Node 22.13 or newer image with
+`stripTypeScriptTypes`. The host never fetches an image or falls back to native
+execution. Choose a trusted image without secrets, preferably pinned by digest.
+
+```ts
+import { Cogitator, createCodeModeTool, tool } from '@cogitator-ai/core';
+import { z } from 'zod';
+
+const runtime = new Cogitator({});
+const orders = tool({
+  name: 'orders',
+  description: 'Read orders by region',
+  parameters: z.strictObject({ region: z.enum(['east', 'west']) }),
+  execute: async ({ region }) => [{ region, count: region === 'east' ? 3 : 5 }],
+});
+const mode = createCodeModeTool({
+  tools: [orders],
+  authorize: (name) => name === 'orders',
+  limits: { maxCalls: 2, timeoutMs: 15_000 },
+});
+try {
+  const result = await runtime.invokeTool(mode, {
+    code: 'const rows = await Promise.all(["east","west"].map(region => tools.orders({region}))); return rows.flat().reduce((sum, row) => sum + row.count, 0);',
+  });
+  if (result.error) throw new Error(result.error);
+  console.log(result.result);
+} finally {
+  await runtime.close();
+}
+```
+
+Give the agent `tools: [mode]` to let it compose requests. The program is a
+TypeScript async function body, with erasable types and no type checking.
+Use `await tools[name](args)` and return a JSON value. Tool calls are serialized
+even under `Promise.all`. Reserve stdout for the protocol. The model sees the
+schemas and final value. Intermediate replies go to the guest, so pass only
+data the agent may disclose. The same catalog accepts tools adapted from MCP.
+
+The host checks the program's original arguments to each nested call with
+`authorize`. Trusted middleware and runtime permission checks then apply. In an
+agent run, both the program and dispatched tool calls count toward the budget.
+Use `onCall` to correlate child IDs with the parent call and inspect status.
+A denied call, pending approval or malformed reply stops the program. A
+tool execution error rejects the guest promise with a generic message that
+the program can catch. Earlier effects are not rolled back. Prefer read-only tools or
+idempotent operations and check the ledger before retrying.
+
+Each program uses a disposable non-root container without networking, host
+mounts or forwarded host credentials, with a read-only root, 128 MiB of memory,
+one CPU and 32 processes. Source is capped at 64 KiB. Defaults are 20 calls,
+30 seconds and 128 KiB of combined requests, replies and result. Cancellation
+signals host tools and triggers container removal. The Docker daemon is trusted.
+`runCodeMode({ code, limits, signal, invoke })` in the sandbox package is the
+lower-level API. Its caller is responsible for validating and authorizing every
+request, including forged messages on stdout.
+
 ## Features
 
 - **Docker Sandbox** - Full container isolation with dropped capabilities

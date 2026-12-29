@@ -14,6 +14,7 @@ export type {
   CheckpointAtPoint,
 } from './cogitator/file-checkpoints';
 export { checkpointAt } from './cogitator/file-checkpoints';
+export { createCodeModeTool, type CodeModeOptions, type CodeModeCall } from './tools/code-mode';
 export { CallPricer } from './cogitator/run-cost';
 export { Agent, AgentDeserializationError, memoryAgentId } from './agent';
 export {

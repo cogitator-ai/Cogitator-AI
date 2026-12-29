@@ -490,6 +490,7 @@ npx @cogitator-ai/cli schedule pause standup.cron`,
         'Run a command with `NativeSandboxExecutor`',
         'Use `SandboxManager` with resource defaults and fall back from Docker to native',
         'Kill long runs with a timeout',
+        'Aggregate approved tool calls in one offline TypeScript program',
       ],
       file: 'sandbox-execution.ts',
       code: `import { NativeSandboxExecutor, SandboxManager } from '@cogitator-ai/sandbox';
@@ -525,8 +526,39 @@ const slow = await manager.execute({ command: ['sleep', '30'], timeout: 500 }, {
 if (slow.success) console.log('timed out:', slow.data.timedOut);
 
 await manager.shutdown();`,
-      install: 'pnpm add @cogitator-ai/sandbox',
+      install: 'pnpm add @cogitator-ai/sandbox @cogitator-ai/core zod',
       env: [],
+      setup: 'docker pull node:22',
+      extra: [
+        {
+          title: 'Code Mode in a fresh Docker container',
+          language: 'typescript',
+          code: `import { Cogitator, createCodeModeTool, tool } from '@cogitator-ai/core';
+import { z } from 'zod';
+
+const runtime = new Cogitator({});
+const orders = tool({
+  name: 'orders',
+  description: 'Read orders by region',
+  parameters: z.strictObject({ region: z.enum(['east', 'west']) }),
+  execute: async ({ region }) => [{ region, count: region === 'east' ? 3 : 5 }],
+});
+const mode = createCodeModeTool({
+  tools: [orders],
+  authorize: (name) => name === 'orders',
+  limits: { maxCalls: 2, timeoutMs: 15_000 },
+});
+try {
+  const result = await runtime.invokeTool(mode, {
+    code: 'const rows = await Promise.all(["east","west"].map(region => tools.orders({region}))); return rows.flat().reduce((sum, row) => sum + row.count, 0);',
+  });
+  if (result.error) throw new Error(result.error);
+  console.log(result.result);
+} finally {
+  await runtime.close();
+}`,
+        },
+      ],
       run: 'npx tsx sandbox-execution.ts',
       repoRun: 'npx tsx examples/infrastructure/05-sandbox-execution.ts',
       notes: [
