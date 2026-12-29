@@ -33,6 +33,8 @@ export {
   isPassAtKMetric,
 } from './statistical';
 export type { PassAtKOptions, PassAtKMetricFn } from './statistical';
+export { runtimeInvariant } from './runtime';
+export type { RuntimeEvidence, RuntimeExpectations, RuntimeInvariantOptions } from './runtime';
 export { toolCalls, trajectory, toolCallMatches, trajectoryScore } from './tool-calls';
 export type {
   ToolCallsOptions,

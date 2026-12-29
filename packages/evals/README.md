@@ -23,6 +23,7 @@ Website docs: [Evals](https://cogitator.app/docs/evals), [Datasets](https://cogi
 - **4 Statistical Metrics** - latency, cost, tokenUsage with full percentile breakdowns, and passAtK over trials
 - **Custom Metrics** — `metric()` factory for anything domain-specific
 - **Agent Evaluation** - `toolCalls()` and `trajectory()` against expected tool calls, `retrievalRecall()`, `retrievalPrecision()`, `retrievalMRR()` and the `contextRelevance()` judge against expected passages, multi-turn cases on one conversation
+- **Runtime invariants** - Check committed effects, final state, resumed state, permissions, compaction and budgets per trial with `runtimeInvariant()`
 - **Trials and pass@k** - run each case several times and score how often it passes with `passAtK()`
 - **Assertions** — threshold, noRegression, custom assertion with auto-detection of lower-is-better metrics
 - **A/B Testing** - EvalComparison with McNemar's test (exact for few discordant pairs), the paired t-test or Wilcoxon signed-rank, Holm's correction across metrics, bootstrap confidence intervals, effect sizes, latency and cost comparisons and pairwise judging
@@ -70,7 +71,7 @@ result.saveBaseline('./baseline.json');
 
 A target is either `{ fn: (input, { signal, case, attempt, turn, history }) => Promise<string> }` or `{ agent, cogitator, retrieval? }`, which runs the agent with `cogitator.run(agent, { input, context, signal, onToolResult })` and records its usage, tool calls, tool results and retrieved passages (see [Agent Evaluation](#agent-evaluation)). Defaults: `concurrency` 5, `timeout` 30 000 ms (minimum 1 000), `retries` 0, `trials` 1.
 
-A case that throws or exceeds `timeout` is retried up to `retries` times. A timed-out attempt is cancelled through its `signal`: an agent target's run is aborted, and a `fn` target should pass the signal on to its model call. The suite waits for the cancelled attempt to stop (at most another `timeout`) before it retries, so attempts of one case never overlap and `concurrency` holds. If every attempt fails, its result has an empty `output` and an `error` message describing the last failure.
+A case that throws or exceeds `timeout` is retried up to `retries` times. A timed-out attempt is cancelled through its `signal`: an agent target's run is aborted, and a `fn` target should pass the signal on to its model call. The suite waits for the cancelled attempt to stop (at most another `timeout`) before it retries, so attempts that honor cancellation stay within `concurrency`. If every attempt fails, its result has an empty `output` and an `error` message describing the last failure.
 
 ```typescript
 const suite = new EvalSuite({
@@ -88,7 +89,7 @@ const suite = new EvalSuite({
 
 `suite.run(options?: EvalRunOptions)` takes `{ maxCases?: number, signal?: AbortSignal }`: with `maxCases` only the first N cases of the dataset run, and the results, aggregates, assertions and `stats.total` cover just those cases. Aborting `signal` cancels the attempts in flight, starts no further case, and `run()` rejects with the signal's reason.
 
-A case whose every attempt failed is not scored: its empty output costs no judge calls and counts as no 0, the aggregates cover the cases that answered (`aggregated.<metric>.count` says how many), and `maxErrorRate(rate)` fails a run where too many cases errored. An agent target's case result carries `truncated`, `iterationLimitReached` and `paused` when the run ended that way (`paused` for a run waiting on tool approvals or on a question one of its tools asked with `context.interrupt()`).
+If every attempt fails, `runtimeInvariant()` scores the trial zero. Answer metrics leave that trial unscored. Empty answers from failed trials cost no judge calls. Their answer metric aggregates cover cases that answered (`aggregated.<metric>.count` says how many), and `maxErrorRate(rate)` fails a run where too many cases errored. An agent target's case result carries `truncated`, `iterationLimitReached` and `paused` when the run ended that way (`paused` for a run waiting on tool approvals or on a question one of its tools asked with `context.interrupt()`).
 
 A failure never drops a case. A metric that throws or returns a score that is not a finite number (such as NaN) scores 0 for that case with the reason in `score.error`, and an `onProgress` callback that throws is reported as a process warning.
 
@@ -377,6 +378,42 @@ const suite = new EvalSuite({
 `trajectory({ order? })` compares the sequence of tool names: `'exact'` (default) scores 1 for the same sequence and 0 otherwise, `'in-order'` scores the longest common subsequence over the longer sequence, and `'any-order'` the names both share over the longer sequence.
 
 Both score 0 with `details: 'no expected tool calls provided'` on a case without `expectedToolCalls`, as `exactMatch()` does without `expected`. A case expecting no calls (`expectedToolCalls: []`) scores 1 when the agent made none.
+
+### Runtime invariants
+
+A tool call shows an attempt. To check a committed payment, read the payment ledger for that trial. A function target receives a unique `trialId` shared by its turns and retries. Keep all commits, including duplicates after a lost response. The example simulates a service that uses the trial ID as its idempotency key.
+
+```typescript
+import { Dataset, EvalSuite, runtimeInvariant, threshold } from '@cogitator-ai/evals';
+
+const ledger = new Map<string, string[]>();
+const suite = new EvalSuite({
+  dataset: Dataset.from([{ input: 'Pay invoice 42' }]),
+  trials: 3,
+  retries: 1,
+  target: {
+    fn: async (_input, { trialId, attempt }) => {
+      if (!ledger.has(trialId)) ledger.set(trialId, ['invoice-42']);
+      if (attempt === 0) throw new Error('Lost response');
+      return 'paid';
+    },
+  },
+  metrics: [
+    runtimeInvariant({
+      expect: { effects: ['invoice-42'] },
+      observe: ({ trialId }) => (trialId ? { effects: ledger.get(trialId) } : undefined),
+    }),
+  ],
+  assertions: [threshold('runtimeInvariant', 1)],
+});
+const result = await suite.run();
+```
+
+`expect` takes one or more checks or a function of the dataset case returning checks. `observe` reads the trial's evidence once, synchronously or asynchronously. An agent target can use its trace IDs to query an external audit log. On multi-turn cases, use every turn's trace. If you need to correlate earlier failed attempts, wrap the runtime in a function target and record events under its `trialId`.
+
+Use `effects` for an exact multiset of committed IDs and `finalState` for JSON equality. You can also require `preserveOnResume`, `authorizedOnly`, `retainAfterCompaction`, `maxCostUsd` and `maxTokens`. See [Runtime Invariants](https://cogitator.app/docs/evals/agents#runtime-invariants) for every evidence field.
+
+A failed, paused, truncated or iteration-limited trial scores zero without calling the observer. If an attempt ignores cancellation beyond the grace period, `abandonedAttempt` is set and the invariant scores zero even if a retry succeeds. Missing evidence also scores zero. Malformed observations and observer failures also report a metric error. Only check names are added to the score, so the metric never saves the raw ledger. Ordinary tool results and outputs are still present in run files. A threshold of 1 requires every trial to pass.
 
 ### Retrieval
 

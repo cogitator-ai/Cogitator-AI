@@ -16,7 +16,7 @@ Examples 01 and 05 use mock functions and need no API keys.
 
 ### 01 — Basic Evaluation
 
-Run deterministic metrics (exact match, contains) against a mock function target. Shows dataset creation, threshold assertions, and console reporting.
+Run deterministic metrics (exact match, contains) against a mock function target. Shows dataset creation, threshold assertions, console reporting, and how to check a committed payment across retries with `runtimeInvariant()`.
 
 ```bash
 npx tsx examples/evals/01-basic-eval.ts
