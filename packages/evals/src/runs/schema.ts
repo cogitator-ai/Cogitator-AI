@@ -52,11 +52,13 @@ const TurnSchema = z.object({
 });
 
 const CaseResultSchema = z.object({
+  trialId: z.string().optional(),
   case: EvalCaseSchema,
   output: z.string(),
   duration: z.number(),
   error: z.string().optional(),
   attempts: z.number().int().optional(),
+  abandonedAttempt: z.boolean().optional(),
   usage: UsageSchema.extend({ duration: z.number() }).optional(),
   toolCalls: z.array(ToolCallSchema).optional(),
   toolResults: z

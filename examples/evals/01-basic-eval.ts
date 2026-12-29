@@ -1,5 +1,12 @@
 import { header, section } from '../_shared/setup.js';
-import { Dataset, EvalSuite, exactMatch, contains, threshold } from '@cogitator-ai/evals';
+import {
+  Dataset,
+  EvalSuite,
+  exactMatch,
+  contains,
+  runtimeInvariant,
+  threshold,
+} from '@cogitator-ai/evals';
 
 const QA_PAIRS = [
   { input: 'What is the capital of France?', expected: 'Paris' },
@@ -49,8 +56,32 @@ async function main() {
     console.log(`  "${r.case.input}" → "${r.output}" [${scores}]`);
   }
 
-  section('6. Assertion check');
-  const allPassed = result.assertions.every((a) => a.passed);
+  section('6. Check a committed effect across a retry');
+  const ledger = new Map<string, string[]>();
+  const payments = await new EvalSuite({
+    dataset: Dataset.from([{ input: 'Pay invoice 42', expected: 'paid' }]),
+    trials: 2,
+    retries: 1,
+    target: {
+      fn: async (_input, { trialId, attempt }) => {
+        if (!ledger.has(trialId)) ledger.set(trialId, ['invoice-42']);
+        if (attempt === 0) throw new Error('Connection lost after payment');
+        return 'paid';
+      },
+    },
+    metrics: [
+      exactMatch(),
+      runtimeInvariant({
+        expect: { effects: ['invoice-42'] },
+        observe: ({ trialId }) => (trialId ? { effects: ledger.get(trialId) } : undefined),
+      }),
+    ],
+    assertions: [threshold('runtimeInvariant', 1)],
+  }).run();
+  payments.report('console');
+
+  section('7. Assertion check');
+  const allPassed = [...result.assertions, ...payments.assertions].every((a) => a.passed);
   console.log(allPassed ? 'All assertions passed.' : 'Some assertions failed!');
   process.exit(allPassed ? 0 : 1);
 }

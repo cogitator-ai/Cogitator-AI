@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { Agent, Cogitator, tool } from '@cogitator-ai/core';
 import {
   Dataset,
@@ -15,6 +16,8 @@ import {
   loadRun,
   relevance,
   retrievalRecall,
+  runtimeInvariant,
+  threshold,
   toolCalls,
   trajectory,
 } from '@cogitator-ai/evals';
@@ -65,6 +68,75 @@ describe('Evals: agents of a real runtime', () => {
     await fake?.close();
     fake = undefined;
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('checks the committed payment across concurrent resumes of each paused trial', async () => {
+    await runtime((messages) =>
+      messages.at(-1)?.role === 'tool'
+        ? { content: 'paid' }
+        : { toolCalls: [{ name: 'pay', arguments: { amount: 12 } }] }
+    );
+    const ledger = new Map<string, number[]>();
+    const result = await new EvalSuite({
+      dataset: Dataset.from([{ input: 'Pay 12', expected: 'paid' }]),
+      trials: 2,
+      target: {
+        fn: async (input, { trialId, signal }) => {
+          const payments = ledger.get(trialId) ?? [];
+          ledger.set(trialId, payments);
+          const agent = new Agent({
+            name: 'payments',
+            model: MODEL,
+            instructions: 'Make the requested payment.',
+            tools: [
+              tool({
+                name: 'pay',
+                description: 'Charge the card',
+                requiresApproval: true,
+                parameters: z.object({ amount: z.number() }),
+                execute: async ({ amount }) => {
+                  payments.push(amount);
+                  return 'charged';
+                },
+              }),
+            ],
+          });
+          const paused = await cogitator.run(agent, { input, signal, threadId: trialId });
+          expect(paused.status).toBe('paused');
+          expect(payments).toHaveLength(0);
+          const approvals = { defaultDecision: { approved: true } } as const;
+          const resumes = await Promise.allSettled([
+            cogitator.resume(agent, trialId, approvals),
+            cogitator.resume(agent, trialId, approvals),
+          ]);
+          const completed = resumes.filter((reply) => reply.status === 'fulfilled');
+          expect(completed).toHaveLength(1);
+          expect(resumes.find((reply) => reply.status === 'rejected')?.reason).toMatchObject({
+            code: 'RUN_NOT_PAUSED',
+          });
+          return completed[0]!.value.output;
+        },
+      },
+      metrics: [
+        exactMatch(),
+        runtimeInvariant({
+          expect: { effects: ['pay'], finalState: { charged: 12 } },
+          observe: ({ trialId }) => {
+            const payments = trialId && ledger.get(trialId);
+            if (!payments) return undefined;
+            return {
+              effects: payments.map(() => 'pay'),
+              finalState: { charged: payments.reduce((total, value) => total + value, 0) },
+            };
+          },
+        }),
+      ],
+      assertions: [threshold('runtimeInvariant', 1)],
+    }).run();
+    expect(result.results[0]?.trials?.map((trial) => trial.error)).toEqual([undefined, undefined]);
+    expect(result.assertions[0]?.passed).toBe(true);
+    expect(result.aggregated.exactMatch?.mean).toBe(1);
+    expect(ledger.size).toBe(2);
   });
 
   it('scores the tools, the passages and the answers of a conversation, judged and paid for', async () => {

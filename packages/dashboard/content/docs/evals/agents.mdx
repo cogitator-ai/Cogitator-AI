@@ -80,6 +80,49 @@ metrics: [trajectory(), trajectory({ order: 'in-order', name: 'roughOrder' })];
 
 Both metrics score 0 with `details: 'no expected tool calls provided'` on a case without `expectedToolCalls`, as `exactMatch()` does without `expected`, so give every case of a suite that uses them an expectation. A case expecting no calls (`expectedToolCalls: []`) scores 1 when the agent made none and 0 otherwise.
 
+## Runtime Invariants
+
+A tool call shows an attempt. To check a committed payment, read the payment ledger for that trial. A function target receives a unique `trialId` shared by its turns and retries. Keep all commits, including duplicates after a lost response. The example simulates a service that uses the trial ID as its idempotency key.
+
+```typescript
+import { Dataset, EvalSuite, runtimeInvariant, threshold } from '@cogitator-ai/evals';
+
+const ledger = new Map<string, string[]>();
+const suite = new EvalSuite({
+  dataset: Dataset.from([{ input: 'Pay invoice 42' }]),
+  trials: 3,
+  retries: 1,
+  target: {
+    fn: async (_input, { trialId, attempt }) => {
+      if (!ledger.has(trialId)) ledger.set(trialId, ['invoice-42']);
+      if (attempt === 0) throw new Error('Lost response');
+      return 'paid';
+    },
+  },
+  metrics: [
+    runtimeInvariant({
+      expect: { effects: ['invoice-42'] },
+      observe: ({ trialId }) => (trialId ? { effects: ledger.get(trialId) } : undefined),
+    }),
+  ],
+  assertions: [threshold('runtimeInvariant', 1)],
+});
+const result = await suite.run();
+```
+
+`expect` takes one or more checks or a function of the dataset case returning checks. `observe` reads the trial's evidence once, synchronously or asynchronously. An agent target can use its trace IDs to query an external audit log. On multi-turn cases, use every turn's trace. If you need to correlate earlier failed attempts, wrap the runtime in a function target and record events under its `trialId`.
+
+| Check | Evidence required |
+| --- | --- |
+| `effects: ['invoice-42']` | `effects` with exactly those committed IDs, including multiplicities, in any order. An explicit `[]` means no commits |
+| `finalState` | `finalState` with the same JSON value. Select the fields you care about before returning them. Null is a value |
+| `preserveOnResume: true` | One or more `resumes` with equal JSON snapshots in each `{ saved, restored }` pair |
+| `authorizedOnly: true` | One or more `permissions` records covering every operation. Each `{ allowed, executed }` must show that execution had prior permission |
+| `retainAfterCompaction` | A nonempty list of literal strings that must occur in every text in `compactedContexts`. At least one snapshot is required |
+| `maxCostUsd`, `maxTokens` | Observed `costUsd` and/or `tokens` totals for the trial, including retries, at or below the requested limits |
+
+A failed, paused, truncated or iteration-limited trial scores zero without calling the observer. If an attempt ignores cancellation beyond the grace period, `abandonedAttempt` is set and the invariant scores zero even if a retry succeeds. Missing evidence also scores zero. Malformed observations and observer failures also report a metric error. Only check names are added to the score, so the metric never saves the raw ledger. Ordinary tool results and outputs are still present in run files. A threshold of 1 requires every trial to pass.
+
 ## Retrieval
 
 The target's `retrieval` turns each successful tool result into passages. The default, `ragSearchPassages`, reads the `rag_search` tool of [`@cogitator-ai/rag`](/docs/rag): its `{ results: [{ content, chunkId, score, source, ... }] }`, the `id` of a result (or else its `chunkId`) becoming the passage id. Any other tool result with that shape is read too, and other results give nothing.

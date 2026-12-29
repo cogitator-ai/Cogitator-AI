@@ -68,6 +68,8 @@ export interface EvalTurnResult {
 }
 
 export interface EvalCaseResult {
+  /** Unique per suite trial, shared by its turns and retries */
+  trialId?: string;
   case: EvalCase;
   output: string;
   duration: number;
@@ -75,6 +77,8 @@ export interface EvalCaseResult {
   error?: string;
   /** How many attempts the case took, retries included */
   attempts?: number;
+  /** A timed-out attempt remained active after the grace period. Its effects may still change. */
+  abandonedAttempt?: boolean;
   /**
    * What the target spent on the case, summed over every attempt that reported usage, so an
    * attempt that finished after it timed out still counts

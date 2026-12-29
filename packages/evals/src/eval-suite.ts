@@ -17,6 +17,7 @@ import type {
   StatisticalMetricFn,
 } from './metrics/types';
 import { nonFiniteScoreError } from './metrics/types';
+import { isRuntimeInvariant } from './metrics/runtime';
 import { isPassAtKMetric } from './metrics/statistical';
 import { ragSearchPassages } from './metrics/retrieval';
 import type { LLMMetricFn } from './metrics/llm-judge';
@@ -38,6 +39,8 @@ export interface EvalTurn {
 
 /** What a function target gets besides the input */
 export interface EvalTargetContext {
+  /** Unique per trial and shared across all its retries and turns */
+  trialId: string;
   /**
    * Aborted when the attempt times out or the suite run is cancelled. Pass it on to the model
    * call (`cogitator.run(agent, { input, signal })`, `fetch(url, { signal })`) so an abandoned
@@ -165,7 +168,13 @@ type TargetUsage = NonNullable<EvalCaseResult['usage']>;
 
 type AttemptOutcome =
   | { ok: true; result: EvalCaseResult }
-  | { ok: false; error: unknown; usage?: TargetUsage; turns?: EvalTurnResult[] };
+  | {
+      ok: false;
+      error: unknown;
+      usage?: TargetUsage;
+      turns?: EvalTurnResult[];
+      abandoned?: boolean;
+    };
 
 interface AgentRunResult {
   output?: unknown;
@@ -605,13 +614,20 @@ export class EvalSuite {
     evalCase: EvalCase,
     signal: AbortSignal | undefined
   ): Promise<ScoredCaseResult> {
-    const caseResult = await this.executeCase(evalCase, signal);
-    if (signal?.aborted || caseResult.error !== undefined) return { ...caseResult, scores: [] };
-    return { ...caseResult, scores: await this.evaluateCaseMetrics(caseResult) };
+    const trialId = randomUUID();
+    const result = { ...(await this.executeCase(evalCase, trialId, signal)), trialId };
+    if (signal?.aborted) return { ...result, scores: [] };
+    const metrics =
+      result.error === undefined ? this.boundMetrics : this.boundMetrics.filter(isRuntimeInvariant);
+    return {
+      ...result,
+      scores: await Promise.all(metrics.map((metric) => this.scoreMetric(metric, result))),
+    };
   }
 
   private async executeCase(
     evalCase: EvalCase,
+    trialId: string,
     signal: AbortSignal | undefined
   ): Promise<EvalCaseResult> {
     const start = Date.now();
@@ -619,14 +635,21 @@ export class EvalSuite {
     let lastTurns: EvalTurnResult[] | undefined;
     let usage: TargetUsage | undefined;
     let attempts = 0;
+    let abandonedAttempt = false;
 
     for (let attempt = 0; attempt <= this.retries && !signal?.aborted; attempt++) {
       attempts++;
-      const outcome = await this.executeCaseAttempt(evalCase, attempt, signal);
+      const outcome = await this.executeCaseAttempt(evalCase, trialId, attempt, signal);
       if (outcome.ok) {
         const total = addUsage(usage, outcome.result.usage);
-        return { ...outcome.result, attempts, ...(total && { usage: total }) };
+        return {
+          ...outcome.result,
+          attempts,
+          ...(abandonedAttempt && { abandonedAttempt }),
+          ...(total && { usage: total }),
+        };
       }
+      if (outcome.abandoned) abandonedAttempt = true;
       usage = addUsage(usage, outcome.usage);
       lastError = outcome.error;
       lastTurns = outcome.turns;
@@ -638,6 +661,7 @@ export class EvalSuite {
       duration: Date.now() - start,
       error: errorMessage(signal?.aborted ? signal.reason : lastError),
       attempts,
+      ...(abandonedAttempt && { abandonedAttempt }),
       ...(usage && { usage }),
       ...(lastTurns && { turns: lastTurns }),
     };
@@ -650,6 +674,7 @@ export class EvalSuite {
    */
   private async executeCaseAttempt(
     evalCase: EvalCase,
+    trialId: string,
     attempt: number,
     suiteSignal: AbortSignal | undefined
   ): Promise<AttemptOutcome> {
@@ -664,7 +689,7 @@ export class EvalSuite {
 
     const settled: Promise<Settled> = (async () =>
       this.target.fn
-        ? this.executeFnTarget(evalCase, { signal, case: evalCase, attempt })
+        ? this.executeFnTarget(evalCase, { trialId, signal, case: evalCase, attempt })
         : this.executeAgentTarget(evalCase, signal))().then(
       (result): Settled => ({ ok: true, result }),
       (error: unknown): Settled => ({ ok: false, error })
@@ -679,7 +704,13 @@ export class EvalSuite {
       const lateOutcome = late && failureDetails(late);
       const usage = lateOutcome?.ok ? lateOutcome.result.usage : lateOutcome?.usage;
       const turns = lateOutcome && !lateOutcome.ok ? lateOutcome.turns : undefined;
-      return { ok: false, error: signal.reason, ...(usage && { usage }), ...(turns && { turns }) };
+      return {
+        ok: false,
+        error: signal.reason,
+        abandoned: late === undefined,
+        ...(usage && { usage }),
+        ...(turns && { turns }),
+      };
     } finally {
       clearTimeout(timer);
       abort.cancel();
@@ -805,13 +836,8 @@ export class EvalSuite {
     };
   }
 
-  private async evaluateCaseMetrics(result: EvalCaseResult): Promise<MetricScore[]> {
-    if (this.boundMetrics.length === 0) return [];
-    return Promise.all(this.boundMetrics.map((m) => this.scoreMetric(m, result)));
-  }
-
   /**
-   * A metric's score for one case. Only cases with an output are scored: a case whose every
+   * A metric's score for one case. Except for runtime invariants, a case whose every
    * attempt failed is left unscored, so its empty output neither costs a judge call nor counts as
    * a score of 0 (`stats.errors` and the `maxErrorRate` assertion catch those). A metric that
    * throws, or whose score is not a finite number, scores 0 with the reason in `error`, so one

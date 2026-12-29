@@ -91,6 +91,12 @@ export {
   isPassAtKMetric,
 } from './metrics/statistical';
 export type { PassAtKOptions, PassAtKMetricFn } from './metrics/statistical';
+export { runtimeInvariant } from './metrics/runtime';
+export type {
+  RuntimeEvidence,
+  RuntimeExpectations,
+  RuntimeInvariantOptions,
+} from './metrics/runtime';
 export { toolCalls, trajectory, toolCallMatches, trajectoryScore } from './metrics/tool-calls';
 export type {
   ToolCallsOptions,
