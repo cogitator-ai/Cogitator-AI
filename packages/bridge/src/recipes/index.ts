@@ -10,7 +10,8 @@ export {
 } from './built-in.js';
 export { DEFAULT_DEBATE_ROUNDS, debateRecipe } from './debate.js';
 export { DEFAULT_PLAN_ROUNDS, planRecipe, verdictOf } from './plan.js';
-export { raceRecipe } from './race.js';
+export type { CrossTestCase, CrossTestResult, CrossTestOptions } from './cross-test.js';
+export { createCrossTestRace, raceRecipe } from './race.js';
 export {
   defineRecipe,
   type Recipe,

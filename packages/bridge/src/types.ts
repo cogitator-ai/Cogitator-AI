@@ -271,6 +271,8 @@ export interface JobVerification {
 
 /** What a job changed in the worktree it was given, counted when it reported. */
 export interface JobChanges {
+  /** Git tree when the job reported, absent on earlier records. */
+  tree?: string;
   files: number;
   insertions: number;
   deletions: number;

@@ -266,6 +266,7 @@ const ENDED: Readonly<Record<JobWorktreeEnd['how'], string>> = {
 /** What a job changed, as its record keeps it. */
 function summaryOf(changes: WorktreeChanges, at: string): JobChanges {
   return {
+    tree: changes.tree,
     files: changes.files.length,
     insertions: changes.insertions,
     deletions: changes.deletions,
