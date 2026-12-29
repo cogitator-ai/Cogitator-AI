@@ -599,6 +599,44 @@ The model, memory and `deploy:` section all come from one config file: the `-c` 
 
 ---
 
+
+### Cross-test a race
+
+A host can register `createCrossTestRace` from `@cogitator-ai/bridge/recipes`.
+It adds the `cross-test` recipe with the input of `race`, including its optional
+judge. The default conductor does not register it. The caller cannot supply
+the cross-test runner or change its command.
+
+```ts
+const cross = createCrossTestRace({
+  testFile: 'regression.json',
+  instructions: 'Write a JSON object with input and expected fields.',
+  budgetMs: 300_000,
+  timeoutMs: 30_000,
+  execute: ({ repository, tree, signal }) => isolatedRunner(repository, tree, signal),
+});
+const adapter = recipeAdapter({ recipes: [...BUILT_IN_RECIPES, cross] });
+```
+
+Implement `isolatedRunner` in the host. Read the supplied Git tree, which already
+contains the probe, and return `'pass'`, `'fail'` (a failed assertion) or
+`'unavailable'` (invalid input or infrastructure failure). Run untrusted code
+in a fresh sandbox without host secrets, or interpret data as in
+`examples/bridge/12-cross-test.ts`. Honor the signal, bound resources and clean
+up on cancellation. The per-execution timeout excludes Git operations. Up to
+two validation calls run concurrently. The matrix stops scheduling after five
+minutes by default or when a runner ignores cancellation for 250 ms. Git may
+finish an in-flight command. Overlay trees live in the repository's object store
+until Git garbage-collects them. A six-way race needs at most 42 calls.
+
+Each author adds one new regular file at the repository root. The bridge records
+the Git tree on report, checks for a common base and swaps only that file in
+a private index. A probe counts if it fails on the base and passes on its own
+snapshot. Missing snapshots, rejected probes and runner failures are reported
+separately. The matrix is checkpointed before judging. A restart mid-matrix can
+repeat executions, so keep the runner idempotent. Inspect the tests and compare
+the recorded tree with the current diff before accepting a live worktree.
+
 ## Environment Variables
 
 | Variable                                                | Used by                                 | Description                                                               |

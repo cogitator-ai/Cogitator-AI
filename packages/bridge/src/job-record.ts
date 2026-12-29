@@ -33,6 +33,10 @@ const JobVerificationSchema = z.object({
 });
 
 const JobChangesSchema = z.object({
+  tree: z
+    .string()
+    .regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
+    .optional(),
   files: z.number().int().nonnegative(),
   insertions: z.number().int().nonnegative(),
   deletions: z.number().int().nonnegative(),

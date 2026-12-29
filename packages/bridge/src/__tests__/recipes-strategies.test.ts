@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryCheckpointStore } from '@cogitator-ai/workflows';
 import { BridgeDispatcher } from '../dispatcher';
-import { recipeAdapter } from '../recipes';
+import { createCrossTestRace, BUILT_IN_RECIPES, recipeAdapter } from '../recipes';
 import { SqliteBridgeStore } from '../store/sqlite';
 import type { AgentRecord, BridgeJob } from '../types';
 import { FakeAdapter } from './bridge-kit';
@@ -42,6 +42,16 @@ function spawning(harness: string): FakeAdapter {
   });
 }
 
+const cross = createCrossTestRace({
+  instructions: 'Write a single required phrase from the README.',
+  testFile: 'probe.txt',
+  async execute({ repository, tree }) {
+    const test = git(repository, 'show', tree + ':probe.txt');
+    const content = git(repository, 'show', tree + ':README.md');
+    return content.includes(test) ? 'pass' : 'fail';
+  },
+});
+
 /** A dispatcher on the store of the test: a second one stands for a dispatcher that restarted. */
 function open(): BridgeDispatcher {
   claude = spawning('claude-code');
@@ -49,7 +59,11 @@ function open(): BridgeDispatcher {
   return new BridgeDispatcher({
     store,
     onError: (error) => errors.push(error),
-    adapters: [claude, codex, recipeAdapter({ checkpoints, pollMs: 20 })],
+    adapters: [
+      claude,
+      codex,
+      recipeAdapter({ checkpoints, pollMs: 20, recipes: [...BUILT_IN_RECIPES, cross] }),
+    ],
     rights: () => 'allow',
   });
 }
@@ -184,6 +198,42 @@ describe('the recipe build', () => {
     const report = await reportOf(1);
     expect(report).toContain('The review of job #2 is not clean: the checks do not pass.');
     expect(report).toContain('Checks: not passed');
+  });
+});
+
+describe('cross-testing candidate worktrees', () => {
+  it('checks each probe on the base and all patches and shows the judge the evidence', async () => {
+    await start('cross-test', { to: ['codex', 'claude'], judge: 'codex' }, 'Document two cases');
+    const a = await taskOf(codex, 2);
+    const b = await taskOf(claude, 3);
+    expect(a.text).toContain('probe.txt');
+    expect(a.text).toContain('single required phrase');
+    for (const [who, content, probe] of [
+      [a, 'one two', 'two'],
+      [b, 'one', 'one'],
+    ] as const) {
+      writeFileSync(join(who.cwd, 'README.md'), content);
+      writeFileSync(join(who.cwd, 'probe.txt'), probe);
+      await bridge.send(who.agent, { job: who.job, kind: 'report', body: 'Ready' });
+    }
+    const judge = await taskOf(codex, 4);
+    expect(judge.text).toContain('#2 | fail | pass | fail');
+    expect(judge.text).toContain('#3 | fail | pass | pass');
+    await bridge.send(judge.agent, { job: 4, kind: 'report', body: 'TAKE: job 2' });
+    expect(await reportOf(1)).toContain('#2 | fail | pass | fail');
+    expect(git(repo, 'status', '--porcelain')).toBe('');
+    expect(git(b.cwd, 'status', '--porcelain')).toContain('?? probe.txt');
+  });
+  it('excludes tests passing on the base and reports missing tests without a judge', async () => {
+    await start('cross-test', { to: ['codex', 'claude'] }, 'Fix demo');
+    const a = await taskOf(codex, 2);
+    const b = await taskOf(claude, 3);
+    writeFileSync(join(a.cwd, 'probe.txt'), 'demo');
+    for (const who of [a, b])
+      await bridge.send(who.agent, { job: who.job, kind: 'report', body: 'Ready' });
+    const report = await reportOf(1);
+    expect(report).toContain('#2 excluded: base pass');
+    expect(report).toContain('#3 excluded: missing');
   });
 });
 

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { JobContextSchema } from '../handover.js';
 import { oneLine, quoted } from '../letters.js';
 import { JobCheckSchema, type JobState } from '../types.js';
+import { crossTest, crossTestOptions, type CrossTestOptions } from './cross-test.js';
 import { defineRecipe, type Recipe, type RecipeRun, type RecipeState } from './recipe.js';
 import {
   Address,
@@ -30,6 +31,7 @@ interface Attempt {
   /** Where its work lies, and the commit it started from */
   worktree?: string;
   base?: string;
+  tree?: string;
   checked?: Checked;
   changes?: { files: number; insertions: number; deletions: number };
   report?: string;
@@ -48,6 +50,7 @@ interface Judged {
 interface RaceState extends RecipeState {
   attempts: Attempt[];
   judged?: Judged;
+  matrix?: string;
 }
 
 const RaceInput = z.strictObject({
@@ -92,13 +95,22 @@ function finished(state: RaceState): Attempt[] {
     .sort((a, b) => rank(a) - rank(b));
 }
 
-async function attempt(run: RecipeRun, input: RaceInput, to: string, at: number): Promise<Attempt> {
+async function attempt(
+  run: RecipeRun,
+  input: RaceInput,
+  to: string,
+  at: number,
+  cross?: CrossTestOptions
+): Promise<Attempt> {
   const note = `This is attempt ${at} of ${input.to.length} at the same job: ${input.to.length} agents do it at the same time, each in a git worktree of its own. Do not look for the work of the others: whoever started the race compares the results and takes one.`;
+  const instructions = cross
+    ? `\nAdd a regression test in a new file at the repository root named ${cross.testFile}. It must fail on the original code and pass on your fix. Keep it self-contained and independent of the implementation.\n${cross.instructions}`
+    : '';
   const tried = await attempted(run, () =>
     run.handOver(`attempt-${at}`, {
       to,
       title: `${run.job.title} (attempt ${at})`,
-      body: `${run.task}\n\n${note}`,
+      body: `${run.task}\n\n${note}${instructions}`,
       type: run.job.type ?? WORK_TYPE,
       worktree: true,
       ...(input.checks && { checks: input.checks }),
@@ -117,6 +129,7 @@ async function attempt(run: RecipeRun, input: RaceInput, to: string, at: number)
     ...(job.worktree && !job.worktree.end && { worktree: job.worktree.path }),
     ...(job.worktree && { base: job.worktree.base }),
     ...(checked && { checked }),
+    ...(job.changes?.tree && { tree: job.changes.tree }),
     ...(job.changes && {
       changes: {
         files: job.changes.files,
@@ -128,7 +141,7 @@ async function attempt(run: RecipeRun, input: RaceInput, to: string, at: number)
   };
 }
 
-function judgeText(run: RecipeRun, done: Attempt[]): string {
+function judgeText(run: RecipeRun, done: Attempt[], matrix?: string): string {
   return [
     `Compare ${done.length} attempts at the same job, and say which one you would take. Change no file: read, run what you need to check, and report.`,
     `The job was:\n${quoted(clip(run.task, TASK_LENGTH))}`,
@@ -139,6 +152,12 @@ function judgeText(run: RecipeRun, done: Attempt[]): string {
           `- job #${one.job} by ${one.agent}: ${checksOf(one)}${changesOf(one)}, in ${one.worktree ?? 'a worktree that is gone'}${one.base ? ` (\`git diff ${one.base.slice(0, 10)}\` there shows what it changed)` : ''}`
       ),
     ].join('\n'),
+    ...(matrix
+      ? [
+          matrix,
+          'Use git diff <base> <tree> to review the exact snapshots tested. Report differences from the live worktrees.',
+        ]
+      : []),
     'Say of each attempt in a few lines what it does well and what is wrong with it.\nEnd with one line, exactly in this form: TAKE: job <number>\nor TAKE: none when none of them should be taken.',
   ].join('\n\n');
 }
@@ -165,7 +184,7 @@ async function judge(
     run.handOver('judge', {
       to,
       title: `Compare the attempts at ${run.job.title}`,
-      body: judgeText(run, done),
+      body: judgeText(run, done, state.matrix),
       type: JUDGE_TYPE,
     })
   );
@@ -190,6 +209,7 @@ function summary(state: RaceState): Partial<RaceState> {
     `${plural(state.attempts.length, 'agent')} ${state.attempts.length === 1 ? 'was' : 'were'} asked to do the job, ${done.length} finished it${done.length === 0 ? ': there is nothing to take' : ''}.`,
     ...state.attempts.map((one) => attemptLine(one, take)),
   ];
+  if (state.matrix) lines.push(state.matrix);
   if (judged?.refused) {
     lines.push(`Nobody compared them: ${oneLine(judged.refused)}`);
   } else if (judged) {
@@ -210,16 +230,32 @@ function summary(state: RaceState): Partial<RaceState> {
   return { report: lines.join('\n'), ...(done.length === 0 && { failed: true }) };
 }
 
-function raceWorkflow(input: RaceInput, run: RecipeRun): Workflow<RaceState> {
-  return new WorkflowBuilder<RaceState>('bridge-race')
+function raceWorkflow(
+  input: RaceInput,
+  run: RecipeRun,
+  cross?: Required<CrossTestOptions>
+): Workflow<RaceState> {
+  const builder = new WorkflowBuilder<RaceState>(cross ? 'bridge-cross-test' : 'bridge-race')
     .initialState({ attempts: [] })
     .addNode('attempts', async () => ({
       state: {
-        attempts: await Promise.all(input.to.map((to, at) => attempt(run, input, to, at + 1))),
+        attempts: await Promise.all(
+          input.to.map((to, at) => attempt(run, input, to, at + 1, cross))
+        ),
       },
-    }))
+    }));
+  if (cross) {
+    builder.addNode(
+      'cross-test',
+      async ({ state }) => ({
+        state: { matrix: await crossTest(run.job.project, finished(state), cross, run.signal) },
+      }),
+      { after: ['attempts'] }
+    );
+  }
+  return builder
     .addNode('judge', async ({ state }) => ({ state: await judge(run, input, state) }), {
-      after: ['attempts'],
+      after: [cross ? 'cross-test' : 'attempts'],
     })
     .addNode('report', async ({ state }) => ({ state: summary(state) }), { after: ['judge'] })
     .build();
@@ -247,3 +283,14 @@ export const raceRecipe: Recipe = defineRecipe({
   input: RaceInput,
   workflow: raceWorkflow,
 });
+
+/** A host-configured race with a separate checkpoint for the cross-test matrix. */
+export function createCrossTestRace(options: CrossTestOptions): Recipe {
+  const cross = crossTestOptions(options);
+  return defineRecipe({
+    name: 'cross-test',
+    summary: 'Race with independent regression tests on each patch and the original commit',
+    input: RaceInput,
+    workflow: (input, run) => raceWorkflow(input, run, cross),
+  });
+}
