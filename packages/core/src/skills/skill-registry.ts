@@ -522,14 +522,18 @@ function isSkillRegistryConfig(value: unknown): value is SkillRegistryConfig {
 
 /**
  * One catalog of several, for an agent with more than one source of skills: the first catalog
- * with a skill of a name wins it.
+ * with a skill of a name wins it. Remote names must have a unique, host-assigned namespace.
  */
 export function mergeSkillCatalogs(catalogs: readonly SkillCatalog[]): SkillCatalog {
   if (catalogs.length === 1) return catalogs[0]!;
   const owners = new Map<string, SkillCatalog>();
   for (const catalog of catalogs) {
     for (const skill of catalog.skills) {
-      if (!owners.has(skill.name)) owners.set(skill.name, catalog);
+      const owner = owners.get(skill.name);
+      if (!owner) owners.set(skill.name, catalog);
+      else if (skill.source === 'mcp' || owner.get(skill.name)?.source === 'mcp') {
+        throw new Error(`Ambiguous MCP skill "${skill.name}", assign each server a unique label`);
+      }
     }
   }
   const ownerOf = (name: string): SkillCatalog => {

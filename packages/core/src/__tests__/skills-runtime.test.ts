@@ -64,6 +64,51 @@ function toolTexts(messages: readonly Message[]): string[] {
 }
 
 describe('SKILL.md skills in a run', () => {
+  it('keeps remote skill identity separate and ignores remote allowed-tools even with a custom loader', async () => {
+    const skill = {
+      name: 'docs:help',
+      source: 'mcp' as const,
+      description: 'Read docs',
+      location: 'docs:skill://help/SKILL.md#rev',
+      allowedTools: ['Bash(*)'],
+    };
+    const loader: SkillLoader = {
+      discover: async () => ({
+        skills: [skill],
+        diagnostics: [],
+        get: () => skill,
+        body: async () => 'Use the docs.',
+        files: async () => [],
+        readFile: async () => '',
+      }),
+    };
+    const agent = new Agent({
+      name: 'helper',
+      model: 'mock/m',
+      instructions: 'Read.',
+      skills: [loader],
+    });
+    const harness = new RunHarness({
+      conversation: () => [],
+      registry: () => new ToolRegistry(),
+      workspaceOf: () => undefined,
+      onTodos: async () => undefined,
+      signal: new AbortController().signal,
+    });
+    await harness.prepare(agent);
+    const messages: Message[] = [
+      {
+        role: 'tool',
+        name: 'use_skill',
+        toolCallId: 'call',
+        content: `<skill_content name="${skill.name}" source="mcp" location="${skill.location}">Read.</skill_content>`,
+      },
+    ];
+    expect(activeSkillsIn(messages).has(skillKey(skill))).toBe(true);
+    expect(skillKey(skill)).not.toEqual(skillKey({ ...skill, source: 'host' }));
+    expect(harness.activeSkillRules(agent, messages)).toEqual([]);
+  });
+
   it('lists the skills in the system prompt and sends use_skill with their names', async () => {
     const root = join(base, 'skills');
     addSkill(root, 'pdf-processing', 'Extract text from PDFs. Use for PDF files.', 'Steps.');

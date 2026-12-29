@@ -14,6 +14,13 @@ export {
   connectMCPServer,
 } from './client/mcp-client';
 export { MCPTaskEndedError, InMemoryMCPClientTaskStore } from './client/tasks';
+export { MCPSkillLoader, type MCPSkillLoaderOptions, type MCPSkillApproval } from './client/skills';
+export {
+  SKILLS_EXTENSION_ID as MCP_SKILLS_EXTENSION,
+  SkillVerificationError as MCPSkillVerificationError,
+  type Skill as MCPSkill,
+  type SkillFile as MCPSkillFile,
+} from '@modelcontextprotocol/client/ext/skills';
 export { InMemoryMCPClientRoundStore } from './client/rounds';
 export {
   createMCPOAuthProvider,

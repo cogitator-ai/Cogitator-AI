@@ -29,6 +29,7 @@ import {
   type ServerContext,
 } from '@modelcontextprotocol/server';
 import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
+import { SkillsExtension, memorySkillFiles } from '@modelcontextprotocol/server/ext/skills';
 import {
   NodeStreamableHTTPServerTransport,
   toNodeHandler,
@@ -203,6 +204,7 @@ export class MCPServer {
   private resources = new Map<string, MCPResourceConfig>();
   private prompts = new Map<string, MCPPromptConfig>();
   private apps = new Map<string, MCPAppConfig>();
+  private skills?: SkillsExtension;
   private started = false;
   private ownInvoker?: Promise<Cogitator>;
   private httpServer?: HttpServer;
@@ -399,6 +401,7 @@ export class MCPServer {
       {
         ...(this.config.instructions !== undefined && { instructions: this.config.instructions }),
         ...(Object.keys(extensions).length > 0 && { capabilities: { extensions } }),
+        ...(this.skills && scope.era === 'modern' && { extensions: [this.skills] }),
         requestState: { verify: codec.verify },
         inputRequired: { roundTimeoutMs: this.elicitationTimeout() },
       }
@@ -1130,6 +1133,15 @@ export class MCPServer {
       throw new Error('Server already started');
     }
 
+    if (this.config.skills) {
+      if ([...this.resources.keys()].some((uri) => /^skill:/i.test(uri))) {
+        throw new Error('MCP skills reserve the skill: resource scheme');
+      }
+      this.skills = await SkillsExtension.load(
+        memorySkillFiles(structuredClone(this.config.skills)),
+        { strict: true }
+      );
+    }
     this.log('info', `Starting ${this.config.name} v${this.config.version}`);
     this.log('info', `Registered tools: ${this.getRegisteredTools().join(', ') || '(none)'}`);
     this.log(

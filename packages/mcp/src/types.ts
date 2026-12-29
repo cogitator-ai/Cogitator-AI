@@ -535,6 +535,9 @@ export interface MCPProtectedResourceConfig {
 }
 
 export interface MCPServerConfig {
+  /** Static skills shared by all callers with access. Keys are paths, for example "billing/refunds/SKILL.md". */
+  skills?: Record<string, string | Uint8Array>;
+
   /** Server name */
   name: string;
 

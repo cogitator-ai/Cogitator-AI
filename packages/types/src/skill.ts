@@ -57,11 +57,11 @@ export interface SkillManifest {
   readonly allowedTools?: readonly string[];
   /**
    * The skill folder: an absolute path on the host, or a path relative to the workspace root for
-   * a skill found in the run's workspace
+   * a skill found in the run's workspace. For MCP, an opaque server, URI and content identity
    */
   readonly location: string;
-  /** Whether the folder is on the host or in the run's workspace */
-  readonly source: 'host' | 'workspace';
+  /** Where the skill came from. MCP skills are remote, with no local folder or permission grants. */
+  readonly source: 'host' | 'workspace' | 'mcp';
   /** The `id` of the workspace a skill found there is in, which tells it from a skill at the same path of another workspace */
   readonly workspaceId?: string;
 }

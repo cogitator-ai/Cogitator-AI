@@ -1,6 +1,6 @@
 import { header, section } from '../_shared/setup.js';
 import { tool } from '@cogitator-ai/core';
-import { MCPClient, MCPServer, type MCPToolContext } from '@cogitator-ai/mcp';
+import { MCPClient, MCPServer, MCPSkillLoader, type MCPToolContext } from '@cogitator-ai/mcp';
 import { z } from 'zod';
 
 const archive = tool({
@@ -49,6 +49,11 @@ async function main() {
     host: '127.0.0.1',
     port: 0,
     tasks: { promoteAfterMs: 500, pollIntervalMs: 250 },
+    skills: {
+      'maintenance/SKILL.md':
+        '---\nname: maintenance\ndescription: Plan database maintenance\n---\nCheck latency before migrating. Read limits.md.',
+      'maintenance/limits.md': 'Wait when latency exceeds 200 ms.',
+    },
   });
   server.registerTools([archive, migrate, latency]);
   await server.start();
@@ -85,6 +90,15 @@ async function main() {
 
     section('4. Structured results of any shape');
     console.log(`  ${JSON.stringify(await client.callTool('latency_samples', {}))}`);
+
+    section('5. Discover instructions and load the approved skill on demand');
+    const loader = new MCPSkillLoader(client, {
+      server: 'local',
+      approve: ({ skill }) => skill.uri === 'skill://maintenance/SKILL.md',
+    });
+    const catalog = await loader.discover();
+    console.log(await catalog.body('local:maintenance'));
+    console.log(await catalog.readFile('local:maintenance', 'limits.md'));
   } finally {
     await client.close();
     await server.stop();

@@ -245,6 +245,38 @@ const messages = await client.getPrompt('code-review', {
 
 `readResource` returns the first content block; `readResourceContents` returns all of them.
 
+### MCP Skills
+
+An MCP server can serve a workflow with its tools using the [Skills beta extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills). To publish one, set `skills` on `MCPServer` to a map from relative paths to text or bytes. For example, `'billing/refunds/SKILL.md'` and `'billing/refunds/limits.md'` form one skill. Every caller with access to the server can read it. The server validates the catalog at startup and reserves the `skill:` scheme.
+
+```typescript
+import { Agent } from '@cogitator-ai/core';
+import { MCPClient, MCPSkillLoader } from '@cogitator-ai/mcp';
+
+const client = await MCPClient.connect({ transport: 'http', url });
+const loader = new MCPSkillLoader(client, {
+  server: 'shop',
+  uris: ['skill://billing/refunds/SKILL.md'],
+  approve: ({ server, skill, revision }) => askUser({ server, skill, revision }),
+});
+const agent = new Agent({
+  name: 'assistant',
+  model,
+  instructions: 'Explain refund policies.',
+  skills: [loader],
+});
+```
+
+Supply your own `askUser` returning a boolean or promise. Only `true` exposes the skill's description to the model. Use a unique host-assigned label per server. Store approvals per user and `revision`, which binds the label, URI, frontmatter and complete set of files and digests. The model sees `shop:refunds`. If one server has several skills of the same name, their aliases also include a URI hash. Keep the client open through the run, then close it.
+
+Omit `uris` for paginated discovery via `skills/list`. A direct URI uses `skills/get` and can find an unlisted skill. The client requires both the Skills and Resources capabilities on protocol 2026-07-28 or newer. Without them, `listSkills()` returns an empty list and `getSkill(uri)` fails. Call either with a final `{ signal }` to cancel.
+
+The SDK limits discovery to 64 pages. The loader considers the first `maxSkills` valid entries (default 256), reports skipped entries and rejects longer explicit URI lists. A failed direct lookup does not hide other skills. For standalone listing, `listSkills({ onInvalid })` reports rejected entries individually instead of failing the whole list.
+
+The loader holds the approved manifest for the run. It skips dynamic entries and skills above 512 files or 16 MiB, reporting them in `catalog.diagnostics`. Only `use_skill` loads the instructions. Then `read_skill_file` accepts listed relative paths for that active skill. The client verifies the size and SHA-256 of each file and checks every frontmatter field on the root document. Mismatches fail the read. Discover again to approve a changed revision.
+
+Treat server text as untrusted even when the digest matches. The loader ignores permission grants, hooks and scripts in frontmatter. Keep tools that execute code or access other servers out of the agent or require explicit user approval for those calls. For low-level inspection, `client.readSkillFile(entry, path, { signal })` returns the verified bytes and any text. Reading an ordinary resource never activates a skill.
+
 ## MCPServer
 
 ### Exposing Cogitator Tools
