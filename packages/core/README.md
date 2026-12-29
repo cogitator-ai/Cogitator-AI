@@ -413,6 +413,8 @@ See [Agents](https://cogitator.app/docs/core/agents).
 
 ### Agent Skills from SKILL.md
 
+`MCPSkillLoader` from [@cogitator-ai/mcp](../mcp/README.md#mcp-skills) adds approved remote skills. They keep their server identity, require activation before file reads and grant no tool permissions.
+
 Skills in the [Agent Skills](https://agentskills.io/specification) format are folders with a `SKILL.md` (YAML frontmatter with `name` and `description`, then instructions) and the files they need. A `SkillRegistry` finds them in `dirs`, in a `project` folder, with `user` in the home folder, and in the run's workspace (`.agents/skills`, `.cogitator/skills`, `.claude/skills`), the first of a name winning (`precedence: 'workspace'` puts the workspace before the host folders). Skills are trusted content: their instructions reach the model as they are, so load them only from places you trust. The model sees each skill's name and description in an `<available_skills>` section of the system prompt and activates one with the built-in `use_skill({ skill })`, which returns the body, the skill folder and its files. Host skills' files are read with `read_skill_file({ skill, path })`, confined to the skill folder, workspace skills' with `read_file`:
 
 ```typescript
@@ -500,6 +502,13 @@ Runs cache their prompt by default: Anthropic requests, and Claude through OpenR
 ---
 
 ## Tools
+
+`createCodeModeTool({ tools, authorize, limits, onCall })` exposes an explicit
+catalog to TypeScript in an offline Docker container. Call it through a
+Cogitator run or `invokeTool()`. The runtime checks permissions and tool
+arguments for each call. Dispatched calls use the run's tool budget. See
+[Code Mode](https://cogitator.app/docs/deployment/sandbox#code-mode) for setup,
+limits and the behavior of partial failures.
 
 ### Creating Tools
 
