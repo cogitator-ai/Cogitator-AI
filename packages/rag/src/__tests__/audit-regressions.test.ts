@@ -539,8 +539,12 @@ describe('createIngestTool allowedRoots', () => {
   } as unknown as RAGPipeline;
 
   it('allows sources inside the allowed roots', async () => {
+    const guides = join(kb, 'guides');
+    mkdirSync(guides, { recursive: true });
+    symlinkSync(join(kb, 'ok.txt'), join(guides, 'shared.txt'));
+    symlinkSync(join(guides, 'never-written.txt'), join(guides, 'broken.txt'));
     const tool = createIngestTool(pipeline, { allowedRoots: [kb] });
-    for (const source of [kb, join(kb, 'ok.txt')]) {
+    for (const source of [guides, join(kb, 'ok.txt')]) {
       await expect(tool.execute({ source })).resolves.toMatchObject({ success: true });
     }
   });
@@ -559,6 +563,17 @@ describe('createIngestTool allowedRoots', () => {
         error: expect.stringContaining('outside the allowed directories'),
       });
     }
+  });
+
+  it('rejects a folder with a link that leads outside, unless its target is allowed too', async () => {
+    const tool = createIngestTool(pipeline, { allowedRoots: [kb] });
+    await expect(tool.execute({ source: kb })).resolves.toEqual({
+      success: false,
+      error: `"${join(kb, 'link.txt')}" links to a place outside the allowed directories`,
+    });
+
+    const wider = createIngestTool(pipeline, { allowedRoots: [kb, outside] });
+    await expect(wider.execute({ source: kb })).resolves.toMatchObject({ success: true });
   });
 
   it('rejects files dressed as URLs, and symlinks behind a folder that is not there', async () => {

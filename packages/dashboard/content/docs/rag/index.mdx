@@ -202,7 +202,7 @@ const agent = new Agent({
 });
 ```
 
-`rag_search` takes `{ query, limit?, threshold? }` and falls back to the pipeline's configured `topK`/`threshold` when the model omits `limit`/`threshold`; it returns `{ success, query, results, count }`. `rag_ingest` takes `{ source }` and returns `{ success, source, documents, chunks }`. Both return `{ success: false, error }` instead of throwing. `createSearchTool(pipeline)` and `createIngestTool(pipeline, options)` build them individually. `rag_ingest` reads whatever source the model passes, so restrict it with `allowedRoots` (paths are canonicalized — `..` traversal, symlink escapes and URLs that are not http(s) are rejected) and `allowUrls: false` when it is exposed to untrusted input.
+`rag_search` takes `{ query, limit?, threshold? }` and falls back to the pipeline's configured `topK`/`threshold` when the model omits `limit`/`threshold`; it returns `{ success, query, results, count }`. `rag_ingest` takes `{ source }` and returns `{ success, source, documents, chunks }`. Both return `{ success: false, error }` instead of throwing. `createSearchTool(pipeline)` and `createIngestTool(pipeline, options)` build them individually. `rag_ingest` reads whatever source the model passes, so restrict it with `allowedRoots` (paths are canonicalized — `..` traversal, symlink escapes, folders that hold a link to a place outside the roots and URLs that are not http(s) are rejected) and `allowUrls: false` when it is exposed to untrusted input.
 
 ## Next Steps
 
