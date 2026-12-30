@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { stringify } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { exec, mustExec, REPO_ROOT } from '../../helpers/scaffold-harness';
 
 const SCRIPT = join(REPO_ROOT, 'scripts', 'ci-plan.ts');
@@ -161,6 +161,27 @@ describe('release: what CI runs for a change', () => {
     expect(plan).toMatchObject({ e2e: true, providers: true, bun: true, site: false });
   });
 
+  it('sees two versions of a dependency trade places', async () => {
+    const both = (left: string, right: string) => {
+      const lock = parse(lockfile('1.0.0')) as {
+        packages: Record<string, unknown>;
+        snapshots: Record<string, unknown>;
+      };
+      lock.packages['deep@2.0.0'] = { resolution: { integrity: 'sha512-deep@2.0.0' } };
+      lock.snapshots['deep@2.0.0'] = {};
+      lock.snapshots['left@1.0.0'] = { dependencies: { deep: left, other: '1.0.0' } };
+      lock.packages['other@1.0.0'] = { resolution: { integrity: 'sha512-other@1.0.0' } };
+      lock.snapshots['other@1.0.0'] = { dependencies: { deep: right } };
+      return stringify(lock);
+    };
+    await planFor({ 'pnpm-lock.yaml': both('1.0.0', '2.0.0') });
+    await git('tag', '--force', 'both');
+    write('pnpm-lock.yaml', both('2.0.0', '1.0.0'));
+    await git('commit', '--quiet', '-am', 'swap');
+
+    expect((await run('both', 'HEAD')).unit).toEqual([CLI, CORE]);
+  });
+
   it('tries every package manager when a manifest or the scaffolder changes', async () => {
     const manifest = JSON.stringify({ name: REDIS, dependencies: { right: '^1.0.0' } });
     const byManifest = await planFor({ 'packages/redis/package.json': manifest });
@@ -186,11 +207,18 @@ describe('release: what CI runs for a change', () => {
     });
   });
 
-  it('runs the unit tests that read a file of another package, and nothing behind them', async () => {
+  it('runs the tests that read a file of another package, and nothing behind them', async () => {
     const docs = await planFor({ 'packages/dashboard/content/docs/core/agents.mdx': '# Agents\n' });
     const readme = await planFor({ 'README.md': '# Cogitator\n' });
 
-    expect(docs).toMatchObject({ unit: [CORE, SCAFFOLDER], site: true, build: true, e2e: false });
+    expect(docs).toMatchObject({
+      unit: [CORE, SCAFFOLDER],
+      e2e: true,
+      site: true,
+      build: true,
+      providers: false,
+      packageManagers: [],
+    });
     expect(readme).toMatchObject({ unit: [CLI], typecheck: [], packages: false, e2e: false });
   });
 
