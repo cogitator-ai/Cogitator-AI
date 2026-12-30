@@ -13,7 +13,9 @@ const state = vi.hoisted(() => ({
   }>,
 }));
 
-vi.mock('@whiskeysockets/baileys', () => {
+vi.mock('@whiskeysockets/baileys', async (importOriginal) => {
+  const { normalizeMessageContent } =
+    await importOriginal<typeof import('@whiskeysockets/baileys')>();
   const makeSocket = (opts: Record<string, unknown>) => {
     const listeners = new Map<string, Listener>();
     const socket = {
@@ -37,6 +39,7 @@ vi.mock('@whiskeysockets/baileys', () => {
     useMultiFileAuthState: vi.fn().mockResolvedValue({ state: {}, saveCreds: vi.fn() }),
     DisconnectReason: { loggedOut: 401 },
     downloadMediaMessage: vi.fn().mockResolvedValue(Buffer.from('img')),
+    normalizeMessageContent,
   };
 });
 
@@ -302,6 +305,59 @@ describe('WhatsAppChannel', () => {
     expect(msg.attachments?.[0]).toEqual(
       expect.objectContaining({ type: 'image', mimeType: 'image/jpeg' })
     );
+  });
+
+  it.each([
+    [
+      'a text in a chat with disappearing messages',
+      { ephemeralMessage: { message: { extendedTextMessage: { text: 'hi' } } } },
+      { text: 'hi' },
+    ],
+    [
+      'a document sent with a caption',
+      {
+        documentWithCaptionMessage: {
+          message: {
+            documentMessage: {
+              caption: 'the report',
+              mimetype: 'application/pdf',
+              fileName: 'q3.pdf',
+            },
+          },
+        },
+      },
+      {
+        text: 'the report',
+        attachments: [{ type: 'file', mimeType: 'application/pdf', filename: 'q3.pdf' }],
+      },
+    ],
+    [
+      'a document with a caption in a chat with disappearing messages',
+      {
+        ephemeralMessage: {
+          message: {
+            documentWithCaptionMessage: { message: { documentMessage: { caption: 'both' } } },
+          },
+        },
+      },
+      { text: 'both', attachments: [{ type: 'file' }] },
+    ],
+    [
+      'a picture to view once',
+      { viewOnceMessage: { message: { imageMessage: { mimetype: 'image/png' } } } },
+      { text: '', attachments: [{ type: 'image', mimeType: 'image/png' }] },
+    ],
+  ])('reads %s', async (_name, message, expected) => {
+    const channel = new WhatsAppChannel({ printQr: false });
+    const handler = vi.fn().mockResolvedValue(undefined);
+    channel.onMessage(handler);
+    await channel.start();
+    const received = { key: { remoteJid: '1@s.whatsapp.net', id: 'm1' }, message };
+
+    upsert(0, received);
+    await vi.waitFor(() => expect(handler).toHaveBeenCalled());
+
+    expect(handler.mock.calls[0][0]).toMatchObject({ ...expected, raw: received });
   });
 
   it('quotes replies and edits with the correct key shape', async () => {

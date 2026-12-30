@@ -34,16 +34,18 @@ interface BaileysMediaMessage {
   fileName?: string | null;
 }
 
+interface BaileysMessageContent {
+  conversation?: string | null;
+  extendedTextMessage?: { text?: string | null } | null;
+  imageMessage?: BaileysMediaMessage | null;
+  audioMessage?: BaileysMediaMessage | null;
+  videoMessage?: BaileysMediaMessage | null;
+  documentMessage?: BaileysMediaMessage | null;
+}
+
 interface BaileysMessage {
   key: BaileysMessageKey;
-  message?: {
-    conversation?: string | null;
-    extendedTextMessage?: { text?: string | null } | null;
-    imageMessage?: BaileysMediaMessage | null;
-    audioMessage?: BaileysMediaMessage | null;
-    videoMessage?: BaileysMediaMessage | null;
-    documentMessage?: BaileysMediaMessage | null;
-  } | null;
+  message?: BaileysMessageContent | null;
   pushName?: string | null;
 }
 
@@ -78,6 +80,13 @@ interface BaileysModule {
     type: 'buffer',
     options: Record<string, unknown>
   ) => Promise<Buffer>;
+  /**
+   * What a message says, out of the envelopes WhatsApp puts around it: a chat with disappearing
+   * messages, a document with a caption, media to view once.
+   */
+  normalizeMessageContent: (
+    content: BaileysMessageContent | null | undefined
+  ) => BaileysMessageContent | undefined;
 }
 
 interface QrTerminalModule {
@@ -248,29 +257,28 @@ export class WhatsAppChannel implements Channel {
     );
   }
 
-  private extractText(msg: BaileysMessage): string {
-    const m = msg.message;
-    if (!m) return '';
+  private extractText(content: BaileysMessageContent): string {
     return (
-      m.conversation ??
-      m.extendedTextMessage?.text ??
-      m.imageMessage?.caption ??
-      m.videoMessage?.caption ??
-      m.documentMessage?.caption ??
+      content.conversation ??
+      content.extendedTextMessage?.text ??
+      content.imageMessage?.caption ??
+      content.videoMessage?.caption ??
+      content.documentMessage?.caption ??
       ''
     );
   }
 
-  private async extractAttachments(msg: BaileysMessage): Promise<Attachment[]> {
-    const m = msg.message;
-    if (!m || !this.baileys) return [];
-
+  private async extractAttachments(
+    baileys: BaileysModule,
+    msg: BaileysMessage,
+    content: BaileysMessageContent
+  ): Promise<Attachment[]> {
     const attachments: Attachment[] = [];
     for (const kind of MEDIA_KINDS) {
-      const media = m[kind.key];
+      const media = content[kind.key];
       if (!media) continue;
       try {
-        const buffer = await this.baileys.downloadMediaMessage(msg, 'buffer', {});
+        const buffer = await baileys.downloadMediaMessage(msg, 'buffer', {});
         attachments.push({
           type: kind.type,
           mimeType: media.mimetype?.split(';')[0]?.trim() || kind.fallbackMime,
@@ -285,14 +293,17 @@ export class WhatsAppChannel implements Channel {
   }
 
   private async handleIncoming(msg: BaileysMessage): Promise<void> {
-    if (msg.key.fromMe || !msg.message || !this.handler) return;
+    if (msg.key.fromMe || !this.handler || !this.baileys) return;
 
     const jid = msg.key.remoteJid ?? '';
     const id = msg.key.id ?? '';
     if (!jid || !id) return;
 
-    const text = this.extractText(msg);
-    const attachments = await this.extractAttachments(msg);
+    const content = this.baileys.normalizeMessageContent(msg.message);
+    if (!content) return;
+
+    const text = this.extractText(content);
+    const attachments = await this.extractAttachments(this.baileys, msg, content);
     if (!text && attachments.length === 0) return;
 
     this.recent.set(id, msg);
