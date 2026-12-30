@@ -11,6 +11,14 @@ const DEFAULT_DIMENSIONS: Record<string, number> = {
   'text-embedding-ada-002': 1536,
 };
 
+/** The most texts the API takes in one request. */
+const BATCH_LIMIT = 2048;
+/**
+ * The API takes 300,000 tokens in one request. A token is at least one byte, so a request of as
+ * many bytes stays within that in any language, with no need to guess how a model counts.
+ */
+const BATCH_BYTES = 300_000;
+
 /** Models that shorten their output to the requested `dimensions`. */
 const SHORTENABLE_MODEL = 'text-embedding-3';
 
@@ -21,6 +29,25 @@ const SHORTENABLE_MODEL = 'text-embedding-3';
 function nativeDimensions(model: string): number | undefined {
   const known = Object.keys(DEFAULT_DIMENSIONS).find((name) => model.includes(name));
   return known === undefined ? undefined : DEFAULT_DIMENSIONS[known];
+}
+
+/** `texts` in order, in groups that each fit one request. A text over the limit goes alone. */
+function splitBatch(texts: string[]): string[][] {
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let bytes = 0;
+  for (const text of texts) {
+    const size = Buffer.byteLength(text);
+    if (batch.length > 0 && (batch.length === BATCH_LIMIT || bytes + size > BATCH_BYTES)) {
+      batches.push(batch);
+      batch = [];
+      bytes = 0;
+    }
+    batch.push(text);
+    bytes += size;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
 }
 
 export class OpenAIEmbeddingService implements EmbeddingService {
@@ -92,10 +119,14 @@ export class OpenAIEmbeddingService implements EmbeddingService {
   }
 
   async embedBatch(texts: string[]): Promise<number[][]> {
-    if (texts.length === 0) {
-      return [];
+    const vectors: number[][] = [];
+    for (const batch of splitBatch(texts)) {
+      vectors.push(...(await this.requestBatch(batch)));
     }
+    return vectors;
+  }
 
+  private async requestBatch(texts: string[]): Promise<number[][]> {
     const response = await fetchWithRetry(`${this.baseUrl}/embeddings`, {
       method: 'POST',
       headers: {

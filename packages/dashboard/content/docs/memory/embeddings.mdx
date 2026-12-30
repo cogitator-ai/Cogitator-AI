@@ -48,7 +48,7 @@ The same config object is what `memory.embedding` takes in the `Cogitator` confi
 
 ## OpenAI
 
-Uses the OpenAI embeddings API (or any OpenAI-compatible endpoint via `baseUrl`).
+Uses the OpenAI embeddings API (or any OpenAI-compatible endpoint via `baseUrl`). `embedBatch` splits a batch over the limits of the API, 2,048 texts and 300,000 tokens, into several requests.
 
 ```typescript
 import { OpenAIEmbeddingService } from '@cogitator-ai/memory';
