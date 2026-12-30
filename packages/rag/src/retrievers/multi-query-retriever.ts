@@ -5,6 +5,7 @@ export interface MultiQueryRetrieverConfig {
   baseRetriever: Retriever;
   expandQuery: (query: string) => Promise<string[]>;
   defaultTopK?: number;
+  defaultThreshold?: number;
   /** Maximum number of generated query variants used in addition to the original query. */
   defaultMaxQueries?: number;
 }
@@ -20,12 +21,14 @@ export class MultiQueryRetriever implements Retriever, ChunkIndexer {
   private readonly baseRetriever: Retriever;
   private readonly expandQuery: (query: string) => Promise<string[]>;
   private readonly defaultTopK: number;
+  private readonly defaultThreshold?: number;
   private readonly defaultMaxQueries?: number;
 
   constructor(config: MultiQueryRetrieverConfig) {
     this.baseRetriever = config.baseRetriever;
     this.expandQuery = config.expandQuery;
     this.defaultTopK = config.defaultTopK ?? DEFAULT_TOP_K;
+    this.defaultThreshold = config.defaultThreshold;
     this.defaultMaxQueries = config.defaultMaxQueries;
   }
 
@@ -44,8 +47,13 @@ export class MultiQueryRetriever implements Retriever, ChunkIndexer {
   async retrieve(query: string, options?: Partial<RetrievalConfig>): Promise<RetrievalResult[]> {
     const variants = await this.buildVariants(query, options?.multiQueryCount);
 
+    const baseOptions =
+      options?.threshold === undefined && this.defaultThreshold !== undefined
+        ? { ...options, threshold: this.defaultThreshold }
+        : options;
+
     const settled = await Promise.allSettled(
-      variants.map((variant) => this.baseRetriever.retrieve(variant, options))
+      variants.map((variant) => this.baseRetriever.retrieve(variant, baseOptions))
     );
 
     const fulfilled = settled.filter(

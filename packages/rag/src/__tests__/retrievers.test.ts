@@ -236,7 +236,7 @@ describe('multi-query retriever', () => {
   function setup(variants: unknown[] = ['variant 1', 'variant 2', 'variant 3']) {
     const searched: [string, Partial<RetrievalConfig> | undefined][] = [];
     const expanded: string[] = [];
-    const retriever = (options: { topK?: number; maxQueries?: number } = {}) =>
+    const retriever = (options: { topK?: number; threshold?: number; maxQueries?: number } = {}) =>
       createRetriever({
         strategy: 'multi-query',
         baseRetriever: {
@@ -281,6 +281,44 @@ describe('multi-query retriever', () => {
     const { retriever } = setup();
     expect(ids(await retriever({ topK: 3 }).retrieve('q'))).toEqual(['a', 'c', 'b']);
     expect(ids(await retriever({ topK: 3 }).retrieve('q', { topK: 1 }))).toEqual(['a']);
+  });
+
+  it('forwards default threshold unless the call sets one, and adds nothing when neither does', async () => {
+    const withDefault = setup(['variant 1']);
+    await withDefault.retriever({ threshold: 0.5 }).retrieve('q');
+    expect(withDefault.searched).toEqual([
+      ['q', { threshold: 0.5 }],
+      ['variant 1', { threshold: 0.5 }],
+    ]);
+
+    const overridden = setup(['variant 1']);
+    await overridden.retriever({ threshold: 0.5 }).retrieve('q', { topK: 2, threshold: 0.2 });
+    expect(overridden.searched).toEqual([
+      ['q', { topK: 2, threshold: 0.2 }],
+      ['variant 1', { topK: 2, threshold: 0.2 }],
+    ]);
+
+    const zeroOverride = setup(['variant 1']);
+    await zeroOverride.retriever({ threshold: 0.5 }).retrieve('q', { threshold: 0 });
+    expect(zeroOverride.searched).toEqual([
+      ['q', { threshold: 0 }],
+      ['variant 1', { threshold: 0 }],
+    ]);
+
+    const noThreshold = setup(['variant 1']);
+    await noThreshold.retriever().retrieve('q');
+    expect(noThreshold.searched).toEqual([
+      ['q', undefined],
+      ['variant 1', undefined],
+    ]);
+
+    const callOptionsOnly = setup(['variant 1']);
+    const callOptions = { topK: 2 };
+    await callOptionsOnly.retriever().retrieve('q', callOptions);
+    expect(callOptionsOnly.searched).toEqual([
+      ['q', callOptions],
+      ['variant 1', callOptions],
+    ]);
   });
 
   it('answers with the variants that worked when some fail', async () => {
