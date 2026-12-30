@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Cogitator! This document explains
 
 By participating in this project you agree to abide by our [Code of Conduct](./CODE_OF_CONDUCT.md): be respectful, inclusive and constructive.
 
-Found a security issue? Please **don't** open a public issue — follow the [security policy](./.github/SECURITY.md) and report it privately.
+Found a security issue? Please **don't** open a public issue, follow the [security policy](./.github/SECURITY.md) and report it privately.
 
 ## Getting Started
 
@@ -17,6 +17,7 @@ Found a security issue? Please **don't** open a public issue — follow the [sec
 - Bun (only to run the `@cogitator-ai/tetsu` tests)
 - Docker (optional: sandbox, deploy and database-backed tests)
 - Ollama (optional: local LLM for end-to-end tests)
+- `extism-js` (optional: compiles the WASM tools. Without it the build leaves empty `.wasm` files and says so, while the unit tests run the TypeScript sources and pass)
 
 ### Setup
 
@@ -26,15 +27,23 @@ git clone https://github.com/YOUR_USERNAME/Cogitator-AI.git
 cd Cogitator-AI
 git remote add upstream https://github.com/cogitator-ai/Cogitator-AI.git
 
-pnpm install      # install dependencies
-pnpm build        # build every package (Turborepo)
-pnpm test         # unit tests of every package
-pnpm dev          # watch mode
+pnpm install
+pnpm --filter "@cogitator-ai/core..." build   # core and every package it depends on
+pnpm --filter @cogitator-ai/core test         # its unit tests
+```
+
+Put the package you want to change in place of `core`. The three dots matter: packages import each other through their built `dist/`, so on a fresh clone a package does not build or test until the ones it depends on are built. After you change one of those, build it again.
+
+That is all most changes need. The commands for the whole repository take much longer:
+
+```bash
+pnpm build        # every package and the website
+pnpm test         # builds everything, then runs every test, needs Bun
 ```
 
 ### Project Structure
 
-The repository is a pnpm + Turborepo monorepo. Every package lives in `packages/<name>` and is published as `@cogitator-ai/<name>` (except `create-cogitator-app`, `dashboard` and `e2e`).
+The repository is a pnpm + Turborepo monorepo. Every package lives in `packages/<name>` and is published as `@cogitator-ai/<name>` (except `create-cogitator-app`, published under that name, and the private `dashboard`, `e2e` and `gauntlet`).
 
 ```
 Cogitator-AI/
@@ -49,6 +58,9 @@ Cogitator-AI/
 │   ├── swarms/                # Multi-agent swarm strategies
 │   ├── a2a/                   # Agent-to-Agent Protocol v0.3
 │   ├── mcp/                   # Model Context Protocol client and server
+│   ├── acp/                   # Agent Client Protocol: agents for editors, external agents as providers
+│   ├── app-server/            # Typed JSON-RPC app-server on stdio
+│   ├── bridge/                # Agent bridge between Claude Code, Codex and other agents (experimental)
 │   ├── browser/               # Browser automation (Playwright)
 │   ├── voice/                 # Voice and realtime agents (STT, TTS, VAD)
 │   ├── channels/              # Telegram, Discord, Slack, WhatsApp, web chat
@@ -65,6 +77,7 @@ Cogitator-AI/
 │   ├── openai-compat/         # OpenAI Assistants API compatibility
 │   ├── deploy/                # Docker and Fly.io deployment
 │   ├── cli/                   # `cogitator` CLI
+│   ├── studio/                # Cogitator Studio: local debugger for agent projects
 │   ├── create-cogitator-app/  # Project scaffolder
 │   ├── test-utils/            # Mock backends, fixtures and helpers for tests
 │   ├── e2e/                   # End-to-end test suite (not published)
@@ -75,7 +88,7 @@ Cogitator-AI/
 └── scripts/                   # Build and maintenance scripts
 ```
 
-The user-facing documentation lives on [cogitator.app/docs](https://cogitator.app/docs); its source is the MDX in `packages/dashboard/content/docs/`.
+The user-facing documentation lives on [cogitator.app/docs](https://cogitator.app/docs), its source is the MDX in `packages/dashboard/content/docs/`.
 
 ## How to Contribute
 
@@ -116,9 +129,10 @@ Issues labeled [`good first issue`](https://github.com/cogitator-ai/Cogitator-AI
 
    ```bash
    pnpm --filter @cogitator-ai/<package> test
-   pnpm typecheck
-   pnpm lint
+   pnpm --filter @cogitator-ai/<package> typecheck
    ```
+
+   The commit hook runs ESLint and Prettier on the files you commit. CI checks the whole repository, and you can do the same with `pnpm typecheck`, `pnpm lint` and `pnpm format:check`. Lint runs two processes that can take several gigabytes each, `LINT_JOBS=1 pnpm lint` runs one.
 
    If you changed a package's `package.json`, exports or build, also check what npm will receive:
 
@@ -142,7 +156,7 @@ Releases are driven by [Changesets](https://github.com/changesets/changesets). E
 pnpm changeset
 ```
 
-Pick the affected packages and the bump (`patch` for fixes, `minor` for features; for `0.x` packages a breaking change is `minor` too, and a `major` bump needs a maintainer's agreement) and describe the change for users: what changed and why it matters to them. Docs-only, test-only and website changes need no changeset.
+Pick the affected packages and the bump (`patch` for fixes, `minor` for features, for `0.x` packages a breaking change is `minor` too, and a `major` bump needs a maintainer's agreement) and describe the change for users: what changed and why it matters to them. Docs-only, test-only, example-only and website changes need no changeset.
 
 When changes land on `main`, the release workflow versions the packages, writes the changelogs and publishes to npm.
 
@@ -172,7 +186,7 @@ docs(rag): document the hybrid retriever options
 
 - Strict mode, ESM modules
 - Prefer `interface` over `type` for object shapes
-- No `any` — use `unknown` and narrow it; no `@ts-ignore`
+- No `any`, use `unknown` and narrow it. No `@ts-ignore`
 - Validate external input with Zod
 - Explicit return types on public APIs
 
@@ -199,16 +213,20 @@ Prettier and ESLint are configured in the repository and run on staged files bef
 
 - 2 spaces, single quotes, semicolons, trailing commas (`es5`)
 - Max line length: 100 characters
-- Comments: JSDoc on public APIs; otherwise let names and structure explain the code (the pre-commit hook strips line comments from package sources)
+- Comments: JSDoc on public APIs, otherwise let names and structure explain the code (the pre-commit hook strips line comments from package sources)
 
 ```bash
 pnpm format       # format everything
 pnpm lint         # lint package sources
 ```
 
+### Writing
+
+Everything in the repository is in English. In docs, comments, changesets and commit messages use a plain hyphen `-` and straight quotes, and write a new sentence instead of a semicolon.
+
 ### Testing
 
-- **Unit tests** live next to the code: `packages/<package>/src/__tests__/*.test.ts` (Vitest; `tetsu` uses `bun test`).
+- **Unit tests** live next to the code: `packages/<package>/src/__tests__/*.test.ts` (Vitest, `tetsu` uses `bun test`).
 - **End-to-end tests** live in `packages/e2e/src/__tests__/<package>/*.e2e.ts` and run against real providers and services. Each suite is enabled by environment variables and skipped otherwise:
 
   | Variable                                              | Enables                                   |
@@ -227,7 +245,7 @@ pnpm lint         # lint package sources
   Before the tests start, one short request checks that the Ollama Cloud account still has credits. When it answers 402, the suites that need `OLLAMA_API_KEY` are skipped with a warning (an annotation on the run in GitHub Actions). Any other failure of the key or the service still fails them.
 
 - Use `@cogitator-ai/test-utils` (`MockLLMBackend`, `MockMemoryAdapter`, fixtures) instead of calling real providers in unit tests.
-- Regression tests for every bug fix; describe behaviour in the test name.
+- Every bug fix gets a regression test. Describe the behaviour in the test name.
 
 ```typescript
 import { describe, expect, it } from 'vitest';
@@ -275,19 +293,22 @@ A full run costs a few cents. A new package must be exercised by a gauntlet stag
 
 When behaviour or API changes, update in the same pull request:
 
-- the package `README.md`;
-- the website docs in `packages/dashboard/content/docs/` (MDX);
-- the runnable examples in `examples/`;
+- the package `README.md`,
+- the website docs in `packages/dashboard/content/docs/` (MDX),
+- the runnable examples in `examples/`,
 - the root `README.md`, if the change is user-visible enough to belong there.
+
+A new example runs from the repository root with `npx tsx examples/<area>/<file>.ts` and asks for no API key unless it needs one. List it in the README of its folder and in the root `README.md`, and raise the counts there and `EXAMPLE_COUNT` in `packages/dashboard/src/lib/stats.ts`.
 
 ## Development Workflow
 
 ### Working on One Package
 
 ```bash
-pnpm --filter @cogitator-ai/core build
+pnpm --filter "@cogitator-ai/core..." build   # with the packages it depends on
+pnpm --filter @cogitator-ai/core build        # only itself, once those are built
 pnpm --filter @cogitator-ai/core test
-pnpm --filter @cogitator-ai/core dev          # watch mode
+pnpm --filter @cogitator-ai/core test:watch   # tests again on every change
 pnpm dashboard                                # website at http://localhost:3000
 ```
 

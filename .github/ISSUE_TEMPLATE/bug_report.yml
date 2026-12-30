@@ -1,7 +1,7 @@
 name: Bug Report
 description: Report a bug or unexpected behavior
 title: "[Bug]: "
-labels: ["bug", "triage"]
+labels: ["bug"]
 body:
   - type: textarea
     id: description
@@ -45,26 +45,44 @@ body:
       label: Package
       description: Which package is affected?
       options:
-        - "@cogitator-ai/core"
+        - "@cogitator-ai/a2a"
+        - "@cogitator-ai/acp"
+        - "@cogitator-ai/ai-sdk"
+        - "@cogitator-ai/app-server"
+        - "@cogitator-ai/bridge"
+        - "@cogitator-ai/browser"
+        - "@cogitator-ai/channels"
         - "@cogitator-ai/cli"
         - "@cogitator-ai/config"
+        - "@cogitator-ai/core"
         - "@cogitator-ai/deploy"
-        - "@cogitator-ai/types"
-        - "@cogitator-ai/memory"
-        - "@cogitator-ai/swarms"
-        - "@cogitator-ai/workflows"
-        - "@cogitator-ai/a2a"
-        - "@cogitator-ai/mcp"
+        - "@cogitator-ai/evals"
         - "@cogitator-ai/express"
         - "@cogitator-ai/fastify"
         - "@cogitator-ai/hono"
         - "@cogitator-ai/koa"
-        - "@cogitator-ai/next"
-        - "@cogitator-ai/dashboard"
+        - "@cogitator-ai/mcp"
+        - "@cogitator-ai/memory"
         - "@cogitator-ai/models"
-        - "@cogitator-ai/sandbox"
-        - "@cogitator-ai/ai-sdk"
         - "@cogitator-ai/neuro-symbolic"
+        - "@cogitator-ai/next"
+        - "@cogitator-ai/openai-compat"
+        - "@cogitator-ai/rag"
+        - "@cogitator-ai/redis"
+        - "@cogitator-ai/sandbox"
+        - "@cogitator-ai/self-modifying"
+        - "@cogitator-ai/server-shared"
+        - "@cogitator-ai/studio"
+        - "@cogitator-ai/swarms"
+        - "@cogitator-ai/test-utils"
+        - "@cogitator-ai/tetsu"
+        - "@cogitator-ai/types"
+        - "@cogitator-ai/voice"
+        - "@cogitator-ai/wasm-tools"
+        - "@cogitator-ai/worker"
+        - "@cogitator-ai/workflows"
+        - "create-cogitator-app"
+        - "Website, docs or examples"
         - "Other"
     validations:
       required: true
@@ -74,7 +92,7 @@ body:
     attributes:
       label: Version
       description: What version are you using? (check package.json or `npm ls`)
-      placeholder: "0.17.0"
+      placeholder: "0.88.0"
 
   - type: dropdown
     id: runtime

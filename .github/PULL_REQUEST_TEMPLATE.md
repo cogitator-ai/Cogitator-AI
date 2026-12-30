@@ -20,9 +20,7 @@ Brief description of what this PR does.
 Describe how you tested your changes:
 
 - [ ] Unit tests pass (`pnpm --filter @cogitator-ai/<package> test`)
-- [ ] Types check (`pnpm typecheck`)
-- [ ] Lint passes (`pnpm lint`)
-- [ ] Build succeeds (`pnpm build`)
+- [ ] Types check (`pnpm --filter @cogitator-ai/<package> typecheck`)
 
 ## Checklist
 
