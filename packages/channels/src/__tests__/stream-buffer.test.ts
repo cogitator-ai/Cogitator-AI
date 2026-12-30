@@ -249,6 +249,26 @@ describe('StreamBuffer', () => {
       expect(channel.shown()).toEqual(['Hello world']);
     });
 
+    it('splits by the length of the formatted text, which can be longer than what was written', async () => {
+      const channel = createChannel();
+      const escape = (text: string) => text.replace(/</g, '&lt;');
+      const buffer = new StreamBuffer(
+        channel,
+        'c',
+        { ...ONLY_ON_FINISH, maxMessageChars: 12 },
+        undefined,
+        false,
+        escape
+      );
+
+      for (const token of ['ab ', '<<<', ' cd', ' <<', '< ', 'ef', '<<<<<<<']) buffer.append(token);
+      await buffer.finish();
+
+      const shown = channel.shown();
+      for (const text of shown) expect(text.length).toBeLessThanOrEqual(12);
+      expect(shown.join('').replace(/\s/g, '')).toBe(escape('ab<<<cd<<<ef<<<<<<<'));
+    });
+
     it('sends a full message again that failed, before the text after it', async () => {
       const channel = createChannel();
       channel.sendText.mockRejectedValueOnce(new Error('429'));

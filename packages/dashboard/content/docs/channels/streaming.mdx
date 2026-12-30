@@ -49,7 +49,7 @@ const gateway = new Gateway({
 | -------- | -------------------------------------------- | ----------------------------------------- | ------------------ |
 | Telegram | Yes (`editMessageText`)                      | ~30 edits/sec                             | 4,096 chars        |
 | Discord  | Yes (`message.edit`)                         | ~5 edits/sec                              | 2,000 chars        |
-| Slack    | Yes (`chat.update`)                          | ~20 edits/sec                             | 40,000 chars       |
+| Slack    | Yes (`chat.update`)                          | ~20 edits/sec                             | 4,000 chars        |
 | WhatsApp | Yes (message edit)                           | -                                         | 65,536 chars       |
 | WebChat  | Yes (WebSocket `edit` event)                 | No limit                                  | No limit           |
 | Terminal | Yes (output rewritten in place)              | No limit                                  | No limit           |

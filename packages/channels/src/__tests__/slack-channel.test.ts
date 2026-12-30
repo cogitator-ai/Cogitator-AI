@@ -42,6 +42,8 @@ vi.mock('@slack/bolt', () => {
 });
 
 const { SlackChannel } = await import('../channels/slack');
+const { StreamBuffer } = await import('../stream-buffer');
+const { adaptMarkdown, getPlatformLimit } = await import('../formatters/markdown');
 
 describe('SlackChannel', () => {
   beforeEach(() => {
@@ -230,6 +232,44 @@ describe('SlackChannel', () => {
 
     await channel.stop();
     await expect(channel.sendText('C1', 'x')).rejects.toThrow('not started');
+  });
+
+  it('streams an answer longer than Slack lets a message be edited to into several messages', async () => {
+    const { channel, app } = await started();
+    let sent = 0;
+    app.client.chat.postMessage.mockImplementation(async () => ({ ts: `300.${++sent}` }));
+    app.client.chat.update.mockImplementation(async ({ text }: { text: string }) => {
+      if (text.length > 4000) throw new Error('msg_too_long');
+      return {};
+    });
+    const answer = Array.from({ length: 700 }, (_, i) => `if (a${i} < b) x &= 1;`).join('\n');
+    const buffer = new StreamBuffer(
+      channel,
+      'C1',
+      { flushInterval: 1, minChunkSize: 1, maxMessageChars: getPlatformLimit('slack') },
+      undefined,
+      false,
+      (text) => adaptMarkdown(text, 'slack')
+    );
+
+    buffer.start();
+    for (let at = 0; at < answer.length; at += 400) {
+      buffer.append(answer.slice(at, at + 400));
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    await buffer.finish();
+
+    const shown = new Map<string, string>();
+    app.client.chat.postMessage.mock.calls.forEach(([{ text }], i) =>
+      shown.set(`300.${i + 1}`, text as string)
+    );
+    for (const [{ ts, text }] of app.client.chat.update.mock.calls) shown.set(ts, text);
+    const texts = [...shown.values()];
+    expect(texts.length).toBeGreaterThan(1);
+    for (const text of texts) expect(text.length).toBeLessThanOrEqual(4000);
+    expect(texts.join('\n').replace(/\s+/g, ' ')).toBe(
+      adaptMarkdown(answer, 'slack').replace(/\s+/g, ' ')
+    );
   });
 
   it('fails to send when Slack returns no timestamp', async () => {

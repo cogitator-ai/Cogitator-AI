@@ -6,7 +6,7 @@ import { protectCode } from './code-protect';
 const PLATFORM_LIMITS: Record<string, number> = {
   telegram: 4096,
   discord: 2000,
-  slack: 40000,
+  slack: 4000,
   whatsapp: 65536,
   webchat: Infinity,
   bluesky: Infinity,
