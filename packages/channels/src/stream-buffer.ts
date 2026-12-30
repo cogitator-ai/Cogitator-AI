@@ -11,6 +11,8 @@ export interface StreamTarget {
 
 const DEFAULT_FLUSH_INTERVAL = 500;
 const DEFAULT_MIN_CHUNK_SIZE = 20;
+/** The most a written character grows by when it is formatted: `&` becomes `&amp;`. */
+const MAX_GROWTH = 5;
 
 interface Segment {
   messageId: string | null;
@@ -43,6 +45,8 @@ export class StreamBuffer {
   private stopped = false;
   /** Full messages not delivered yet, in order. Nothing after them is sent before they are. */
   private readonly undelivered: { segment: Segment; text: string }[] = [];
+  /** The length the buffer can grow to before its formatted text has to be measured again */
+  private fitsUntil = 0;
 
   constructor(
     private readonly channel: Channel,
@@ -72,13 +76,36 @@ export class StreamBuffer {
     const limit = this.config.maxMessageChars;
     if (!limit || limit <= 0 || !Number.isFinite(limit)) return;
 
-    while (this.buffer.length > limit) {
-      const splitAt = findSplitPoint(this.buffer, limit);
+    while (!this.fits(limit)) {
+      const splitAt = this.splitPoint(limit);
       const head = this.buffer.slice(0, splitAt).trimEnd();
       this.buffer = this.buffer.slice(splitAt);
+      this.fitsUntil = 0;
       if (!head) continue;
       this.commit(this.segment, head);
       this.segment = createSegment();
+    }
+  }
+
+  /** Whether the buffer goes out as one message, as written and as formatted. */
+  private fits(limit: number): boolean {
+    const written = this.buffer.length;
+    if (written > limit) return false;
+    if (written <= this.fitsUntil) return true;
+    const formatted = this.format(this.buffer).length;
+    if (formatted > limit) return false;
+    this.fitsUntil = written + Math.floor((limit - formatted) / MAX_GROWTH);
+    return true;
+  }
+
+  /** Where to end the message, so that what comes before fits the limit once it is formatted. */
+  private splitPoint(limit: number): number {
+    let room = limit;
+    for (;;) {
+      const splitAt = findSplitPoint(this.buffer, room);
+      const formatted = this.format(this.buffer.slice(0, splitAt).trimEnd()).length;
+      if (formatted <= limit || room === 1) return splitAt;
+      room = Math.max(1, Math.floor((room * limit) / formatted));
     }
   }
 
@@ -87,6 +114,7 @@ export class StreamBuffer {
       this.commit(this.segment, this.buffer);
     }
     this.buffer = '';
+    this.fitsUntil = 0;
     this.segment = createSegment();
   }
 

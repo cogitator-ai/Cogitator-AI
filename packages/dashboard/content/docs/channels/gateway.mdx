@@ -305,7 +305,7 @@ const gateway = new Gateway({
 | Typing indicator   | ✅           | ✅        | ❌             | ✅       | ✅        | ❌                     | ❌                    | ❌                       | ❌                                       | ✅                                       |
 | Media (vision)     | ✅           | ✅        | ✅             | ✅       | ❌        | ❌                     | ❌                    | ❌                       | ✅ (attachments)                         | ✅ (images, files)                       |
 | Voice (STT)        | ✅           | ✅        | ✅             | ✅       | ❌        | ❌                     | ❌                    | ❌                       | ✅ (attachments)                         | ❌                                       |
-| Max message length | 4096         | 2000      | 40000          | 65536    | unlimited | 300 per post, threaded | 500 per post, chained | 65536                    | unlimited                                | 13653                                    |
+| Max message length | 4096         | 2000      | 4000           | 65536    | unlimited | 300 per post, threaded | 500 per post, chained | 65536                    | unlimited                                | 13653                                    |
 | Public URL needed  | webhook only | no        | HTTP mode only | no       | no        | no                     | webhooks only         | yes (webhook)            | webhooks only                            | yes (webhook)                            |
 | Auth model         | Bot token    | Bot token | 3 tokens       | QR code  | custom    | App password           | Long-lived token      | Token and webhook secret | IMAP and SMTP login, or a signed webhook | App ID and client secret, signed JWTs in |
 

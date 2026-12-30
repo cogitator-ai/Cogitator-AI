@@ -58,7 +58,7 @@ describe('chunkMessage', () => {
 
   it('splits at the limit each platform has', () => {
     expect(['telegram', 'discord', 'slack', 'whatsapp', 'github'].map(getPlatformLimit)).toEqual([
-      4096, 2000, 40000, 65536, 65536,
+      4096, 2000, 4000, 65536, 65536,
     ]);
     expect(['webchat', 'bluesky', 'threads', 'email'].map(getPlatformLimit)).toEqual(
       Array(4).fill(Infinity)
