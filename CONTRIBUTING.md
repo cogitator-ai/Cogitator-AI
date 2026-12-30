@@ -132,6 +132,8 @@ Issues labeled [`good first issue`](https://github.com/cogitator-ai/Cogitator-AI
 
 6. **Commit** with a [conventional commit message](#commit-messages), push and open a pull request.
 
+CI runs what a pull request can break: the packages it changes, the packages that depend on them, and the e2e suite, the site and the scaffolded projects when the change reaches them. The Plan job shows what it picked and `scripts/ci-plan.ts` holds the rules. `main` always runs everything. A test that reads a file of another package without depending on it needs a line in `READERS` there.
+
 ### Changesets
 
 Releases are driven by [Changesets](https://github.com/changesets/changesets). Every pull request that changes a published package needs one:
