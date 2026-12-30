@@ -41,6 +41,7 @@ interface MultiQueryDeps {
   baseRetriever: Retriever;
   expandQuery: (query: string) => Promise<string[]>;
   topK?: number;
+  threshold?: number;
   maxQueries?: number;
 }
 
@@ -78,6 +79,7 @@ export function createRetriever(config: CreateRetrieverConfig): Retriever {
         baseRetriever: config.baseRetriever,
         expandQuery: config.expandQuery,
         defaultTopK: config.topK,
+        defaultThreshold: config.threshold,
         defaultMaxQueries: config.maxQueries,
       });
 
