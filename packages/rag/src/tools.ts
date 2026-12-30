@@ -1,5 +1,5 @@
-import { realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { readdir, realpath } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type { RAGPipeline } from './rag-pipeline.js';
 
@@ -44,7 +44,8 @@ export function createSearchTool(pipeline: RAGPipeline): RAGTool<SearchParams> {
 export interface IngestToolOptions {
   /**
    * Restrict local sources to these directories (symlinks are resolved). When set, any
-   * path outside them is rejected, and so is any URL that is not http(s). Strongly recommended when the tool is exposed to an LLM.
+   * path outside them is rejected, and so is a folder that holds a link to a place outside them and
+   * any URL that is not http(s). Strongly recommended when the tool is exposed to an LLM.
    */
   allowedRoots?: string[];
   /** Allow http(s) URLs as sources. Defaults to `true`. */
@@ -78,6 +79,23 @@ async function canonicalPath(path: string): Promise<string> {
   }
 }
 
+/**
+ * The links directly in a folder, whose files the loaders read, and where they lead. A broken link
+ * leads nowhere and is left out. None when `path` is not a folder.
+ */
+async function linksIn(path: string): Promise<{ link: string; target: string }[]> {
+  const entries = await readdir(path, { withFileTypes: true }).catch(() => []);
+  const links = entries.filter((entry) => entry.isSymbolicLink());
+  const resolved = await Promise.all(
+    links.map(async ({ name }) => {
+      const link = join(path, name);
+      const target = await realpath(link).catch(() => undefined);
+      return target === undefined ? [] : [{ link, target }];
+    })
+  );
+  return resolved.flat();
+}
+
 async function assertAllowedSource(source: string, options: IngestToolOptions): Promise<void> {
   if (options.allowUrls === false && hasScheme(source)) {
     throw new Error('URL sources are not allowed');
@@ -85,11 +103,17 @@ async function assertAllowedSource(source: string, options: IngestToolOptions): 
 
   if (!options.allowedRoots || isWebPage(source)) return;
 
-  const target = await canonicalPath(source);
-  for (const root of options.allowedRoots) {
-    if (isInside(await canonicalPath(root), target)) return;
+  const roots = await Promise.all(options.allowedRoots.map(canonicalPath));
+  const isAllowed = (target: string) => roots.some((root) => isInside(root, target));
+
+  if (!isAllowed(await canonicalPath(source))) {
+    throw new Error(`Source "${source}" is outside the allowed directories`);
   }
-  throw new Error(`Source "${source}" is outside the allowed directories`);
+  for (const { link, target } of await linksIn(resolve(source))) {
+    if (!isAllowed(target)) {
+      throw new Error(`"${link}" links to a place outside the allowed directories`);
+    }
+  }
 }
 
 export function createIngestTool(
