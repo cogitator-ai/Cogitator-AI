@@ -53,8 +53,8 @@ const IGNORED = [
 ];
 
 /**
- * Files a package reads without depending on their owner. `dependents` says whether what it makes
- * of them ends up in its build, and so in the packages that depend on it.
+ * Files a package reads without depending on their owner. `dependents` says whether they can change
+ * how it works, and so the packages that depend on it, or only what its own tests see.
  */
 const READERS: ReadonlyArray<{ files: string[]; packages: string[]; dependents: boolean }> = [
   { files: ['README.md', 'demo.cast'], packages: [CLI], dependents: false },
@@ -62,7 +62,8 @@ const READERS: ReadonlyArray<{ files: string[]; packages: string[]; dependents: 
   { files: ['examples/**'], packages: [CLI], dependents: false },
   {
     files: ['packages/dashboard/content/docs/**'],
-    packages: [CORE, SCAFFOLDER],
+    // core ships them as text: its own tests and the e2e suite read them, nothing behind core does
+    packages: [CORE, SCAFFOLDER, E2E],
     dependents: false,
   },
   {
@@ -158,23 +159,28 @@ function workspacePackages(): WorkspacePackage[] {
     });
 }
 
-/** Everything a workspace folder installs, each package with the lockfile's record of it. */
+/**
+ * Everything a workspace folder installs: each package with the lockfile's record of it and the
+ * versions its own dependencies resolve to, since two versions can trade places between packages
+ * and leave the set of them as it was.
+ */
 function installed(lockfile: Lockfile, importer: string): string {
-  const seen = new Set<string>();
-  const queue = Object.values(lockfile.importers?.[importer] ?? {}).flatMap((group) =>
+  const direct = Object.values(lockfile.importers?.[importer] ?? {}).flatMap((group) =>
     Object.entries(group).map(([name, { version }]) => [name, version] as const)
   );
+  const seen = new Map<string, unknown>();
+  const queue = [...direct];
   for (let next = queue.pop(); next; next = queue.pop()) {
     const [name, version] = next;
     const key = lockfile.snapshots?.[version] ? version : `${name}@${version}`;
     if (seen.has(key)) continue;
-    seen.add(key);
-    const snapshot = lockfile.snapshots?.[key];
-    queue.push(...Object.entries({ ...snapshot?.dependencies, ...snapshot?.optionalDependencies }));
+    const snapshot = lockfile.snapshots?.[key] ?? {};
+    seen.set(key, [snapshot, lockfile.packages?.[key.replace(/\(.*$/, '')] ?? null]);
+    queue.push(...Object.entries({ ...snapshot.dependencies, ...snapshot.optionalDependencies }));
   }
-  return JSON.stringify(
-    [...seen].sort().map((key) => [key, lockfile.packages?.[key.replace(/\(.*$/, '')] ?? null])
-  );
+  const byKey = ([a]: readonly [string, unknown], [b]: readonly [string, unknown]) =>
+    a < b ? -1 : a > b ? 1 : 0;
+  return JSON.stringify([direct.sort(byKey), [...seen].sort(byKey)]);
 }
 
 /** The workspace folders that install something else than before, or `undefined` for all of them. */
@@ -192,7 +198,7 @@ function relockedFolders(base: string, head: string): string[] | undefined {
 
 /**
  * `changed` holds the packages whose own code, build or dependencies may differ, `readers` those
- * that only read a changed file in their unit tests.
+ * whose tests read a changed file and nothing else.
  */
 function planOf(
   packages: readonly WorkspacePackage[],
@@ -211,7 +217,7 @@ function planOf(
     typecheck,
     unit,
     packages: packages.some((pkg) => pkg.published && changed.has(pkg.name)),
-    e2e: changed.has(E2E),
+    e2e: affected.includes(E2E),
     providers: changed.has(CORE),
     bun: changed.has(TETSU),
     site: changed.has(DASHBOARD),
