@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/cli",
-  "version": "0.32.26",
+  "version": "0.32.27",
   "description": "CLI for Cogitator AI Agent Runtime",
   "keywords": [
     "cogitator",

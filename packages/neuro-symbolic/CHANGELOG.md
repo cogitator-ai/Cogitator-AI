@@ -1,5 +1,12 @@
 # @cogitator-ai/neuro-symbolic
 
+## 17.1.65
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.88.1
+
 ## 17.1.64
 
 ### Patch Changes

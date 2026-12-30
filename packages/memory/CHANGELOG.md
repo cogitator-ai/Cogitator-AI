@@ -1,5 +1,11 @@
 # @cogitator-ai/memory
 
+## 0.30.1
+
+### Patch Changes
+
+- [#480](https://github.com/cogitator-ai/Cogitator-AI/pull/480) [`a75b42c`](https://github.com/cogitator-ai/Cogitator-AI/commit/a75b42c0ffaac36ebb2f6abd88eae77393fa6120) - `OpenAIEmbeddingService.embedBatch` splits a large batch into several requests. The API takes at most 2,048 texts and 300,000 tokens in one, so ingesting a book or a large export with OpenAI embeddings failed as a whole.
+
 ## 0.30.0
 
 ### Minor Changes

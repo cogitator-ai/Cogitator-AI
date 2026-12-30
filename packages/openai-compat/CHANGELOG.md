@@ -1,5 +1,12 @@
 # @cogitator-ai/openai-compat
 
+## 21.3.69
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.88.1
+
 ## 21.3.68
 
 ### Patch Changes

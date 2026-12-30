@@ -1,5 +1,13 @@
 # @cogitator-ai/tetsu
 
+## 0.14.29
+
+### Patch Changes
+
+- Updated dependencies [[`a75b42c`](https://github.com/cogitator-ai/Cogitator-AI/commit/a75b42c0ffaac36ebb2f6abd88eae77393fa6120)]:
+  - @cogitator-ai/memory@0.30.1
+  - @cogitator-ai/core@0.88.1
+
 ## 0.14.28
 
 ### Patch Changes

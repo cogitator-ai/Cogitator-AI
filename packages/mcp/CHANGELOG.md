@@ -1,5 +1,12 @@
 # @cogitator-ai/mcp
 
+## 19.13.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cogitator-ai/core@0.88.1
+
 ## 19.13.0
 
 ### Minor Changes

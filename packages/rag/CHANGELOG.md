@@ -1,5 +1,13 @@
 # @cogitator-ai/rag
 
+## 0.9.36
+
+### Patch Changes
+
+- [#480](https://github.com/cogitator-ai/Cogitator-AI/pull/480) [`b1f1bed`](https://github.com/cogitator-ai/Cogitator-AI/commit/b1f1bed7f172197b8da53ae297f3e5a641dd92f3) - `allowedRoots` of the `rag_ingest` tool now covers links inside a folder. A link to a file outside the allowed directories was refused as a source, but read when the tool was given the folder that holds it. Such a folder is now refused with the name of the link. To keep reading it, add the place the link leads to to `allowedRoots`.
+- Updated dependencies [[`a75b42c`](https://github.com/cogitator-ai/Cogitator-AI/commit/a75b42c0ffaac36ebb2f6abd88eae77393fa6120)]:
+  - @cogitator-ai/memory@0.30.1
+
 ## 0.9.35
 
 ### Patch Changes

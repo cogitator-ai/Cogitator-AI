@@ -1,5 +1,19 @@
 # @cogitator-ai/channels
 
+## 0.23.9
+
+### Patch Changes
+
+- [#479](https://github.com/cogitator-ai/Cogitator-AI/pull/479) [`5ca004c`](https://github.com/cogitator-ai/Cogitator-AI/commit/5ca004c2ab3f2e8a087c9447023ed01d765f9419) - Long streamed answers no longer stop in the middle on Slack. Slack refuses to edit a message past 4,000 characters, and the channel allowed ten times that, so everything after the first part of a long answer was lost. The answer now goes on in further messages, split by the length Slack counts, with `&`, `<` and `>` escaped. `StreamBuffer` measures the formatted text on every channel.
+
+- [#479](https://github.com/cogitator-ai/Cogitator-AI/pull/479) [`bea971d`](https://github.com/cogitator-ai/Cogitator-AI/commit/bea971d6a9201115620afdabb0f185457d935cc1) - The WhatsApp channel reads messages from chats with disappearing messages, documents sent with a caption and media to view once. WhatsApp puts these into an envelope the channel did not open, so it dropped them without a word.
+- Updated dependencies [[`b1f1bed`](https://github.com/cogitator-ai/Cogitator-AI/commit/b1f1bed7f172197b8da53ae297f3e5a641dd92f3), [`a75b42c`](https://github.com/cogitator-ai/Cogitator-AI/commit/a75b42c0ffaac36ebb2f6abd88eae77393fa6120)]:
+  - @cogitator-ai/rag@0.9.36
+  - @cogitator-ai/memory@0.30.1
+  - @cogitator-ai/core@0.88.1
+  - @cogitator-ai/browser@0.5.9
+  - @cogitator-ai/mcp@19.13.1
+
 ## 0.23.8
 
 ### Patch Changes
