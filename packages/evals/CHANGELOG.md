@@ -1,5 +1,16 @@
 # @cogitator-ai/evals
 
+## 0.16.0
+
+### Minor Changes
+
+- [#462](https://github.com/cogitator-ai/Cogitator-AI/pull/462) [`e0350f6`](https://github.com/cogitator-ai/Cogitator-AI/commit/e0350f69dd91fc4367b9bb021aa8a73f5affc2e1) - Check runtime invariants on each trial, including failed targets. Observe committed effects across retries, final state, resume snapshots, permissions, retained context and budgets. Function targets receive a trial ID for correlating evidence.
+
+### Patch Changes
+
+- Updated dependencies [[`d063cdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/d063cdd2a90405fa0c31b1477f624fa6973fc0a5), [`a5bb540`](https://github.com/cogitator-ai/Cogitator-AI/commit/a5bb5401bc4143fe485df00117123b37f7cbf0c1), [`713b882`](https://github.com/cogitator-ai/Cogitator-AI/commit/713b882735b04e417f511559bb979c9952033c95)]:
+  - @cogitator-ai/core@0.88.0
+
 ## 0.15.2
 
 ### Patch Changes

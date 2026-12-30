@@ -1,5 +1,13 @@
 # create-cogitator-app
 
+## 0.15.6
+
+### Patch Changes
+
+- Updated dependencies [[`d063cdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/d063cdd2a90405fa0c31b1477f624fa6973fc0a5)]:
+  - @cogitator-ai/config@0.37.0
+  - @cogitator-ai/deploy@0.7.33
+
 ## 0.15.5
 
 ### Patch Changes

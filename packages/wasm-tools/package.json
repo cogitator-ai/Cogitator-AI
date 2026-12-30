@@ -1,6 +1,6 @@
 {
   "name": "@cogitator-ai/wasm-tools",
-  "version": "0.11.37",
+  "version": "0.11.38",
   "description": "WASM-based tools for Cogitator agents",
   "keywords": [
     "cogitator",

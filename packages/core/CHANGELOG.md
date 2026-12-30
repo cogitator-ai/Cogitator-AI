@@ -1,5 +1,22 @@
 # @cogitator-ai/core
 
+## 0.88.0
+
+### Minor Changes
+
+- [#462](https://github.com/cogitator-ai/Cogitator-AI/pull/462) [`d063cdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/d063cdd2a90405fa0c31b1477f624fa6973fc0a5) - Let an agent inspect its budget and release old tool results with the experimental adaptive harness. Add opt-in cache-aware clearing that weighs the cost of rebuilding the prefix against future savings and reports changes on chat spans.
+
+- [#462](https://github.com/cogitator-ai/Cogitator-AI/pull/462) [`a5bb540`](https://github.com/cogitator-ai/Cogitator-AI/commit/a5bb5401bc4143fe485df00117123b37f7cbf0c1) - Run TypeScript tool programs in disposable offline Docker containers. Keep nested requests under host authorization, runtime permissions, middleware and call budgets.
+
+- [#462](https://github.com/cogitator-ai/Cogitator-AI/pull/462) [`713b882`](https://github.com/cogitator-ai/Cogitator-AI/commit/713b882735b04e417f511559bb979c9952033c95) - Keep MCP skills distinct from local skills. Only active remote skills can provide files to the agent, and their frontmatter cannot grant tool permissions.
+
+### Patch Changes
+
+- Updated dependencies [[`d063cdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/d063cdd2a90405fa0c31b1477f624fa6973fc0a5), [`a5bb540`](https://github.com/cogitator-ai/Cogitator-AI/commit/a5bb5401bc4143fe485df00117123b37f7cbf0c1), [`3b6ef5d`](https://github.com/cogitator-ai/Cogitator-AI/commit/3b6ef5da275ecec7ca7ff3bbcf7708fcf5b5d1a4), [`713b882`](https://github.com/cogitator-ai/Cogitator-AI/commit/713b882735b04e417f511559bb979c9952033c95)]:
+  - @cogitator-ai/types@0.96.0
+  - @cogitator-ai/sandbox@0.12.0
+  - @cogitator-ai/memory@0.30.0
+
 ## 0.87.0
 
 ### Minor Changes

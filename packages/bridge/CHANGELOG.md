@@ -1,5 +1,22 @@
 # @cogitator-ai/bridge
 
+## 0.16.0
+
+### Minor Changes
+
+- [#462](https://github.com/cogitator-ai/Cogitator-AI/pull/462) [`7ae24d2`](https://github.com/cogitator-ai/Cogitator-AI/commit/7ae24d2f835f0f54d02987e9b638cfdd46f31a55) - Let hosts register a cross-test race. Check each regression probe on the base and every reported Git snapshot, then pass the evidence to the judge and the caller.
+
+### Patch Changes
+
+- Updated dependencies [[`d063cdd`](https://github.com/cogitator-ai/Cogitator-AI/commit/d063cdd2a90405fa0c31b1477f624fa6973fc0a5), [`a5bb540`](https://github.com/cogitator-ai/Cogitator-AI/commit/a5bb5401bc4143fe485df00117123b37f7cbf0c1), [`3b6ef5d`](https://github.com/cogitator-ai/Cogitator-AI/commit/3b6ef5da275ecec7ca7ff3bbcf7708fcf5b5d1a4), [`713b882`](https://github.com/cogitator-ai/Cogitator-AI/commit/713b882735b04e417f511559bb979c9952033c95), [`e0350f6`](https://github.com/cogitator-ai/Cogitator-AI/commit/e0350f69dd91fc4367b9bb021aa8a73f5affc2e1)]:
+  - @cogitator-ai/core@0.88.0
+  - @cogitator-ai/types@0.96.0
+  - @cogitator-ai/memory@0.30.0
+  - @cogitator-ai/evals@0.16.0
+  - @cogitator-ai/a2a@0.12.15
+  - @cogitator-ai/workflows@0.15.31
+  - @cogitator-ai/server-shared@0.17.14
+
 ## 0.15.15
 
 ### Patch Changes
