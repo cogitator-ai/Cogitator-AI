@@ -61,7 +61,7 @@
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
-    "@types/koa": "^3.0.3",
+    "@types/koa": "^3.0.6",
     "@types/ws": "^8.18.2",
     "better-sqlite3": "^13.0.3",
     "pg": "^8.23.1",
