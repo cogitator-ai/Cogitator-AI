@@ -495,7 +495,7 @@ describe('DistributedSwarmCoordinator', () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       onJob((job) => {
         keep(job);
-        server.failing.set('get', 1);
+        server.failing.set('get', Infinity);
       });
 
       await expect(coordinator({ timeout: 5 }).runAgent('worker', 'go')).rejects.toThrow(
