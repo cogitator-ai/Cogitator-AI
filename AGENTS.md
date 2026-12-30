@@ -31,6 +31,7 @@ Requires Node.js 22.12+ and pnpm 11 (`corepack enable` picks the version from `p
 ```bash
 pnpm install
 pnpm build                                   # every package
+pnpm --filter "@cogitator-ai/<name>..." build # one package and the ones it depends on
 pnpm --filter @cogitator-ai/<name> build     # one package and nothing else
 pnpm --filter @cogitator-ai/<name> test      # unit tests of one package
 pnpm typecheck                               # whole monorepo

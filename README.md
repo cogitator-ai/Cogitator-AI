@@ -472,7 +472,9 @@ The examples run on **Google Gemini 3.5 Flash-Lite** (`google/gemini-3.5-flash-l
 ```bash
 # Fork on GitHub, then:
 git clone https://github.com/YOUR_USERNAME/Cogitator-AI.git
-cd Cogitator-AI && pnpm install && pnpm dev
+cd Cogitator-AI && pnpm install
+pnpm --filter "@cogitator-ai/core..." build   # core and the packages it depends on
+pnpm --filter @cogitator-ai/core test
 ```
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines.
