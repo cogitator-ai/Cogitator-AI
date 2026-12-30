@@ -48,6 +48,34 @@ describe('OpenAIEmbeddingService', () => {
     });
   });
 
+  it.each([
+    ['more texts than one request takes', Array.from({ length: 5000 }, (_, i) => `text ${i}`), 3],
+    [
+      'more text than one request takes',
+      Array.from({ length: 10 }, () => 'слово '.repeat(8000)),
+      4,
+    ],
+    ['one text too long to share a request', ['a', 'b'.repeat(400_000), 'c'], 3],
+  ])('splits a batch with %s and keeps the order', async (_name, texts, requests) => {
+    let next = 0;
+    fetchMock.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      const data = input.map((_, index) => ({ embedding: [next + index], index }));
+      next += input.length;
+      return new Response(JSON.stringify({ data: data.reverse() }));
+    });
+
+    expect(await service().embedBatch(texts)).toEqual(texts.map((_, i) => [i]));
+
+    const inputs = fetchMock.mock.calls.map((_, call) => sent(call).body.input as string[]);
+    expect(inputs.flat()).toEqual(texts);
+    expect(inputs).toHaveLength(requests);
+    for (const input of inputs) {
+      expect(input.length).toBeLessThanOrEqual(2048);
+      if (input.length > 1) expect(Buffer.byteLength(input.join(''))).toBeLessThanOrEqual(300_000);
+    }
+  });
+
   it('returns a batch in the order of its texts, whatever order the answer has', async () => {
     answer({
       data: [
