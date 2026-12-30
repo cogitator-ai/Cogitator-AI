@@ -783,8 +783,8 @@ importers:
         specifier: ^1.1.0
         version: 1.1.1
       tar:
-        specifier: ^8.0.2
-        version: 8.1.12
+        specifier: ^8.2.2
+        version: 8.2.3
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
@@ -8494,8 +8494,8 @@ packages:
   tar-stream@3.1.7:
     resolution: {integrity: sha512-qJj60CXt7IU1Ffyc3NJMjh6EkuCFej46zUqJ4J7pqYlThyd9bO0XBTmcOIhSzZJVWfsLks0+nle/j538YAW9RQ==}
 
-  tar@8.1.12:
-    resolution: {integrity: sha512-4XjYPYgLAbjmPxcXv/3CNUO3aNJ17yVhYGbGLlI7ZUnT9BU8Jy24Vs1+6IhLzx3DGPdTom1SNkuvvXblX4CH2w==}
+  tar@8.2.3:
+    resolution: {integrity: sha512-we+Kl9CewW7UKfWyucbG0RaTM19pAroyV7nb1+/nW39rv04rj3Re08IAdsSACxGDbQLWbwTDuToWT0nWVJHBeQ==}
     engines: {node: '>=22'}
 
   text-decoder@1.2.7:
@@ -9850,7 +9850,7 @@ snapshots:
       pathe: 2.0.3
       shell-quote: 1.12.0
       socket.io-client: 4.8.4(supports-color@10.2.2)
-      tar: 8.1.12
+      tar: 8.2.3
       tinyglobby: 0.2.17
       tslib: 2.8.1
       ws: 8.23.1
@@ -9885,7 +9885,7 @@ snapshots:
       pathe: 2.0.3
       shell-quote: 1.12.0
       socket.io-client: 4.8.4(supports-color@10.2.2)
-      tar: 8.1.12
+      tar: 8.2.3
       tinyglobby: 0.2.17
       tslib: 2.9.1
       ws: 8.23.4
@@ -12988,7 +12988,7 @@ snapshots:
       chalk: 5.6.2
       glob: 14.0.9
       platform: 1.3.6
-      tar: 8.1.12
+      tar: 8.2.3
       undici: 8.14.1
 
   ecdsa-sig-formatter@1.0.11:
@@ -16163,7 +16163,7 @@ snapshots:
       - bare-abort-controller
       - react-native-b4a
 
-  tar@8.1.12: {}
+  tar@8.2.3: {}
 
   text-decoder@1.2.7:
     dependencies:
