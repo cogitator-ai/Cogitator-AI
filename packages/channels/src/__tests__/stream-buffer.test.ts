@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StreamBuffer } from '../stream-buffer';
+import { adaptMarkdown } from '../formatters/markdown';
 import type { Channel, StreamConfig } from '@cogitator-ai/types';
 
 function createChannel(options: { draft?: boolean } = {}) {
@@ -267,6 +268,37 @@ describe('StreamBuffer', () => {
       const shown = channel.shown();
       for (const text of shown) expect(text.length).toBeLessThanOrEqual(12);
       expect(shown.join('').replace(/\s/g, '')).toBe(escape('ab<<<cd<<<ef<<<<<<<'));
+    });
+
+    it.each([
+      ['when it finishes', async (buffer: StreamBuffer) => void (await buffer.finish())],
+      ['in an edit', () => vi.advanceTimersByTimeAsync(100).then(() => undefined)],
+      [
+        'before a new message',
+        async (buffer: StreamBuffer) => {
+          buffer.forceNewMessage();
+          await buffer.finish();
+        },
+      ],
+    ])('measures again %s what a closed code fence made longer', async (_name, send) => {
+      const channel = createChannel();
+      const slack = (text: string) => adaptMarkdown(text, 'slack');
+      const buffer = new StreamBuffer(
+        channel,
+        'c',
+        { ...EVERY_100MS, maxMessageChars: 4000 },
+        undefined,
+        false,
+        slack
+      );
+
+      buffer.start();
+      buffer.append(`\`\`\`\n${'**&**'.repeat(500)}`);
+      buffer.append('\n```');
+      await send(buffer);
+
+      expect(channel.shown().join('').match(/&amp;/g)).toHaveLength(500);
+      for (const text of channel.shown()) expect(text.length).toBeLessThanOrEqual(4000);
     });
 
     it('sends a full message again that failed, before the text after it', async () => {
