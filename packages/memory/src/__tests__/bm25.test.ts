@@ -7,6 +7,14 @@ describe('tokenize', () => {
     ['lowercases and drops stop words', 'The Cat is on the Mat', {}, ['cat', 'mat']],
     ['splits on punctuation', "hello, world! foo-bar's", {}, ['hello', 'world', 'foo', 'bar']],
     ['keeps letters of any script', 'café мир 机器学习', {}, ['café', 'мир', '机器学习']],
+    [
+      'keeps vowel signs in words',
+      'हिन्दी में खोज தமிழ் மொழி',
+      {},
+      ['हिन्दी', 'में', 'खोज', 'தமிழ்', 'மொழி'],
+    ],
+    ['normalizes decomposed accents', 'cafe\u0301 café', {}, ['café', 'café']],
+    ['drops emoji variation selectors', '⚠️Deploy', {}, ['deploy']],
     ['keeps case on request', 'Hello World', { lowercase: false }, ['Hello', 'World']],
     ['keeps stop words on request', 'the cat', { removeStopwords: false }, ['the', 'cat']],
     ['drops tokens of one character', 'x am big', { removeStopwords: false }, ['am', 'big']],
@@ -59,6 +67,11 @@ describe('BM25Index', () => {
     const index = indexOf();
 
     expect(index.search('alpha alpha alpha')).toEqual(index.search('alpha'));
+  });
+
+  it('finds documents containing words with vowel signs', () => {
+    const index = indexOf([{ id: 'hindi', content: 'हिन्दी में खोज' }]);
+    expect(index.search('हिन्दी').map((r) => r.id)).toEqual(['hindi']);
   });
 
   it.each(['quantum', '', 'the is on'])('finds nothing for %j', (query) => {

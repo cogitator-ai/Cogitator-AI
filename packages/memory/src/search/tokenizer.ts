@@ -41,9 +41,10 @@ export function tokenize(text: string, config: TokenizerConfig = {}): string[] {
     normalized = normalized.toLowerCase();
   }
 
-  normalized = normalized.replace(/[^\p{L}\p{N}\s]/gu, ' ');
-
-  const tokens = normalized.split(/\s+/).filter((t) => t.length >= Math.max(minLength, 1));
+  normalized = normalized.normalize('NFC');
+  const tokens = (normalized.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) ?? []).filter(
+    (t) => t.length >= Math.max(minLength, 1)
+  );
 
   if (removeStopwords) {
     return tokens.filter((t) => !ENGLISH_STOPWORDS.has(t));
